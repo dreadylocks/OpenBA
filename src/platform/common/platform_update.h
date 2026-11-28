@@ -34,11 +34,13 @@ void SetArguments(int argc, char** argv);
 
 // This program as it was started. macOS: the Run/OpenBA link the launcher execs, not resolved.
 std::string SelfPath();
-// The folder updates are kept in (not created here). InPlace: <this program's folder>/OpenBA-update.
+// The folder updates are kept in (not created here). InPlace: <this program's folder>/<its name>-update,
+// one per program file (update_names.h InPlaceStagingName: OpenBA.exe -> OpenBA-update).
 // Versioned: Updates/ beside the Run folder (~/Library/Application Support/OpenBA/Updates).
 std::string StagingDir();
 // The name of this program's file inside a package's root folder ("OpenBA.exe", "OpenBA").
-// Versioned: the bundle ("OpenBA.app").
+// Versioned: the bundle ("OpenBA.app"). InPlace installs that file under this program's own name
+// (launch_plan.h InstallName), whatever the player renamed it to.
 const char* ProgramName();
 // Versioned: the bundle this program runs from (realpath of SelfPath, up to *.app). InPlace: "".
 std::string SelfBundle();

@@ -1,14 +1,16 @@
 // ============================================================================
 // src/platform/win/update_win.cpp -- NOT RETAIL. platform_update.h on Windows
 // ============================================================================
-// ext.auto_update (docs/fork/AUTO_UPDATE.md). InPlace: the staging folder is OpenBA-update\ beside
-// OpenBA.exe (the same volume, so every move is a rename, and a running exe may be renamed but not
+// ext.auto_update (docs/fork/AUTO_UPDATE.md). InPlace: the staging folder is <exe name>-update\ beside
+// the exe, one per exe (OpenBA.exe -> OpenBA-update\, a renamed OpenBA-towns.exe -> OpenBA-towns-update\;
+// update_names.h), on the same volume, so every move is a rename (a running exe may be renamed but not
 // overwritten). Packages are .zip, unpacked by the tar.exe Windows ships in System32 (bsdtar, since
 // Windows 10 1803). The supervisor and the restart start this program again with CreateProcessW and
 // this process's own command line (GetCommandLineW).
 // ============================================================================
 
 #include "platform/common/platform_update.h"
+#include "platform/common/update_names.h"
 
 #include <windows.h>
 
@@ -102,7 +104,7 @@ std::string SelfPath() {
 std::string StagingDir() {
     const std::string self = SelfPath();
     if (self.empty()) return std::string();
-    return Folder(self) + "\\OpenBA-update";
+    return Folder(self) + "\\" + InPlaceStagingName(self.substr(self.find_last_of("\\/") + 1));
 }
 
 const char* ProgramName() {

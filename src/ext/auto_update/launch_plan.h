@@ -45,6 +45,13 @@ struct InPlacePlan {
 // `mine`: this program's OPENBA_VERSION. `enabled`: ext.auto_update.
 InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool enabled);
 
+// InPlace: the file name one entry of the package's root folder is installed under, in this program's
+// folder. The package's program (`packageProgram`, "OpenBA.exe") goes under this program's own file
+// name (`selfName`): a renamed copy (OpenBA-towns.exe) run beside another OpenBA.exe that is kept at its
+// own version gets the update itself, and that OpenBA.exe is never written. Every other entry (the
+// fonts, the licence texts) keeps its name: those files are shared by every copy in the folder.
+std::string InstallName(const std::string& entry, const std::string& packageProgram, const std::string& selfName);
+
 // ---- Versioned ---------------------------------------------------------------------------------
 struct VersionedPlan {
     std::string markBad;            // add to `bad` ("" none): its last start never reached the menu

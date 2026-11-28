@@ -27,10 +27,11 @@ reloads the same town (§7) is what this design offers in its place.
   `packaging/macos/launcher.mm`) links `~/Library/Application Support/OpenBA/Run/OpenBA` to the
   bundle's engine and `execv`s it. Saves, logs and settings live outside the bundle. Each package
   already has a `.sha256` beside it. Sizes at v1.1.1: Windows 4.7 MB, Mac 12.8 MB, Linux 9.5 MB.
-- **Releases.** GitHub Releases on `dreadylocks/OpenBA`. The latest is v1.1.1 (2026-10-25). `main`
-  says `VERSION 1.1.2`, which was never released. `.github/workflows/release.yml` builds and
-  publishes all three platforms on a `v*` tag, but Actions is off on the fork. The Mac can also
-  cross-build the Windows exe (`tools/build.sh build release --cross`, mingw-w64).
+- **Releases.** GitHub Releases on `dreadylocks/OpenBA`. v1.1.2 (2026-11-28) is the last release
+  without updates: the first update-capable release is the one after it, and every player installs
+  that one by hand. `.github/workflows/release.yml` builds and publishes all three platforms on a
+  `v*` tag, but Actions is off on the fork. The Mac can also cross-build the Windows exe
+  (`tools/build.sh build release --cross`, mingw-w64).
 - **The relay does not refuse a different build.** A different `engineVer` or `simBuild` only
   *warns* (`{"t":"compat"}`). It refuses only a different protocol version or different retail data
   (`tools/neighbour_server/src/index.js` `compareCompat`, `NEIGHBOUR_PROTOCOL.md`). `simBuild` always
@@ -123,16 +124,16 @@ On the Mac the unpacked bundle must also pass `codesign --verify --deep --strict
 
 ## 6. Installing at the next launch
 
-The background check stages the build:
-`<staging>/<version>/` holds the unpacked package, and `<staging>/ready` names it. The launch after
-that installs it, before the logs reopen and before any engine code runs.
+The background check stages the build: `<staging>/staged/<version>/` holds the unpacked package,
+and `<staging>/ready` names it (`src/ext/auto_update/staging.h` lists every state file). The launch
+after that installs it, before the logs reopen and before any engine code runs.
 
 | | Windows (and Linux) | macOS |
 |---|---|---|
-| Staging | `<exe folder>\OpenBA-update\`: the same volume as the exe, so every move is a rename | `~/Library/Application Support/OpenBA/Updates/` |
-| Install | Rename the running `OpenBA.exe` to `OpenBA-update\previous\OpenBA.exe`. Windows allows renaming a running exe; it forbids overwriting or deleting one. Then move the new files into the folder. | Rename `Updates/staging/<ver>` to `Updates/<ver>`, then write `Updates/current` = `<ver>`. Nothing is written into any `.app` the player installed, and nothing into a bundle that is running. |
-| Start it | Start the new `OpenBA.exe` with the same command line and folder. The old process stays as a **supervisor**: it waits for the new one's "started" or its exit (§8). | Point the `Run/OpenBA` link at the new bundle's engine, set `BANISHED_AIRCONV` to that bundle's converter (what the launcher does), and `execv` the link. Same process, same Dock icon. |
-| Every later launch | The new exe is simply `OpenBA.exe`. | The player's own bundle starts its engine. That engine's AtLaunch sees `current` is newer than itself and hands over to it with the same `execv`: two extra execs, under 0.1 s. |
+| Staging | `<exe folder>\<exe name>-update\` (`OpenBA-update\` for `OpenBA.exe`): one per exe, on the exe's volume, so every move is a rename | `~/Library/Application Support/OpenBA/Updates/` |
+| Install | Rename the running exe to `<staging>\previous-program\<its name>`. Windows allows renaming a running exe; it forbids overwriting or deleting one. Then move the package's files into the folder, its `OpenBA.exe` under the running exe's own name. | Rename `Updates/staging/<ver>` to `Updates/<ver>`, then write `Updates/current` = `<ver>`. Nothing is written into any `.app` the player installed, and nothing into a bundle that is running. |
+| Start it | Start the new exe (the same name) with the same command line and folder. The old process stays as a **supervisor**: it waits for the new one's "started" or its exit (§8). | Point the `Run/OpenBA` link at the new bundle's engine, set `BANISHED_AIRCONV` to that bundle's converter (what the launcher does), and `execv` the link. Same process, same Dock icon. |
+| Every later launch | The new exe is simply the player's exe. | The player's own bundle starts its engine. That engine's AtLaunch sees `current` is newer than itself and hands over to it with the same `execv`: two extra execs, under 0.1 s. |
 
 The player's own launcher (`packaging/macos/launcher.mm`) is unchanged and keeps running at every
 start: it finds the game data and makes `Run/`. Only what comes after it is updated. A future change
@@ -148,15 +149,40 @@ a folder, and that folder holds `OpenBA.app`.
 
 **The Windows folder must be writable.** A GOG folder (`C:\GOG Games\Banished`) is. Steam grants its
 own library folder to users. If the rename fails (for example a game under `Program Files` without
-those rights), nothing is installed. The menu then says why: "OpenBA can't update itself in <folder>:
-your account can't write there."
+those rights), nothing is installed and the build stays staged for the next start. The build line
+says why: "OpenBA can't install 1.2.1 in <folder>: <the reason>".
+
+**Several copies in one folder (Windows, Linux).** A player may keep two exes side by side, for
+example `OpenBA.exe` at an older version and a renamed `OpenBA-towns.exe` that follows the releases.
+Each exe has its own staging folder (`OpenBA-update\`, `OpenBA-towns-update\`), so their ready,
+pending, started and bad builds and their kept previous program never mix, and an update installs
+the package's `OpenBA.exe` under the name of the exe that downloaded it
+(`src/ext/auto_update/launch_plan.h` `InstallName`, `src/platform/common/update_names.h`): the other
+exe is never written. What the copies do share:
+
+- **The package's other files** in the folder: the fonts and the licence and readme texts. Every
+  update replaces them for both copies. They have not changed between versions so far; a release
+  whose fonts change would change them for the older copy too.
+- **The logs** in the folder (`standalone_*.log`, `crash_reports\`): the copy started last
+  overwrites them. Running both at once is not supported.
+- **`Documents\Banished`**: `settings.cfg` (so the Extensions switches, `ext.auto_update` and
+  `update.feed` among them, are the same for both), the saves and the cache. A save written by the
+  newer copy may not load in the older one.
+- **Updates themselves**: with `ext.auto_update` on, every update-capable copy follows the releases.
+  A copy that must stay at its version has to be a build from before updates (v1.1.2 or older), or
+  live in another folder with its own `WinData`.
+
+On a Mac every copy of the app shares `~/Library/Application Support/OpenBA` (`Run/`, `Updates/`,
+`Documents/Banished`), so every update-capable copy runs the newest installed build.
 
 ## 7. Telling the player, and Restart now
 
-- **When a build is ready:** a line in the main menu beside the build line ("OpenBA 1.2.1 is ready:
-  it installs when you restart"). In game, a row in the event log, the same surface the dev loop's
-  banner uses. In the Multiplayer lobby, the line sits next to the version warning.
-- **Restart now** (a button in the main menu and the lobby, shown only while a build is ready). In
+- **When a build is ready:** the build line of the main menu and the pause menu says
+  "OpenBA 1.2.1 is ready: restart to install it" (when the menu opens). In game, a row in the event
+  log, the same surface the dev loop's banner uses. In neighbour towns, the relay's warning that the
+  neighbour plays another version makes the game check at once.
+- **Restart to update** (a button in the main menu and the pause menu, shown only while a build is
+  ready; in the front-end menu it appears as soon as the download ends). In
   game it runs the dev loop harness's sequence, moved into the updater: the retail autosave
   (`AutoSaveDialog::Autosave`, written to `Auto.sav`), a wait until the asynchronous write is over
   (`Save::SaveLoad::GetOperation`), then `<staging>/resume` = `Auto` and the game's own PID, then

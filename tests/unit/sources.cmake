@@ -92,6 +92,7 @@ set(UNIT_TREE_SRCS
   ${CMAKE_SOURCE_DIR}/src/ext/auto_update/sha256.cpp             #   the package's SHA-256
   ${CMAKE_SOURCE_DIR}/src/ext/auto_update/launch_plan.cpp        #   the launch decisions
   ${CMAKE_SOURCE_DIR}/src/ext/auto_update/staging.cpp            #   the staging folder's state files
+  ${CMAKE_SOURCE_DIR}/src/platform/common/update_names.cpp       #   one staging folder per program file
   ${CMAKE_SOURCE_DIR}/src/platform/common/http_reader.cpp        # http_reader_test.cpp (Platform::HttpGet's answers on macOS / Linux)
   ${CMAKE_SOURCE_DIR}/src/render/common/better_trees/dxbc.cpp            # ext_better_trees_test.cpp (block FAA-CORE)
   ${CMAKE_SOURCE_DIR}/src/render/common/better_trees/cutout_rewrite.cpp

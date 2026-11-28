@@ -15,6 +15,7 @@
 #include "ext/auto_update/sha256.h"
 #include "ext/auto_update/staging.h"
 #include "ext/auto_update/update_key.h"
+#include "platform/common/update_names.h"
 
 #include "monocypher-ed25519.h"
 
@@ -245,6 +246,25 @@ UNIT_TEST(auto_update_plan_in_place) {
     s.bad.clear();
     s.readyComplete = false;
     CHECK(PlanInPlace(s, "1.2.0", true).step == InPlaceStep::Discard);    // incomplete
+}
+
+UNIT_TEST(auto_update_in_place_names_follow_the_program) {
+    // The package's program goes under the running program's own name; everything else keeps its
+    // name. A renamed copy (OpenBA-towns.exe) never writes the folder's other OpenBA.exe.
+    CHECK_STREQ(InstallName("OpenBA.exe", "OpenBA.exe", "OpenBA.exe").c_str(), "OpenBA.exe");
+    CHECK_STREQ(InstallName("OpenBA.exe", "OpenBA.exe", "OpenBA-towns.exe").c_str(), "OpenBA-towns.exe");
+    CHECK_STREQ(InstallName("FrancophilSans.ttf", "OpenBA.exe", "OpenBA-towns.exe").c_str(), "FrancophilSans.ttf");
+    CHECK_STREQ(InstallName("README.md", "OpenBA.exe", "OpenBA-towns.exe").c_str(), "README.md");
+    CHECK_STREQ(InstallName("OpenBA", "OpenBA", "OpenBA-2").c_str(), "OpenBA-2");             // Linux
+    CHECK_STREQ(InstallName("OpenBA.exe", "OpenBA.exe", "").c_str(), "OpenBA.exe");
+    // Each program file has its own staging folder, so two copies never share their update state.
+    namespace PU = Platform::Update;
+    CHECK_STREQ(PU::InPlaceStagingName("OpenBA.exe").c_str(), "OpenBA-update");
+    CHECK_STREQ(PU::InPlaceStagingName("OpenBA-towns.exe").c_str(), "OpenBA-towns-update");
+    CHECK_STREQ(PU::InPlaceStagingName("OpenBA").c_str(), "OpenBA-update");
+    CHECK_STREQ(PU::InPlaceStagingName("OpenBA.v2.exe").c_str(), "OpenBA.v2-update");
+    CHECK_STREQ(PU::InPlaceStagingName("").c_str(), "OpenBA-update");
+    CHECK_STREQ(PU::InPlaceStagingName(".exe").c_str(), ".exe-update");
 }
 
 UNIT_TEST(auto_update_plan_versioned_promote_and_hand_over) {

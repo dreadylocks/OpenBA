@@ -2,12 +2,13 @@
 // src/platform/posix/update_posix.cpp -- NOT RETAIL. platform_update.h on Linux
 // ============================================================================
 // ext.auto_update (docs/fork/AUTO_UPDATE.md). InPlace, as Windows: the staging folder is
-// OpenBA-update/ beside the program (/proc/self/exe), and a running program may be renamed. Packages
-// are .tar.gz, unpacked by the system's tar. The child processes: spawn_posix.h. macOS replaces this
-// file with src/platform/darwin/update_darwin.cpp.
+// <program name>-update/ beside the program (/proc/self/exe; update_names.h), and a running program
+// may be renamed. Packages are .tar.gz, unpacked by the system's tar. The child processes:
+// spawn_posix.h. macOS replaces this file with src/platform/darwin/update_darwin.cpp.
 // ============================================================================
 
 #include "platform/common/platform_update.h"
+#include "platform/common/update_names.h"
 #include "spawn_posix.h"
 
 #include <climits>
@@ -62,7 +63,7 @@ std::string SelfPath() {
 std::string StagingDir() {
     const std::string self = SelfPath();
     if (self.empty()) return std::string();
-    return Folder(self) + "/OpenBA-update";
+    return Folder(self) + "/" + InPlaceStagingName(self.substr(self.find_last_of('/') + 1));
 }
 
 const char* ProgramName() {

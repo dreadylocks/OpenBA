@@ -25,6 +25,11 @@ InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool ena
     return plan;
 }
 
+std::string InstallName(const std::string& entry, const std::string& packageProgram, const std::string& selfName) {
+    if (entry == packageProgram && !selfName.empty()) return selfName;
+    return entry;
+}
+
 VersionedPlan PlanVersioned(const StagingState& s, const std::string& mine, bool selfInstalled, bool enabled) {
     VersionedPlan plan;
     plan.current = s.current;

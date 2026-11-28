@@ -194,16 +194,19 @@ int LaunchInPlace(const StagingState& st, bool enabled) {
     }
     Staging::WriteLine(keptDir, "version", kMine);
 
-    // Every file of the package's root folder into this program's folder; the program under this
-    // program's own name.
-    // The names first: moving entries out of a folder while iterating it may skip some.
+    // Every file of the package's root folder into this program's folder, the package's OpenBA.exe
+    // under this program's own name (InstallName: a renamed copy stays itself). The names first:
+    // moving entries out of a folder while iterating it may skip some.
     std::vector<fs::path> entries;
-    for (fs::directory_iterator it(staged, ec), end; !ec && it != end; it.increment(ec)) entries.push_back(it->path());
-    bool ok = !ec;
+    for (fs::directory_iterator it(staged, ec), end; !ec && it != end; it.increment(ec)) {
+        entries.push_back(it->path());
+    }
+    bool              ok = !ec;
+    const std::string selfName = Staging::Utf8(self.filename());
     for (const fs::path& from : entries) {
         if (!ok) break;
-        const bool     isProgram = from.filename() == Staging::Path(PU::ProgramName());
-        const fs::path to = isProgram ? self : folder / from.filename();
+        const std::string name = InstallName(Staging::Utf8(from.filename()), PU::ProgramName(), selfName);
+        const fs::path    to = folder / Staging::Path(name);
         if (fs::is_directory(from, ec)) {
             RemoveAll(to);
             ec.clear();
