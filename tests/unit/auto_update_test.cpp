@@ -261,6 +261,13 @@ UNIT_TEST(auto_update_early_exit_verdicts) {
     CHECK(ClassifyEarlyExit(128 + 9) == EarlyExit::RetryLater);      // SIGKILL: killed, not crashed
     CHECK(ClassifyEarlyExit(128 + 15) == EarlyExit::RetryLater);     // SIGTERM
     CHECK(ClassifyEarlyExit(-1) == EarlyExit::Bad);                  // 0xFFFFFFFF reads as a status
+    CHECK(ClassifyEarlyExit(static_cast<int>(0xC000013Au)) == EarlyExit::NoVerdict);   // logoff, Ctrl+C
+    CHECK(ClassifyEarlyExit(128 + 10) == EarlyExit::RetryLater);     // SIGUSR1 on Linux, not a crash
+    // A version that keeps exiting non-zero is given up on at its kMaxRetries-th failed start.
+    CHECK(ClassifyEarlyExit(1, 0) == EarlyExit::RetryLater);
+    CHECK(ClassifyEarlyExit(1, kMaxRetries - 2) == EarlyExit::RetryLater);
+    CHECK(ClassifyEarlyExit(1, kMaxRetries - 1) == EarlyExit::Bad);
+    CHECK(ClassifyEarlyExit(0, kMaxRetries) == EarlyExit::NoVerdict);
 }
 
 UNIT_TEST(auto_update_in_place_names_follow_the_program) {

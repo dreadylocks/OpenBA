@@ -273,7 +273,7 @@ int Get(const std::string& url, uint64_t maxBody, const Exchange& exchange, cons
             error = "a redirect without a usable address";
             return 0;
         }
-        if (where.secure && next.compare(0, 8, "https://") != 0) {
+        if (where.secure && Lower(next.substr(0, 8)) != "https://") {
             error = "a redirect from https to http";   // as WinHTTP's default policy
             return 0;
         }

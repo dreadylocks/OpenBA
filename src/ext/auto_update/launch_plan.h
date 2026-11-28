@@ -47,15 +47,19 @@ InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool ena
 
 // InPlace: what the supervisor makes of a new build that exited before its menu, by its exit code.
 enum class EarlyExit {
-    NoVerdict,   // 0: the player closed it while it was starting; keep it
+    NoVerdict,   // 0, or 0xC000013A (STATUS_CONTROL_C_EXIT: a logoff, a shutdown, Ctrl+C): keep it
     RetryLater,  // a clean non-zero exit (a kill from Task Manager or kill, an error the game reported):
                  // put the previous build back for this start, try the new one again at a later start
-    Bad,         // a crash: the game's crash handler (3), its hang watchdog (4), a Windows exception
-                 // status (0xC0000000 and up, a crash before the handler or a missing DLL), or a POSIX
-                 // crash signal (128 + SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV): put the previous build
-                 // back and never install this version again
+    Bad,         // a crash: the game's crash handler (3), its hang watchdog (4), any other Windows
+                 // exception status (0xC0000000 and up: a crash before the handler, a missing DLL), or a
+                 // Linux crash signal (128 + SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV); or the
+                 // kMaxRetries-th RetryLater of one version: put the previous build back and never
+                 // install this version again
 };
-EarlyExit ClassifyEarlyExit(int exitCode);
+constexpr int kMaxRetries = 3;
+// `earlierRetries`: how many starts of this version already ended RetryLater (the staging folder's
+// `retries` file).
+EarlyExit ClassifyEarlyExit(int exitCode, int earlierRetries = 0);
 
 // InPlace: the file name one entry of the package's root folder is installed under, in this program's
 // folder. The package's program (`packageProgram`, "OpenBA.exe") goes under this program's own file

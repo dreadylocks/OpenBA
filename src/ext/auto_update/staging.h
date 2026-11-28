@@ -13,14 +13,16 @@
 //   notice     one line for the main menu (a rollback, an install that failed); removed once shown
 //   resume     the save Restart now wrote: the next start loads it
 //   restart    Windows: the PID of the process that asked for the restart; the new one waits for it
+//   retries    InPlace: "<version> <count>", starts of that version that ended RetryLater
+//              (launch_plan.h ClassifyEarlyExit); the kMaxRetries-th marks it bad
 // and these folders:
 //   download/          a package being downloaded       unpack/   a package being unpacked
 //   staged/<version>/  a build ready to install
 //   previous-program/  InPlace: every file the last install replaced (the program under this program's
 //                      name), `version` (theirs) and `installed` (every name the install wrote), so a
 //                      rollback removes what the new build added and puts back what it replaced
-//   check.lock/        a check is running (two games on one machine share the folder); older than 30
-//                      minutes, it is a crashed check's and is taken over
+//   check.lock/        a check is running (two games on one machine share the folder); its `pid` file
+//                      names the game; taken over when that game is gone or after 6 hours
 //   <version>/         Versioned: an installed build (OpenBA.app inside)
 // update.log keeps the last lines AtLaunch and the check wrote (AtLaunch runs before the game's logs
 // are open, and the Windows supervisor never opens them).

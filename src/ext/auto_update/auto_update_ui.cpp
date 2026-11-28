@@ -130,6 +130,7 @@ void MarkStarted() {
     if (!std::filesystem::is_directory(dir, ec)) return;
     Staging::WriteLine(dir, "started", OPENBA_VERSION);
     if (Staging::ReadLine(dir, "pending") == OPENBA_VERSION) Staging::Remove(dir, "pending");
+    Staging::Remove(dir, "retries");
     // The program an install replaced, a failed one, and (macOS) installed builds that are neither
     // current nor previous are not needed once this build has started.
     std::filesystem::remove_all(dir / "failed-program", ec);

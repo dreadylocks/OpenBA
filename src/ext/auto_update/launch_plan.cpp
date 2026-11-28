@@ -27,22 +27,22 @@ InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool ena
     return plan;
 }
 
-EarlyExit ClassifyEarlyExit(int exitCode) {
-    if (exitCode == 0) return EarlyExit::NoVerdict;
-    if (exitCode == 3 || exitCode == 4) return EarlyExit::Bad;
-    if (static_cast<uint32_t>(exitCode) >= 0xC0000000u) return EarlyExit::Bad;   // an NTSTATUS
-    // POSIX 128 + signal (spawn_posix.cpp): SIGILL 4, SIGABRT 6, SIGBUS 7 (Linux) / 10 (macOS),
-    // SIGFPE 8, SIGSEGV 11.
+EarlyExit ClassifyEarlyExit(int exitCode, int earlierRetries) {
+    const uint32_t code = static_cast<uint32_t>(exitCode);
+    if (code == 0 || code == 0xC000013Au) return EarlyExit::NoVerdict;   // STATUS_CONTROL_C_EXIT
+    if (code == 3 || code == 4) return EarlyExit::Bad;
+    if (code >= 0xC0000000u) return EarlyExit::Bad;   // an NTSTATUS
+    // Linux 128 + signal (spawn_posix.cpp; the InPlace model never runs on macOS): SIGILL 4,
+    // SIGABRT 6, SIGBUS 7, SIGFPE 8, SIGSEGV 11.
     switch (exitCode - 128) {
     case 4:
     case 6:
     case 7:
     case 8:
-    case 10:
     case 11:
         return EarlyExit::Bad;
     default:
-        return EarlyExit::RetryLater;
+        return earlierRetries + 1 >= kMaxRetries ? EarlyExit::Bad : EarlyExit::RetryLater;
     }
 }
 

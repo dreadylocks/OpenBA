@@ -42,7 +42,8 @@ constexpr uint32_t    kPackageTimeoutMs  = 30000;   // per wait for data, not th
 constexpr auto        kFirstCheckDelay   = std::chrono::seconds(20);
 constexpr auto        kCheckInterval     = std::chrono::hours(2);
 constexpr auto        kSoonestRecheck    = std::chrono::minutes(5);
-constexpr auto        kStaleCheckLock    = std::chrono::minutes(30);
+constexpr auto        kStaleCheckLock    = std::chrono::hours(6);     // even when its owner's PID lives
+constexpr auto        kLockBeingMade     = std::chrono::minutes(1);   // a lock whose pid is not written yet
 constexpr uint32_t    kRestartWaitMs     = 30000;
 
 // What the check thread shares with the game. Made once and never destroyed: the detached thread
@@ -224,7 +225,21 @@ int Supervise(PU::Child* child, const fs::path& self, const std::string& version
     }
     PU::ReleaseChild(child);
     if (Staging::ReadLine(s_launchDir, "started") == version) return 0;   // it started, then quit
-    const EarlyExit verdict = ClassifyEarlyExit(exitCode);
+    // `retries`: "<version> <count>", the starts of this version that already ended RetryLater.
+    int earlier = 0;
+    {
+        const std::string line = Staging::ReadLine(s_launchDir, "retries");
+        const size_t      space = line.find(' ');
+        if (space != std::string::npos && line.compare(0, space, version) == 0) {
+            earlier = std::atoi(line.c_str() + space + 1);
+        }
+    }
+    const EarlyExit verdict = ClassifyEarlyExit(exitCode, earlier);
+    if (verdict == EarlyExit::RetryLater) {
+        Staging::WriteLine(s_launchDir, "retries", version + " " + std::to_string(earlier + 1));
+    } else {
+        Staging::Remove(s_launchDir, "retries");
+    }
     if (verdict == EarlyExit::NoVerdict) {
         LaunchLog(version + " closed before its menu (exit 0): no verdict");
         Staging::Remove(s_launchDir, "pending");
@@ -572,9 +587,22 @@ void CheckLocked(const fs::path& dir, const std::string& feed) {
     SetReady(m.version, true);
 }
 
+// A check lock is stale when the game that made it is gone (it quit or crashed mid-check), or older
+// than kStaleCheckLock whoever made it (a PID reused). A lock still without its `pid` file is being
+// made, unless that has taken more than kLockBeingMade.
+bool LockIsStale(const fs::path& lockDir) {
+    std::error_code ec;
+    const auto      age = fs::file_time_type::clock::now() - fs::last_write_time(lockDir, ec);
+    if (ec) return false;
+    if (age > kStaleCheckLock) return true;
+    const unsigned long pid = std::strtoul(Staging::ReadLine(lockDir, "pid").c_str(), nullptr, 10);
+    if (pid == 0) return age > kLockBeingMade;
+    if (pid == PU::ProcessId()) return false;
+    return PU::WaitForExit(static_cast<uint32_t>(pid), 0);
+}
+
 // Two games on one machine (the same program twice) share the staging folder: one checks at a time.
-// check.lock is a folder (making one is atomic everywhere); one older than kStaleCheckLock is a
-// crashed check's and is taken over.
+// check.lock is a folder (making one is atomic everywhere) holding its maker's PID.
 void CheckOnce() {
     fs::path    dir;
     std::string feed;
@@ -586,14 +614,14 @@ void CheckOnce() {
     const fs::path  lockDir = dir / "check.lock";
     std::error_code ec;
     if (!fs::create_directory(lockDir, ec)) {
-        const auto age = fs::file_time_type::clock::now() - fs::last_write_time(lockDir, ec);
-        if (ec || age < kStaleCheckLock) {
+        if (!LockIsStale(lockDir)) {
             ThreadLog("another OpenBA is checking for updates: skipped this check");
             return;
         }
         RemoveAll(lockDir);
         if (!fs::create_directory(lockDir, ec)) return;
     }
+    Staging::WriteLine(lockDir, "pid", std::to_string(PU::ProcessId()));
     CheckLocked(dir, feed);
     RemoveAll(lockDir);
 }

@@ -207,12 +207,14 @@ resume. It records `started <version>` in the staging folder.
 - **Windows (and Linux).** The supervisor (the old exe, §6) waits on the child process. If the
   child writes "started", the supervisor exits. If the child exits first, its exit code decides
   (`launch_plan.h` `ClassifyEarlyExit`):
-  - 0 (the player closed the window mid-boot): no verdict, nothing is rolled back.
-  - A crash: 3 (the crash handler), 4 (the hang watchdog), a Windows exception status (0xC0000000
-    and up: a crash before the handler, a missing DLL) or a POSIX crash signal. The folder is put
-    back as it was and the version goes into `<staging>/bad`.
+  - 0 (the player closed the window mid-boot), or 0xC000013A (a logoff, a shutdown, Ctrl+C): no
+    verdict, nothing is rolled back.
+  - A crash: 3 (the crash handler), 4 (the hang watchdog), any other Windows exception status
+    (0xC0000000 and up: a crash before the handler, a missing DLL) or a Linux crash signal. The
+    folder is put back as it was and the version goes into `<staging>/bad`.
   - Any other code (a kill from Task Manager, an error the game reported): the folder is put back,
-    but the version is not marked bad; it is downloaded and tried again at a later start.
+    but the version is not marked bad yet; it is downloaded and tried again at a later start. The
+    third such failure of one version marks it bad (`<staging>/retries` counts them).
 
   Putting the folder back means every file the install replaced, kept in
   `<staging>\previous-program\`, moves back (the program under its own name, and on Linux the SDL and
