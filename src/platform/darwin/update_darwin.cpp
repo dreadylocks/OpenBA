@@ -96,7 +96,8 @@ bool Unpack(const std::string& archive, const std::string& dest, std::string& er
 
 bool VerifyProgram(const std::string& path, std::string& error) {
     int code = 0;
-    if (!Spawn::Run({"/usr/bin/codesign", "--verify", "--deep", "--strict", path}, 2 * 60 * 1000, code, error)) {
+    const std::vector<std::string> argv = {"/usr/bin/codesign", "--verify", "--deep", "--strict", path};
+    if (!Spawn::Run(argv, 2 * 60 * 1000, code, error)) {
         return false;
     }
     if (code != 0) {
@@ -137,7 +138,8 @@ void ReleaseChild(Child* child) {
     delete child;
 }
 
-bool HandOver(const std::string& link, const std::string& engine, const std::string& airconv, std::string& error) {
+bool HandOver(const std::string& link, const std::string& engine, const std::string& airconv,
+              std::string& error) {
     if (access(engine.c_str(), X_OK) != 0) {
         error = engine + " is missing";
         return false;

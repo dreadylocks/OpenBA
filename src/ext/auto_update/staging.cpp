@@ -44,20 +44,25 @@ void Remove(const fs::path& dir, const char* name) {
     fs::remove(dir / name, ec);
 }
 
-std::set<std::string> ReadBad(const fs::path& dir) {
-    std::set<std::string> out;
-    std::string           text;
-    if (!Platform::ReadWholeFile(FileOf(dir, "bad").c_str(), text)) return out;
+std::vector<std::string> ReadLines(const fs::path& dir, const char* name) {
+    std::vector<std::string> out;
+    std::string              text;
+    if (!Platform::ReadWholeFile(FileOf(dir, name).c_str(), text)) return out;
     size_t at = 0;
     while (at < text.size()) {
         size_t end = text.find('\n', at);
         if (end == std::string::npos) end = text.size();
         std::string line = text.substr(at, end - at);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) out.insert(line);
+        if (!line.empty()) out.push_back(line);
         at = end + 1;
     }
     return out;
+}
+
+std::set<std::string> ReadBad(const fs::path& dir) {
+    const std::vector<std::string> lines = ReadLines(dir, "bad");
+    return std::set<std::string>(lines.begin(), lines.end());
 }
 
 bool AddBad(const fs::path& dir, const std::string& version) {

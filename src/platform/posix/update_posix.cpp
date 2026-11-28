@@ -51,13 +51,30 @@ const char* PackagePlatform() {
 void SetArguments(int argc, char** argv) {
     s_args.clear();
     for (int i = 0; i < argc; ++i) s_args.emplace_back(argv[i]);
+    SelfPath();   // keep the path the program started as
 }
 
-std::string SelfPath() {
+namespace {
+
+std::string ProcSelfExe() {
     char          buf[PATH_MAX];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n <= 0) return std::string();
     return std::string(buf, static_cast<size_t>(n));
+}
+
+// The program's path as the process started: /proc/self/exe follows a rename (another instance's
+// install), so it is read once. Never freed: AtExit's restart may run after static destructors began.
+std::string& StartedAs() {
+    static std::string* const path = new std::string();
+    return *path;
+}
+
+}  // namespace
+
+std::string SelfPath() {
+    if (StartedAs().empty()) StartedAs() = ProcSelfExe();
+    return StartedAs();
 }
 
 std::string StagingDir() {

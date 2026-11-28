@@ -28,7 +28,7 @@ struct StagingState {
     // Versioned model only.
     std::string current;                    // `current`: Updates/<current>/OpenBA.app is the one to run
     bool        currentComplete = false;    // that bundle holds its engine
-    std::string previous;                   // `previous`: what `current` was before ("" = the player's bundle)
+    std::string previous;                   // `previous`: the build before `current` ("" = the player's own)
 };
 
 // ---- InPlace -----------------------------------------------------------------------------------
@@ -45,12 +45,25 @@ struct InPlacePlan {
 // `mine`: this program's OPENBA_VERSION. `enabled`: ext.auto_update.
 InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool enabled);
 
+// InPlace: what the supervisor makes of a new build that exited before its menu, by its exit code.
+enum class EarlyExit {
+    NoVerdict,   // 0: the player closed it while it was starting; keep it
+    RetryLater,  // a clean non-zero exit (a kill from Task Manager or kill, an error the game reported):
+                 // put the previous build back for this start, try the new one again at a later start
+    Bad,         // a crash: the game's crash handler (3), its hang watchdog (4), a Windows exception
+                 // status (0xC0000000 and up, a crash before the handler or a missing DLL), or a POSIX
+                 // crash signal (128 + SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV): put the previous build
+                 // back and never install this version again
+};
+EarlyExit ClassifyEarlyExit(int exitCode);
+
 // InPlace: the file name one entry of the package's root folder is installed under, in this program's
 // folder. The package's program (`packageProgram`, "OpenBA.exe") goes under this program's own file
 // name (`selfName`): a renamed copy (OpenBA-towns.exe) run beside another OpenBA.exe that is kept at its
 // own version gets the update itself, and that OpenBA.exe is never written. Every other entry (the
 // fonts, the licence texts) keeps its name: those files are shared by every copy in the folder.
-std::string InstallName(const std::string& entry, const std::string& packageProgram, const std::string& selfName);
+std::string InstallName(const std::string& entry, const std::string& packageProgram,
+                        const std::string& selfName);
 
 // ---- Versioned ---------------------------------------------------------------------------------
 struct VersionedPlan {

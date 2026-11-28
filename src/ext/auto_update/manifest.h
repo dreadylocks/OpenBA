@@ -67,7 +67,8 @@ struct Manifest {
 // Parse and check every field's shape (not the signature). False with a short reason in `error`.
 bool ParseManifest(const std::string& text, Manifest& out, std::string& error);
 // The signature over text[0, m.signedBytes) against `publicKey`. False with a reason.
-bool VerifyManifest(const std::string& text, const Manifest& m, const uint8_t publicKey[32], std::string& error);
+bool VerifyManifest(const std::string& text, const Manifest& m, const uint8_t publicKey[32],
+                    std::string& error);
 
 // The manifest's text without its signature line (what the signature covers), from its fields.
 std::string ManifestBody(const Manifest& m);

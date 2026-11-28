@@ -237,7 +237,8 @@ Response::State Response::Finish() {
     return Fail("the answer was cut short");
 }
 
-int Get(const std::string& url, uint64_t maxBody, const Exchange& exchange, const Sink& sink, std::string& error) {
+int Get(const std::string& url, uint64_t maxBody, const Exchange& exchange, const Sink& sink,
+        std::string& error) {
     error.clear();
     std::string at = url;
     for (int hop = 0; hop <= kMaxRedirects; ++hop) {
@@ -261,7 +262,8 @@ int Get(const std::string& url, uint64_t maxBody, const Exchange& exchange, cons
             return 0;
         }
         const int status = answer.status();
-        const bool redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        const bool redirect =
+            status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
         if (!redirect) {
             if (status != 200) error = "the server answered " + std::to_string(status);
             return status;
@@ -269,6 +271,10 @@ int Get(const std::string& url, uint64_t maxBody, const Exchange& exchange, cons
         const std::string next = ResolveLocation(where, answer.location());
         if (next.empty()) {
             error = "a redirect without a usable address";
+            return 0;
+        }
+        if (where.secure && next.compare(0, 8, "https://") != 0) {
+            error = "a redirect from https to http";   // as WinHTTP's default policy
             return 0;
         }
         at = next;

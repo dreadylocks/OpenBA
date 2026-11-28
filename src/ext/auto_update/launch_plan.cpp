@@ -4,6 +4,8 @@
 
 #include "ext/auto_update/manifest.h"   // IsNewer
 
+#include <cstdint>
+
 namespace AutoUpdate {
 
 InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool enabled) {
@@ -25,12 +27,33 @@ InPlacePlan PlanInPlace(const StagingState& s, const std::string& mine, bool ena
     return plan;
 }
 
-std::string InstallName(const std::string& entry, const std::string& packageProgram, const std::string& selfName) {
+EarlyExit ClassifyEarlyExit(int exitCode) {
+    if (exitCode == 0) return EarlyExit::NoVerdict;
+    if (exitCode == 3 || exitCode == 4) return EarlyExit::Bad;
+    if (static_cast<uint32_t>(exitCode) >= 0xC0000000u) return EarlyExit::Bad;   // an NTSTATUS
+    // POSIX 128 + signal (spawn_posix.cpp): SIGILL 4, SIGABRT 6, SIGBUS 7 (Linux) / 10 (macOS),
+    // SIGFPE 8, SIGSEGV 11.
+    switch (exitCode - 128) {
+    case 4:
+    case 6:
+    case 7:
+    case 8:
+    case 10:
+    case 11:
+        return EarlyExit::Bad;
+    default:
+        return EarlyExit::RetryLater;
+    }
+}
+
+std::string InstallName(const std::string& entry, const std::string& packageProgram,
+                        const std::string& selfName) {
     if (entry == packageProgram && !selfName.empty()) return selfName;
     return entry;
 }
 
-VersionedPlan PlanVersioned(const StagingState& s, const std::string& mine, bool selfInstalled, bool enabled) {
+VersionedPlan PlanVersioned(const StagingState& s, const std::string& mine, bool selfInstalled,
+                            bool enabled) {
     VersionedPlan plan;
     plan.current = s.current;
     plan.previous = s.previous;

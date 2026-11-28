@@ -109,7 +109,8 @@ bool ParseVersion(const std::string& text, Version& out) {
         v.suffix = text.substr(at + 1);
         if (v.suffix.empty() || v.suffix.size() > 32) return false;
         for (char c : v.suffix) {
-            const bool ok = IsDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
+            const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            const bool ok = IsDigit(c) || letter || c == '.' || c == '-';
             if (!ok) return false;
         }
         for (const std::string& part : SplitDots(v.suffix)) {
@@ -283,13 +284,15 @@ bool ParseManifest(const std::string& text, Manifest& out, std::string& error) {
     return true;
 }
 
-bool VerifyManifest(const std::string& text, const Manifest& m, const uint8_t publicKey[32], std::string& error) {
+bool VerifyManifest(const std::string& text, const Manifest& m, const uint8_t publicKey[32],
+                    std::string& error) {
     uint8_t sig[64];
     if (!FromHex(m.signature, sig, sizeof(sig)) || m.signedBytes > text.size()) {
         error = "bad signature";
         return false;
     }
-    const int bad = crypto_ed25519_check(sig, publicKey, reinterpret_cast<const uint8_t*>(text.data()), m.signedBytes);
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(text.data());
+    const int      bad = crypto_ed25519_check(sig, publicKey, bytes, m.signedBytes);
     if (bad != 0) {
         error = "the signature does not match this game's update key";
         return false;

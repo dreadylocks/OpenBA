@@ -56,7 +56,8 @@ std::string Folder(const std::string& path) {
 }
 
 // Run `commandLine` in `folder` with no window and wait up to `timeoutMs`; its exit code.
-bool RunHidden(const std::wstring& program, std::wstring commandLine, const std::wstring& folder, uint32_t timeoutMs,
+bool RunHidden(const std::wstring& program, std::wstring commandLine, const std::wstring& folder,
+               uint32_t timeoutMs,
                DWORD& exitCode, std::string& error) {
     STARTUPINFOW        si = {};
     PROCESS_INFORMATION pi = {};
@@ -88,9 +89,9 @@ const char* PackagePlatform() {
     return "windows-x64";
 }
 
-void SetArguments(int, char**) {}   // GetCommandLineW has them
+namespace {
 
-std::string SelfPath() {
+std::string ModulePath() {
     std::vector<wchar_t> buf(MAX_PATH);
     for (;;) {
         const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
@@ -99,6 +100,25 @@ std::string SelfPath() {
         if (buf.size() > 32768) return std::string();
         buf.resize(buf.size() * 2);
     }
+}
+
+// The exe's path as the process started: GetModuleFileNameW follows a rename, so after another
+// instance installed an update (and renamed this exe into its previous-program folder) it would
+// name the old copy. Never freed: AtExit's restart may run after static destructors started.
+std::string& StartedAs() {
+    static std::string* const path = new std::string();
+    return *path;
+}
+
+}  // namespace
+
+void SetArguments(int, char**) {   // GetCommandLineW has them; keep the path the exe started as
+    if (StartedAs().empty()) StartedAs() = ModulePath();
+}
+
+std::string SelfPath() {
+    if (StartedAs().empty()) StartedAs() = ModulePath();
+    return StartedAs();
 }
 
 std::string StagingDir() {
@@ -170,7 +190,9 @@ Child* StartAgain(const std::string& program, std::string& error) {
     STARTUPINFOW       si = {};
     si.cb = sizeof(si);
     Child* c = new Child();
-    if (!CreateProcessW(path.c_str(), &commandLine[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &c->pi)) {
+    const BOOL started =
+        CreateProcessW(path.c_str(), &commandLine[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &c->pi);
+    if (!started) {
         error = LastError("CreateProcessW");
         delete c;
         return nullptr;

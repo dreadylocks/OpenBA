@@ -85,7 +85,8 @@ private:
 using Exchange = std::function<bool(const WebSocketFrames::Url& url, const std::string& request,
                                     const std::function<bool(const char*, size_t)>& onBytes, std::string& error)>;
 
-// HttpGet's whole job on such a twin: the request, redirects (at most kMaxRedirects), the answer.
+// HttpGet's whole job on such a twin: the request, redirects (at most kMaxRedirects; never from https
+// to http, as WinHTTP refuses too), the answer.
 // Returns the final status (200: the whole body reached `sink`), or 0 with a reason.
 int Get(const std::string& url, uint64_t maxBody, const Exchange& exchange, const Sink& sink, std::string& error);
 

@@ -204,13 +204,23 @@ On a Mac every copy of the app shares `~/Library/Application Support/OpenBA` (`R
 **"Started"** means the new build drew its first main-menu frame, or its first game frame after a
 resume. It records `started <version>` in the staging folder.
 
-- **Windows.** The supervisor (the old exe, §6) waits on the child process. If the child writes
-  "started", the supervisor exits. If the child exits non-zero first (a crash is exit 3, a hang
-  killed by the watchdog is exit 4, a failure before `main` is anything else), the supervisor moves
-  `previous\OpenBA.exe` back, adds the version to `<staging>/bad` and starts the old exe again. That
-  fresh start keeps the failed run's crash logs (`KeepLastCrash`) and sends them if crash reports
-  are on. An exit 0 before "started" (the player closed the window mid-boot) is no verdict: nothing
-  is rolled back.
+- **Windows (and Linux).** The supervisor (the old exe, §6) waits on the child process. If the
+  child writes "started", the supervisor exits. If the child exits first, its exit code decides
+  (`launch_plan.h` `ClassifyEarlyExit`):
+  - 0 (the player closed the window mid-boot): no verdict, nothing is rolled back.
+  - A crash: 3 (the crash handler), 4 (the hang watchdog), a Windows exception status (0xC0000000
+    and up: a crash before the handler, a missing DLL) or a POSIX crash signal. The folder is put
+    back as it was and the version goes into `<staging>/bad`.
+  - Any other code (a kill from Task Manager, an error the game reported): the folder is put back,
+    but the version is not marked bad; it is downloaded and tried again at a later start.
+
+  Putting the folder back means every file the install replaced, kept in
+  `<staging>\previous-program\`, moves back (the program under its own name, and on Linux the SDL and
+  dxvk libraries too), and files the new build added are removed. A rename that is refused (an
+  antivirus holding the file) falls back to a copy. If even that fails, the new exe stays (a program
+  that does not start is better than none) and the build line and `update.log` say what to copy back
+  by hand. The old exe then starts again: a fresh start that keeps the failed run's crash logs
+  (`KeepLastCrash`) and sends them if crash reports are on.
 - **Mac.** `execv` leaves no parent to watch, so the build that hands over counts instead. Before it
   `execv`s version V, it writes `Updates/pending` = V. V's "started" deletes it. If a launch finds
   `pending` = V still there, V's last start never reached the menu. That launch adds V to `bad`, sets
@@ -264,7 +274,10 @@ A release is therefore: a PR bumping `VERSION` plus a `CHANGELOG.md` section, me
 `tools/release/publish_update.sh` on the Mac. `--dry-run` does everything but the GitHub steps.
 The reference Windows toolchain is still MSYS2 on the PC, where the Windows gate runs: the
 cross-built exe of the first release made this way should be run once on the PC before players get
-it.
+it. While Actions is off this script is the release route, and its Windows exe is the unsigned
+mingw cross-build. Once Actions is on, `release.yml` is the route: it builds with MSYS2 and can sign
+the exe through SignPath. Use one route per release, never both: the manifest must describe the
+package that is uploaded.
 
 `release.yml` has the same feed and a signing step for when Actions is on. The key is then the
 repository secret `OPENBA_UPDATE_SIGNING_KEY`; without it a CI release has no manifests, and no game

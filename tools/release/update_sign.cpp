@@ -89,7 +89,9 @@ bool LoadKey(const std::string& path, uint8_t secret[64], uint8_t pub[32], std::
         error = "cannot read the key file " + path;
         return false;
     }
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
+        text.pop_back();
+    }
     uint8_t seed[32];
     if (!FromHex(text, seed, sizeof(seed))) {
         error = path + " is not a key file (64 hex digits)";
@@ -101,7 +103,9 @@ bool LoadKey(const std::string& path, uint8_t secret[64], uint8_t pub[32], std::
 
 int Keygen(const std::string& path) {
 #ifdef _WIN32
-    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) return Fail(path + " exists: not overwriting a key");
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return Fail(path + " exists: not overwriting a key");
+    }
     std::ofstream out(path, std::ios::binary);
     if (!out) return Fail("cannot create " + path);
 #else
@@ -180,7 +184,9 @@ int Verify(int argc, char** argv) {
         std::string bytes;
         if (!ReadFile(argv[4], bytes)) return Fail(std::string("cannot read ") + argv[4]);
         if (bytes.size() != m.size) return Fail("the package's size does not match");
-        if (Sha256::HexOf(bytes.data(), bytes.size()) != m.sha256) return Fail("the package's SHA-256 does not match");
+        if (Sha256::HexOf(bytes.data(), bytes.size()) != m.sha256) {
+            return Fail("the package's SHA-256 does not match");
+        }
     }
     std::printf("ok: %s %s for %s\n", m.version.c_str(), m.commit.c_str(), m.platform.c_str());
     return 0;

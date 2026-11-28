@@ -163,4 +163,15 @@ UNIT_TEST(http_reader_get_follows_redirects) {
     };
     CHECK_EQ(HR::Get("https://example.com/x", 1000, dead, nullptr, error), 0);
     CHECK_STREQ(error.c_str(), "cannot reach the server");
+
+    // https never redirects to http; http may go to https.
+    const HR::Exchange toHttp = [](const WSF::Url& where, const std::string&,
+                                   const std::function<bool(const char*, size_t)>& onBytes, std::string&) {
+        const std::string answer = where.secure ? "HTTP/1.1 302 Found\r\nLocation: http://example.com/x\r\n\r\n"
+                                                : "HTTP/1.1 302 Found\r\nLocation: https://example.com/y\r\n\r\n";
+        onBytes(answer.data(), answer.size());
+        return true;
+    };
+    CHECK_EQ(HR::Get("https://example.com/start", 1000, toHttp, nullptr, error), 0);
+    CHECK_STREQ(error.c_str(), "a redirect from https to http");
 }

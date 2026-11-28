@@ -248,6 +248,21 @@ UNIT_TEST(auto_update_plan_in_place) {
     CHECK(PlanInPlace(s, "1.2.0", true).step == InPlaceStep::Discard);    // incomplete
 }
 
+UNIT_TEST(auto_update_early_exit_verdicts) {
+    CHECK(ClassifyEarlyExit(0) == EarlyExit::NoVerdict);
+    CHECK(ClassifyEarlyExit(3) == EarlyExit::Bad);                   // the crash handler
+    CHECK(ClassifyEarlyExit(4) == EarlyExit::Bad);                   // the hang watchdog
+    CHECK(ClassifyEarlyExit(static_cast<int>(0xC0000005u)) == EarlyExit::Bad);   // access violation
+    CHECK(ClassifyEarlyExit(static_cast<int>(0xC0000135u)) == EarlyExit::Bad);   // a missing DLL
+    CHECK(ClassifyEarlyExit(128 + 11) == EarlyExit::Bad);            // SIGSEGV
+    CHECK(ClassifyEarlyExit(128 + 6) == EarlyExit::Bad);             // SIGABRT
+    CHECK(ClassifyEarlyExit(1) == EarlyExit::RetryLater);            // Task Manager's kill, an error exit
+    CHECK(ClassifyEarlyExit(2) == EarlyExit::RetryLater);
+    CHECK(ClassifyEarlyExit(128 + 9) == EarlyExit::RetryLater);      // SIGKILL: killed, not crashed
+    CHECK(ClassifyEarlyExit(128 + 15) == EarlyExit::RetryLater);     // SIGTERM
+    CHECK(ClassifyEarlyExit(-1) == EarlyExit::Bad);                  // 0xFFFFFFFF reads as a status
+}
+
 UNIT_TEST(auto_update_in_place_names_follow_the_program) {
     // The package's program goes under the running program's own name; everything else keeps its
     // name. A renamed copy (OpenBA-towns.exe) never writes the folder's other OpenBA.exe.

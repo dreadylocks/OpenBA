@@ -24,7 +24,8 @@
 #include <vector>
 
 #ifndef OPENBA_UPDATE_FEED
-#define OPENBA_UPDATE_FEED ""   // CMakeLists.txt sets it for this file only (OPENBA_UPDATE_FEED cache variable)
+// CMakeLists.txt sets it for this file only (the OPENBA_UPDATE_FEED cache variable).
+#define OPENBA_UPDATE_FEED ""
 #endif
 
 namespace AutoUpdate {
@@ -35,29 +36,42 @@ namespace PU = Platform::Update;
 namespace {
 
 constexpr const char* kMine = OPENBA_VERSION;
+constexpr const char* kKeptDir = "previous-program";
 constexpr uint32_t    kManifestTimeoutMs = 15000;
 constexpr uint32_t    kPackageTimeoutMs  = 30000;   // per wait for data, not the whole download
 constexpr auto        kFirstCheckDelay   = std::chrono::seconds(20);
 constexpr auto        kCheckInterval     = std::chrono::hours(2);
 constexpr auto        kSoonestRecheck    = std::chrono::minutes(5);
+constexpr auto        kStaleCheckLock    = std::chrono::minutes(30);
 constexpr uint32_t    kRestartWaitMs     = 30000;
 
-std::mutex              s_mu;
-std::condition_variable s_cv;
-fs::path                s_dir;            // the staging folder
-std::string             s_feed;           // where the manifests are, ending in '/'
-std::string             s_ready;          // a staged build
-std::string             s_notice;         // for the menu
-bool                    s_announce = false;
-bool                    s_wake = false;
-bool                    s_threadStarted = false;
-std::chrono::steady_clock::time_point s_lastCheck;
-std::atomic<bool>       s_restart{false};
+// What the check thread shares with the game. Made once and never destroyed: the detached thread
+// may still be inside a download when main returns and the static destructors run.
+struct Shared {
+    std::mutex                            mu;
+    std::condition_variable               cv;
+    fs::path                              dir;        // the staging folder
+    std::string                           feed;       // where the manifests are, ending in '/'
+    std::string                           ready;      // a staged build
+    std::string                           notice;     // for the menu
+    bool                                  announce = false;
+    bool                                  wake = false;
+    bool                                  threadStarted = false;
+    std::chrono::steady_clock::time_point lastCheck;
+};
+
+Shared& S() {
+    static Shared* const shared = new Shared();
+    return *shared;
+}
+
+std::atomic<bool>        s_restart{false};
+fs::path                 s_launchDir;     // AtLaunch's staging folder (the main thread, before Start)
 std::vector<std::string> s_launchLines;   // AtLaunch's lines, printed by Start once the logs are open
 
 void LaunchLog(const std::string& line) {
     s_launchLines.push_back(line);
-    if (!s_dir.empty()) Staging::AppendLog(s_dir, "[launch " + std::string(kMine) + "] " + line);
+    if (!s_launchDir.empty()) Staging::AppendLog(s_launchDir, "[launch " + std::string(kMine) + "] " + line);
 }
 
 std::string Lower(std::string s) {
@@ -110,26 +124,81 @@ bool MoveReplacing(const fs::path& from, const fs::path& to, std::string& error)
     return true;
 }
 
+// MoveReplacing, or when the rename is refused (an antivirus holding the file), a copy.
+bool MoveOrCopy(const fs::path& from, const fs::path& to, std::string& error) {
+    if (MoveReplacing(from, to, error)) return true;
+    std::error_code ec;
+    fs::copy(from, to, fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
+    if (ec) {
+        error += "; copying failed too: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
 // ---- the launch: InPlace (Windows, Linux) -------------------------------------------------------
 
-// The installed program could not start: the previous one goes back, the version is bad, and the
-// previous program starts again (a fresh start that keeps the failed run's crash logs).
-int RollBackInPlace(const fs::path& self, const fs::path& kept, const std::string& version, int exitCode) {
-    std::string error;
-    const fs::path failed = s_dir / "failed-program";
-    RemoveAll(failed);
+// Put this program's folder back as it was before the install: remove what the install wrote that
+// had no file before it, and move back every file it replaced (kept in previous-program/). False
+// with the reasons when a file could not be put back.
+bool RestoreKept(const fs::path& folder, const fs::path& keptDir, std::string& error) {
+    bool            ok = true;
     std::error_code ec;
-    fs::create_directories(failed, ec);
-    MoveReplacing(self, failed / self.filename(), error);
-    if (!MoveReplacing(kept, self, error)) {
-        LaunchLog("rollback failed: " + error);
+    for (const std::string& name : Staging::ReadLines(keptDir, "installed")) {
+        if (!fs::exists(keptDir / Staging::Path(name), ec)) RemoveAll(folder / Staging::Path(name));
+    }
+    std::vector<fs::path> kept;
+    for (fs::directory_iterator it(keptDir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path name = it->path().filename();
+        if (name != "version" && name != "installed") kept.push_back(it->path());
+    }
+    for (const fs::path& from : kept) {
+        std::string why;
+        if (!MoveOrCopy(from, folder / from.filename(), why)) {
+            ok = false;
+            error += (error.empty() ? "" : "; ") + why;
+        }
+    }
+    return ok;
+}
+
+// The installed program could not start: the folder goes back as it was, the version is marked bad
+// when it crashed (EarlyExit::Bad), and the previous program starts again (a fresh start that keeps
+// the failed run's crash logs).
+int RollBackInPlace(const fs::path& self, const std::string& version, int exitCode, EarlyExit verdict) {
+    const fs::path keptDir = s_launchDir / kKeptDir;
+    const fs::path failedDir = s_launchDir / "failed-program";
+    const fs::path folder = self.parent_path();
+    std::string    error;
+    RemoveAll(failedDir);
+    std::error_code ec;
+    fs::create_directories(failedDir, ec);
+    // The failed program aside first; if even that is refused, it stays: a program that does not start
+    // is better than none.
+    if (!MoveReplacing(self, failedDir / self.filename(), error)) {
+        LaunchLog("rollback failed, " + version + " stays: " + error);
         return 1;
     }
-    Staging::AddBad(s_dir, version);
-    Staging::Remove(s_dir, "pending");
-    const std::string notice = "OpenBA " + version + " did not start (exit code " + std::to_string(exitCode) +
-                               "), so this is " + kMine + " again.";
-    Staging::WriteLine(s_dir, "notice", notice);
+    if (!RestoreKept(folder, keptDir, error)) {
+        const std::string how = "OpenBA " + version + " did not start and the previous build could not be put " +
+                                "back (" + error + "). To play again, copy every file in " +
+                                Staging::Utf8(keptDir) + " into " + Staging::Utf8(folder) + ".";
+        LaunchLog(how);
+        std::string again;
+        if (!fs::exists(self, ec)) MoveOrCopy(failedDir / self.filename(), self, again);
+        Staging::WriteLine(s_launchDir, "notice", how);
+        return 1;
+    }
+    RemoveAll(keptDir);
+    if (verdict == EarlyExit::Bad) Staging::AddBad(s_launchDir, version);
+    Staging::Remove(s_launchDir, "pending");
+    const std::string code = std::to_string(exitCode);
+    const std::string notice =
+        verdict == EarlyExit::Bad
+            ? "OpenBA " + version + " did not start (exit code " + code + "), so this is " + kMine + " again."
+            : "OpenBA " + version + " stopped before its menu (exit code " + code + "), so this is " + kMine +
+                  " again; it is tried again at a later start.";
+    Staging::WriteLine(s_launchDir, "notice", notice);
     LaunchLog(notice);
     PU::Child* again = PU::StartAgain(Staging::Utf8(self), error);
     if (again == nullptr) {
@@ -142,99 +211,110 @@ int RollBackInPlace(const fs::path& self, const fs::path& kept, const std::strin
 }
 
 // The old program after an install: waits for the new one to reach its menu (`started`) or exit.
-int Supervise(PU::Child* child, const fs::path& self, const fs::path& kept, const std::string& version) {
+int Supervise(PU::Child* child, const fs::path& self, const std::string& version) {
     PU::LetChildForeground(child);
     int exitCode = 0;
     for (;;) {
         if (PU::WaitChild(child, 250, exitCode)) break;
-        if (Staging::ReadLine(s_dir, "started") == version) {
+        if (Staging::ReadLine(s_launchDir, "started") == version) {
             LaunchLog(version + " started; the supervisor is done");
             PU::ReleaseChild(child);
             return 0;
         }
     }
     PU::ReleaseChild(child);
-    if (Staging::ReadLine(s_dir, "started") == version) return 0;   // it started, then quit
-    if (exitCode == 0) {
+    if (Staging::ReadLine(s_launchDir, "started") == version) return 0;   // it started, then quit
+    const EarlyExit verdict = ClassifyEarlyExit(exitCode);
+    if (verdict == EarlyExit::NoVerdict) {
         LaunchLog(version + " closed before its menu (exit 0): no verdict");
-        Staging::Remove(s_dir, "pending");
+        Staging::Remove(s_launchDir, "pending");
         return 0;
     }
     LaunchLog(version + " exited with " + std::to_string(exitCode) + " before its menu: rolling back");
-    return RollBackInPlace(self, kept, version, exitCode);
+    return RollBackInPlace(self, version, exitCode, verdict);
 }
 
 int LaunchInPlace(const StagingState& st, bool enabled) {
     const InPlacePlan plan = PlanInPlace(st, kMine, enabled);
     if (plan.step == InPlaceStep::Nothing) return -1;
-    const fs::path staged = s_dir / "staged" / Staging::Path(plan.version);
+    const fs::path staged = s_launchDir / "staged" / Staging::Path(plan.version);
     if (plan.step == InPlaceStep::Discard) {
         LaunchLog("not installing " + plan.version + ": " + plan.why);
         RemoveAll(staged);
-        Staging::Remove(s_dir, "ready");
+        Staging::Remove(s_launchDir, "ready");
         return -1;
     }
 
-    const fs::path self = Staging::Path(PU::SelfPath());
-    const fs::path folder = self.parent_path();
-    const fs::path keptDir = s_dir / "previous-program";
-    const fs::path kept = keptDir / self.filename();
-    std::string    error;
+    const fs::path    self = Staging::Path(PU::SelfPath());
+    const fs::path    folder = self.parent_path();
+    const std::string selfName = Staging::Utf8(self.filename());
+    const fs::path    keptDir = s_launchDir / kKeptDir;
+    std::string       error;
     RemoveAll(keptDir);
     std::error_code ec;
     fs::create_directories(keptDir, ec);
-    if (!MoveReplacing(self, kept, error)) {
+    if (!MoveReplacing(self, keptDir / self.filename(), error)) {
         // Most often the folder is not writable for this account. The build stays staged: the next
         // start tries again.
         const std::string notice = "OpenBA can't install " + plan.version + " in " + Staging::Utf8(folder) +
                                    ": " + error;
         LaunchLog(notice);
-        Staging::WriteLine(s_dir, "notice", notice);
+        Staging::WriteLine(s_launchDir, "notice", notice);
         return -1;
     }
     Staging::WriteLine(keptDir, "version", kMine);
 
     // Every file of the package's root folder into this program's folder, the package's OpenBA.exe
-    // under this program's own name (InstallName: a renamed copy stays itself). The names first:
-    // moving entries out of a folder while iterating it may skip some.
+    // under this program's own name (InstallName: a renamed copy stays itself). A file it replaces
+    // goes to previous-program/ first, so a rollback puts all of them back (the Linux package's
+    // libraries too). The names first: moving entries out of a folder while iterating it may skip some.
     std::vector<fs::path> entries;
     for (fs::directory_iterator it(staged, ec), end; !ec && it != end; it.increment(ec)) {
         entries.push_back(it->path());
     }
-    bool              ok = !ec;
-    const std::string selfName = Staging::Utf8(self.filename());
+    bool                     ok = !ec;
+    std::vector<std::string> written;
     for (const fs::path& from : entries) {
         if (!ok) break;
         const std::string name = InstallName(Staging::Utf8(from.filename()), PU::ProgramName(), selfName);
         const fs::path    to = folder / Staging::Path(name);
-        if (fs::is_directory(from, ec)) {
-            RemoveAll(to);
-            ec.clear();
+        if (name != selfName && fs::exists(to, ec)) {
+            ok = MoveReplacing(to, keptDir / Staging::Path(name), error);
         }
+        if (!ok) break;
+        written.push_back(name);
+        std::string list;
+        for (const std::string& w : written) list += w + "\n";
+        Staging::WriteLine(keptDir, "installed", list);
         ok = MoveReplacing(from, to, error);
     }
     if (!ok || ec || !fs::exists(self, ec)) {
         if (error.empty()) error = ec ? ec.message() : std::string("the package has no ") + PU::ProgramName();
-        const std::string notice = "OpenBA could not install " + plan.version + ": " + error;
-        LaunchLog(notice);
+        std::string notice = "OpenBA could not install " + plan.version + ": " + error;
         std::string undo;
-        if (!MoveReplacing(kept, self, undo)) LaunchLog("and could not put this build back: " + undo);
-        Staging::WriteLine(s_dir, "notice", notice);
+        if (!RestoreKept(folder, keptDir, undo)) {
+            notice += ". The previous files could not all be put back (" + undo + "): copy every file in " +
+                      Staging::Utf8(keptDir) + " into " + Staging::Utf8(folder) + ".";
+        } else {
+            RemoveAll(keptDir);
+        }
+        LaunchLog(notice);
+        Staging::WriteLine(s_launchDir, "notice", notice);
         RemoveAll(staged);
-        Staging::Remove(s_dir, "ready");
+        Staging::Remove(s_launchDir, "ready");
         return -1;
     }
     RemoveAll(staged);
-    Staging::Remove(s_dir, "ready");
-    Staging::WriteLine(s_dir, "pending", plan.version);
+    Staging::Remove(s_launchDir, "ready");
+    Staging::WriteLine(s_launchDir, "pending", plan.version);
     LaunchLog("installed " + plan.version + " over " + kMine + "; starting it");
 
     PU::Child* child = PU::StartAgain(Staging::Utf8(self), error);
     if (child == nullptr) {
         LaunchLog("cannot start " + plan.version + ": " + error);
-        return RollBackInPlace(self, kept, plan.version, -1);
+        return RollBackInPlace(self, plan.version, -1, EarlyExit::Bad);
     }
-    return Supervise(child, self, kept, plan.version);
+    return Supervise(child, self, plan.version);
 }
 
 // ---- the launch: Versioned (macOS) --------------------------------------------------------------
@@ -249,42 +329,42 @@ bool IsInside(const fs::path& inner, const fs::path& outer) {
 }
 
 int LaunchVersioned(const StagingState& st, bool enabled) {
-    const bool          selfInstalled = IsInside(Staging::Path(PU::SelfBundle()), s_dir);
+    const bool          selfInstalled = IsInside(Staging::Path(PU::SelfBundle()), s_launchDir);
     const VersionedPlan plan = PlanVersioned(st, kMine, selfInstalled, enabled);
     if (!plan.markBad.empty()) {
-        Staging::AddBad(s_dir, plan.markBad);
+        Staging::AddBad(s_launchDir, plan.markBad);
         LaunchLog(plan.markBad + " never reached its menu: marked bad");
     }
-    if (plan.clearPending) Staging::Remove(s_dir, "pending");
+    if (plan.clearPending) Staging::Remove(s_launchDir, "pending");
     if (plan.discardReady) {
         LaunchLog("not installing " + st.ready + ": " + plan.why);
-        RemoveAll(s_dir / "staged" / Staging::Path(st.ready));
-        Staging::Remove(s_dir, "ready");
+        RemoveAll(s_launchDir / "staged" / Staging::Path(st.ready));
+        Staging::Remove(s_launchDir, "ready");
     }
     if (plan.promoteReady) {
-        const fs::path to = s_dir / Staging::Path(st.ready);
+        const fs::path to = s_launchDir / Staging::Path(st.ready);
         RemoveAll(to);
         std::error_code ec;
-        fs::rename(s_dir / "staged" / Staging::Path(st.ready), to, ec);
+        fs::rename(s_launchDir / "staged" / Staging::Path(st.ready), to, ec);
         if (ec) {
             LaunchLog("cannot install " + st.ready + ": " + ec.message());
-            Staging::Remove(s_dir, "ready");
+            Staging::Remove(s_launchDir, "ready");
             return -1;
         }
-        Staging::Remove(s_dir, "ready");
+        Staging::Remove(s_launchDir, "ready");
         LaunchLog("installed " + st.ready);
     }
     if (plan.stateChanged) {
-        Staging::WriteLine(s_dir, "current", plan.current);
-        Staging::WriteLine(s_dir, "previous", plan.previous);
+        Staging::WriteLine(s_launchDir, "current", plan.current);
+        Staging::WriteLine(s_launchDir, "previous", plan.previous);
     }
     if (!plan.notice.empty()) {
-        Staging::WriteLine(s_dir, "notice", plan.notice);
+        Staging::WriteLine(s_launchDir, "notice", plan.notice);
         LaunchLog(plan.notice);
     }
     if (plan.run.empty()) return -1;
 
-    const fs::path bundle = s_dir / Staging::Path(plan.run) / PU::ProgramName();
+    const fs::path bundle = s_launchDir / Staging::Path(plan.run) / PU::ProgramName();
     const fs::path engine = bundle / "Contents" / "MacOS" / "OpenBA-engine";
     const fs::path airconv = bundle / "Contents" / "Frameworks" / "libairconv.dylib";
     // Never hand over to this very program (a build whose folder name and OPENBA_VERSION disagree
@@ -292,21 +372,23 @@ int LaunchVersioned(const StagingState& st, bool enabled) {
     {
         std::error_code ec;
         if (fs::weakly_canonical(Staging::Path(PU::SelfBundle()), ec) == fs::weakly_canonical(bundle, ec)) {
-            LaunchLog("this program is " + plan.run + "'s bundle but says it is " + kMine + ": not handing over");
+            LaunchLog("this program is " + plan.run + "'s bundle but says it is " + kMine +
+                      ": not handing over");
             return -1;
         }
     }
-    if (plan.writePending) Staging::WriteLine(s_dir, "pending", plan.run);
+    if (plan.writePending) Staging::WriteLine(s_launchDir, "pending", plan.run);
     LaunchLog("handing over to " + plan.run);
     std::string error;
     PU::HandOver(PU::SelfPath(), Staging::Utf8(engine), Staging::Utf8(airconv), error);
     // Only a failed exec comes back here: that build is unusable.
     LaunchLog("cannot start " + plan.run + ": " + error);
-    Staging::AddBad(s_dir, plan.run);
-    Staging::Remove(s_dir, "pending");
-    Staging::WriteLine(s_dir, "current", plan.previous);
-    Staging::WriteLine(s_dir, "previous", std::string());
-    Staging::WriteLine(s_dir, "notice", "OpenBA " + plan.run + " could not start, so this is " + kMine + ".");
+    Staging::AddBad(s_launchDir, plan.run);
+    Staging::Remove(s_launchDir, "pending");
+    Staging::WriteLine(s_launchDir, "current", plan.previous);
+    Staging::WriteLine(s_launchDir, "previous", std::string());
+    Staging::WriteLine(s_launchDir, "notice",
+                       "OpenBA " + plan.run + " could not start, so this is " + kMine + ".");
     return -1;
 }
 
@@ -358,7 +440,8 @@ bool DownloadPackage(const Manifest& m, const fs::path& path, std::string& error
     std::error_code ec;
     const uintmax_t got = fs::file_size(path, ec);
     if (ec || got != m.size) {
-        error = "the package is " + std::to_string(ec ? 0 : got) + " bytes, the manifest says " + std::to_string(m.size);
+        error = "the package is " + std::to_string(ec ? 0 : got) + " bytes, the manifest says " +
+                std::to_string(m.size);
         return false;
     }
     uint8_t digest[32];
@@ -391,8 +474,15 @@ bool PackageRoot(const fs::path& unpacked, fs::path& root) {
     return false;
 }
 
-void CheckOnce() {
-    const std::string url = s_feed + "openba-update-" + PU::PackagePlatform() + ".txt";
+void SetReady(const std::string& version, bool announce) {
+    std::lock_guard<std::mutex> lock(S().mu);
+    S().ready = version;
+    if (announce) S().announce = true;
+}
+
+// One check, with the staging folder to itself (CheckOnce holds check.lock).
+void CheckLocked(const fs::path& dir, const std::string& feed) {
+    const std::string url = feed + "openba-update-" + PU::PackagePlatform() + ".txt";
     std::string       text;
     std::string       error;
     if (!DownloadText(url, text, error)) {
@@ -416,30 +506,27 @@ void CheckOnce() {
         ThreadLog("up to date: " + std::string(kMine) + " (the newest release is " + m.version + ")");
         return;
     }
-    if (Staging::ReadBad(s_dir).count(m.version) != 0) {
+    if (Staging::ReadBad(dir).count(m.version) != 0) {
         ThreadLog(m.version + " failed to start here before: not downloading it again");
         return;
     }
-    if (Staging::ReadLine(s_dir, "ready") == m.version) {
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_ready = m.version;
+    std::error_code ec;
+    if (Staging::ReadLine(dir, "ready") == m.version &&
+        fs::exists(dir / "staged" / Staging::Path(m.version) / PU::ProgramName(), ec)) {
+        SetReady(m.version, false);
         return;
     }
-    if (PU::InstallModel() == PU::Model::Versioned && Staging::ReadLine(s_dir, "current") == m.version) {
-        std::error_code ec;
-        if (fs::exists(s_dir / Staging::Path(m.version) / PU::ProgramName(), ec)) {
-            std::lock_guard<std::mutex> lock(s_mu);
-            s_ready = m.version;   // installed already; the next start runs it
-            return;
-        }
+    if (PU::InstallModel() == PU::Model::Versioned && Staging::ReadLine(dir, "current") == m.version &&
+        fs::exists(dir / Staging::Path(m.version) / PU::ProgramName(), ec)) {
+        SetReady(m.version, false);   // installed already; the next start runs it
+        return;
     }
 
     ThreadLog("downloading " + m.version + " (" + std::to_string(m.size) + " bytes) from " + m.url);
-    const fs::path downloads = s_dir / "download";
-    const fs::path unpacked = s_dir / "unpack";
+    const fs::path downloads = dir / "download";
+    const fs::path unpacked = dir / "unpack";
     RemoveAll(downloads);
     RemoveAll(unpacked);
-    std::error_code ec;
     fs::create_directories(downloads, ec);
     fs::create_directories(unpacked, ec);
     std::string name = m.url.substr(m.url.find_last_of('/') + 1);
@@ -469,9 +556,10 @@ void CheckOnce() {
         RemoveAll(unpacked);
         return;
     }
-    const fs::path staged = s_dir / "staged" / Staging::Path(m.version);
-    RemoveAll(s_dir / "staged");
-    fs::create_directories(s_dir / "staged", ec);
+    const fs::path staged = dir / "staged" / Staging::Path(m.version);
+    Staging::Remove(dir, "ready");
+    RemoveAll(dir / "staged");
+    fs::create_directories(dir / "staged", ec);
     fs::rename(root, staged, ec);
     RemoveAll(downloads);
     RemoveAll(unpacked);
@@ -479,23 +567,48 @@ void CheckOnce() {
         ThreadLog("cannot stage " + m.version + ": " + ec.message());
         return;
     }
-    Staging::WriteLine(s_dir, "ready", m.version);
+    Staging::WriteLine(dir, "ready", m.version);
     ThreadLog(m.version + " (commit " + m.commit + ") is ready: it installs at the next start");
-    std::lock_guard<std::mutex> lock(s_mu);
-    s_ready = m.version;
-    s_announce = true;
+    SetReady(m.version, true);
+}
+
+// Two games on one machine (the same program twice) share the staging folder: one checks at a time.
+// check.lock is a folder (making one is atomic everywhere); one older than kStaleCheckLock is a
+// crashed check's and is taken over.
+void CheckOnce() {
+    fs::path    dir;
+    std::string feed;
+    {
+        std::lock_guard<std::mutex> lock(S().mu);
+        dir = S().dir;
+        feed = S().feed;
+    }
+    const fs::path  lockDir = dir / "check.lock";
+    std::error_code ec;
+    if (!fs::create_directory(lockDir, ec)) {
+        const auto age = fs::file_time_type::clock::now() - fs::last_write_time(lockDir, ec);
+        if (ec || age < kStaleCheckLock) {
+            ThreadLog("another OpenBA is checking for updates: skipped this check");
+            return;
+        }
+        RemoveAll(lockDir);
+        if (!fs::create_directory(lockDir, ec)) return;
+    }
+    CheckLocked(dir, feed);
+    RemoveAll(lockDir);
 }
 
 void CheckLoop() {
-    std::unique_lock<std::mutex> lock(s_mu);
-    s_cv.wait_for(lock, kFirstCheckDelay, [] { return s_wake; });
+    Shared&                      sh = S();
+    std::unique_lock<std::mutex> lock(sh.mu);
+    sh.cv.wait_for(lock, kFirstCheckDelay, [&sh] { return sh.wake; });
     for (;;) {
-        s_wake = false;
-        s_lastCheck = std::chrono::steady_clock::now();
+        sh.wake = false;
+        sh.lastCheck = std::chrono::steady_clock::now();
         lock.unlock();
         CheckOnce();
         lock.lock();
-        s_cv.wait_for(lock, kCheckInterval, [] { return s_wake; });
+        sh.cv.wait_for(lock, kCheckInterval, [&sh] { return sh.wake; });
     }
 }
 
@@ -506,36 +619,36 @@ void CheckLoop() {
 namespace Internal {
 
 fs::path StagingDir() {
-    std::lock_guard<std::mutex> lock(s_mu);
-    return s_dir;
+    std::lock_guard<std::mutex> lock(S().mu);
+    return S().dir;
 }
 
 std::string ReadyVersion() {
-    std::lock_guard<std::mutex> lock(s_mu);
-    return s_ready;
+    std::lock_guard<std::mutex> lock(S().mu);
+    return S().ready;
 }
 
 std::string Notice() {
-    std::lock_guard<std::mutex> lock(s_mu);
-    return s_notice;
+    std::lock_guard<std::mutex> lock(S().mu);
+    return S().notice;
 }
 
 void ClearNotice() {
     fs::path dir;
     {
-        std::lock_guard<std::mutex> lock(s_mu);
-        if (s_notice.empty()) return;
-        s_notice.clear();
-        dir = s_dir;
+        std::lock_guard<std::mutex> lock(S().mu);
+        if (S().notice.empty()) return;
+        S().notice.clear();
+        dir = S().dir;
     }
     if (!dir.empty()) Staging::Remove(dir, "notice");
 }
 
 bool TakeReadyAnnouncement(std::string& version) {
-    std::lock_guard<std::mutex> lock(s_mu);
-    if (!s_announce) return false;
-    s_announce = false;
-    version = s_ready;
+    std::lock_guard<std::mutex> lock(S().mu);
+    if (!S().announce) return false;
+    S().announce = false;
+    version = S().ready;
     return true;
 }
 
@@ -546,11 +659,7 @@ void RequestRestart() {
 void Log(const std::string& line) {
     std::fprintf(stderr, "[Update] %s\n", line.c_str());
     std::fflush(stderr);
-    fs::path dir;
-    {
-        std::lock_guard<std::mutex> lock(s_mu);
-        dir = s_dir;
-    }
+    const fs::path dir = StagingDir();
     if (!dir.empty()) Staging::AppendLog(dir, "[" + std::string(kMine) + "] " + line);
 }
 
@@ -564,42 +673,47 @@ int AtLaunch(int argc, char** argv) {
     const fs::path dir = Staging::Path(PU::StagingDir());
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) return -1;   // nothing was ever staged
-    s_dir = dir;
+    s_launchDir = dir;
 
     // Restart now's handover: on Windows the old process may still be closing.
     const std::string restartPid = Staging::ReadLine(dir, "restart");
     if (!restartPid.empty()) {
         Staging::Remove(dir, "restart");
         const unsigned long pid = std::strtoul(restartPid.c_str(), nullptr, 10);
-        if (pid != 0 && pid != PU::ProcessId() && !PU::WaitForExit(static_cast<uint32_t>(pid), kRestartWaitMs)) {
+        const bool other = pid != 0 && pid != PU::ProcessId();
+        if (other && !PU::WaitForExit(static_cast<uint32_t>(pid), kRestartWaitMs)) {
             LaunchLog("the previous process " + restartPid + " is still running after 30 s; carrying on");
         }
     }
 
-    const bool versioned = PU::InstallModel() == PU::Model::Versioned;
+    const bool         versioned = PU::InstallModel() == PU::Model::Versioned;
     const StagingState st = Staging::Read(dir, PU::ProgramName(), versioned);
-    const bool enabled = EnabledInSettingsFile();
+    const bool         enabled = EnabledInSettingsFile();
     return versioned ? LaunchVersioned(st, enabled) : LaunchInPlace(st, enabled);
 }
 
 void Start(const std::string& settingsFeed) {
-    for (const std::string& line : s_launchLines) std::fprintf(stderr, "[Update] at launch: %s\n", line.c_str());
+    for (const std::string& line : s_launchLines) {
+        std::fprintf(stderr, "[Update] at launch: %s\n", line.c_str());
+    }
     s_launchLines.clear();
     const std::string built = OPENBA_UPDATE_FEED;
     if (built.empty()) {
         std::fprintf(stderr, "[Update] this build has no update feed (a dev build): no checks\n");
         return;
     }
+    Shared&        sh = S();
     const fs::path dir = Staging::Path(PU::StagingDir());
     {
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_dir = dir;
+        std::lock_guard<std::mutex> lock(sh.mu);
+        if (!sh.threadStarted) sh.dir = dir;   // the running check keeps the folder it has
     }
     std::error_code ec;
     const bool      exists = fs::is_directory(dir, ec);
     if (exists) {
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_notice = Staging::ReadLine(dir, "notice");
+        const std::string notice = Staging::ReadLine(dir, "notice");
+        std::lock_guard<std::mutex> lock(sh.mu);
+        sh.notice = notice;
     }
     if (!Ext::Ext().auto_update) {
         std::fprintf(stderr, "[Update] updates are off (ext.auto_update=0)\n");
@@ -618,13 +732,16 @@ void Start(const std::string& settingsFeed) {
     }
     std::string feed = !settingsFeed.empty() ? settingsFeed : built;
     if (feed.back() != '/') feed += '/';
+    // A ready build only when its files are still there.
+    const std::string ready = Staging::ReadLine(dir, "ready");
+    const bool        readyHere = !ready.empty() && IsNewer(ready, kMine) &&
+                           fs::exists(dir / "staged" / Staging::Path(ready) / PU::ProgramName(), ec);
     {
-        std::lock_guard<std::mutex> lock(s_mu);
-        s_feed = feed;
-        const std::string ready = Staging::ReadLine(dir, "ready");
-        if (!ready.empty() && IsNewer(ready, kMine)) s_ready = ready;
-        if (s_threadStarted) return;
-        s_threadStarted = true;
+        std::lock_guard<std::mutex> lock(sh.mu);
+        if (sh.threadStarted) return;
+        sh.feed = feed;
+        if (readyHere) sh.ready = ready;
+        sh.threadStarted = true;
     }
     Internal::Log(std::string("this is ") + kMine + " (" + PU::PackagePlatform() + "); the feed is " + feed);
     try {
@@ -635,13 +752,15 @@ void Start(const std::string& settingsFeed) {
 }
 
 void CheckSoon(const char* why) {
-    std::lock_guard<std::mutex> lock(s_mu);
-    if (!s_threadStarted) return;
+    Shared&                     sh = S();
+    std::lock_guard<std::mutex> lock(sh.mu);
+    if (!sh.threadStarted) return;
     const auto now = std::chrono::steady_clock::now();
-    if (s_lastCheck != std::chrono::steady_clock::time_point() && now - s_lastCheck < kSoonestRecheck) return;
+    const bool checkedOnce = sh.lastCheck != std::chrono::steady_clock::time_point();
+    if (checkedOnce && now - sh.lastCheck < kSoonestRecheck) return;
     std::fprintf(stderr, "[Update] checking now: %s\n", why != nullptr ? why : "asked");
-    s_wake = true;
-    s_cv.notify_all();
+    sh.wake = true;
+    sh.cv.notify_all();
 }
 
 void AtExit() {

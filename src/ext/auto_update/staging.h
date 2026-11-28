@@ -15,7 +15,12 @@
 //   restart    Windows: the PID of the process that asked for the restart; the new one waits for it
 // and these folders:
 //   download/          a package being downloaded       unpack/   a package being unpacked
-//   staged/<version>/  a build ready to install         previous-program/   InPlace: the replaced program
+//   staged/<version>/  a build ready to install
+//   previous-program/  InPlace: every file the last install replaced (the program under this program's
+//                      name), `version` (theirs) and `installed` (every name the install wrote), so a
+//                      rollback removes what the new build added and puts back what it replaced
+//   check.lock/        a check is running (two games on one machine share the folder); older than 30
+//                      minutes, it is a crashed check's and is taken over
 //   <version>/         Versioned: an installed build (OpenBA.app inside)
 // update.log keeps the last lines AtLaunch and the check wrote (AtLaunch runs before the game's logs
 // are open, and the Windows supervisor never opens them).
@@ -24,6 +29,7 @@
 #include <filesystem>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "ext/auto_update/launch_plan.h"
 
@@ -38,6 +44,8 @@ std::string ReadLine(const fs::path& dir, const char* name);
 bool WriteLine(const fs::path& dir, const char* name, const std::string& value);
 void Remove(const fs::path& dir, const char* name);
 std::set<std::string> ReadBad(const fs::path& dir);
+// Every non-empty line of <dir>/<name>; empty when absent.
+std::vector<std::string> ReadLines(const fs::path& dir, const char* name);
 bool AddBad(const fs::path& dir, const std::string& version);
 
 // Everything launch_plan.h decides on. `programName`: Platform::Update::ProgramName(), the file (or

@@ -41,7 +41,8 @@
 #include <cstring>
 #include <string>
 
-extern SaveLoadDialog* g_StandaloneSaveLoadDialog;   // src/diag/autostart.cpp: the open SaveLoadDialog (mainmenudialog.cpp sets it)
+// src/diag/autostart.cpp: the open SaveLoadDialog (mainmenudialog.cpp sets it).
+extern SaveLoadDialog* g_StandaloneSaveLoadDialog;
 
 namespace AutoUpdate {
 
@@ -90,7 +91,8 @@ void Row(GameUpdateLoop* g, const std::string& text) {
     if (g == nullptr || g->m_eventNotifier == nullptr) return;
     EventLog*            log = g->m_eventNotifier;
     const System::String str(text.c_str());
-    const EventLogEntry  entry(kColour, str, kEventType, /*severity*/ 1, /*tile*/ -1, kEventIcon, /*popup*/ -1);
+    const EventLogEntry  entry(kColour, str, kEventType, /*severity*/ 1, /*tile*/ -1, kEventIcon,
+                               /*popup*/ -1);
     const int            count = log->entries.GetSize();
     log->entries.SetSize(count + 1, entry);
 }
@@ -137,8 +139,8 @@ void MarkStarted() {
         for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = Staging::Utf8(it->path().filename());
             if (!it->is_directory(ec) || name == current || name == previous) continue;
-            if (name == "staged" || name == "download" || name == "unpack" || name == "previous-program") continue;
-            if (name.empty() || name[0] < '0' || name[0] > '9') continue;   // installed builds are named by version
+            // Installed builds are named by their version; the state folders are not.
+            if (name.empty() || name[0] < '0' || name[0] > '9') continue;
             std::error_code rm;
             std::filesystem::remove_all(it->path(), rm);
         }
@@ -223,8 +225,9 @@ void AttachMenuButton(MainMenuDialog* menu) {
     UI::Element* mod = Find(menu, "buttonMod");
     UI::Element* quit = Find(menu, "buttonQuit");
     UI::Element* anchor = mod != nullptr ? mod : quit;
-    if (anchor == nullptr || anchor->_parent == nullptr || ::Object::ExternalFactory::_singleton == nullptr) return;
-    const ::Object::External* ext = ::Object::ExternalFactory::_singleton->FindOrLoad(System::Filename(kButtonRsc));
+    ::Object::ExternalFactory* factory = ::Object::ExternalFactory::_singleton;
+    if (anchor == nullptr || anchor->_parent == nullptr || factory == nullptr) return;
+    const ::Object::External* ext = factory->FindOrLoad(System::Filename(kButtonRsc));
     if (!::Object::IsDerivedFromNullSafe(ext, UI::ElementDescription::TypeId())) {
         std::fprintf(stderr, "[Update] %s did not load: no Restart to update button\n", kButtonRsc);
         return;
