@@ -292,8 +292,8 @@ every new line the game opens until the silence ends.
   - The Mac's screenshot of PcTown shows the barn, the field's ground and the finished road, and no cabin
     site.
 - **Not covered: taking up a road.** Remove Roads did not take up a finished Colonial Charter dirt road on
-  either machine: the area showed red ("Remove Roads 4x11"), and the road was still there after 25 s at 1x.
-  So the `roadsEnd` sweep was not exercised between two machines. It was on the Mac, against a scripted
+  either machine: the area showed red ("Remove Roads 4x11"), and the road was still there after 25 s at 1x
+  (since fixed: see "Remove Roads does not take up a finished road" below). So the `roadsEnd` sweep was not exercised between two machines. It was on the Mac, against a scripted
   neighbour (§14).
 
 ### Found during this run
@@ -303,8 +303,15 @@ every new line the game opens until the silence ends.
   Unpaused at 1x, the same clicks work at once. On the Mac, placing a road and a house and Remove Structures
   all worked while paused. This first looked like dead input after quitting val-6 to the menu and starting
   val-7 in the same process, but the restart only happened to unpause.
-- **Remove Roads does not take up a finished road** (Colonial Charter dirt road, both machines). This is
-  probably the same as the Remove Structures item from 2026-11-25, and not followed up.
+- **Remove Roads does not take up a finished road** (Colonial Charter dirt road, both machines). **Fixed**
+  in `ClearAreaComponent::State0Enter` (`clearareacomponent_states.cpp`). It was neither the neighbour
+  extension nor the removal tool: `RemovalTool::CalcPath` and `Map::RemovePendingRoad` match retail, and a
+  finished road correctly gets one ClearArea marker per tile. The marker's `State0Enter` also finished when
+  `CountRemaining() == 0`, a test retail does not have (retail 0x140117960 tests only `IsDone`). A road tile
+  has no occupant entity, so every marker closed before posting its work, and no laborer ever came. With the
+  fix, in a single-player game (PcTown's save, no lobby room), all eight tiles of the road came up within
+  about 30 s at 1x. The Remove Structures item from 2026-11-25 is a *planned* road, a different path; it was
+  not re-checked.
 - **The Mac's debug build was stopped by the 20 s hang watchdog** during the menu-to-game switch while the
   machine was heavily loaded (load average 9 to 14, the game at 1.3 fps). The main thread was in
   `Ext::DrawGather` `ExtClean`, under `Scene::Clean` and `MenuDialogLoopT::TickParticles`. The release build
@@ -332,5 +339,5 @@ their logs. Nothing blocked play. What looked different in the neighbour's town 
   does not take up a finished road" from val-7.
 
 The first four are fixed in NEIGHBOUR_TOWNS.md §15 and were checked between two Mac games. The road removal
-is not fixed: the removal tool's road branch (`Map::RemovePendingRoad`, `keystone_a_removalcalcpath.cpp`)
-needs comparing with retail.
+is fixed separately: see "Remove Roads does not take up a finished road" under val-7 above. The cause was the
+removal marker's ClearArea work, not the removal tool's road branch.
