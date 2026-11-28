@@ -306,14 +306,13 @@ char ClearAreaComponent::State0Enter(StateMachine* sm) {
     if (doSweep)
         FootprintSweep();
 
-    // (2) is-done? A footprint whose only occupant is the building itself (an
-    // already-built house — its cells register their own entity at tile+0x08, so
-    // Grid_AllEmpty is never true) has nothing to clear: CountRemaining skips self,
-    // so remaining==0 means "no clearable resource" and we finish immediately rather
-    // than posting phantom clear-work every state entry.
-    int remaining = CountRemaining();
-    clearState = remaining;   // progress bookkeeping (+0x48)
-    if (remaining == 0 || IsDone()) {
+    // (2) is-done? Retail's only test here is IsDone (0x140118440). The tree used to
+    // finish on CountRemaining() == 0 as well (an early guard against an already-built
+    // house's own footprint), which retail does not have: CountRemaining counts
+    // occupant entities only, so a footprint whose work is ground alone (a finished
+    // road under a Remove Roads marker, which has no occupant) finished here before
+    // any work was posted, and the road was never taken up.
+    if (IsDone()) {
         ::ControllerLive::RequestStateTransition(sm, 1);   // finish: 0 -> 1
         return 1;
     }
@@ -331,6 +330,8 @@ char ClearAreaComponent::State0Enter(StateMachine* sm) {
         int h  = static_cast<int16_t>(mc->tileY1);
         kind = ClearArea_ScanKindFlags(grid, x1, y1, w, h);
     }
+    // Retail stores the count after the kind scan and does not branch on it.
+    clearState = CountRemaining();   // progress bookkeeping (+0x48)
 
     if (!workComp || !::System::MemoryAllocator::_singleton) return 1;
 
@@ -354,16 +355,14 @@ char ClearAreaComponent::State0Enter(StateMachine* sm) {
 // State-0 PER-FRAME — ClearAreaComponent::State0PerFrame, 0x1401178f0.
 //   When the footprint is finally clear, request the 0 -> 1 transition.
 // ============================================================
-//   Faithful to 78f0: the ONLY done-test is the grid-emptiness IsDone (0x140118440).
-//   The CountRemaining==0 short-circuit that State0Enter uses must NOT appear here.
+//   Faithful to 78f0: the ONLY done-test is the grid-emptiness IsDone (0x140118440),
+//   as in State0Enter. A CountRemaining==0 short-circuit must NOT appear here.
 //   CountRemaining only counts natural-resource occupants, so it drops to 0 the moment
 //   the tree is felled — finishing the job (and stopping the citizen's work slot) before
 //   ClearArea::Execute Phase 3 can gather the harvest pile the felling just spawned. That
 //   is what stranded piles on the ground. The pile registers itself into its cell+0x08
 //   (see the grid claim in action_base_cnr.cpp), so Grid_AllEmpty stays false while it
 //   lies there, holding the job open until a citizen hauls it away — exactly as retail.
-//   State0Enter keeps its short-circuit: that guards the already-built founding houses,
-//   whose own footprint self-occupancy would otherwise post phantom clear-work forever.
 char ClearAreaComponent::State0PerFrame(StateMachine* sm) {
     if (IsDone()) {
         ::ControllerLive::RequestStateTransition(sm, 1);
