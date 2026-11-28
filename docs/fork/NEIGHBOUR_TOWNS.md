@@ -831,3 +831,64 @@ disagreed (her old buildings still showed on the Mac).
   "the loaded town's roads again: 28 tile(s) claimed, 14 finished sent". selftest 55 checks.
 - **Not done**: "when you lay a road you can't tell" (the planned road not visible after the drag) is
   not looked into; the friend's crash needs her `standalone_crash.log`.
+
+---------------------------------------------------------------------------------------------
+
+## 14. The restate (2026-11-26)
+A change sent down a line that died without closing was lost for good. A demolition, land given back
+or a road change never reached the relay, and a removal the relay sent never reached the town. The other
+map kept a building that was gone, or held land that was free, until one town loaded a save or started
+over. Both machines lost their line once in the hour at 10x (TWO_PLAYER_TESTING.md, 2026-11-25); only
+the nature sync mended anything then, because neither town was building.
+- **The game notices a dead line in 60 s** (`link.h` `deadMs`): it pings every 25 s, busy or not, and
+  the relay's auto-response answers at once, so 60 s of silence means the line is dead. It closes it and
+  connects again.
+- **Every join replays the neighbour whole.** Mirrors (`mirrorEnd`) and land (`claimBlock`) already
+  were. Roads now end with `roadsEnd` `count`, and the game takes up the neighbour's road tiles it holds
+  that the replay did not name (on land the neighbour holds, the same test ScanRoads uses).
+- **The town restates itself** (`restate.h`, NEIGHBOUR_PROTOCOL.md `inv` / `want`): 15 s after every
+  welcome and once a minute after that, it sends its whole list (structures with their stages, finished
+  road tiles, land). The relay takes down what its record holds and the list does not name, telling the
+  neighbour, and gives back a taken-down building's land. It claims free land the list names, and asks
+  with `want` for what it lacks or holds at another stage. A list that matches writes nothing (no storage
+  rows), so the once-a-minute check costs reads only. Road tiles keep their land once laid, as before. A
+  relay eviction that lost a few seconds of records is put right within a minute too.
+- Checked on the Mac (2026-11-26): the game, a relay in the middle that can silence a line, and a
+  scripted neighbour, on a local relay:
+  - The line was silenced while the neighbour took up 2 road tiles and removed its house. The game said
+    "the relay went quiet" 60 s after it last heard anything, rejoined in 2 s, removed the house
+    (mirrorEnd) and took up the 2 tiles (roadsEnd 3), keeping the 3 that stand.
+  - A house and a road were planted in the relay's record under the game's seat, which is what a lost
+    demolition and a lost road removal look like. The game's next list took both down within a minute:
+    the neighbour got `unbuild`, `roadsOff` and the house's land `released`.
+  - An older stage of one of the game's buildings, planted the same way, was asked for (`want`) and sent
+    again.
+  - relay selftest 81 checks; unit tests for the list's parts, row runs, stale roads, the `want` lists
+    and the dead-line check.
+
+## 15. Mirrors look as their owner sees them (2026-11-27)
+The first game between two Windows PCs (TWO_PLAYER_TESTING.md, 2026-11-27 evening) found four ways the
+neighbour's town looked different here than in its owner's game:
+- **A site waiting for its materials drew its first foundation stage.** Its owner sees only the dark
+  ground: BuildComponent hides the site's model (mesh index -1) until every material is in. The stage
+  sent read the hidden model as stage 1. It is now 0, and a mirror at 0 draws its ground alone
+  (`mirror_look.h` `StagePercent`, `StageOf`).
+- **Bridges, and a mod's walkways and piers, drew nothing.** Such a structure is a whole with no mesh of
+  its own and pieces that are entities of their own (MultiObjectComponent's children). The bridge tool
+  registers the pieces first and reports only the whole, so the pieces were never sent. NoteStructure
+  now reports a whole's pieces with it (the fence tool already reported its pieces), and each piece is
+  mirrored, built and taken down as any structure is.
+- **Stockpiles drew their yard but not their goods.** A stockpile draws a pile on each footprint tile
+  (StorageDisplayComponent), each a mesh of the good's model for how full the tile is. The owner sends
+  which good and which mesh each tile shows (`piles`, NEIGHBOUR_PROTOCOL.md), when they change and every
+  minute; the relay keeps none of it.
+- **Livestock were not drawn.** The villager samples (`walkers`) now carry this town's livestock too, in a
+  pasture or roaming free (a start's cattle), found by a walk of the entity list every few seconds.
+  An animal's model colour is its size in all four channels, so the fourth goes in hundredths (it was
+  a whole number: a villager's clothes index).
+- Checked on the Mac (2026-11-27): two games in one room on a local relay. The neighbour's start
+  stockpile showed its piles, and its chickens followed their owner's. A log cabin site placed by the
+  neighbour drew only its dark ground on both. A wooden bridge across a channel (3 pieces over 6 tiles)
+  was reported with its pieces, and once built it drew on the neighbour's map as on its owner's. With
+  the colour change, a third room: the neighbour's sheep, lambs smaller, stood as on their owner's map.
+- Not fixed here: Remove Roads takes up no finished road (TWO_PLAYER_TESTING.md, 2026-11-27).
