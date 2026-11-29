@@ -60,6 +60,20 @@ OUT="${OUT:-dist/update-$VER}"
 [ -f "$KEY" ] || die "no signing key at $KEY (update_sign keygen makes one; docs/fork/AUTO_UPDATE.md §5)"
 [ "$DRY" = 1 ] || [ "$FEED" = "$DEFAULT_FEED" ] || die "--feed is for dry runs: a published build must use $DEFAULT_FEED"
 
+# The crash report address (ext.crash_reports, docs/fork/CRASH_REPORTS.md), as release.yml bakes it in:
+# OPENBA_CRASH_DSN from the environment, else the repository variable of the same name. A published
+# build must carry it; a dry run may go without.
+CRASH_DSN="${OPENBA_CRASH_DSN:-}"
+if [ -z "$CRASH_DSN" ]; then
+  CRASH_DSN="$(gh variable get OPENBA_CRASH_DSN --repo "$REPO" 2> /dev/null || true)"
+fi
+[ "$DRY" = 1 ] || [ -n "$CRASH_DSN" ] || die "no crash report address (OPENBA_CRASH_DSN, or the repository variable)"
+case "$CRASH_DSN" in *[[:space:]]*) die "the crash report address holds a space";; esac
+# The cache variables every build of this release gets. A dry run without an address leaves the one a
+# build tree already holds.
+BUILD_DEFS="-DOPENBA_UPDATE_FEED=$FEED"
+[ -z "$CRASH_DSN" ] || BUILD_DEFS="$BUILD_DEFS -DOPENBA_CRASH_DSN=$CRASH_DSN"
+
 if [ "$DRY" = 0 ]; then
   [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the tree has uncommitted changes"
   git fetch -q origin main
@@ -77,21 +91,21 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 echo "== OpenBA $VER ($SHORT): $PLATFORMS -> $OUT (feed $FEED)"
 
-# The build tree's feed: tools/build.sh configures only absent trees, so set the cache variable on an
-# existing one too.
+# The build tree's feed and crash address: tools/build.sh configures only absent trees, so set the cache
+# variables on an existing one too.
 set_feed() { # <build dir> [cmake args...]
   local b="$1"; shift
-  if [ -f "$b/CMakeCache.txt" ]; then cmake -S . -B "$b" -DOPENBA_UPDATE_FEED="$FEED" "$@" > /dev/null; fi
+  if [ -f "$b/CMakeCache.txt" ]; then cmake -S . -B "$b" $BUILD_DEFS "$@" > /dev/null; fi
 }
 
 # The signing tool, from the host's own build tree.
 set_feed "$HOST_BUILD"
 if [ ! -f "$HOST_BUILD/CMakeCache.txt" ]; then
   if [ "$HOST" = macos ]; then
-    CMAKE_EXTRA="-DOPENBA_UPDATE_FEED=$FEED -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBANISHED_RENDER_BACKEND=metal" \
+    CMAKE_EXTRA="$BUILD_DEFS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBANISHED_RENDER_BACKEND=metal" \
       tools/build.sh exe release > /dev/null
   else
-    CMAKE_EXTRA="-DOPENBA_UPDATE_FEED=$FEED" tools/build.sh exe release > /dev/null
+    CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh exe release > /dev/null
   fi
 fi
 cmake --build "$HOST_BUILD" -t update_sign > /dev/null
@@ -117,7 +131,7 @@ for p in "${WANT[@]}"; do
       [ "$HOST" = macos ] || die "the macOS package is built on a Mac"
       echo "== macOS arm64"
       set_feed build/mac-release
-      CMAKE_EXTRA="-DOPENBA_UPDATE_FEED=$FEED" tools/macos/make_app.sh "$OUT/OpenBA.app"
+      CMAKE_EXTRA="$BUILD_DEFS" tools/macos/make_app.sh "$OUT/OpenBA.app"
       tools/macos/make_release_zip.sh "$OUT/OpenBA.app" "$OUT"
       mv -f "$OUT/OpenBA-mac-arm64.zip" "$OUT/OpenBA-v$VER-mac-arm64.zip"
       rm -f "$OUT/OpenBA-mac-arm64.zip.sha256"
@@ -128,11 +142,11 @@ for p in "${WANT[@]}"; do
       echo "== Windows x64"
       if [ "$HOST" = windows ]; then
         set_feed build/cmake-release
-        CMAKE_EXTRA="-DOPENBA_UPDATE_FEED=$FEED" tools/build.sh build release
+        CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh build release
         tools/release/package.sh windows "$VER" "$OUT"
       else
         set_feed build/cross-release
-        CMAKE_EXTRA="-DOPENBA_UPDATE_FEED=$FEED" tools/build.sh build release --cross
+        CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh build release --cross
         BUILD_DIR=build/cross-release tools/release/package.sh windows "$VER" "$OUT"
       fi
       manifest windows-x64 "$OUT/OpenBA-v$VER.zip";;
@@ -140,7 +154,7 @@ for p in "${WANT[@]}"; do
       [ "$HOST" = linux ] || die "the Linux package is built on Linux"
       echo "== Linux x64"
       set_feed build/cmake-release
-      CMAKE_EXTRA="-DOPENBA_UPDATE_FEED=$FEED" tools/build.sh build release
+      CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh build release
       tools/release/package.sh linux "$VER" "$OUT"
       manifest linux-x64 "$OUT/OpenBA-v$VER-linux-x64.tar.gz";;
     *) die "unknown platform $p (macos, windows, linux)";;

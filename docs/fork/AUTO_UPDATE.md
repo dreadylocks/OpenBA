@@ -28,7 +28,7 @@ reloads the same town (§7) is what this design offers in its place.
   bundle's engine and `execv`s it. Saves, logs and settings live outside the bundle. Each package
   already has a `.sha256` beside it. Sizes at v1.1.1: Windows 4.7 MB, Mac 12.8 MB, Linux 9.5 MB.
 - **Releases.** GitHub Releases on `dreadylocks/OpenBA`. v1.1.2 (2026-11-28) is the last release
-  without updates: the first update-capable release is the one after it, and every player installs
+  without updates: v1.2.0 (2026-11-29) is the first update-capable release, and every player installs
   that one by hand. `.github/workflows/release.yml` builds and publishes all three platforms on a
   `v*` tag, but Actions is off on the fork. The Mac can also cross-build the Windows exe
   (`tools/build.sh build release --cross`, mingw-w64).
