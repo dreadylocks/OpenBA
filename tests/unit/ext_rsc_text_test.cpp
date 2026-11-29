@@ -47,8 +47,9 @@ UNIT_TEST(ext_rsc_text_embedded_files) {
     CHECK(Embedded("Dialog/ExtensionsLobby.rsc") != nullptr);       // ext.neighbour's lobby (M2)
 }
 
-// ext.neighbour's panel (this fork): it parses, its dialog is modal without pausing the game, and
-// the chat box is an EditDescription (text_reader.cpp has its schema).
+// ext.neighbour's panel (this fork): it parses, its dialog is modal without pausing the game or
+// hiding the town's windows under it (no FirstDraw), and the chat box is an EditDescription
+// (text_reader.cpp has its schema).
 UNIT_TEST(ext_rsc_text_parse_neighbour_panel) {
     File f;
     CHECK(ParseEmbedded("Dialog/ExtensionsNeighbour.rsc", f));
@@ -56,7 +57,7 @@ UNIT_TEST(ext_rsc_text_parse_neighbour_panel) {
     CHECK(dlg != nullptr && dlg->type == "Dialog");
     if (dlg) {
         const Field* flags = dlg->body.Find("_flags");
-        CHECK(flags && flags->tokens.size() == 2 && flags->tokens[0].text == "Modal");
+        CHECK(flags && flags->tokens.size() == 1 && flags->tokens[0].text == "Modal");
     }
     const Object* edit = f.Find("editChat");
     CHECK(edit && edit->type == "EditDescription" && edit->base == "NewGame.rsc:editName");

@@ -372,7 +372,8 @@ follow-ups (§6).
   A status line (room, the neighbour, parcels not yet sent / waiting), a chat box (Enter or Send;
   Esc keeps the text), goods (`<` `>` pick a material the town holds, `-` `+` the amount
   1..500, capped at the stock; Send goods) and the family that would move (Send this family).
-  Modal, does not pause. The chat box is the New Game dialog's name box with an empty filter;
+  Modal, does not pause, and leaves the town's windows on screen (no `FirstDraw`; 2026-11-29, the
+  players asked for it). The chat box is the New Game dialog's name box with an empty filter;
   `text_reader.cpp` learned `EditDescription` for it. Buttons are the shared Ok button's frame
   with our caption.
 - **Goods** (`src/ext/neighbour/town.cpp`): sending takes the amount out of the town's storages at
