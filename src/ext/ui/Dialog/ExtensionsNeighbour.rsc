@@ -11,9 +11,12 @@
 // buttonSendGoods, textFamily, buttonSendFamily, buttonCancel. Every text named text* shows the
 // table's "NeighbourParam" (@0), which the controller fills.
 
+// Modal: while it is open the panel has the mouse and the keys (Esc closes it, not the game's menu).
+// Not FirstDraw, which draws nothing under it (UserInterface::Draw's barrier): the town's own windows,
+// the toolbar and the resource counts stay on screen while you send goods.
 Dialog resource
 {
-	Flags _flags = Modal | FirstDraw;
+	Flags _flags = Modal;
 	ElementDescription _rootElement = "dialogRoot";
 }
 
