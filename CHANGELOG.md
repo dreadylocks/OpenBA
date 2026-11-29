@@ -4,6 +4,42 @@ One section per release, newest first. The section of the version being tagged i
 release's notes (`.github/workflows/release.yml` reads it with `tools/release/changelog_section.py`).
 Headings are `## vX.Y.Z (YYYY-MM-DD)`; the version is the CMake `VERSION` in `CMakeLists.txt`.
 
+## v1.2.0 (2026-11-29)
+
+OpenBA updates itself from now on, and the neighbor's town looks as its owner sees it.
+
+**Updates**
+- This is the first release that updates itself. Install it by hand once, from a zip below as before.
+  After that the game looks for a new release when it starts and every two hours while it runs,
+  downloads it in the background and installs it the next time you start the game. While one is
+  ready, a **Restart to update** button on the main menu and the pause menu installs it at once (in a
+  game it saves first, then loads your town back).
+- A download is installed only if it carries this fork's signature. A new build that fails to start is
+  put back to the one before it, and isn't offered again.
+- Turn it off with **Update automatically** in the Extensions dialog. How it works:
+  `docs/fork/AUTO_UPDATE.md`.
+
+**Neighbor towns**
+- Your neighbor's stockpiles show the piles their owner sees. This needs the relay from this release
+  (`tools/neighbour_server`); an older relay passes everything else and leaves them empty.
+- Your neighbor's livestock shows, in its pastures or roaming, as their villagers already did.
+- Bridges and walkways built of several pieces (the docks mod's among them) show whole; before, only
+  one piece of each reached the neighbor.
+- A building that's placed but still waiting for its materials shows only its ground, as on its owner's
+  map; before, it showed the first stage of its foundation.
+
+**Building**
+- Remove Roads takes up a finished road again: a laborer comes and clears each tile. Before, the order
+  cancelled itself and the road stayed.
+
+**Known issues**
+- A pasture or pen that isn't built yet draws nothing on its owner's map.
+- A connection that dies without closing can show your neighbor as still there until it reconnects.
+- If `RKEditorChoiceEdition.pkm` is incomplete on disk, loading a save asks whether to load an "out of
+  date" mod. The file is cut short; download the mod again.
+- The Windows exe isn't code-signed, so Windows may warn about the zip downloaded in a browser. Updates
+  the game downloads itself don't get that warning.
+
 ## v1.1.2 (2026-11-27)
 
 Neighbor towns that stay in step, a copy and move tool, and crash reports.
