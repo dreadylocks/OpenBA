@@ -69,8 +69,10 @@ if [ -z "$CRASH_DSN" ]; then
 fi
 [ "$DRY" = 1 ] || [ -n "$CRASH_DSN" ] || die "no crash report address (OPENBA_CRASH_DSN, or the repository variable)"
 case "$CRASH_DSN" in *[[:space:]]*) die "the crash report address holds a space";; esac
-# The cache variables every build of this release gets.
-BUILD_DEFS="-DOPENBA_UPDATE_FEED=$FEED -DOPENBA_CRASH_DSN=$CRASH_DSN"
+# The cache variables every build of this release gets. A dry run without an address leaves the one a
+# build tree already holds.
+BUILD_DEFS="-DOPENBA_UPDATE_FEED=$FEED"
+[ -z "$CRASH_DSN" ] || BUILD_DEFS="$BUILD_DEFS -DOPENBA_CRASH_DSN=$CRASH_DSN"
 
 if [ "$DRY" = 0 ]; then
   [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the tree has uncommitted changes"

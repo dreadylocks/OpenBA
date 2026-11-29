@@ -15,7 +15,7 @@ OpenBA updates itself from now on, and the neighbor's town looks as its owner se
   ready, a **Restart to update** button on the main menu and the pause menu installs it at once (in a
   game it saves first, then loads your town back).
 - A download is installed only if it carries this fork's signature. A new build that fails to start is
-  put back to the one before it, and isn't offered again.
+  put back to the one before it, and one that crashed isn't offered again.
 - Turn it off with **Update automatically** in the Extensions dialog. How it works:
   `docs/fork/AUTO_UPDATE.md`.
 
