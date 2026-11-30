@@ -75,9 +75,18 @@ join, so it never builds other land.
 ### `chat`
 `text` (string, at most 200 chars after cleaning). Example: `{"t":"chat","text":"Hello from Ashford"}`
 
-### `parcel` (goods or a family, delivered exactly once)
-`id` (string `[0-9a-z_-]{1,40}`, unique per sender), `kind` (`goods` | `family`), `body` (string, at most
-8 KB): goods `Template\Path.rsc:resource:count,...` (up to 16 kinds); a family `age/gender/child;...`,
+### `parcel` (goods, a family, livestock or seeds, delivered exactly once)
+`id` (string `[0-9a-z_-]{1,40}`, unique per sender), `kind` (`goods` | `family` | `livestock` | `seeds`),
+`body` (string, at most 8 KB): goods `Template\Path.rsc:resource:count,...` (up to 16 kinds); livestock the
+same form, an animal template's path and how many (`Template\Sheep.rsc:6`; up to 16 kinds, each count
+1..100000), the animals having left the sender's town; seeds `path,path` (1..64 crop or orchard templates,
+each printable and at most 255 characters, no `,`), which the receiver adds to its agriculture list and the
+sender keeps (NEIGHBOUR_TOWNS.md §18). A receiver whose game does not know an animal kind sends those
+animals back in a livestock parcel of its own whose id is `r_` and the original's (cut to 40 characters); a
+return is never sent back again. The relay refuses a livestock or seeds body the game could not read
+(`bad parcel contents`); a relay older than 2026-11-29 refuses both kinds (`unknown parcel kind`, the
+parcel stays in the sender's outbox), and a game older than that leaves them unacknowledged (the relay
+keeps them). A family `age/gender/child;...`,
 adults first: one household, its first two adults a married couple, each child theirs (a game sends one
 family parcel per household, NEIGHBOUR_TOWNS.md §17). Optional on a family: `names` (string, at most
 300 chars), one name per member in the body's order, `;` between them (`"Oskar;Greta;Lina"`, each at most
@@ -86,6 +95,13 @@ sends any other character as `?` (the game's own names are ASCII; a mod's may no
 names the newcomers itself; the relay passes the field on, cleaned, and drops names that are not one per
 member's worth (more than 12, or too long) without refusing the parcel. The sender resends a parcel on
 every join until it gets `stored`.
+
+### `agri`
+`seeds` (string, `path,path` as a seeds parcel's body, or `""` for none): the crop and orchard kinds this
+town has (its agriculture list), so the neighbour's window offers only the seeds it lacks. Sent on joining
+while the neighbour is there, when it arrives, and when the list changes (checked every ~5 s). The relay
+passes it to an online neighbour and keeps nothing (an older relay drops it; an older game ignores it, and
+a game that has not heard one offers all its seeds). A bad list is answered `error` `bad agri`.
 
 ### `ack`
 `id`: the receiver applied the parcel; the relay deletes it.
@@ -150,6 +166,7 @@ restate put right what went down it.
 | `peer` | `name`, `online` | the neighbour arrived or left |
 | `chat` | `from`, `text`, `seq` | a line (also replayed on join: the newest 20 after `lastSeq`) |
 | `parcel` | `id`, `kind`, `body`, `from`, and a family's `names` when it has them | a parcel for this town |
+| `agri` | `seeds` | the neighbour's crop and orchard kinds, as above |
 | `stored` | `id` | the relay holds this town's parcel |
 | `hashCheck` | `same` (bool), `mine`, `theirs` | the two towns' land compared |
 | `compat` | `warn` (a sentence for the event log) | a difference that only warns (another build, other mods) |
