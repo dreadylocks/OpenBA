@@ -1,21 +1,39 @@
 // ============================================================================
-// src/ext/neighbour/neighbour_panel.cpp -- NOT RETAIL. ext.neighbour: the in-game Neighbour panel
+// src/ext/neighbour/neighbour_panel.cpp -- NOT RETAIL. ext.neighbour: the in-game Neighbor window
 // ============================================================================
-// Dialog/ExtensionsNeighbour.rsc (our text resource, embedded in the exe). N opens and closes it
-// while a game with ext.neighbour runs (not while a text box has the keyboard). The panel shows
-// the room's state and has three rows: a chat line, goods to send (pick a material with < >,
-// an amount with - +), and the family that would leave. Every action goes through neighbour.h;
-// the event log says what happened. Standalone code: the guards are ours to place.
+// Dialog/ExtensionsNeighbour.rsc (our text resource, embedded in the exe). A building's window in
+// look and manner (docs/fork/NEIGHBOUR_TOWNS.md section 16): the game's title bar with a close
+// button and a drag handle, a status line, and three tabs -- Goods (the town's stock, a spinner a
+// material, one parcel for all of them), People (the town's citizens to pick from, under the rules of
+// people.h) and Chat (the newest lines of the exchange, and a line to type in).
+//
+// Not modal: the town, the world's clicks and the other windows go on while it is open. N opens and
+// closes it (not while a text box has the keys), so does its close button. While the chat line (or
+// a spinner's number box) has the keys the game's key bindings are off (the engine's text-input
+// latch, EditElement), and Esc or Enter only ends the typing: the latch is held for the rest of that
+// frame (HoldLatch), so the toolbar's Esc (the game's menu) does not fire on the same press.
+// Otherwise Esc does what it does over a building window: the game's menu.
+//
+// Every action goes through neighbour.h; the event log says what happened. Standalone code: the
+// guards are ours to place.
 // ============================================================================
 
 // The runtime type headers first (moddialog.cpp's note: Volume.h's Rectangle).
 #include "ui/TextElement.h"
+#include "ui/LabelElement.h"
 #include "ui/ButtonElement.h"
+#include "ui/CheckElement.h"
 #include "ui/EditElement.h"
+#include "ui/NumberElement.h"
+#include "ui/SpinnerElement.h"
+#include "ui/ElementDescription.h"
 #include "ui/Element.h"
 #include "ui/DialogInstance.h"
 #include "ui/UserInterface.h"
 #include "ui/Dialog.h"
+#include "ui/Sprite.h"
+#include "ui/SpriteSheet.h"
+#include "ui/StringTable.h"
 #include "object/External.h"
 #include "object/Internal.h"
 #include "object/TypeInfo.h"
@@ -24,14 +42,23 @@
 #include "system/MemoryAllocator.h"
 #include "input/Device.h"
 #include "input/Input.h"
+#include "video/Device.h"
+#include "Component/ComponentDescription.h"
+#include "Component/RawMaterialDescription.h"
+#include "Component/ValueDescription.h"
 #include "Game/GameUpdateLoop.h"
 
 #include "ext/neighbour/neighbour.h"
+#include "ext/neighbour/people.h"
 #include "ext/neighbour/protocol.h"
 #include "ext/neighbour/town.h"
+#include "ext/toolbar/toolbar.h"   // SetTableText, Lower
 
+#include <algorithm>
 #include <cstdio>
+#include <map>
 #include <new>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,26 +67,59 @@ namespace Neighbour {
 namespace {
 
 constexpr const char* kPanelRsc = "Dialog/ExtensionsNeighbour.rsc";
-constexpr int kKeyN      = 36;   // Input::KeyTables index of 'N' (kIndexToVirtualKey[36] = 0x4E)
-// Device::_keyboard indices (input_key_tables.h), as editelement.cpp's focus drop reads them: the main
-// Return key and the keypad's Enter.
-constexpr int kKeyReturn   = 60;
-constexpr int kKeyPadEnter = 93;
+constexpr int kKeyN          = 36;   // Input::KeyTables index of 'N' (kIndexToVirtualKey[36] = 0x4E)
+// Device::_keyboard indices (input_key_tables.h), as editelement.cpp's focus drop reads them: Escape,
+// the main Return key and the keypad's Enter.
+constexpr int kKeyEscape     = 0;
+constexpr int kKeyReturn     = 60;
+constexpr int kKeyPadEnter   = 93;
 constexpr int kRefreshFrames = 30;
+constexpr int kTopMargin     = 40;   // where the window first opens: centred, this far below the top
 
+// Dialog templates (ExtensionsNeighbour.rsc `_templates`).
+constexpr int32_t kTemplateGoods  = 0;
+constexpr int32_t kTemplatePerson = 1;
+constexpr int32_t kTemplateLog    = 2;
+
+// Element ids. 0 and 1 are the title bar's, as in every building window (ToolUI::OnCreated): the drag
+// handle and the close button.
 enum : int32_t {
-    kIdClose = 100, kIdSend = 2001, kIdPrev, kIdNext, kIdLess, kIdMore, kIdSendGoods, kIdSendFamily,
-    kIdChat = 2010,
+    kIdDrag = 0,
+    kIdClose = 1,
+    kIdSendChat = 2001,
+    kIdSendGoods,
+    kIdSendPeople,
+    kIdChat,
+    kIdGoods0 = 3000,    // + the goods row
+    kIdPerson0 = 5000,   // + the people row
 };
+constexpr int     kMaxRows         = 1000;
+constexpr int32_t kMsgPress        = 2;      // ToolUI / the extension window: a press on the drag handle
+constexpr int32_t kMsgRelease      = 5;
+constexpr int32_t kMsgFocusFirst   = 8;      // 8..10: bring the window to the front
+constexpr int32_t kMsgFocusLast    = 10;
 constexpr int32_t kMsgClick        = 0x12;
-constexpr int32_t kMsgEditFinished = 0x15;   // editelement.cpp kEventEditFinished
+constexpr int32_t kMsgChanged      = 0x15;   // an edit box's typing ended (editelement.cpp), a spinner stepped
 
-const int kAmounts[] = {1, 5, 10, 25, 50, 100, 250, 500};
-constexpr int kAmountCount = static_cast<int>(sizeof(kAmounts) / sizeof(kAmounts[0]));
+// The People tab's family cell holds about this many characters of the small font.
+constexpr size_t kFamilyChars = 28;
+
+// The chat log: the newest wrapped rows, oldest at the top.
+constexpr int    kLogRows      = 12;
+constexpr size_t kLogLineChars = 78;
+
+// Colours (the lobby's, ExtensionsLobby / lobby_panel.cpp, and the event log's chat blue).
+constexpr uint32_t kColourText    = 0xFFFFFFFF;
+constexpr uint32_t kColourMuted   = 0xFFB4AB9C;
+constexpr uint32_t kColourPicked  = 0xFFE8C77D;
+constexpr uint32_t kColourGood    = 0xFFA5CF7A;
+constexpr uint32_t kColourProblem = 0xFFE8937F;
+constexpr uint32_t kColourChat    = 0xFF8FE3FF;
 
 const UI::Dialog* LoadPanel() {
     if (::Object::ExternalFactory::_singleton == nullptr) return nullptr;
-    const ::Object::External* ext = ::Object::ExternalFactory::_singleton->FindOrLoad(System::Filename(kPanelRsc));
+    const ::Object::External* ext =
+        ::Object::ExternalFactory::_singleton->FindOrLoad(System::Filename(kPanelRsc));
     if (!::Object::IsDerivedFromNullSafe(ext, UI::Dialog::TypeId())) {
         fprintf(stderr, "[Neighbour] %s did not load as a dialog\n", kPanelRsc);
         return nullptr;
@@ -67,68 +127,174 @@ const UI::Dialog* LoadPanel() {
     return static_cast<const UI::Dialog*>(ext);
 }
 
-class NeighbourPanel;
-NeighbourPanel* s_open = nullptr;
-int s_framesToRefresh = 0;
+template <class T>
+T* As(UI::Element* e) {
+    return ::Object::IsDerivedFromNullSafe(e, T::TypeId()) ? static_cast<T*>(e) : nullptr;
+}
 
-class NeighbourPanel final : public UI::DialogInstance {
+UI::Element* Child(UI::Element* parent, const char* name) {
+    return parent != nullptr ? parent->FindElement(System::String(name)).Get() : nullptr;
+}
+
+void SetParam(UI::Element* e, const std::string& text) {
+    if (UI::TextElement* t = As<UI::TextElement>(e)) t->SetParameter(0, System::String(text.c_str()));
+}
+
+void Paint(UI::Element* e, const std::string& text, uint32_t colour) {
+    SetParam(e, text);
+    if (e != nullptr) e->SetColor(colour);
+}
+
+// "1 person" / "3 people"
+std::string PeopleCount(int n) {
+    return std::to_string(n) + (n == 1 ? " person" : " people");
+}
+
+// Breaks `text` into rows of at most `width` characters at spaces (a word longer than a row is cut).
+std::vector<std::string> Wrap(const std::string& text, size_t width) {
+    std::vector<std::string> rows;
+    std::string rest = text;
+    while (rest.size() > width) {
+        size_t cut = rest.rfind(' ', width);
+        if (cut == std::string::npos || cut == 0) cut = width;
+        rows.push_back(rest.substr(0, cut));
+        rest = rest.substr(cut);
+        while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+    }
+    if (!rest.empty() || rows.empty()) rows.push_back(rest);
+    return rows;
+}
+
+// How a townsperson belongs to their family, for the People tab's last column.
+std::string FamilyText(const std::vector<Town::Citizen>& town, size_t i) {
+    const People::Person& p = town[i].person;
+    auto name = [&town](int k) {
+        const std::string& n = town[static_cast<size_t>(k)].person.name;
+        return n.empty() ? std::string("someone") : n;
+    };
+    if (p.spouse >= 0) return std::string(p.gender != 0 ? "Husband of " : "Wife of ") + name(p.spouse);
+    if (p.parent >= 0) {
+        // Both parents when the cell has room for them (names run to ten letters), else the one the
+        // child is linked to: the other's row says whose spouse they are.
+        const std::string one = std::string(p.gender != 0 ? "Son of " : "Daughter of ") + name(p.parent);
+        const int other = town[static_cast<size_t>(p.parent)].person.spouse;
+        const std::string both = other >= 0 ? one + " and " + name(other) : one;
+        return both.size() <= kFamilyChars ? both : one;
+    }
+    if (p.child) return "No parent in town";
+    return town[i].housed ? "Single" : "Single, no home yet";
+}
+
+// A goods row: the material, and its name as the game shows it (town.h DisplayName), cut for a row.
+struct GoodsRow {
+    Town::Stock stock;
+    std::string name;
+};
+
+class NeighbourWindow;
+NeighbourWindow* s_open = nullptr;
+int  s_framesToRefresh = 0;
+bool s_heldLatch = false;   // HoldLatch's extra hold on the text-input latch, released next frame
+bool s_placed = false;      // the window has a place in this game (it opens where it was last)
+int  s_x = 0;
+int  s_y = 0;
+
+// Gives back HoldLatch's hold.
+void ReleaseLatch(::Input::Configuration* cfg) {
+    if (cfg != nullptr && cfg->_keyMap != nullptr && cfg->_keyMap->_suspendCount > 0) {
+        --cfg->_keyMap->_suspendCount;
+    }
+    s_heldLatch = false;
+}
+
+class NeighbourWindow final : public UI::DialogInstance {
 public:
-    NeighbourPanel(UI::UserInterface* ui, const UI::Dialog* dialog)
+    NeighbourWindow(UI::UserInterface* ui, const UI::Dialog* dialog)
         : UI::DialogInstance(ui, dialog, Object::InternalPtr<UI::DialogInstance>(), nullptr, nullptr, 0) {}
-    ~NeighbourPanel() override {
+    ~NeighbourWindow() override {
         if (s_open == this) s_open = nullptr;
     }
 
     void OnOpened() override {
-        Id("buttonCancel", kIdClose);
-        if (UI::Element* c = Find("buttonCancel")) static_cast<UI::ButtonElement*>(c)->_keyIndex = 8;   // Esc
-        Id("buttonSend", kIdSend);
-        Id("buttonPrev", kIdPrev);
-        Id("buttonNext", kIdNext);
-        Id("buttonLess", kIdLess);
-        Id("buttonMore", kIdMore);
+        s_open = this;
+        // The title bar, wired the way ToolUI::OnCreated wires a building window's: the close button (id
+        // 1) and the drag handle (borderTitle: id 0, flag 0x10000). The title shows our text.
+        Ext::Toolbar::SetTableText(Find("labelTitle"), "NeighbourParam");
+        Id("buttonClose", kIdClose);
+        if (UI::Element* handle = Find("borderTitle")) {
+            handle->SetElementId(kIdDrag);
+            handle->SetFlagsOnOff(0x10000, 0);
+        }
+        Id("buttonSend", kIdSendChat);
         Id("buttonSendGoods", kIdSendGoods);
-        Id("buttonSendFamily", kIdSendFamily);
+        Id("buttonSendPeople", kIdSendPeople);
         Id("editChat", kIdChat);
-        ReloadGoods();
-        Refresh();
-        fprintf(stderr, "[Neighbour] panel opened (%u material(s) in storage)\n", static_cast<unsigned>(_goods.size()));
-        for (const Town::Stock& g : _goods)
-            fprintf(stderr, "[Neighbour]   %s: %d (%s)\n", g.path.c_str(), g.available, Town::DisplayName(g.resource).c_str());
+        _listGoods = Find("listGoods");
+        _listPeople = Find("listPeople");
+        _listLog = Find("listLog");
+        Refresh(true);
+        fprintf(stderr, "[Neighbour] window opened: %u material(s), %u townspeople\n",
+                static_cast<unsigned>(_goods.size()), static_cast<unsigned>(_people.size()));
+    }
+
+    void OnClosed() override {
+        if (s_open == this) s_open = nullptr;
+        _dragging = false;
+        UI::DialogInstance::OnClosed();
     }
 
     void OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg, int32_t id, int32_t c,
                         int32_t d, int32_t e, void* userData) override {
-        if (msg == kMsgClick) {
-            switch (id) {
-            case kIdClose: Close(); return;
-            case kIdSend: SendTyped(); break;
-            case kIdPrev: Step(-1); break;
-            case kIdNext: Step(+1); break;
-            case kIdLess: if (_amount > 0) --_amount; break;
-            case kIdMore: if (_amount + 1 < kAmountCount) ++_amount; break;
-            case kIdSendGoods: SendSelectedGoods(); break;
-            case kIdSendFamily: Report(Neighbour::SendFamily()); break;
-            default: break;
+        // A building window's manners (ToolUI::OnElementEvent): a press on the title bar starts a drag,
+        // a release ends it, a focus event brings the window to the front, the close button closes it.
+        if (msg == kMsgPress && id == kIdDrag) {
+            _dragging = true;
+            _dragOffsetX = c - _upperLeftX;
+            _dragOffsetY = d - _upperLeftY;
+        } else if (msg == kMsgRelease) {
+            _dragging = false;
+        } else if (msg >= kMsgFocusFirst && msg <= kMsgFocusLast) {
+            Object::InternalPtr<UI::DialogInstance> self(this);
+            _ui->BringDialogToFront(&self);
+        } else if (msg == kMsgClick) {
+            if (id == kIdClose) {
+                Close();
+                return;
             }
-            Refresh();
-        } else if (msg == kMsgEditFinished && id == kIdChat) {
-            // Enter sends. A click elsewhere (another button, Cancel)
-            // or Esc only ends the typing and keeps the text: a half-typed line must not go because
-            // the player reached for something else.
-            const ::Input::Device* dev = ::Input::Device::_singleton;
-            // The event can come a frame after the key's press: Enter down, just pressed or just let go.
-            if (dev != nullptr) {
-                bool enter = false;
-                for (int k : {kKeyReturn, kKeyPadEnter}) {
-                    const ::Input::Device::State& key = dev->_keyboard[k];
-                    enter = enter || key.pressed || key.released || key.value != 0;
-                }
-                if (enter) SendTyped();
+            if (OnClick(id)) Refresh(true);
+        } else if (msg == kMsgChanged) {
+            if (id == kIdChat) {
+                // Enter sends; Esc or a click elsewhere only ends the typing and keeps the text (a
+                // half-typed line must not go because the player reached for something else).
+                if (_sendOnFinish) SendTyped();
+                _sendOnFinish = false;
+            } else if (id >= kIdGoods0 && id < kIdGoods0 + kMaxRows) {
+                ReadSpinners();
+                PaintGoodsNote();
             }
         }
         Object::InternalPtr<UI::Element> copy = *element;
         UI::DialogInstance::OnElementEvent(&copy, msg, id, c, d, e, userData);
+    }
+
+    // Before the window's elements see this frame's input (DialogInstance::Update): Esc or Enter while
+    // a text box has the keys ends the typing there, and the latch is held through the rest of this
+    // frame so the press does not reach the game too; then the drag, as ToolUI::OnUpdate.
+    void OnUpdate(const System::Time& time) override {
+        UI::DialogInstance::OnUpdate(time);
+        HoldLatch();
+        PlaceOnce();
+        if (!_dragging || Input::Configuration::_singleton == nullptr) return;
+        const Input::KeyMap* keyMap = Input::Configuration::_singleton->_keyMap;
+        const float scale = _ui->_uiScale;
+        int x = static_cast<int>(static_cast<float>(keyMap->GetValue(0, 0)) * scale) - _dragOffsetX;
+        int y = static_cast<int>(static_cast<float>(keyMap->GetValue(0, 1)) * scale) - _dragOffsetY;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        SetUpperLeft(x, y, false);
+        s_x = x;
+        s_y = y;
+        if (keyMap->GetValue(0, 5) == 0) _dragging = false;
     }
 
     void Close() {
@@ -137,82 +303,433 @@ public:
         if (s_open == this) s_open = nullptr;
     }
 
-    void Refresh() {
-        const Status st = GetStatus();
-        std::string line;
-        if (!st.serverSet)        line = "No server set (neighbour.server in settings.cfg).";
-        else if (!st.connected)   line = "Connecting to the neighbor server...";
-        else if (!st.joined)      line = "Joining the room \"" + st.room + "\"...";
-        else if (st.peer.empty()) line = "In the room \"" + st.room + "\" as " + st.name + ". No neighbor has joined yet.";
-        else line = "In the room \"" + st.room + "\" as " + st.name + ". " + st.peer +
-                    (st.peerOnline ? " is here." : " is away (parcels wait for them).");
-        if (st.unsent > 0) line += " " + std::to_string(st.unsent) + " parcel(s) not yet sent.";
-        if (st.waiting > 0) line += " " + std::to_string(st.waiting) + " parcel(s) waiting for room.";
-        if (!_note.empty()) line += "  " + _note;
-        Text("textStatus", line);
-
-        if (_goods.empty()) {
-            Text("textGood", "(nothing in storage)");
-            Text("textStock", "");
-            Text("textAmount", "-");
-        } else {
-            const Town::Stock& g = _goods[static_cast<size_t>(_pick)];
-            Text("textGood", Sanitize(Town::DisplayName(g.resource), 32));
-            Text("textStock", std::to_string(g.available) + " in storage");
-            Text("textAmount", std::to_string(Amount()));
-        }
-        int families = 0;
-        const std::vector<Town::Member> fam = Town::PreviewFamily(&families);
-        if (fam.empty()) {
-            Text("textFamily", families < 2 ? "A family can move once two or more families have homes."
-                                            : "No family can move right now.");
-        } else {
-            int adults = 0, children = 0;
-            for (const Town::Member& m : fam) (m.child ? children : adults) += 1;
-            std::string t = "A family of " + std::to_string(fam.size()) + " (" + std::to_string(adults) +
-                            (adults == 1 ? " adult" : " adults");
-            if (children > 0) t += ", " + std::to_string(children) + (children == 1 ? " child" : " children");
-            t += ") could move to " + (st.peer.empty() ? std::string("your neighbor") : st.peer) + ".";
-            Text("textFamily", t);
-        }
+    void Refresh(bool force) {
+        PaintStatus();
+        RefreshGoods(force);
+        RefreshPeople(force);
+        RefreshLog(force);
     }
 
 private:
     UI::Element* Find(const char* name) { return FindElement(System::String(name)).Get(); }
     void Id(const char* name, int32_t id) {
         if (UI::Element* el = Find(name)) el->SetElementId(id);
-        else fprintf(stderr, "[Neighbour] panel: no element %s\n", name);
+        else fprintf(stderr, "[Neighbour] window: no element %s\n", name);
     }
-    void Text(const char* name, const std::string& text) {
-        UI::Element* el = Find(name);
-        if (::Object::IsDerivedFromNullSafe(el, UI::TextElement::TypeId()))
-            static_cast<UI::TextElement*>(el)->SetParameter(0, System::String(text.c_str()));
-    }
-    UI::EditElement* Edit() {
-        UI::Element* el = Find("editChat");
-        return ::Object::IsDerivedFromNullSafe(el, UI::EditElement::TypeId()) ? static_cast<UI::EditElement*>(el) : nullptr;
+    UI::EditElement* Edit() { return As<UI::EditElement>(Find("editChat")); }
+
+    // The engine's text-input latch (Input::KeyMap::_suspendCount, held by a focused edit box): Esc,
+    // Return or Enter drops the box's focus during this frame's element update, and with it the latch,
+    // before the windows behind this one (the toolbar: Esc is the game's menu) and the game's own key
+    // bindings read the same press. One more hold, released by PanelPollHotkey next frame, keeps them
+    // deaf to it. Enter in the chat line also marks the line to be sent when its typing ends.
+    void HoldLatch() {
+        const ::Input::Device* dev = ::Input::Device::_singleton;
+        ::Input::Configuration* cfg = ::Input::Configuration::_singleton;
+        if (dev == nullptr || cfg == nullptr || cfg->_keyMap == nullptr || s_heldLatch) return;
+        if (cfg->_keyMap->_suspendCount <= 0) return;
+        const bool esc = dev->_keyboard[kKeyEscape].pressed != 0;
+        const bool enter =
+            dev->_keyboard[kKeyReturn].pressed != 0 || dev->_keyboard[kKeyPadEnter].pressed != 0;
+        if (!esc && !enter) return;
+        ++cfg->_keyMap->_suspendCount;
+        s_heldLatch = true;
+        UI::EditElement* edit = Edit();
+        if (enter && edit != nullptr && edit->IsActive()) _sendOnFinish = true;
     }
 
-    void ReloadGoods() {
-        std::string keep = _goods.empty() ? std::string() : _goods[static_cast<size_t>(_pick)].path;
-        _goods = Town::ListGoods();
-        _pick = 0;
-        for (size_t i = 0; i < _goods.size(); ++i)
-            if (_goods[i].path == keep) _pick = static_cast<int>(i);
-    }
-    void Step(int dir) {
-        if (_goods.empty()) return;
-        const int n = static_cast<int>(_goods.size());
-        _pick = (_pick + dir + n) % n;
-    }
-    int Amount() const {
-        if (_goods.empty()) return 0;
-        const int want = kAmounts[_amount];
-        const int have = _goods[static_cast<size_t>(_pick)].available;
-        return want < have ? want : have;
+    // The first time a game shows the window it opens centred near the top of the screen, as a
+    // building's window opens above the building; after that where the player last dragged it.
+    void PlaceOnce() {
+        if (s_placed) return;
+        UI::Element* root = _root.Get();
+        const ::Video::Device* video = ::Video::Device::_singleton;
+        if (root == nullptr || video == nullptr || root->GetLayoutWidth() <= 0) return;
+        const int screen = static_cast<int>(static_cast<float>(video->backBufferWidth) * _ui->_uiScale);
+        s_x = std::max(0, (screen - root->GetLayoutWidth()) / 2);
+        s_y = kTopMargin;
+        s_placed = true;
+        SetUpperLeft(s_x, s_y, false);
     }
 
-    void Report(const std::string& why) { _note = why; }
+    bool OnClick(int32_t id) {
+        if (id == kIdSendChat) {
+            SendTyped();
+            return true;
+        }
+        if (id == kIdSendGoods) {
+            SendSelectedGoods();
+            return true;
+        }
+        if (id == kIdSendPeople) {
+            SendSelectedPeople();
+            return true;
+        }
+        if (id >= kIdPerson0 && id < kIdPerson0 + kMaxRows) {
+            TogglePerson(static_cast<size_t>(id - kIdPerson0));
+            return true;
+        }
+        return false;
+    }
+
+    // ---- status -------------------------------------------------------------------------------
+    void PaintStatus() {
+        const Status st = GetStatus();
+        std::string line;
+        uint32_t colour = kColourMuted;
+        if (!st.serverSet) {
+            line = "No relay is set (neighbour.server in settings.cfg): nothing can be sent.";
+            colour = kColourProblem;
+        } else if (!st.connected) {
+            line = "Connecting to the neighbor relay...";
+        } else if (!st.joined) {
+            line = "Joining the room \"" + st.room + "\"...";
+        } else if (st.peer.empty()) {
+            line = "You are " + st.name + " in the room \"" + st.room + "\". No neighbor has joined yet.";
+        } else if (st.peerOnline) {
+            line = st.peer + " is here: what you send arrives at once.";
+            colour = kColourGood;
+        } else {
+            line = st.peer + " is away: what you send waits for them.";
+            colour = kColourPicked;
+        }
+        if (st.unsent > 0) line += " " + std::to_string(st.unsent) + " not yet sent.";
+        if (st.waiting > 0) line += " " + std::to_string(st.waiting) + " waiting for room in storage.";
+        Paint(Find("textStatus"), line, colour);
+        _peer = st.peer.empty() ? std::string("your neighbor") : st.peer;
+        SetParam(Find("labelTitle"), st.peer.empty() ? std::string("Neighbor towns") : "Neighbor: " + st.peer);
+    }
+
+    // ---- goods --------------------------------------------------------------------------------
+    // Rows are made as they are first needed and re-labelled after (the lobby's room list); a row
+    // past the list is hidden.
+    UI::Element* Row(std::vector<Object::InternalPtr<UI::Element>>& rows, UI::Element* list, int32_t tpl,
+                     size_t slot) {
+        while (rows.size() <= slot && list != nullptr && rows.size() < static_cast<size_t>(kMaxRows)) {
+            Object::ExternalPtr<UI::ElementDescription> desc = _dialog->GetTemplate(tpl);
+            if (desc.Get() == nullptr) break;
+            Object::InternalPtr<UI::Element> row;
+            desc->CreateInstance(&row, _dialog);
+            if (row.Get() == nullptr) break;
+            list->AddChild(&row);
+            rows.push_back(row);
+            OnRowMade(tpl, row.Get(), rows.size() - 1);
+        }
+        return slot < rows.size() ? rows[slot].Get() : nullptr;
+    }
+
+    void OnRowMade(int32_t tpl, UI::Element* row, size_t slot) {
+        const int32_t n = static_cast<int32_t>(slot);
+        if (tpl == kTemplateGoods) {
+            if (UI::SpinnerElement* s = As<UI::SpinnerElement>(Child(row, "spinnerGoods"))) {
+                s->SetElementId(kIdGoods0 + n);
+            }
+        } else if (tpl == kTemplatePerson) {
+            if (UI::Element* check = Child(row, "checkPerson")) check->SetElementId(kIdPerson0 + n);
+            UI::Element* name = Child(row, "textPersonName");
+            if (name != nullptr && _nameColour == 0) _nameColour = name->_color;
+        }
+    }
+
+    void RefreshGoods(bool force) {
+        ReadSpinners();
+        std::vector<GoodsRow> goods;
+        for (const Town::Stock& s : Town::ListGoods()) {
+            GoodsRow g;
+            g.stock = s;
+            g.name = Sanitize(Town::DisplayName(s.resource), 40);
+            goods.push_back(g);
+        }
+        std::stable_sort(goods.begin(), goods.end(), [](const GoodsRow& a, const GoodsRow& b) {
+            return Ext::Toolbar::Lower(a.name.c_str()) < Ext::Toolbar::Lower(b.name.c_str());
+        });
+        bool same = !force && goods.size() == _goods.size();
+        for (size_t i = 0; same && i < goods.size(); ++i) same = goods[i].stock.path == _goods[i].stock.path;
+        _goods = goods;
+
+        for (size_t slot = 0; slot < std::max(_goods.size(), _goodsRows.size()); ++slot) {
+            UI::Element* row = slot < _goods.size() ? Row(_goodsRows, _listGoods, kTemplateGoods, slot)
+                                                    : _goodsRows[slot].Get();
+            if (row == nullptr) continue;
+            if (slot >= _goods.size()) {
+                row->Hide(true);
+                continue;
+            }
+            row->Hide(false);
+            const GoodsRow& g = _goods[slot];
+            if (!same) {
+                UI::Element* label = Child(row, "labelGoods");
+                SetParam(label, g.name);
+                ComponentDescription* res = g.stock.resource;
+                const RawMaterialDescription* raw =
+                    res != nullptr ? res->FindDescription<RawMaterialDescription>() : nullptr;
+                // The small icon the Town Hall's Inventory tab shows (the material's ValueDescription), else
+                // the material's own small or full-size one.
+                if (UI::LabelElement* icon = As<UI::LabelElement>(label)) {
+                    const ValueDescription* value =
+                        res != nullptr ? res->FindDescription<ValueDescription>() : nullptr;
+                    UI::Sprite sprite;
+                    if (value != nullptr && value->_sprite != nullptr && value->_name._data != nullptr) {
+                        sprite = UI::Sprite(Object::ExternalPtr<UI::SpriteSheet>(value->_sprite),
+                                            value->_name);
+                    }
+                    if (!sprite.IsValid() && raw != nullptr && raw->_spriteSheet != nullptr) {
+                        const char* smallName = raw->_nameSmall._data;
+                        const bool small = smallName != nullptr && smallName[0] != '\0';
+                        sprite = UI::Sprite(Object::ExternalPtr<UI::SpriteSheet>(raw->_spriteSheet),
+                                            small ? raw->_nameSmall : raw->_name);
+                    }
+                    if (sprite.IsValid()) icon->SetSprite(&sprite);
+                }
+            }
+            if (UI::NumberElement* n = As<UI::NumberElement>(Child(row, "numberGoodsStock"))) {
+                n->SetValue(g.stock.available);
+            }
+            UI::SpinnerElement* spin = As<UI::SpinnerElement>(Child(row, "spinnerGoods"));
+            if (spin == nullptr) continue;
+            const int max = g.stock.available;
+            if (!same || spin->GetMaxValue() != max) {
+                spin->SetMinMax(0, max);
+                // The Trading Post's steps (TradeUI's SetSpinnerIncrement), and bigger ones for a big stock.
+                spin->SetIncrement(max < 21 ? 1 : (max < 51 ? 5 : (max < 201 ? 10 : 25)));
+            }
+            int& want = _wanted[g.stock.path];
+            if (want > max) want = max;
+            if (want < 0) want = 0;
+            if (spin->GetValue() != want) spin->SetValue(want);
+        }
+        PaintGoodsNote();
+    }
+
+    // The spinners are where the player sets amounts: their values into _wanted, by material.
+    void ReadSpinners() {
+        for (size_t slot = 0; slot < _goods.size() && slot < _goodsRows.size(); ++slot) {
+            UI::SpinnerElement* spin = As<UI::SpinnerElement>(Child(_goodsRows[slot].Get(), "spinnerGoods"));
+            if (spin != nullptr) _wanted[_goods[slot].stock.path] = spin->GetValue();
+        }
+    }
+
+    std::vector<std::pair<const ComponentDescription*, int>> WantedGoods(std::string* text) const {
+        std::vector<std::pair<const ComponentDescription*, int>> out;
+        std::vector<std::string> parts;
+        for (const GoodsRow& g : _goods) {
+            const auto it = _wanted.find(g.stock.path);
+            const int n = it != _wanted.end() ? std::min(it->second, g.stock.available) : 0;
+            if (n <= 0) continue;
+            out.emplace_back(g.stock.resource, n);
+            parts.push_back(std::to_string(n) + " " + g.name);
+        }
+        if (text != nullptr) *text = People::NameList(parts, 3);
+        return out;
+    }
+
+    void PaintGoodsNote() {
+        std::string list;
+        const auto wanted = WantedGoods(&list);
+        UI::Element* button = Find("buttonSendGoods");
+        if (button != nullptr) button->Enable(!wanted.empty());
+        if (!_goodsResult.empty()) {
+            Paint(Find("textGoodsNote"), _goodsResult, _goodsResultColour);
+        } else if (_goods.empty()) {
+            Paint(Find("textGoodsNote"), "Your storage is empty.", kColourMuted);
+        } else if (wanted.empty()) {
+            Paint(Find("textGoodsNote"), "Set how many of each to send.", kColourMuted);
+        } else if (wanted.size() > static_cast<size_t>(kMaxParcelLines)) {
+            Paint(Find("textGoodsNote"), "At most " + std::to_string(kMaxParcelLines) + " kinds at once.",
+                  kColourProblem);
+        } else {
+            Paint(Find("textGoodsNote"), "To " + _peer + ": " + list + ".", kColourText);
+        }
+    }
+
+    void SendSelectedGoods() {
+        ReadSpinners();
+        std::string list;
+        const auto wanted = WantedGoods(&list);
+        const std::string why = SendGoods(wanted);
+        if (why.empty()) {
+            _goodsResult = "Sent " + list + ".";
+            _goodsResultColour = kColourGood;
+            // Every spinner back to 0 (they are what RefreshGoods reads first).
+            for (size_t slot = 0; slot < _goods.size() && slot < _goodsRows.size(); ++slot) {
+                UI::Element* row = _goodsRows[slot].Get();
+                if (UI::SpinnerElement* spin = As<UI::SpinnerElement>(Child(row, "spinnerGoods"))) {
+                    spin->SetValue(0);
+                }
+            }
+            _wanted.clear();
+        } else {
+            _goodsResult = why;
+            _goodsResultColour = kColourProblem;
+        }
+        _goodsResultFrames = 0;
+        RefreshGoods(true);
+    }
+
+    // ---- people -------------------------------------------------------------------------------
+    std::vector<bool> Selection() const {
+        std::vector<bool> out;
+        for (const Town::Citizen& c : _people) out.push_back(_picked.count(c.key) != 0);
+        return out;
+    }
+
+    std::vector<People::Person> Persons() const {
+        std::vector<People::Person> out;
+        for (const Town::Citizen& c : _people) out.push_back(c.person);
+        return out;
+    }
+
+    void TogglePerson(size_t slot) {
+        if (slot >= _people.size()) return;
+        std::vector<bool> selected = Selection();
+        std::string why;
+        if (People::Toggle(Persons(), selected, static_cast<int>(slot), &why)) {
+            _picked.clear();
+            for (size_t i = 0; i < _people.size(); ++i) {
+                if (selected[i]) _picked.insert(_people[i].key);
+            }
+            _peopleWhy.clear();
+        } else {
+            _peopleWhy = why;
+        }
+        _peopleResult.clear();
+        PaintPeople();
+    }
+
+    void RefreshPeople(bool force) {
+        std::vector<Town::Citizen> people = Town::ListPeople();
+        bool same = !force && people.size() == _people.size();
+        for (size_t i = 0; same && i < people.size(); ++i) {
+            const int years = static_cast<int>(people[i].person.age * 5.0f);
+            const int shown = static_cast<int>(_people[i].person.age * 5.0f);
+            same = people[i].key == _people[i].key && people[i].work == _people[i].work &&
+                   people[i].person.spouse == _people[i].person.spouse && years == shown;
+        }
+        if (same) return;
+        _people = std::move(people);
+        // Someone picked who has left the town since (moved, died) is no longer picked.
+        std::set<const void*> still;
+        for (const Town::Citizen& c : _people) {
+            if (_picked.count(c.key) != 0) still.insert(c.key);
+        }
+        _picked = still;
+        PaintPeople();
+    }
+
+    void PaintPeople() {
+        const std::vector<bool> selected = Selection();
+        for (size_t slot = 0; slot < std::max(_people.size(), _peopleRows.size()); ++slot) {
+            UI::Element* row = slot < _people.size() ? Row(_peopleRows, _listPeople, kTemplatePerson, slot)
+                                                     : _peopleRows[slot].Get();
+            if (row == nullptr) continue;
+            if (slot >= _people.size()) {
+                row->Hide(true);
+                continue;
+            }
+            row->Hide(false);
+            const Town::Citizen& c = _people[slot];
+            const bool picked = selected[slot];
+            if (UI::CheckElement* check = As<UI::CheckElement>(Child(row, "checkPerson"))) {
+                check->_checked = picked ? 1 : 0;
+            }
+            const std::string name = c.person.name.empty() ? std::string("?") : Sanitize(c.person.name, 16);
+            Paint(Child(row, "textPersonName"), name,
+                  picked ? kColourPicked : (_nameColour != 0 ? _nameColour : kColourText));
+            const bool male = c.person.gender != 0;
+            if (UI::Element* f = Child(row, "imageFemale")) f->SetFlagsOnOff(male ? 1u : 0u, male ? 0u : 1u);
+            if (UI::Element* m = Child(row, "imageMale")) m->SetFlagsOnOff(male ? 0u : 1u, male ? 1u : 0u);
+            SetParam(Child(row, "textPersonAge"), std::to_string(static_cast<int>(c.person.age * 5.0f)));
+            SetParam(Child(row, "textPersonWork"), Sanitize(c.work, 18));
+            SetParam(Child(row, "textPersonFamily"), Sanitize(FamilyText(_people, slot), 30));
+        }
+
+        const People::Plan plan = People::MakePlan(Persons(), selected);
+        const int going = plan.adults + plan.children;
+        // The line under the list: why the last click was refused, else what goes wrong, else what
+        // happens to the families (at most two sentences).
+        std::string why;
+        uint32_t whyColour = kColourMuted;
+        if (!_peopleWhy.empty()) {
+            why = _peopleWhy;
+            whyColour = kColourProblem;
+        } else if (going > 0 && !plan.problem.empty()) {
+            why = plan.problem;
+            whyColour = kColourProblem;
+        } else {
+            for (size_t i = 0; i < plan.notes.size() && i < 2; ++i) why += (i > 0 ? " " : "") + plan.notes[i];
+            if (plan.notes.size() > 2) why += " ...";
+        }
+        Paint(Find("textPeopleWhy"), why, whyColour);
+
+        std::string note;
+        uint32_t noteColour = kColourMuted;
+        if (!_peopleResult.empty()) {
+            note = _peopleResult;
+            noteColour = _peopleResultColour;
+        } else if (going == 0) {
+            note = "Pick who moves to " + _peer + ".";
+        } else {
+            std::vector<std::string> names;
+            for (size_t i = 0; i < _people.size(); ++i) {
+                if (selected[i]) names.push_back(_people[i].person.name);
+            }
+            note = People::NameList(names, 3);
+            noteColour = kColourText;
+        }
+        Paint(Find("textPeopleNote"), note, noteColour);
+        SetParam(Find("captionSendPeople"), going > 0 ? "Send " + PeopleCount(going) : std::string("Send"));
+        if (UI::Element* button = Find("buttonSendPeople")) button->Enable(going > 0 && plan.problem.empty());
+    }
+
+    void SendSelectedPeople() {
+        std::vector<const void*> keys(_picked.begin(), _picked.end());
+        std::vector<std::string> names;
+        for (const Town::Citizen& c : _people) {
+            if (_picked.count(c.key) != 0) names.push_back(c.person.name);
+        }
+        const std::string why = SendPeople(keys);
+        if (why.empty()) {
+            _peopleResult = People::NameList(names, 3) + (names.size() == 1 ? " is" : " are") +
+                            " on the way to " + _peer + ".";
+            _peopleResultColour = kColourGood;
+            _picked.clear();
+        } else {
+            _peopleResult = why;
+            _peopleResultColour = kColourProblem;
+        }
+        _peopleWhy.clear();
+        _peopleResultFrames = 0;
+        RefreshPeople(true);
+    }
+
+    // ---- chat ---------------------------------------------------------------------------------
+    void RefreshLog(bool force) {
+        const std::vector<LogLine> lines = RecentLog(kLogRows);
+        std::vector<std::pair<std::string, uint32_t>> rows;
+        for (const LogLine& l : lines) {
+            uint32_t colour = kColourMuted;   // a parcel
+            if (l.who == LogLine::Who::Them) colour = kColourChat;
+            if (l.who == LogLine::Who::Us) colour = kColourText;
+            for (const std::string& r : Wrap(Sanitize(l.text, 400), kLogLineChars)) {
+                rows.emplace_back(r, colour);
+            }
+        }
+        if (rows.empty()) rows.emplace_back("Nothing said yet. Type below and press Enter.", kColourMuted);
+        if (rows.size() > static_cast<size_t>(kLogRows)) rows.erase(rows.begin(), rows.end() - kLogRows);
+        if (!force && rows == _logShown) return;
+        _logShown = rows;
+        for (size_t slot = 0; slot < std::max(rows.size(), _logRows.size()); ++slot) {
+            UI::Element* row =
+                slot < rows.size() ? Row(_logRows, _listLog, kTemplateLog, slot) : _logRows[slot].Get();
+            if (row == nullptr) continue;
+            if (slot >= rows.size()) {
+                row->Hide(true);
+                continue;
+            }
+            row->Hide(false);
+            Paint(row, rows[slot].first, rows[slot].second);
+        }
+    }
 
     void SendTyped() {
         UI::EditElement* edit = Edit();
@@ -221,19 +738,50 @@ private:
         if (text.empty()) return;
         SendChat(text);
         edit->SetText(System::String(""));
-        _note.clear();
-    }
-    void SendSelectedGoods() {
-        if (_goods.empty()) { Report("Nothing in storage to send."); return; }
-        const Town::Stock g = _goods[static_cast<size_t>(_pick)];
-        Report(SendGoods(g.resource, Amount()));
-        ReloadGoods();
+        RefreshLog(true);
     }
 
-    std::vector<Town::Stock> _goods;
-    int         _pick = 0;
-    int         _amount = 3;   // kAmounts[3] = 25
-    std::string _note;          // the last action's problem, if any
+public:
+    // A sent line or a refusal stays a few seconds, then the tab's own hint comes back.
+    void Age() {
+        constexpr int kResultRefreshes = 10;   // ~5 s of refreshes
+        if (!_goodsResult.empty() && ++_goodsResultFrames > kResultRefreshes) {
+            _goodsResult.clear();
+            PaintGoodsNote();
+        }
+        if ((!_peopleResult.empty() || !_peopleWhy.empty()) && ++_peopleResultFrames > kResultRefreshes) {
+            _peopleResult.clear();
+            _peopleWhy.clear();
+            PaintPeople();
+        }
+    }
+
+private:
+    UI::Element* _listGoods = nullptr;    // owned by the dialog's element tree
+    UI::Element* _listPeople = nullptr;
+    UI::Element* _listLog = nullptr;
+    std::vector<Object::InternalPtr<UI::Element>> _goodsRows, _peopleRows, _logRows;
+
+    std::vector<GoodsRow>      _goods;
+    std::map<std::string, int> _wanted;   // by material path: how many to send
+    std::string                _goodsResult;
+    uint32_t                   _goodsResultColour = kColourMuted;
+    int                        _goodsResultFrames = 0;
+
+    std::vector<Town::Citizen> _people;
+    std::set<const void*>      _picked;
+    std::string                _peopleWhy;      // why the last click was refused
+    std::string                _peopleResult;   // what the last send did
+    uint32_t                   _peopleResultColour = kColourMuted;
+    int                        _peopleResultFrames = 0;
+    uint32_t                   _nameColour = 0;   // the resident cell's own text colour
+
+    std::vector<std::pair<std::string, uint32_t>> _logShown;
+    std::string _peer = "your neighbor";
+    bool _sendOnFinish = false;
+    bool _dragging = false;
+    int  _dragOffsetX = 0;
+    int  _dragOffsetY = 0;
 };
 
 void Open() {
@@ -241,12 +789,13 @@ void Open() {
     if (g == nullptr || g->m_userInterface == nullptr || s_open != nullptr) return;
     const UI::Dialog* rsc = LoadPanel();
     if (rsc == nullptr) return;
-    void* mem = System::MemoryAllocator::MemAlloc(sizeof(NeighbourPanel), 8);
+    void* mem = System::MemoryAllocator::MemAlloc(sizeof(NeighbourWindow), 8);
     if (mem == nullptr) return;
-    NeighbourPanel* panel = ::new (mem) NeighbourPanel(g->m_userInterface, rsc);
-    s_open = panel;
+    NeighbourWindow* window = ::new (mem) NeighbourWindow(g->m_userInterface, rsc);
+    window->SetUpperLeft(s_x, s_y, false);   // PlaceOnce centres it the first time
+    s_open = window;
     s_framesToRefresh = kRefreshFrames;
-    Object::InternalPtr<UI::DialogInstance> ref(panel);
+    Object::InternalPtr<UI::DialogInstance> ref(window);
     g->m_userInterface->AddDialog(&ref);   // dispatches OnOpened
 }
 
@@ -254,7 +803,10 @@ void Open() {
 
 void PanelPollHotkey() {
     const ::Input::Device* dev = ::Input::Device::_singleton;
-    const ::Input::Configuration* cfg = ::Input::Configuration::_singleton;
+    ::Input::Configuration* cfg = ::Input::Configuration::_singleton;
+    if (s_heldLatch) {   // HoldLatch's hold, one frame on
+        ReleaseLatch(cfg);
+    }
     if (dev == nullptr) return;
     const bool typing = cfg != nullptr && cfg->_keyMap != nullptr && cfg->_keyMap->_suspendCount > 0;
     if (!typing && dev->_keyboard[kKeyN].pressed) {
@@ -264,14 +816,21 @@ void PanelPollHotkey() {
     }
     if (s_open != nullptr && --s_framesToRefresh <= 0) {
         s_framesToRefresh = kRefreshFrames;
-        s_open->Refresh();
+        s_open->Refresh(false);
+        s_open->Age();
     }
 }
 
-// The game is ending (or a new one starting): the game's UserInterface owns the panel and goes
-// with the game, so only forget it here (calling into a UI being torn down is not safe).
+// The game is ending (or a new one starting): the game's UserInterface owns the window and goes
+// with the game, so only forget it here (calling into a UI being torn down is not safe). The next
+// game opens it centred again.
 void PanelClose() {
     s_open = nullptr;
+    s_placed = false;
+    if (s_heldLatch) {
+        ::Input::Configuration* cfg = ::Input::Configuration::_singleton;
+        ReleaseLatch(cfg);
+    }
 }
 
 }  // namespace Neighbour

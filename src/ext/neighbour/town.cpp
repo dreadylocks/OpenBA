@@ -11,8 +11,10 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <new>
 
+#include "Component/AttendanceComponent.h"   // CitizenComponent::school (its InternalPtr's Get)
 #include "Component/CharacterComponent.h"
 #include "Component/CitizenComponent.h"
 #include "Component/CitizenDescription.h"
@@ -25,6 +27,7 @@
 #include "Entity/ComponentEntity.h"
 #include "Entity/EntityList.h"
 #include "Game/GameUpdateLoop.h"
+#include "Game/Profession.h"
 #include "Game/ProfessionList.h"
 #include "object/External.h"
 #include "system/Filename.h"
@@ -69,60 +72,41 @@ bool IsChild(const CitizenComponent* c) {
     return c->description != nullptr && c->age < c->description->adultAge;
 }
 
-// A house's family, its citizens adults first.
-struct FamilyRef {
-    std::vector<CitizenComponent*> members;
-};
+// A citizen still in the town (not queued for removal: EntityList::QueueDestroy marks the entity, bit 10,
+// and its OnRemove takes it off the town's lists at once).
+bool Present(const CitizenComponent* c) {
+    if (c == nullptr) return false;
+    const ComponentEntity* e = c->_entity.Get();
+    return e != nullptr && ((e->_entityFlags >> 10) & 1) == 0;
+}
 
-// Every non-empty family of the town, in house order.
-std::vector<FamilyRef> Families() {
-    std::vector<FamilyRef> out;
-    CitizenBehavior* tm = TownMgr();
-    if (tm == nullptr) return out;
-    for (int h = 0; h < tm->field_0x20._size; ++h) {
-        ComponentEntity* house = tm->field_0x20._data[h].Get();
-        ResidenceComponent* rc = house != nullptr ? house->FindComponent<ResidenceComponent>() : nullptr;
-        if (rc == nullptr) continue;
-        for (int f = 0; f < rc->residentSlots._size; ++f) {
-            const ResidenceComponent::Family& fam = rc->residentSlots._data[f];
-            FamilyRef ref;
-            for (int m = 0; m < fam._size; ++m) {
-                CitizenComponent* c = fam._data[m].Get();
-                if (c != nullptr && c->_entity.Get() != nullptr) ref.members.push_back(c);
-            }
-            if (ref.members.empty()) continue;
-            std::stable_sort(ref.members.begin(), ref.members.end(),
-                             [](const CitizenComponent* a, const CitizenComponent* b) { return !IsChild(a) && IsChild(b); });
-            out.push_back(std::move(ref));
+// Adults first, the oldest first; then the children, the oldest first.
+void SortHousehold(std::vector<CitizenComponent*>& members) {
+    auto first = [](const CitizenComponent* a, const CitizenComponent* b) {
+        if (IsChild(a) != IsChild(b)) return !IsChild(a);
+        return a->age > b->age;
+    };
+    std::stable_sort(members.begin(), members.end(), first);
+}
+
+// Their job as the house window's resident list names it (ResidenceUI's row: a child or a pupil by
+// that title, an adult by their profession).
+std::string WorkOf(const CitizenComponent* c) {
+    GameUpdateLoop* g = GameUpdateLoop::_singleton;
+    const ProfessionList* list = g != nullptr ? g->m_professionList : nullptr;
+    const Profession* prof = nullptr;
+    if (IsChild(c) || c->school.Get() != nullptr) {
+        if (list != nullptr) {
+            prof = c->school.Get() == nullptr ? list->childProfession : list->studentProfession;
         }
+    } else {
+        prof = c->profession;
     }
-    return out;
-}
-
-// The family that would go: the smallest one that has an adult (a small household leaves the
-// least behind), the last such in house order on a tie.
-const FamilyRef* PickFamily(const std::vector<FamilyRef>& fams) {
-    if (fams.size() < 2) return nullptr;   // the town keeps at least one family
-    const FamilyRef* best = nullptr;
-    for (const FamilyRef& f : fams) {
-        bool adult = false;
-        for (const CitizenComponent* c : f.members) adult |= !IsChild(c);
-        if (!adult || static_cast<int>(f.members.size()) > kMaxFamily) continue;
-        if (best == nullptr || f.members.size() <= best->members.size()) best = &f;
+    if (prof == nullptr || prof->stringTable == nullptr || prof->stringName._data == nullptr) {
+        return std::string();
     }
-    return best;
-}
-
-std::vector<Member> Describe(const FamilyRef& f) {
-    std::vector<Member> out;
-    for (const CitizenComponent* c : f.members) {
-        Member m;
-        m.age = c->age;
-        m.gender = c->gender ? 1 : 0;
-        m.child = IsChild(c);
-        out.push_back(m);
-    }
-    return out;
+    const System::String text = prof->stringTable->GetText(prof->stringName);
+    return text._data != nullptr ? text._data : std::string();
 }
 
 }  // namespace
@@ -209,29 +193,107 @@ int GiveGoods(const std::string& path, int count) {
     return given;
 }
 
-std::vector<Member> PreviewFamily(int* familyCount) {
-    const std::vector<FamilyRef> fams = Families();
-    if (familyCount != nullptr) *familyCount = static_cast<int>(fams.size());
-    const FamilyRef* pick = PickFamily(fams);
-    return pick != nullptr ? Describe(*pick) : std::vector<Member>();
-}
-
-std::vector<Member> SendFamily() {
-    GameUpdateLoop* g = GameUpdateLoop::_singleton;
-    if (!InGame()) return {};
-    const std::vector<FamilyRef> fams = Families();
-    const FamilyRef* pick = PickFamily(fams);
-    if (pick == nullptr) return {};
-    const std::vector<Member> members = Describe(*pick);
-    // Children first: a child whose last parent is removed before it is buried, not moved.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (CitizenComponent* c : pick->members) {
-            if (IsChild(c) != (pass == 0)) continue;
-            ComponentEntity* e = c->_entity.Get();
-            if (e != nullptr) g->m_entityList->QueueDestroy(&e);
+std::vector<Citizen> ListPeople() {
+    std::vector<Citizen> out;
+    CitizenBehavior* tm = TownMgr();
+    if (tm == nullptr) return out;
+    std::vector<CitizenComponent*> order;
+    std::vector<bool> housed;
+    std::set<const CitizenComponent*> seen;
+    // House by house (townMgr +0x20, the residences), each household in its slot order.
+    for (int h = 0; h < tm->field_0x20._size; ++h) {
+        ComponentEntity* house = tm->field_0x20._data[h].Get();
+        ResidenceComponent* rc = house != nullptr ? house->FindComponent<ResidenceComponent>() : nullptr;
+        if (rc == nullptr) continue;
+        for (int f = 0; f < rc->residentSlots._size; ++f) {
+            const ResidenceComponent::Family& fam = rc->residentSlots._data[f];
+            std::vector<CitizenComponent*> members;
+            for (int m = 0; m < fam._size; ++m) {
+                CitizenComponent* c = fam._data[m].Get();
+                if (Present(c) && seen.insert(c).second) members.push_back(c);
+            }
+            SortHousehold(members);
+            order.insert(order.end(), members.begin(), members.end());
+            housed.insert(housed.end(), members.size(), true);
         }
     }
-    return members;
+    // Then everyone without a home (townMgr +0xA0, every citizen).
+    std::vector<CitizenComponent*> homeless;
+    for (int i = 0; i < tm->citizens._size; ++i) {
+        CitizenComponent* c = tm->citizens._data[i].Get();
+        if (Present(c) && seen.insert(c).second) homeless.push_back(c);
+    }
+    SortHousehold(homeless);
+    order.insert(order.end(), homeless.begin(), homeless.end());
+    housed.insert(housed.end(), homeless.size(), false);
+
+    std::map<const CitizenComponent*, int> index;
+    for (size_t i = 0; i < order.size(); ++i) index[order[i]] = static_cast<int>(i);
+    for (size_t i = 0; i < order.size(); ++i) {
+        const CitizenComponent* c = order[i];
+        Citizen row;
+        row.key = c;
+        row.person.name = c->name._data != nullptr ? c->name._data : "";
+        row.person.age = c->age;
+        row.person.gender = c->gender != 0 ? 1 : 0;
+        row.person.child = IsChild(c);
+        const auto spouse = index.find(c->spouse.Get());
+        if (spouse != index.end()) row.person.spouse = spouse->second;
+        const auto parent = index.find(c->_parent.Get());
+        if (parent != index.end()) row.person.parent = parent->second;
+        row.work = WorkOf(c);
+        row.housed = housed[i];
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+std::vector<Household> SendPeople(const std::vector<const void*>& keys, std::string* why) {
+    std::vector<Household> out;
+    GameUpdateLoop* g = GameUpdateLoop::_singleton;
+    if (!InGame()) {
+        if (why != nullptr) *why = "No town is running.";
+        return out;
+    }
+    const std::vector<Citizen> town = ListPeople();
+    std::vector<People::Person> people;
+    std::vector<bool> selected;
+    for (const Citizen& c : town) {
+        people.push_back(c.person);
+        selected.push_back(std::find(keys.begin(), keys.end(), c.key) != keys.end());
+    }
+    const People::Plan plan = People::MakePlan(people, selected);
+    if (!plan.problem.empty()) {
+        if (why != nullptr) *why = plan.problem;
+        return out;
+    }
+    for (const People::Group& group : plan.groups) {
+        Household h;
+        for (int i : group.members) {
+            const People::Person& p = people[static_cast<size_t>(i)];
+            Member m;
+            m.age = p.age;
+            m.gender = p.gender;
+            m.child = p.child;
+            h.members.push_back(m);
+            h.names.push_back(p.name);
+        }
+        out.push_back(std::move(h));
+    }
+    // Children first: a child whose last parent is removed before it is buried, not moved
+    // (CitizenComponent::OnRemove runs inside QueueDestroy).
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const People::Group& group : plan.groups) {
+            for (int i : group.members) {
+                if (people[static_cast<size_t>(i)].child != (pass == 0)) continue;
+                const void* key = town[static_cast<size_t>(i)].key;
+                const CitizenComponent* c = static_cast<const CitizenComponent*>(key);
+                ComponentEntity* e = c->_entity.Get();
+                if (e != nullptr) g->m_entityList->QueueDestroy(&e);
+            }
+        }
+    }
+    return out;
 }
 
 // An arriving townsperson's age, kept below the shortest lifespan this game can roll.
@@ -256,7 +318,7 @@ static float ArrivalAge(const CitizenDescription* desc, float age) {
     return age;
 }
 
-int ReceiveFamily(const std::vector<Member>& members) {
+int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::string>& names) {
     GameUpdateLoop* g = GameUpdateLoop::_singleton;
     CitizenBehavior* tm = TownMgr();
     if (!InGame() || tm->citizens._size == 0 || members.empty()) return 0;
@@ -280,7 +342,8 @@ int ReceiveFamily(const std::vector<Member>& members) {
     CitizenComponent* firstAdult = nullptr;
     CitizenComponent* secondAdult = nullptr;
     int made = 0;
-    for (const Member& m : members) {
+    for (size_t k = 0; k < members.size(); ++k) {
+        const Member& m = members[k];
         void* mem = System::MemoryAllocator::MemAlloc(0x48, 8);
         if (mem == nullptr) break;
         ComponentEntity* ent = ::new (mem) ComponentEntity(tmpl);
@@ -289,6 +352,8 @@ int ReceiveFamily(const std::vector<Member>& members) {
         CitizenComponent* parent = m.child ? (secondAdult != nullptr ? secondAdult : firstAdult) : nullptr;
         const float age = ArrivalAge(cit->description, m.age);
         cit->Initialize(&pos, static_cast<uint32_t>(m.gender), m.child ? '\x01' : '\0', age, '\0', parent, prof);
+        // The name they had in the neighbour's town (Initialize has just rolled one; an empty one keeps it).
+        if (names.size() == members.size() && !names[k].empty()) cit->name = System::String(names[k].c_str());
         Object::InternalPtr<ComponentEntity> reg = ent;
         g->m_entityList->RegisterEntity(&reg, tmpl->_category);
         if (!m.child) {
