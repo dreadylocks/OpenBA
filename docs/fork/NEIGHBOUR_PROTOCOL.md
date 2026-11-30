@@ -77,8 +77,15 @@ join, so it never builds other land.
 
 ### `parcel` (goods or a family, delivered exactly once)
 `id` (string `[0-9a-z_-]{1,40}`, unique per sender), `kind` (`goods` | `family`), `body` (string, at most
-8 KB): goods `Template\Path.rsc:resource:count,...`; a family `age/gender/child;...`, adults first.
-The sender resends it on every join until it gets `stored`.
+8 KB): goods `Template\Path.rsc:resource:count,...` (up to 16 kinds); a family `age/gender/child;...`,
+adults first: one household, its first two adults a married couple, each child theirs (a game sends one
+family parcel per household, NEIGHBOUR_TOWNS.md §17). Optional on a family: `names` (string, at most
+300 chars), one name per member in the body's order, `;` between them (`"Oskar;Greta;Lina"`, each at most
+24 chars; an empty one leaves that member to the receiver's naming). Names are printable ASCII: a game
+sends any other character as `?` (the game's own names are ASCII; a mod's may not be). A game that does not know the field
+names the newcomers itself; the relay passes the field on, cleaned, and drops names that are not one per
+member's worth (more than 12, or too long) without refusing the parcel. The sender resends a parcel on
+every join until it gets `stored`.
 
 ### `ack`
 `id`: the receiver applied the parcel; the relay deletes it.
@@ -142,7 +149,7 @@ restate put right what went down it.
 | `welcome` | `seat` (0/1), `peer` (name or `""`), `online` (bool), `created` (bool), `token` (only on a first join: keep it), and for a lobby room `seed`, `creator`, `size`, `disasters`, `start`, `terrain`, `climate` | joined |
 | `peer` | `name`, `online` | the neighbour arrived or left |
 | `chat` | `from`, `text`, `seq` | a line (also replayed on join: the newest 20 after `lastSeq`) |
-| `parcel` | `id`, `kind`, `body`, `from` | a parcel for this town |
+| `parcel` | `id`, `kind`, `body`, `from`, and a family's `names` when it has them | a parcel for this town |
 | `stored` | `id` | the relay holds this town's parcel |
 | `hashCheck` | `same` (bool), `mine`, `theirs` | the two towns' land compared |
 | `compat` | `warn` (a sentence for the event log) | a difference that only warns (another build, other mods) |

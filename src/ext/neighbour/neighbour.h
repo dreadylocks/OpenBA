@@ -27,6 +27,8 @@
 #include <memory>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "ext/neighbour/lobby.h"   // RoomSettings
 
@@ -62,9 +64,20 @@ struct Status {
     int         waiting = 0;         // received parcels not fully delivered yet
 };
 Status GetStatus();
-// Send goods / a family now (offline: they wait in the outbox). "" on success, else why not.
-std::string SendGoods(const ComponentDescription* resource, int count);
-std::string SendFamily();
+// Send goods / townspeople now (offline: they wait in the outbox). "" on success, else why not.
+// SendGoods takes up to kMaxParcelLines materials in one parcel; SendPeople takes the citizens the
+// Neighbour window picked (town.h Citizen::key), one family parcel per household (people.h).
+std::string SendGoods(const std::vector<std::pair<const ComponentDescription*, int>>& goods);
+std::string SendPeople(const std::vector<const void*>& keys);
+
+// The exchange with the neighbour as the event log tells it (the chat lines both ways, what was sent and
+// what arrived), oldest first, at most the newest `max`. This game's only; the window's Chat tab.
+struct LogLine {
+    enum class Who : uint8_t { Them, Us, Parcel };
+    Who         who = Who::Parcel;
+    std::string text;
+};
+std::vector<LogLine> RecentLog(size_t max);
 
 // ---- M2: the Multiplayer lobby --------------------------------------------------------------
 // The next new game belongs to a lobby room: set by the lobby right before the game starts,

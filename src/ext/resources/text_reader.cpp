@@ -159,6 +159,13 @@ const FieldDesc kSlider[] = {
 const FieldDesc kEdit[] = {
     F("_font", Ext), F("_text", String), F("_maxLength", Int), F("_password", Bool), F("_filter", String),
 };
+// UI::SpinnerDescription::Serialize (spinnerdescription.cpp), version 0: the number box, the up and the
+// down button (three ExternalPtrs), the step. UI::NumberDescription::Serialize (numberdescription.cpp),
+// version 0: the font, then a uint, an int, a float and a bool (the element's mode, value, float value
+// and sign flag). Learned for the Neighbour window (ExtensionsNeighbour.rsc derives the Trading Post's
+// count and spinner for its own tool tips); no field of either is set from our text yet, so none is named.
+const FieldDesc kSpinner[] = { F("", Ext), F("", Ext), F("", Ext), F("", Int) };
+const FieldDesc kNumber[]  = { F("", Ext), F("", UInt), F("", Int), F("", Float), F("", Bool) };
 const FieldDesc kOverride[] = { F("_element", Ext), F("_name", String) };
 const FieldDesc kController[] = { F("", UInt), F("", Ext), F("", Ext), F("", String) };
 // UI::Dialog::Serialize (dialog_vtable.cpp), version 0.
@@ -193,6 +200,8 @@ const Level kLevels[] = {
     L("ImageDescription",     "ElementDescription", kImage),
     L("SliderDescription",    "ElementDescription", kSlider),
     L("EditDescription",      "ElementDescription", kEdit),
+    L("SpinnerDescription",   "ElementDescription", kSpinner),
+    L("NumberDescription",    "ElementDescription", kNumber),
     L("Dialog",               nullptr,              kDialog),
     L("StringTable",          nullptr,              kStringTable),
 };

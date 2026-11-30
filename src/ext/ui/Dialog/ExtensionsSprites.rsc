@@ -53,6 +53,7 @@ SpriteSheet resource
 		{ String _name = "ExtensionsEntry_restricted_foods";	String _source = "Sprite/Extensions/Entry_restricted_foods.png"; }
 		{ String _name = "ToolbarExtensions";	String _source = "Sprite/Extensions/Toolbar_extensions.png"; }	// the toolbar's one extension button (ExtensionsWindow.rsc, src/ext/toolbar)
 		{ String _name = "ToolbarCopyMove";	String _source = "Sprite/Extensions/Toolbar_copymove.png"; }	// the copy / move tool's toolbar button (src/ext/copy_move, docs/fork/COPY_MOVE.md; tools/ext_icons/copymove.py)
+		{ String _name = "NeighbourChat";	String _source = "Sprite/Extensions/NeighbourChat.png"; }	// the Neighbor window's Chat tab (ExtensionsNeighbour.rsc; tools/ext_icons/neighbourchat.py)
 		{ String _name = "ExtensionsEntry_terrain_batch";	String _source = "Sprite/Extensions/Entry_terrain_batch.png"; }
 		{ String _name = "ExtensionsEntry_load_progress";	String _source = "Sprite/Extensions/Entry_load_progress.png"; }
 		{ String _name = "ExtensionsEntry_compress_ao";	String _source = "Sprite/Extensions/Entry_compress_ao.png"; }

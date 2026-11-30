@@ -10,17 +10,20 @@
 // template a storage slot holds; both PCs run the same game data, so the path resolves to the
 // same material on the other side. An unknown path, or one that is not a raw material, is refused.
 //
-// A FAMILY leaving is removed in one frame, children first (CitizenComponent::OnRemove kills an
-// under-age child whose last parent is gone: a tombstone and a death line, not a departure). An
-// arriving family is new citizens made the way a birth makes one (a copy of a townsperson's own
-// template, CitizenComponent::Initialize, RegisterEntity), standing where a townsperson stands;
-// they find a house and work on their own, like a nomad group the player accepted.
+// PEOPLE leave as the player picked them in the Neighbour window (people.h has the rules), removed in
+// one frame, children first (CitizenComponent::OnRemove kills an under-age child whose last parent is
+// gone: a tombstone and a death line, not a departure). They travel household by household, one
+// family parcel each. An arriving family is new citizens made the way a birth makes one (a copy of a
+// townsperson's own template, CitizenComponent::Initialize, RegisterEntity), standing where a
+// townsperson stands, with the names they had when the parcel carries them; they find a house and
+// work on their own, like a nomad group the player accepted.
 // ============================================================================
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "ext/neighbour/people.h"     // People::Person
 #include "ext/neighbour/protocol.h"   // FamilyMember
 
 class ComponentDescription;
@@ -50,14 +53,30 @@ int GiveGoods(const std::string& path, int count);
 
 // A family as it travels (protocol.h FamilyMember: adults first, then children).
 using Member = FamilyMember;
-// The family that would leave if the player sent one now (empty: none can go -- the town must
-// keep at least one other family, and the family needs an adult). `familyCount` (when given) is
-// the number of families in town.
-std::vector<Member> PreviewFamily(int* familyCount);
-// Remove that family from the town; returns its members (empty: nobody left).
-std::vector<Member> SendFamily();
-// Make an arriving family; returns how many citizens were made (0: no townsperson to copy).
-int ReceiveFamily(const std::vector<Member>& members);
+
+// One townsperson as the Neighbour window lists them.
+struct Citizen {
+    const void*    key = nullptr;   // the CitizenComponent: the row's identity from one refresh to the next
+    People::Person person;          // the rules' view; spouse / parent are indices into the same list
+    std::string    work;            // their job as the game's lists name it ("Laborer", "Student", "Child")
+    bool           housed = false;
+};
+// Every citizen of the town, house by house (each household's adults first, oldest first, then its
+// children), the homeless last.
+std::vector<Citizen> ListPeople();
+
+// One household on its way (one family parcel): its members and their names, in the same order.
+struct Household {
+    std::vector<Member>      members;
+    std::vector<std::string> names;
+};
+// Move the citizens named by `keys` to the neighbour. The move is planned again from the town as it
+// is now (People::MakePlan; someone gone since is left out); when it may go ahead, every traveller
+// leaves in this frame, children first. Returns the households (empty, with `why`, when nobody left).
+std::vector<Household> SendPeople(const std::vector<const void*>& keys, std::string* why);
+// Make an arriving family; returns how many citizens were made (0: no townsperson to copy). `names`
+// (one per member, or empty) replaces the names the game would give them; an empty name keeps it.
+int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::string>& names);
 
 }  // namespace Town
 }  // namespace Neighbour

@@ -51,16 +51,24 @@ StringTable resource
 		// retail's ModMissing): @0 name, @1 the save's `ext:<id>`, @2 the saved format version
 		{ String _name = "ExtensionNotInBuild";		String _text = "The following extension is not part of this version of the game.~n~n@0 [@1]~nSaved with extension version @2~n~nA save keeps the extensions it was made with, so this one cannot be played here: loading it will stop the game with an error. Do you still want to load the save game?"; }
 		{ String _name = "ExtensionNewer";			String _text = "The following extension was saved by a newer version of it than this game has.~n~n@0 [@1]~nSaved with extension version @2~n~nThis version of the game cannot read it: loading this save will stop the game with an error. Do you still want to load the save game?"; }
-		// the Neighbor panel (ExtensionsNeighbour.rsc, ext.neighbour); its texts show @0
+		// the Neighbor window (ExtensionsNeighbour.rsc, ext.neighbour); its texts show @0
 		{ String _name = "NeighbourParam";			String _text = "@0"; }
 		{ String _name = "NeighbourTitle";			String _text = "Neighbor towns"; }
 		{ String _name = "NeighbourSend";			String _text = "Send"; }
-		{ String _name = "NeighbourPrev";			String _text = "<"; }
-		{ String _name = "NeighbourNext";			String _text = ">"; }
-		{ String _name = "NeighbourLess";			String _text = "-"; }
-		{ String _name = "NeighbourMore";			String _text = "+"; }
 		{ String _name = "NeighbourSendGoods";		String _text = "Send goods"; }
-		{ String _name = "NeighbourSendFamily";		String _text = "Send this family"; }
+		{ String _name = "NeighbourTabGoods";		String _text = "Goods"; }
+		{ String _name = "NeighbourTabPeople";		String _text = "People"; }
+		{ String _name = "NeighbourTabChat";		String _text = "Chat"; }
+		{ String _name = "NeighbourHeadItem";		String _text = "Item"; }
+		{ String _name = "NeighbourHeadStock";		String _text = "In storage"; }
+		{ String _name = "NeighbourHeadSend";		String _text = "To send"; }
+		{ String _name = "NeighbourHeadName";		String _text = "Name"; }
+		{ String _name = "NeighbourHeadAge";		String _text = "Age"; }
+		{ String _name = "NeighbourHeadWork";		String _text = "Work"; }
+		{ String _name = "NeighbourHeadFamily";		String _text = "Family"; }
+		{ String _name = "NeighbourStockTip";		String _text = "How many your storage holds, less what is set aside for work."; }
+		{ String _name = "NeighbourCountTip";		String _text = "How many to send to your neighbor."; }
+		{ String _name = "NeighbourPickTip";		String _text = "Pick to send this person to your neighbor's town."; }
 
 		// the Multiplayer lobby (ExtensionsLobby.rsc, ext.neighbour M2)
 		{ String _name = "LobbyButton";			String _text = "Multiplayer"; }

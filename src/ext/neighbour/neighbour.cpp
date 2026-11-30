@@ -8,13 +8,16 @@
 #include "ext/neighbour/neighbour.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
+#include <deque>
 #include <set>
 #include <mutex>
 #include <vector>
 
 #include "ext/neighbour/handshake.h"   // the layer-1 hello fields, LocalInfoNow
 #include "ext/neighbour/link.h"
+#include "ext/neighbour/people.h"     // People::NameList
 #include "ext/neighbour/protocol.h"
 #include "ext/neighbour/town.h"
 #include "ext/neighbour/shared_map.h"
@@ -135,6 +138,20 @@ void Post(const std::string& text, uint32_t colour) {
                               /*popup*/ -1);
     const int count = log->entries.GetSize();
     log->entries.SetSize(count + 1, entry);
+}
+
+// The exchange with the neighbour, for the window's Chat tab (RecentLog): a chat line either way, a
+// parcel sent or received. In the event log too, in the chat colour.
+constexpr size_t kKeepLog = 60;
+std::deque<LogLine> s_log;
+
+void Exchange(const std::string& text, LogLine::Who who) {
+    Post(text, kColourChat);
+    LogLine line;
+    line.who = who;
+    line.text = text;
+    s_log.push_back(line);
+    while (s_log.size() > kKeepLog) s_log.pop_front();
 }
 
 Message Hello() {
@@ -276,6 +293,7 @@ std::string NewParcelId() {
 Message ParcelMessage(const Parcel& p) {
     Message m("parcel");
     m.Set("id", p.id).Set("kind", p.kind).Set("body", p.body);
+    if (!p.names.empty()) m.Set("names", p.names);   // a family's (an older relay drops the field)
     return m;
 }
 
@@ -330,8 +348,9 @@ bool DeliverGoods(Parcel& p, bool firstTry) {
     }
     const std::string from = p.from.empty() ? PeerLabel() : p.from;
     if (!given.empty())
-        Post(firstTry ? from + " sent you " + GoodsText(given) + "."
-                      : "More of " + from + "'s parcel fitted: " + GoodsText(given) + ".", kColourChat);
+        Exchange(firstTry ? from + " sent you " + GoodsText(given) + "."
+                          : "More of " + from + "'s parcel fitted: " + GoodsText(given) + ".",
+                 LogLine::Who::Parcel);
     if (!left.empty() && firstTry)
         Post("Not everything fitted in your storage (" + GoodsText(left) +
                  "); the rest arrives when there is room.", kColourStatus);
@@ -345,10 +364,25 @@ bool DeliverFamily(const Parcel& p) {
         Post("A family from " + PeerLabel() + " could not be read; the parcel was dropped.", kColourProblem);
         return true;
     }
-    const int made = Town::ReceiveFamily(members);
+    // Their names, when the parcel carries one per member (a newer sender, through a relay that knows
+    // the field); otherwise this game names them.
+    std::vector<std::string> names;
+    if (!p.names.empty() && !DecodeNames(p.names, members.size(), names)) names.clear();
+    const int made = Town::ReceiveFamily(members, names);
     if (made == 0) return false;   // no townsperson to copy yet: later
     const std::string from = p.from.empty() ? PeerLabel() : p.from;
-    Post("A family of " + std::to_string(made) + " from " + from + " has joined your town.", kColourChat);
+    std::vector<std::string> named;
+    for (const std::string& n : names) {
+        if (!n.empty()) named.push_back(n);
+    }
+    if (static_cast<int>(named.size()) == made) {
+        Exchange(People::NameList(named, 4) + " from " + from + (made == 1 ? " has" : " have") +
+                     " joined your town.",
+                 LogLine::Who::Parcel);
+    } else {
+        Exchange("A family of " + std::to_string(made) + " from " + from + " has joined your town.",
+                 LogLine::Who::Parcel);
+    }
     return true;
 }
 
@@ -359,6 +393,7 @@ void OnParcel(const Message& m) {
     if (p.kind != "goods" && p.kind != "family") return;
     if (!Town::InGame()) return;   // not acknowledged: the relay keeps it
     p.from = Sanitize(m.GetOr("from", ""), kMaxNameChars);
+    if (p.kind == "family") p.names = m.GetOr("names", "");   // optional; DeliverFamily checks it
     bool seen = false;
     {
         std::lock_guard<std::mutex> lock(s_savedMu);
@@ -415,7 +450,7 @@ void OnMessage(const Message& m) {
             if (seq <= s_saved.lastSeq) return;   // already shown (a replay after a reconnect)
             s_saved.lastSeq = seq;
         }
-        if (!text.empty()) Post(from + ": " + text, kColourChat);
+        if (!text.empty()) Exchange(from + ": " + text, LogLine::Who::Them);
         if (s_link) s_link->SetHello(Hello());   // the next reconnect asks only for newer lines
     } else if (m.type == "welcome") {
         const std::string peer = Sanitize(m.GetOr("peer", ""), kMaxNameChars);
@@ -631,6 +666,7 @@ void ResetForGame(const void* owner) {
     Walkers::Begin(s_lobbyGame);
     s_freshGame = true;   // until the save (if this Load is one) says otherwise
     s_pauseKnown = false;
+    s_log.clear();
     s_waitingSynced = 0;
     std::lock_guard<std::mutex> lock(s_savedMu);
     s_saved = SavedState();
@@ -952,35 +988,53 @@ Status GetStatus() {
     return st;
 }
 
-std::string SendGoods(const ComponentDescription* resource, int count) {
+std::string SendGoods(const std::vector<std::pair<const ComponentDescription*, int>>& wanted) {
     if (!s_active) return "Neighbor towns is not on for this game.";
-    if (resource == nullptr || count <= 0) return "Pick some goods first.";
-    const int taken = Town::TakeGoods(resource, count);
-    if (taken <= 0) return "None of that is left in storage.";
-    const System::Filename path = resource->GetPath();
-    const char* name = path.AsString()._data;
     std::vector<std::pair<std::string, int>> goods;
-    goods.emplace_back(name != nullptr ? name : "", taken);
+    for (const auto& w : wanted) {
+        if (w.first == nullptr || w.second <= 0) continue;
+        if (static_cast<int>(goods.size()) >= kMaxParcelLines) break;   // DecodeGoods' limit
+        const System::Filename path = w.first->GetPath();
+        const char* name = path.AsString()._data;
+        if (name == nullptr || name[0] == '\0') continue;
+        const int taken = Town::TakeGoods(w.first, w.second > kMaxParcelCount ? kMaxParcelCount : w.second);
+        if (taken > 0) goods.emplace_back(name, taken);
+    }
+    if (goods.empty()) {
+        return wanted.empty() ? "Set how many to send first." : "None of that is left in storage.";
+    }
     Parcel p;
     p.id = NewParcelId();
     p.kind = "goods";
     p.body = EncodeGoods(goods);
     Queue(p);
-    Post("You sent " + GoodsText(goods) + " to " + PeerLabel() + ".", kColourChat);
+    Exchange("You sent " + GoodsText(goods) + " to " + PeerLabel() + ".", LogLine::Who::Parcel);
     return std::string();
 }
 
-std::string SendFamily() {
+std::string SendPeople(const std::vector<const void*>& keys) {
     if (!s_active) return "Neighbor towns is not on for this game.";
-    const std::vector<FamilyMember> members = Town::SendFamily();
-    if (members.empty()) return "No family can leave right now (the town keeps at least one family).";
-    Parcel p;
-    p.id = NewParcelId();
-    p.kind = "family";
-    p.body = EncodeMembers(members);
-    Queue(p);
-    Post("A family of " + std::to_string(members.size()) + " moved to " + PeerLabel() + ".", kColourChat);
+    if (keys.empty()) return "Pick who moves first.";
+    std::string why;
+    const std::vector<Town::Household> households = Town::SendPeople(keys, &why);
+    if (households.empty()) return why.empty() ? std::string("Nobody could leave.") : why;
+    std::vector<std::string> everyone;
+    for (const Town::Household& h : households) {
+        Parcel p;
+        p.id = NewParcelId();
+        p.kind = "family";
+        p.body = EncodeMembers(h.members);
+        p.names = EncodeNames(h.names);
+        Queue(p);
+        for (const std::string& n : h.names) everyone.push_back(n.empty() ? std::string("a townsperson") : n);
+    }
+    Exchange(People::NameList(everyone, 4) + " moved to " + PeerLabel() + ".", LogLine::Who::Parcel);
     return std::string();
+}
+
+std::vector<LogLine> RecentLog(size_t max) {
+    const size_t n = s_log.size() < max ? s_log.size() : max;
+    return std::vector<LogLine>(s_log.end() - static_cast<std::ptrdiff_t>(n), s_log.end());
 }
 
 void SendChat(const std::string& text) {
@@ -990,7 +1044,7 @@ void SendChat(const std::string& text) {
     Message m("chat");
     m.Set("text", clean);
     s_link->Send(m);
-    Post(s_config.name + ": " + clean, kColourChat);
+    Exchange(s_config.name + ": " + clean, LogLine::Who::Us);
 }
 
 }  // namespace Neighbour

@@ -81,6 +81,7 @@ set(UNIT_TREE_SRCS
   ${CMAKE_SOURCE_DIR}/src/ext/neighbour/seat_store.cpp            #   the seat-token file format
   ${CMAKE_SOURCE_DIR}/src/ext/neighbour/link.cpp                  # ext_neighbour_test.cpp (NEIGHBOUR_TOWNS)
   ${CMAKE_SOURCE_DIR}/src/ext/neighbour/lobby.cpp                 # ext_neighbour_test.cpp (NEIGHBOUR_TOWNS M2)
+  ${CMAKE_SOURCE_DIR}/src/ext/neighbour/people.cpp                # ext_neighbour_people_test.cpp (who may move, §16)
   ${CMAKE_SOURCE_DIR}/src/ext/neighbour/continents.cpp            #   the Continents map's shape (§12)
   ${CMAKE_SOURCE_DIR}/src/ext/neighbour/nature_sync.cpp           # ext_neighbour_sync_test.cpp (mending the shared nature)
   ${CMAKE_SOURCE_DIR}/src/ext/neighbour/restate.cpp               # ext_neighbour_restate_test.cpp (the restate on every join)
