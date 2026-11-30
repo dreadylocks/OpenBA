@@ -562,13 +562,14 @@ void MainMenuDialog::OnOpened() {
     // EXT SEAM (NOT RETAIL, docs/android/README.md "Installing the game files", issue #96):
     // ext.phone_menu's "Game files" button, on a platform with that screen (Android).
     ExtensionsDialog_AttachGameFilesButton(this);
+    // This fork's buttons, before ext.phone_menu lays the menu out, so its layout counts them too.
+    Neighbour::Lobby_AttachMenuButton(this);   // EXT SEAM: Multiplayer, front end only (NOT RETAIL)
+    AutoUpdate::AttachMenuButton(this);        // EXT SEAM: Restart to update, while a build is ready (NOT RETAIL)
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): ext.phone_menu learns which
     // dialogs are the menu's (this one and the version line) for its layouts and backdrop fit;
     // `game` set means the pause menu.
     Ext::PhoneMenu::MenuOpened(_dialog, buildIdRsc, game != nullptr);
-    Neighbour::Lobby_AttachMenuButton(this);   // EXT SEAM: Multiplayer, front end only (NOT RETAIL)
-    AutoUpdate::AttachMenuButton(this);        // EXT SEAM: Restart to update, while a build is ready (NOT RETAIL)
 }
 
 // ============================================================

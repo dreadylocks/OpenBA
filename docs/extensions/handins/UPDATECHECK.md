@@ -15,7 +15,9 @@ than the exe:
 
 * **The request.** One `GET https://api.github.com/repos/fran-cap/OpenBA/releases/latest` (the newest
   release that is neither a draft nor a pre-release; the Release workflow tags `v<version>`), with
-  `OpenBA/<version>` as the User-Agent and nothing else. A detached worker thread started at boot
+  `OpenBA/<version>` as the User-Agent and nothing else. (This fork, dreadylocks/OpenBA, asks
+  `/repos/dreadylocks/OpenBA/releases/latest` instead: its own release line, the one ext.auto_update
+  installs from; `src/ext/update_check/update_check.cpp` kPath.) A detached worker thread started at boot
   (`Ext::UpdateCheck::Boot`, from `Ext::InitFromSettings`) makes it, so the boot never waits for it.
 * **Once a day.** An answer of any status stores the UTC day; a start on the same day asks nothing.
   GitHub allows an unauthenticated address 60 requests an hour, so one a day per install cannot reach

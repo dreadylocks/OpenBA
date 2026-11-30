@@ -748,8 +748,10 @@ UNIT_TEST(ext_neighbour_seat_store) {
 }
 
 // A lobby room's shared map is the same land on a Windows PC and a Mac because worldgen and the start
-// spiral take the engine's ported MSVC powf / sinf / cosf (src/engine/crt/msvc_libm.h; upstream uses them
-// for every game since 2026-10-26, which retired this fork's switch for shared maps). This digest of their results over the ranges worldgen and
+// spiral take the engine's ported MSVC powf / sinf / cosf (src/engine/crt/msvc_libm.h; upstream uses
+// them for every game since 2026-10-26, which retired this fork's switch for shared maps). The spiral
+// reaches them through Math::Scalar::SinCos, which is RtLibm::Sin / Cos (= MsvcLibm::Sinf / Cosf) of
+// the degrees times kDegToRad: the same radian angles the loop below feeds them. This digest of their results over the ranges worldgen and
 // the start spiral use was taken on an arm64 Mac (clang); the same digest on Windows (GCC, x86-64 SSE2)
 // and Linux proves the two builds round every one of these the same.
 UNIT_TEST(ext_neighbour_world_maths_same_bits_everywhere) {
