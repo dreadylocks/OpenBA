@@ -268,7 +268,10 @@ creator.ws.send(JSON.stringify({ t: "build", id: "b3", tmpl: "Template\\Walkway.
 const bb3 = await tryWait(rejoin.wait((m) => m.t === "build" && m.id === "b3"));
 creator.ws.send(JSON.stringify({ t: "build", id: "b4", tmpl: "Template\\Walkway.rsc", x: 0, y: 0, z: 0, rot: 0, tx: 68, ty: 60, tw: 3, th: 1, built: 100, wk: "2;2" }));
 const bb4 = await tryWait(rejoin.wait((m) => m.t === "build" && m.id === "b4"));
-check(bb3 && bb3.wk === "2.2" && bb4 && bb4.wk === undefined, "a walkway's walkable tiles are passed on; a bad list is dropped");
+creator.ws.send(JSON.stringify({ t: "build", id: "b5", tmpl: "Template\\Walkway.rsc", x: 0, y: 0, z: 0, rot: 0, tx: 72, ty: 60, tw: 3, th: 1, built: 100, wk: "22" }));
+const bb5 = await tryWait(rejoin.wait((m) => m.t === "build" && m.id === "b5"));
+check(bb3 && bb3.wk === "2.2" && bb4 && bb4.wk === undefined && bb5 && bb5.wk === undefined,
+      "a walkway's walkable tiles are passed on; a bad list or one of the wrong length is dropped");
 creator.ws.send(JSON.stringify({ t: "road", cell: 70000, type: 0, tt: 6, tmpl: "Template\\RoadDirt.rsc" }));
 const rd = await tryWait(rejoin.wait((m) => m.t === "road" && m.cell === 70000));
 check(rd && rd.type === 0 && rd.tt === 6 && rd.tmpl === "Template\\RoadDirt.rsc", "a finished road tile is passed on");

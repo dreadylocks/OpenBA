@@ -63,7 +63,7 @@
 #include "cell_trace.h"   // red square: BANISHED_CELL_DUMP (src/diag/cell_trace.h)
 #include "ext/registry.h"   // Ext::Fix().terrain_resort
 #include "ext/terrain_resort/terrain_resort.h"   // fix.terrain_resort (docs/extensions/handins/TERRAINRESORT.md)
-#include "ext/neighbour/shared_map.h"   // EXT SEAM: ext.neighbour, a save keeps this town's own map (NOT RETAIL)
+#include "ext/neighbour/shared_map.h"   // EXT SEAM (NOT RETAIL): ext.neighbour, a save keeps its own map
 
 // ============================================================
 // Functions ported elsewhere, called by name through their declaring headers:
