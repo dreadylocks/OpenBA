@@ -511,6 +511,34 @@ bool DecodeMembers(const std::string& text, std::vector<FamilyMember>& out) {
     return true;
 }
 
+std::string CleanCitizenName(const std::string& name) {
+    std::string kept;   // ';' first (no UTF-8 byte is one), so Sanitize then trims what it leaves
+    for (char c : name) {
+        if (c != ';') kept += c;
+    }
+    return Sanitize(kept, kMaxCitizenNameChars);
+}
+
+std::string EncodeNames(const std::vector<std::string>& names) {
+    std::string out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0) out += ';';
+        out += CleanCitizenName(names[i]);
+    }
+    return out;
+}
+
+bool DecodeNames(const std::string& text, size_t members, std::vector<std::string>& out) {
+    if (text.empty() || members == 0 || members > static_cast<size_t>(kMaxFamily)) return false;
+    if (text.size() > static_cast<size_t>(kMaxFamily) * (kMaxCitizenNameChars + 1)) return false;
+    const std::vector<std::string> parts = Split(text, ';');
+    if (parts.size() != members) return false;
+    std::vector<std::string> names;
+    for (const std::string& p : parts) names.push_back(CleanCitizenName(p));
+    out = std::move(names);
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // The save payload
 // ---------------------------------------------------------------------------

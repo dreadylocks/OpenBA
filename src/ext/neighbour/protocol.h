@@ -88,6 +88,15 @@ std::string EncodeGoods(const std::vector<std::pair<std::string, int>>& goods);
 bool DecodeGoods(const std::string& text, std::vector<std::pair<std::string, int>>& out);
 std::string EncodeMembers(const std::vector<FamilyMember>& members);
 bool DecodeMembers(const std::string& text, std::vector<FamilyMember>& out);
+// A family's names: the parcel's optional "names" field, "Anna;Tom;Mia", one per member in the body's
+// order. Optional on purpose: an older build ignores the field and names the newcomers itself, and a
+// relay that does not know the field drops it (the family still arrives). Each name is Sanitize'd to
+// kMaxCitizenNameChars with ';' removed; an empty one keeps its place (the receiver names that one).
+// Decode refuses (and the receiver then ignores the names) unless there is exactly one per member.
+constexpr size_t kMaxCitizenNameChars = 24;
+std::string CleanCitizenName(const std::string& name);
+std::string EncodeNames(const std::vector<std::string>& names);
+bool DecodeNames(const std::string& text, size_t members, std::vector<std::string>& out);
 
 // Tile rectangles on the wire (land claims, M2): "x,y,w,h;x,y,w,h" (whole tiles, w and h >= 1,
 // inside a kMaxMapDim square, at most kMaxRects rectangles).
@@ -105,6 +114,10 @@ struct Parcel {
     std::string kind;   // "goods" | "family"
     std::string body;
     std::string from;   // the sending town's name (received parcels)
+    // A family's names (EncodeNames text, or empty). NOT in the save payload, so that a save keeps
+    // loading in older builds: a family parcel restored from a save travels without its names, and its
+    // people arrive with names the receiving game gives them.
+    std::string names;
 };
 constexpr size_t kMaxParcelIdChars = 40;
 bool ValidParcelId(const std::string& id);
