@@ -63,6 +63,7 @@
 #include "cell_trace.h"   // red square: BANISHED_CELL_DUMP (src/diag/cell_trace.h)
 #include "ext/registry.h"   // Ext::Fix().terrain_resort
 #include "ext/terrain_resort/terrain_resort.h"   // fix.terrain_resort (docs/extensions/handins/TERRAINRESORT.md)
+#include "ext/neighbour/shared_map.h"   // EXT SEAM: ext.neighbour, a save keeps this town's own map (NOT RETAIL)
 
 // ============================================================
 // Functions ported elsewhere, called by name through their declaring headers:
@@ -226,7 +227,12 @@ void Map::Serialize(IO::Stream& stream) {
         cells.SetSize(count);   // 0x14001aa90
     }
 
+    // EXT SEAM (NOT RETAIL, ext.neighbour): the tiles a mirror of the neighbour's bridge or walkway holds
+    // walkable, and the decks mirrors add, stay out of the save (SharedMap::BeforeMapSave); the neighbour
+    // sends its structures again on every join. Nothing when the extension is off.
+    if (isSaving) Neighbour::SharedMap::BeforeMapSave(this);
     GameGrid_SerializeCellArray_ac10(&serializer, count, cells.GetData());
+    if (isSaving) Neighbour::SharedMap::AfterMapSave(this);
     if (!isSaving) StillTerrain::Bump();   // [STILLTERRAIN] size, the cell array and every floorCount were streamed in
 
     // 9 shorts at +0x90.

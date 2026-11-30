@@ -35,6 +35,7 @@
 
 class ComponentEntity;
 class ComponentDescription;
+class Map;
 
 namespace Neighbour {
 
@@ -57,6 +58,13 @@ bool PeerHoldsCell(uint32_t cellIdx);
 // under a solid part of the neighbour's building stays blocked whatever this town writes there (a tree
 // felled under it, a field's soil); `terrainType` otherwise, and always when the extension is off.
 int PathTerrain(uint32_t cell, int terrainType);
+
+// A save keeps this town's own map (Map::Serialize, EXT SEAM): the tiles a mirror of the neighbour's bridge
+// or walkway holds walkable go out as their own ground, and the decks mirrors add out of the floor counts.
+// The neighbour sends its structures again on every join, so they come back as mirrors. AfterMapSave puts
+// back what BeforeMapSave took out.
+void BeforeMapSave(Map* map);
+void AfterMapSave(Map* map);
 
 // EXT SEAMs at the places structures are made: claim + mirror the entity's footprint.
 void NoteStructure(ComponentEntity* entity);

@@ -734,6 +734,9 @@ export class Room {
     rec.grp = Number.isInteger(msg.grp) && msg.grp >= 0 && msg.grp < 64 ? msg.grp : 0;   // the model variant
     // M3: which footprint tiles are solid (row by row, "1" solid, "0" walkable); citizens walk round them.
     if (typeof msg.bm === "string" && msg.bm.length === rec.tw * rec.th && msg.bm.length <= 4096 && /^[01]*$/.test(msg.bm)) rec.bm = msg.bm;
+    // Which footprint tiles it makes walkable, and as what (a bridge or walkway over water; row by row, "." a
+    // tile it leaves, else the walkable terrain type in hex: src/ext/neighbour/mirror_look.h WalkList).
+    if (typeof msg.wk === "string" && msg.wk.length === rec.tw * rec.th && msg.wk.length <= 4096 && /^[0-9ab.]*$/.test(msg.wk)) rec.wk = msg.wk;
     // Its ground (a stockpile's yard, a field's soil): the footprint as the game holds it, rotation, decal state.
     if (typeof msg.dec === "string" && /^-?\d{1,7}(,-?\d{1,7}){5}$/.test(msg.dec)) rec.dec = msg.dec;
     // Not on the neighbour's land: the town's claim for it (sent just before) was refused, so both towns

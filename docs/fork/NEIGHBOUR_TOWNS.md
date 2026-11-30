@@ -893,3 +893,28 @@ neighbour's town looked different here than in its owner's game:
   was reported with its pieces, and once built it drew on the neighbour's map as on its owner's. With
   the colour change, a third room: the neighbour's sheep, lambs smaller, stood as on their owner's map.
 - Not fixed here: Remove Roads takes up no finished road (TWO_PLAYER_TESTING.md, 2026-11-27).
+
+## 16. The neighbour's bridges and walkways carry your citizens (2026-11-29)
+Found in the second Windows game: one player built a docks-mod walkway halfway across a river, the other
+finished it from the far bank, and neither town's citizens would cross the whole of it.
+- **Why.** A bridge or walkway makes water walkable by stamping a walkable terrain type on its tiles
+  (MapComponent::AddToMap, through Map::SetTerrainType, so the zones, the regions and the path worker all
+  see it) and gives citizens its deck to walk on (FloorComponent: a pick mesh in the map's picking scene
+  and the tiles' floor counts). A mirror drew the neighbour's half and did neither: in each town the
+  other half was water.
+- **Now.** The owner sends the tiles its structure makes walkable (`wk` in `build`: those walkable in its
+  map whose own ground, Map::ClassifyTerrain, is not), again when the structure is finished. The mirror
+  stamps the same types through Map::SetTerrainType and adds the template's FloorDescription deck at the
+  structure's transform (a bridge's from the start, as `_addOnCreate` does; another's once built). Both
+  go when the mirror does, the tile's own type coming back.
+- **Saves.** A mirror is not saved (the neighbour sends its structures again on every join), so neither
+  is what it stamps: Map::Serialize's EXT SEAM (`SharedMap::BeforeMapSave` / `AfterMapSave`) writes those
+  tiles' own types and the floor counts without the mirrors' decks.
+- **The relay** passes `wk` from this date on (`tools/neighbour_server`, a selftest check); an older relay
+  drops it, and the towns play as before.
+- Checked on the Mac (2026-11-29): two games in one room on a local relay. The bridge harness built a
+  wooden bridge of 7 pieces over 21 tiles of water by one town; the other drew it with its 21 tiles
+  walkable (type 9, the bridge's own) and 7 decks. Its save held the water (type 7) and no floor there
+  (BANISHED_CELL_DUMP), and after loading it and joining again the bridge was walkable again. Not seen:
+  a citizen of the other town walking across (the bridge was far from its town, over a lake its
+  citizens could walk round), and the mirror going when its owner takes the bridge down.

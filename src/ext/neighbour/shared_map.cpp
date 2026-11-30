@@ -40,6 +40,8 @@
 #include "Component/StorageComponent.h"      // a stockpile's goods (PilesOf)
 #include "Component/StorageDisplayComponent.h"
 #include "Component/LivestockComponent.h"     // this town's livestock (OwnLivestock)
+#include "Component/FloorDescription.h"       // a bridge's or walkway's deck (AddMirrorFloor)
+#include "Component/still_terrain.h"          // StillTerrain::Bump: the map's floors changed
 #include "Action/PathSearch.h"
 #include "Game/PathfinderThread.h"
 #include "Game/WorldGeometry.h"
@@ -125,6 +127,8 @@ struct Mirror {
     bool                    inScene = false;
     int                     decalId = -1;   // its ground: a WorldGeometry decal slot
     std::vector<uint32_t>   solid;   // the cells marked solid for the path worker
+    std::vector<uint32_t>   walk;    // the cells it makes walkable (`wk`: MarkWalk)
+    int                     floorId = -1;   // its deck in the map's picking scene (AddMirrorFloor), -1 none
     uint64_t                join = 0;   // the join (s_joinCount) whose structure list last named it
     TileRect                rect{0, 0, 0, 0};   // its footprint (the build message's tx, ty, tw, th)
     // A stockpile's piles (`piles`): a mesh per tile that shows a good, and the message they came from,
@@ -136,6 +140,10 @@ struct Mirror {
 std::map<std::string, Mirror> s_mirrors;
 uint64_t s_joinCount = 0;   // joins to the relay this game (OnWelcome)
 std::vector<uint8_t> s_solidRef;            // per cell: how many mirrors hold it solid
+std::vector<uint8_t> s_walkRef;             // per cell: how many mirrors hold it walkable (MarkWalk)
+std::vector<uint8_t> s_walkOwn;             // per cell: its own terrain type, while a mirror holds it walkable
+std::vector<uint8_t> s_floorRef;            // per cell: the decks mirrors add to its Map::cells floorCount
+std::vector<std::pair<uint32_t, uint8_t>> s_savedType;   // BeforeMapSave: the walkable types it took out
 
 // M3.
 bool s_live = false;                        // the world is built (the first Tick): changes are news
@@ -235,6 +243,76 @@ void MarkSolid(uint32_t cell, bool on) {
     }
 }
 
+// A per-cell grid the size of the map, sized on first use.
+bool SizeGrid(std::vector<uint8_t>& grid) {
+    Map* map = TheMap();
+    if (map == nullptr || map->size <= 0) return false;
+    const size_t cells = static_cast<size_t>(map->size) * map->size;
+    if (grid.size() != cells) grid.assign(cells, 0);
+    return true;
+}
+
+// Walkable for everything that reads the map (the zones, the regions, the path worker), as the neighbour's
+// bridge or walkway makes it in theirs: the terrain type MapComponent::AddToMap stamps there, through
+// Map::SetTerrainType as a real structure's stamp goes. The tile's own type comes back when the last mirror
+// on it goes, and a save keeps the tile's own type (BeforeMapSave).
+void MarkWalk(uint32_t cell, int type, bool on) {
+    Map* map = TheMap();
+    if (map == nullptr || !SizeGrid(s_walkRef) || !SizeGrid(s_walkOwn) || cell >= s_walkRef.size()) return;
+    uint8_t& ref = s_walkRef[cell];
+    if (on) {
+        if (ref == 255) return;
+        if (ref++ == 0) {
+            s_walkOwn[cell] = map->cells.GetData()[cell].terrainType;
+            map->SetTerrainType(static_cast<int>(cell), static_cast<uint32_t>(type));
+        }
+    } else {
+        if (ref == 0) return;
+        if (--ref == 0) map->SetTerrainType(static_cast<int>(cell), s_walkOwn[cell]);
+    }
+}
+
+// The deck citizens walk on, as FloorComponent::PlaceFloor places its owner's: the template's
+// FloorDescription pick mesh at the structure's transform in the map's picking scene, and the footprint's
+// floor counts up, so Map::GetTerrainPos finds the deck rather than the riverbed. A bridge's deck is there
+// from the start (_addOnCreate), another's once it is built (FloorComponent's message 1).
+void AddMirrorFloor(Mirror& mir, const ComponentDescription* desc, int64_t built, const Math::Transform& xf) {
+    Map* map = TheMap();
+    const FloorDescription* fd = desc->FindDescription<FloorDescription>();
+    if (map == nullptr || fd == nullptr || fd->_mesh == nullptr || (built < 100 && !fd->_addOnCreate)) return;
+    const TileRect& r = mir.rect;
+    if (r.w <= 0 || r.h <= 0 || r.x < 0 || r.y < 0 || r.x + r.w > map->size || r.y + r.h > map->size ||
+        !SizeGrid(s_floorRef))
+        return;
+    MapCell* cells = map->cells.GetData();
+    for (int j = 0; j < r.h; ++j) {
+        for (int i = 0; i < r.w; ++i) {
+            const size_t c = static_cast<size_t>(r.y + j) * map->size + (r.x + i);
+            cells[c].floorCount = static_cast<int8_t>(cells[c].floorCount + 1);
+            ++s_floorRef[c];
+        }
+    }
+    mir.floorId = static_cast<int>(map->pickingScene.AddMesh(
+        Object::ExternalPtr<Picking::PickingMesh>(fd->_mesh), xf, nullptr, 0, 0, nullptr));
+    StillTerrain::Bump();
+}
+
+void RemoveMirrorFloor(Mirror& mir) {
+    Map* map = TheMap();
+    if (mir.floorId < 0 || map == nullptr) return;
+    const TileRect& r = mir.rect;
+    map->RemoveFloor(static_cast<uint32_t>(mir.floorId), r.x, r.y, r.w, r.h);   // counts down, StillTerrain::Bump
+    if (s_floorRef.size() == static_cast<size_t>(map->size) * map->size) {
+        for (int j = 0; j < r.h; ++j) {
+            for (int i = 0; i < r.w; ++i) {
+                uint8_t& ref = s_floorRef[static_cast<size_t>(r.y + j) * map->size + (r.x + i)];
+                if (ref > 0) --ref;
+            }
+        }
+    }
+    mir.floorId = -1;
+}
+
 void FreePiles(Mirror& m, bool sceneAlive) {
     GameUpdateLoop* g = GameUpdateLoop::_singleton;
     for (size_t i = 0; i < m.piles.size(); ++i) {
@@ -252,6 +330,12 @@ void FreeMirror(Mirror& m, bool sceneAlive) {
     if (sceneAlive)
         for (uint32_t c : m.solid) MarkSolid(c, false);
     m.solid.clear();
+    if (sceneAlive) {
+        for (uint32_t c : m.walk) MarkWalk(c, 0, false);
+        RemoveMirrorFloor(m);
+    }
+    m.walk.clear();
+    m.floorId = -1;
     if (m.decalId >= 0 && sceneAlive) {
         GameUpdateLoop* g = GameUpdateLoop::_singleton;
         if (g != nullptr && g->m_worldGeometry != nullptr) g->m_worldGeometry->RemoveDecal(m.decalId);
@@ -517,6 +601,26 @@ void AddMirror(const Message& m) {
                     ++s_applied.solid;
                 }
         }
+        // The tiles it makes walkable ("wk"): a bridge or walkway over water, which the neighbour's
+        // citizens cross in theirs; and its deck, so ours walk on it rather than on the riverbed.
+        std::vector<int> walk;
+        if (map != nullptr && MirrorLook::ParseWalkList(m.GetOr("wk", ""), static_cast<size_t>(tw * th), &walk)) {
+            Mirror& placed = s_mirrors[id];
+            for (int64_t j = 0; j < th; ++j) {
+                for (int64_t i = 0; i < tw; ++i) {
+                    const int type = walk[static_cast<size_t>(j * tw + i)];
+                    const int64_t cx = tx + i, cy = ty + j;
+                    if (type < 0 || cx < 0 || cy < 0 || cx >= map->size || cy >= map->size) continue;
+                    const uint32_t c = static_cast<uint32_t>(cy * map->size + cx);
+                    MarkWalk(c, type, true);
+                    placed.walk.push_back(c);
+                }
+            }
+        }
+        const Math::Vector3 pos(static_cast<float>(x) / 100.0f, static_cast<float>(y) / 100.0f,
+                                static_cast<float>(z) / 100.0f);
+        AddMirrorFloor(s_mirrors[id], desc, built,
+                       Math::Transform::FromYawPitchOffset(static_cast<float>(rot) / 100.0f, 0.0f, pos));
     }
 }
 
@@ -1167,6 +1271,10 @@ void End() {
     s_natIndexFrame = ~0ull;
     s_applying = false;
     s_solidRef.clear();
+    s_walkRef.clear();
+    s_walkOwn.clear();
+    s_floorRef.clear();
+    s_savedType.clear();
     s_quiet.clear();
     s_pending.clear();
     s_roadTmpl.clear();
@@ -1199,6 +1307,35 @@ int PathTerrain(uint32_t cell, int terrainType) {
     return kBlockedType;
 }
 
+void BeforeMapSave(Map* map) {
+    s_savedType.clear();
+    if (map == nullptr || map != TheMap()) return;
+    const size_t cells = static_cast<size_t>(map->size) * map->size;
+    MapCell* c = map->cells.GetData();
+    if (s_walkRef.size() == cells && s_walkOwn.size() == cells) {
+        for (size_t i = 0; i < cells; ++i) {
+            if (s_walkRef[i] == 0) continue;
+            s_savedType.emplace_back(static_cast<uint32_t>(i), c[i].terrainType);
+            c[i].terrainType = s_walkOwn[i];
+        }
+    }
+    if (s_floorRef.size() == cells)
+        for (size_t i = 0; i < cells; ++i) c[i].floorCount = static_cast<int8_t>(c[i].floorCount - s_floorRef[i]);
+}
+
+void AfterMapSave(Map* map) {
+    if (map == nullptr || map != TheMap()) {
+        s_savedType.clear();
+        return;
+    }
+    const size_t cells = static_cast<size_t>(map->size) * map->size;
+    MapCell* c = map->cells.GetData();
+    for (const auto& t : s_savedType) c[t.first].terrainType = t.second;
+    s_savedType.clear();
+    if (s_floorRef.size() == cells)
+        for (size_t i = 0; i < cells; ++i) c[i].floorCount = static_cast<int8_t>(c[i].floorCount + s_floorRef[i]);
+}
+
 bool PeerHoldsCell(uint32_t cellIdx) {
     if (!s_on || s_dim == 0) return false;
     return PeerHolds(static_cast<int>(cellIdx % static_cast<uint32_t>(s_dim)),
@@ -1207,6 +1344,31 @@ bool PeerHoldsCell(uint32_t cellIdx) {
 
 namespace {
 int s_pieceDepth = 0;   // NoteStructure reporting a structure's pieces (no line of their own)
+
+// The tiles of a footprint this structure makes walkable, as `wk` carries them (mirror_look.h WalkList):
+// those walkable in this map whose own ground (Map::ClassifyTerrain, the type the map gives the land and
+// water from their height) is not, which a bridge's or walkway's stamp over water makes so. "" when none.
+std::string WalkStamp(const TileRect& r) {
+    Map* map = TheMap();
+    if (map == nullptr || r.w <= 0 || r.h <= 0 || static_cast<int64_t>(r.w) * r.h > 4096) return "";
+    std::vector<int> types;
+    types.reserve(static_cast<size_t>(r.w) * r.h);
+    bool any = false;
+    for (int j = 0; j < r.h; ++j) {
+        for (int i = 0; i < r.w; ++i) {
+            const int x = r.x + i, y = r.y + j;
+            int type = -1;
+            if (x >= 0 && y >= 0 && x < map->size && y < map->size) {
+                const int c = y * map->size + x;
+                const int here = map->cells.GetData()[c].terrainType;
+                if (MirrorLook::IsWalkType(here) && !MirrorLook::IsWalkType(map->ClassifyTerrain(c))) type = here;
+            }
+            any |= type >= 0;
+            types.push_back(type);
+        }
+    }
+    return any ? MirrorLook::WalkList(types) : std::string();
+}
 }  // namespace
 
 void NoteStructure(ComponentEntity* entity) {
@@ -1267,6 +1429,9 @@ void NoteStructure(ComponentEntity* entity) {
             }
         if (bm.size() <= 4096) b.Set("bm", bm);
     }
+    // Which tiles it makes walkable (a bridge or walkway over water): the neighbour's citizens cross it too.
+    const std::string wk = WalkStamp(r);
+    if (!wk.empty()) b.Set("wk", wk);
     Mine mine;
     mine.built = built;
     mine.entity = Object::InternalPtr<ComponentEntity>(entity);
@@ -2048,13 +2213,19 @@ void Tick(Link* link, uint64_t frame) {
             a.solid != l.solid || a.refused != l.refused || a.grounds != l.grounds || a.unbuilt != l.unbuilt) {
             // Structures, solid tiles and grounds as they stand now (a rejoin re-sends the same buildings,
             // which replace their mirrors: a running total would count them again).
-            size_t solidNow = 0, groundsNow = 0;
+            size_t solidNow = 0, groundsNow = 0, walkNow = 0, decksNow = 0;
             for (uint8_t ref : s_solidRef) solidNow += ref > 0 ? 1 : 0;
-            for (const auto& kv : s_mirrors) groundsNow += kv.second.decalId >= 0 ? 1 : 0;
+            for (uint8_t ref : s_walkRef) walkNow += ref > 0 ? 1 : 0;
+            for (const auto& kv : s_mirrors) {
+                groundsNow += kv.second.decalId >= 0 ? 1 : 0;
+                decksNow += kv.second.floorId >= 0 ? 1 : 0;
+            }
             fprintf(stderr, "[Neighbour] shared map: from the neighbor so far: %d road tile(s) laid, %d taken up, "
                             "%d resource(s) gone, %d planted, %d structure(s) taken down; now %zu of their "
-                            "structure(s) drawn, %zu tile(s) solid, %zu ground(s) painted; %d not applied%s%s\n",
-                    a.roads, a.unroads, a.removed, a.planted, a.unbuilt, s_mirrors.size(), solidNow, groundsNow,
+                            "structure(s) drawn, %zu tile(s) solid, %zu walkable, %zu deck(s), %zu ground(s) "
+                            "painted; %d not applied%s%s\n",
+                    a.roads, a.unroads, a.removed, a.planted, a.unbuilt, s_mirrors.size(), solidNow, walkNow,
+                    decksNow, groundsNow,
                     a.refused,
                     a.refused > 0 ? " (last: " : "", a.refused > 0 ? (std::string(s_lastRefusal) + ")").c_str() : "");
             s_appliedLogged = s_applied;
@@ -2072,6 +2243,9 @@ void Tick(Link* link, uint64_t frame) {
             if (built != it->second.built) {
                 it->second.built = built;
                 it->second.build.SetInt("built", built);
+                // A finished bridge or walkway may stamp its walkable tiles only now.
+                const std::string wk = WalkStamp(it->second.rect);
+                if (!wk.empty()) it->second.build.Set("wk", wk);
                 s_buildQueue.push_back(it->first);
             }
             ++it;
