@@ -107,11 +107,40 @@ constexpr int64_t kMaxClaimTiles = 4096;   // tiles in one claim / release messa
 std::string EncodeRects(const std::vector<TileRect>& rects);
 bool DecodeRects(const std::string& text, std::vector<TileRect>& out);
 
-// A parcel: goods or a family, with an id unique to its sender (the relay and the receiver use it
-// to never deliver one twice). `body` is EncodeGoods / EncodeMembers text.
+// Crop, orchard-tree and livestock kinds by their template path (the town's agriculture list,
+// CitizenBehavior +0x120): "path,path" (a path has no ',', is printable text of at most 255
+// characters; 1..kMaxKinds of them). A seeds parcel's body, and the `agri` message's list (which may
+// be empty: a town with no seeds yet).
+constexpr int kMaxKinds = 64;
+std::string EncodeKinds(const std::vector<std::string>& paths);
+bool DecodeKinds(const std::string& text, std::vector<std::string>& out);   // false on "" too
+
+// The parcel kinds (Parcel::kind). `goods` and `family` since M1; `livestock` and `seeds` since
+// 2026-11-29 (NEIGHBOUR_TOWNS.md §18): an older relay refuses those two kinds (the parcel stays in
+// the sender's outbox and is offered again on every join) and an older game leaves them
+// unacknowledged (the relay keeps them for it). Nothing is ever lost to an older peer.
+//   goods      EncodeGoods: materials, out of storage here and into storage there
+//   family     EncodeMembers (+ names): one household, moving
+//   livestock  EncodeGoods: animal templates and how many; they leave here and arrive there when a
+//              pasture of that kind has room
+//   seeds      EncodeKinds: crop and orchard kinds; the receiver gets each one, the sender keeps it
+constexpr const char* kKindGoods     = "goods";
+constexpr const char* kKindFamily    = "family";
+constexpr const char* kKindLivestock = "livestock";
+constexpr const char* kKindSeeds     = "seeds";
+bool ValidParcelKind(const std::string& kind);
+// Animals a town cannot keep (its game does not know the kind) go back to their sender in a livestock
+// parcel of their own, its id the original's with "r_" before it (cut to kMaxParcelIdChars). A game
+// never makes an id with '_' (neighbour.cpp NewParcelId), so the prefix marks a return; a return that
+// cannot be kept either is not sent back again.
+std::string ReturnedParcelId(const std::string& id);
+bool IsReturnedParcel(const std::string& id);
+
+// A parcel: goods, a family, livestock or seeds, with an id unique to its sender (the relay and the
+// receiver use it to never deliver one twice). `body` is EncodeGoods / EncodeMembers / EncodeKinds text.
 struct Parcel {
     std::string id;     // 1..kMaxParcelIdChars of [0-9a-z_-]
-    std::string kind;   // "goods" | "family"
+    std::string kind;   // ValidParcelKind
     std::string body;
     std::string from;   // the sending town's name (received parcels)
     // A family's names (EncodeNames text, or empty). NOT in the save payload, so that a save keeps
@@ -138,6 +167,10 @@ bool ValidToken(const std::string& token);
 //       was built with (empty when unknown).
 //   v4: + the seat token the relay gave this town on its first join (empty before that). A hello
 //       carries it; the relay seats the town by it, never by its name.
+// The outbox and the waiting list hold parcels of every kind (ValidParcelKind); livestock and seeds
+// parcels need no new format (still v5), so every other save still loads in older builds. A build
+// older than 2026-11-29 knows only goods and family: it refuses to load a save that holds a livestock
+// or seeds parcel not yet sent or still waiting ("ext:neighbour state is damaged").
 struct SavedState {
     std::string              room;
     int64_t                  lastSeq = 0;

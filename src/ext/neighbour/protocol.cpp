@@ -7,6 +7,7 @@
 
 #include "ext/neighbour/protocol.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace Neighbour {
@@ -464,6 +465,30 @@ bool DecodeGoods(const std::string& text, std::vector<std::pair<std::string, int
     return true;
 }
 
+std::string EncodeKinds(const std::vector<std::string>& paths) {
+    std::string out;
+    for (const std::string& p : paths) {
+        if (!out.empty()) out += ',';
+        out += p;
+    }
+    return out;
+}
+
+bool DecodeKinds(const std::string& text, std::vector<std::string>& out) {
+    std::vector<std::string> kinds;
+    if (text.empty()) return false;
+    const std::vector<std::string> parts = Split(text, ',');
+    if (static_cast<int>(parts.size()) > kMaxKinds) return false;
+    for (const std::string& path : parts) {
+        if (path.empty() || path.size() > 255) return false;
+        for (unsigned char c : path)
+            if (c < 0x20 || c == 0x7F) return false;   // a path is printable text
+        if (std::find(kinds.begin(), kinds.end(), path) == kinds.end()) kinds.push_back(path);
+    }
+    out = std::move(kinds);
+    return true;
+}
+
 std::string EncodeMembers(const std::vector<FamilyMember>& members) {
     std::string out;
     for (const FamilyMember& m : members) {
@@ -591,6 +616,19 @@ bool ValidParcelId(const std::string& id) {
     return true;
 }
 
+bool ValidParcelKind(const std::string& kind) {
+    return kind == kKindGoods || kind == kKindFamily || kind == kKindLivestock || kind == kKindSeeds;
+}
+
+std::string ReturnedParcelId(const std::string& id) {
+    const std::string out = "r_" + id;
+    return out.size() > kMaxParcelIdChars ? out.substr(0, kMaxParcelIdChars) : out;
+}
+
+bool IsReturnedParcel(const std::string& id) {
+    return id.size() > 2 && id[0] == 'r' && id[1] == '_';
+}
+
 bool ValidToken(const std::string& token) {
     if (token.empty()) return true;   // none yet
     if (token.size() < 16 || token.size() > kMaxTokenChars) return false;
@@ -651,7 +689,7 @@ bool GetParcels(ByteReader& r, std::vector<Parcel>& list) {
         if (!r.Str(p.id, kMaxParcelIdChars) || !r.Str(p.kind, 16) || !r.Str(p.body, kMaxMessageBytes) ||
             !r.Str(p.from, 64))
             return false;
-        if (!ValidParcelId(p.id) || (p.kind != "goods" && p.kind != "family")) return false;
+        if (!ValidParcelId(p.id) || !ValidParcelKind(p.kind)) return false;
         list.push_back(std::move(p));
     }
     return true;
