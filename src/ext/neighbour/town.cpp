@@ -14,15 +14,24 @@
 #include <set>
 #include <new>
 
+#include "Component/AnimalComponent.h"       // PastureComponent::SpawnLivestock's parent
 #include "Component/AttendanceComponent.h"   // CitizenComponent::school (its InternalPtr's Get)
+#include "Component/BuildComponent.h"        // a trading post still being built
 #include "Component/CharacterComponent.h"
 #include "Component/CitizenComponent.h"
 #include "Component/CitizenDescription.h"
 #include "Component/ComponentDescription.h"
+#include "Component/InteractComponent.h"      // a trading post's ground (SpawnPurchasedLivestock)
+#include "Component/LivestockComponent.h"
+#include "Component/LivestockDescription.h"
 #include "Component/ModelComponent.h"
+#include "Component/NaturalResourceDescription.h"
+#include "Component/PastureComponent.h"
 #include "Component/RawMaterialDescription.h"
 #include "Component/ResidenceComponent.h"
+#include "Component/SelectDescription.h"
 #include "Component/StorageComponent.h"
+#include "Component/TradeComponent.h"
 #include "Entity/CitizenBehavior.h"
 #include "Entity/ComponentEntity.h"
 #include "Entity/EntityList.h"
@@ -34,6 +43,8 @@
 #include "system/MemoryAllocator.h"
 #include "system/String.h"
 #include "ui/StringTable.h"
+
+#include "ext/neighbour/farm.h"
 
 namespace Neighbour {
 namespace Town {
@@ -107,6 +118,86 @@ std::string WorkOf(const CitizenComponent* c) {
     }
     const System::String text = prof->stringTable->GetText(prof->stringName);
     return text._data != nullptr ? text._data : std::string();
+}
+
+// The template at `path`, loaded as goods are (both PCs run the same game data); null when this game
+// does not know it.
+ComponentDescription* Resolve(const std::string& path) {
+    ::Object::ExternalFactory* f = ::Object::ExternalFactory::_singleton;
+    if (f == nullptr || path.empty()) return nullptr;
+    ComponentDescription* res = f->FindOrLoadAs<ComponentDescription>(System::Filename(path.c_str()));
+    return ::Object::IsDerivedFromNullSafe(res, ComponentDescription::TypeId()) ? res : nullptr;
+}
+
+// A path's file name without its extension: "Template\Sheep.rsc" -> "Sheep".
+std::string FileStem(std::string path) {
+    const size_t slash = path.find_last_of("/\\");
+    if (slash != std::string::npos) path = path.substr(slash + 1);
+    const size_t dot = path.find('.');
+    if (dot != std::string::npos) path = path.substr(0, dot);
+    return path;
+}
+
+// A kind the agriculture list may hold: one the farm, orchard and pasture windows can show (they read
+// its SelectDescription), and a seed (NaturalResourceDescription) or an animal (LivestockDescription),
+// as TradeUI::OnTradeButton tells a bought one apart.
+bool IsSeedKind(const ComponentDescription* t) {
+    return t != nullptr && t->FindDescription<SelectDescription>() != nullptr &&
+           t->FindDescription<NaturalResourceDescription>() != nullptr;
+}
+bool IsLivestockKind(const ComponentDescription* t) {
+    return t != nullptr && t->FindDescription<SelectDescription>() != nullptr &&
+           t->FindDescription<LivestockDescription>() != nullptr;
+}
+
+bool OnList(const CitizenBehavior* tm, const ComponentDescription* t) {
+    for (int i = 0; i < tm->field_0x120._size; ++i) {
+        if (tm->field_0x120._data[i] == t) return true;
+    }
+    return false;
+}
+
+// An animal still in the town (not on its way out: EntityList::QueueDestroy marks the entity, bit 10).
+ComponentEntity* LiveAnimal(LivestockComponent* lc) {
+    ComponentEntity* e = lc != nullptr ? lc->_entity.Get() : nullptr;
+    if (e == nullptr || ((e->_entityFlags >> 10) & 1) != 0) return nullptr;
+    return e;
+}
+
+// Every animal the town keeps: those roaming free (townMgr +0x80), then each pasture's (townMgr +0x90,
+// the pastures in operation), each in its list's order. `fn(entity, pastureIndex)`, -1 roaming free.
+template <class Fn>
+void ForEachAnimal(Fn fn) {
+    CitizenBehavior* tm = TownMgr();
+    if (tm == nullptr) return;
+    for (int i = 0; i < tm->livestock._size; ++i) {
+        if (ComponentEntity* e = LiveAnimal(tm->livestock._data[i].Get())) fn(e, -1);
+    }
+    for (int p = 0; p < tm->pastures._size; ++p) {
+        PastureComponent* pc = tm->pastures._data[p].Get();
+        if (pc == nullptr) continue;
+        for (int i = 0; i < pc->animals._size; ++i) {
+            if (ComponentEntity* e = LiveAnimal(pc->animals._data[i].Get())) fn(e, p);
+        }
+    }
+}
+
+// A finished trading post, where a merchant's livestock arrive (SpawnPurchasedLivestock reads its
+// ground, the InteractComponent, unguarded). Null when the town has none.
+TradeComponent* TradingPost() {
+    GameUpdateLoop* g = GameUpdateLoop::_singleton;
+    if (g == nullptr || g->m_entityList == nullptr) return nullptr;
+    const auto& all = g->m_entityList->masterArray;
+    for (int i = 0; i < all._size; ++i) {
+        ComponentEntity* e = all._data[i].Get();
+        if (e == nullptr || ((e->_entityFlags >> 10) & 1) != 0) continue;
+        TradeComponent* trade = e->FindComponent<TradeComponent>();
+        if (trade == nullptr || e->FindComponent<InteractComponent>() == nullptr) continue;
+        const BuildComponent* build = e->FindComponent<BuildComponent>();
+        if (build != nullptr && !build->IsBuildComplete()) continue;
+        return trade;
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -367,6 +458,138 @@ int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::str
         ++made;
     }
     return made;
+}
+
+std::string KindName(const ComponentDescription* tmpl) {
+    if (tmpl == nullptr) return "?";
+    const SelectDescription* sel = tmpl->FindDescription<SelectDescription>();
+    if (sel != nullptr && sel->_ref30 != nullptr && sel->_s38._data != nullptr) {
+        const System::String text = sel->_ref30->GetText(sel->_s38);
+        if (text._data != nullptr && text._data[0] != '\0') return text._data;
+    }
+    return FileStem(PathOf(tmpl));
+}
+
+std::string KindNameOf(const std::string& path) {
+    ComponentDescription* t = Resolve(path);
+    return t != nullptr ? KindName(t) : FileStem(path);
+}
+
+std::vector<Kind> ListSeeds() {
+    std::vector<Kind> out;
+    CitizenBehavior* tm = TownMgr();
+    if (tm == nullptr) return out;
+    for (int i = 0; i < tm->field_0x120._size; ++i) {
+        ComponentDescription* t = tm->field_0x120._data[i];
+        if (!IsSeedKind(t)) continue;
+        Kind k;
+        k.tmpl = t;
+        k.path = PathOf(t);
+        k.name = KindName(t);
+        if (!k.path.empty()) out.push_back(std::move(k));
+    }
+    return out;
+}
+
+std::vector<Kind> ListLivestock() {
+    std::map<ComponentDescription*, int> counts;
+    ForEachAnimal([&](ComponentEntity* e, int) {
+        if (e->_description != nullptr) ++counts[e->_description];
+    });
+    std::vector<Kind> out;
+    for (const auto& kv : counts) {
+        Kind k;
+        k.tmpl = kv.first;
+        k.path = PathOf(kv.first);
+        k.name = KindName(kv.first);
+        k.count = kv.second;
+        if (!k.path.empty()) out.push_back(std::move(k));
+    }
+    std::sort(out.begin(), out.end(), [](const Kind& a, const Kind& b) { return a.name < b.name; });
+    return out;
+}
+
+int TakeLivestock(const ComponentDescription* tmpl, int count) {
+    GameUpdateLoop* g = GameUpdateLoop::_singleton;
+    if (tmpl == nullptr || count <= 0 || !InGame()) return 0;
+    std::vector<Farm::Animal> herd;
+    std::vector<ComponentEntity*> bodies;
+    ForEachAnimal([&](ComponentEntity* e, int pen) {
+        Farm::Animal a;
+        a.kind = e->_description == tmpl ? 0 : 1;
+        a.pen = pen;
+        herd.push_back(a);
+        bodies.push_back(e);
+    });
+    // Picked first, removed after: each removal takes the animal off the list it was found in
+    // (LivestockComponent::OnRemove, inside QueueDestroy).
+    std::vector<ComponentEntity*> going;
+    for (int i : Farm::PickAnimals(herd, 0, count)) going.push_back(bodies[static_cast<size_t>(i)]);
+    for (ComponentEntity* e : going) {
+        g->m_entityList->QueueDestroy(&e);   // 0x1400c49d0: as AnimalComponent::Update's old-age death
+    }
+    return static_cast<int>(going.size());
+}
+
+int GiveLivestock(const std::string& path, int count, std::string* waitWhy) {
+    if (count <= 0 || !InGame()) return 0;
+    ComponentDescription* tmpl = Resolve(path);
+    if (!IsLivestockKind(tmpl)) return -1;
+    CitizenBehavior* tm = TownMgr();
+    // The kind on the town's list first, as a purchase puts it there (TradeUI::OnTradeButton): a
+    // pasture can then be set to it, which is where these animals are waiting to go.
+    tm->RemoveEntity(tmpl);   // 0x140091a20, the append-if-absent into +0x120
+
+    std::vector<Farm::Pen> pens;
+    for (int p = 0; p < tm->pastures._size; ++p) {
+        PastureComponent* pc = tm->pastures._data[p].Get();
+        Farm::Pen pen;
+        if (pc != nullptr && pc->livestockType != nullptr) {
+            pen.kind = pc->livestockType == tmpl ? 0 : 1;
+            pen.capacity = pc->ComputeCapacity();
+            pen.held = pc->animals._size;
+        }
+        pens.push_back(pen);
+    }
+    int roaming = 0;
+    for (int i = 0; i < tm->livestock._size; ++i) {
+        ComponentEntity* e = LiveAnimal(tm->livestock._data[i].Get());
+        if (e != nullptr && e->_description == tmpl) ++roaming;
+    }
+    const int n = std::min(count, Farm::Room(pens, 0, roaming));
+    if (n < count && waitWhy != nullptr) {
+        *waitWhy = "a pasture for " + KindName(tmpl) + " with room";
+    }
+    if (n <= 0) return 0;
+
+    if (TradeComponent* post = TradingPost()) {
+        post->SpawnPurchasedLivestock(tmpl, static_cast<unsigned int>(n));   // 0x14005ace0, a purchase's
+        return n;
+    }
+    // No trading post: into the pastures themselves, retail's fresh stocking.
+    int placed = 0;
+    for (int p = 0; p < tm->pastures._size && placed < n; ++p) {
+        PastureComponent* pc = tm->pastures._data[p].Get();
+        if (pc == nullptr || pc->livestockType != tmpl) continue;
+        while (placed < n && pc->animals._size < pc->ComputeCapacity()) {
+            const int before = pc->animals._size;
+            AnimalComponent* noParent = nullptr;
+            pc->SpawnLivestock(&noParent);   // 0x140128670
+            if (pc->animals._size == before) break;   // nothing was made (out of memory)
+            ++placed;
+        }
+    }
+    return placed;
+}
+
+int GiveSeed(const std::string& path) {
+    if (!InGame()) return 0;
+    ComponentDescription* tmpl = Resolve(path);
+    if (!IsSeedKind(tmpl)) return -1;
+    CitizenBehavior* tm = TownMgr();
+    if (OnList(tm, tmpl)) return 0;
+    tm->RemoveEntity(tmpl);   // 0x140091a20, as TradeUI::OnTradeButton gives a bought seed
+    return 1;
 }
 
 }  // namespace Town

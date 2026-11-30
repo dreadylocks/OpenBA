@@ -78,5 +78,48 @@ std::vector<Household> SendPeople(const std::vector<const void*>& keys, std::str
 // (one per member, or empty) replaces the names the game would give them; an empty name keeps it.
 int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::string>& names);
 
+// ---- livestock and seeds (docs/fork/NEIGHBOUR_TOWNS.md §18; the pure rules are farm.h) ----------
+// The town's agriculture list (CitizenBehavior +0x120) holds every crop, orchard tree and livestock
+// kind the town may plant or keep: the start's, and what it bought from merchants. A kind is a
+// template, named on the wire by its path as goods are.
+//
+// SEEDS COPY: a crop or orchard kind (a template with a NaturalResourceDescription) is given exactly
+// as a merchant's seeds are, CitizenBehavior::RemoveEntity (0x140091a20, a misnomer: the
+// append-if-absent into +0x120 that TradeUI::OnTradeButton calls for a bought seed). The sender keeps
+// it.
+//
+// ANIMALS MOVE. They leave the sender's town as one that dies of old age does, EntityList::QueueDestroy
+// (0x1400c49d0: AnimalComponent::Update's own death path, which yields nothing; LivestockComponent::
+// OnRemove takes it off its pasture). They arrive as a merchant's do: the kind goes on the receiver's
+// list (RemoveEntity, as the purchase does) and TradeComponent::SpawnPurchasedLivestock (0x14005ace0)
+// puts them on a trading post's ground, where a pasture of that kind adopts them
+// (PastureComponent::AdoptWanderers). A town with no finished trading post gets them in the pasture
+// itself, PastureComponent::SpawnLivestock (0x140128670) with no parent: retail's fresh stocking (the
+// debug menu's "fill pastures"). Either way only as many as its pastures of that kind have room for
+// (farm.h Room): the rest wait.
+
+// A kind the town has, as the Neighbour window lists it.
+struct Kind {
+    ComponentDescription* tmpl = nullptr;
+    std::string           path;        // the wire name
+    std::string           name;        // as the game names it (its SelectDescription's text)
+    int                   count = 0;   // animals the town keeps (ListLivestock)
+};
+// The crop and orchard kinds on the town's agriculture list, in the list's order.
+std::vector<Kind> ListSeeds();
+// The livestock the town keeps, in its pastures and roaming free, by kind (count > 0), by name.
+std::vector<Kind> ListLivestock();
+// A kind's name as the game shows it (the town hall's Agriculture tab), or its path's file name.
+std::string KindName(const ComponentDescription* tmpl);
+// Take up to `count` animals of `tmpl` out of the town (farm.h PickAnimals); returns how many left.
+int TakeLivestock(const ComponentDescription* tmpl, int count);
+// Put up to `count` animals of the kind at `path` into the town; returns how many arrived (-1: the
+// path is not a livestock kind in this game's data). `waitWhy` (when given) says why the rest wait.
+int GiveLivestock(const std::string& path, int count, std::string* waitWhy);
+// Give the town the crop or orchard kind at `path`: 1 added, 0 it had it, -1 not a seed in this game.
+int GiveSeed(const std::string& path);
+// The display name of the kind at `path` (the file name when this game does not know it).
+std::string KindNameOf(const std::string& path);
+
 }  // namespace Town
 }  // namespace Neighbour
