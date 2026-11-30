@@ -55,8 +55,10 @@ StringTable resource
 		{ String _name = "NeighbourParam";			String _text = "@0"; }
 		{ String _name = "NeighbourTitle";			String _text = "Neighbor towns"; }
 		{ String _name = "NeighbourSend";			String _text = "Send"; }
-		{ String _name = "NeighbourSendGoods";		String _text = "Send goods"; }
+		{ String _name = "NeighbourSendGoods";		String _text = "Send"; }
+		{ String _name = "NeighbourSendLivestock";	String _text = "Send animals"; }
 		{ String _name = "NeighbourTabGoods";		String _text = "Goods"; }
+		{ String _name = "NeighbourTabLivestock";	String _text = "Livestock"; }
 		{ String _name = "NeighbourTabPeople";		String _text = "People"; }
 		{ String _name = "NeighbourTabChat";		String _text = "Chat"; }
 		{ String _name = "NeighbourHeadItem";		String _text = "Item"; }
@@ -69,6 +71,11 @@ StringTable resource
 		{ String _name = "NeighbourStockTip";		String _text = "How many your storage holds, less what is set aside for work."; }
 		{ String _name = "NeighbourCountTip";		String _text = "How many to send to your neighbor."; }
 		{ String _name = "NeighbourPickTip";		String _text = "Pick to send this person to your neighbor's town."; }
+		{ String _name = "NeighbourHeadAnimal";		String _text = "Animal"; }
+		{ String _name = "NeighbourHeadHerd";		String _text = "You keep"; }
+		{ String _name = "NeighbourHerdTip";		String _text = "How many your pastures hold, with those roaming free."; }
+		{ String _name = "NeighbourHerdCountTip";	String _text = "How many to send to your neighbor. They leave your town at once."; }
+		{ String _name = "NeighbourSeedTip";		String _text = "Pick to give your neighbor this seed. You keep it too."; }
 
 		// the Multiplayer lobby (ExtensionsLobby.rsc, ext.neighbour M2)
 		{ String _name = "LobbyButton";			String _text = "Multiplayer"; }

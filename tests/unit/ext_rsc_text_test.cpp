@@ -47,9 +47,9 @@ UNIT_TEST(ext_rsc_text_embedded_files) {
     CHECK(Embedded("Dialog/ExtensionsLobby.rsc") != nullptr);       // ext.neighbour's lobby (M2)
 }
 
-// ext.neighbour's window (this fork, docs/fork/NEIGHBOUR_TOWNS.md section 16): it parses; its dialog
-// has no flags (a building's window: not modal, not pausing, not hiding the town's windows); its rows
-// come from the dialog's templates; its three tabs are the building windows' tab control with the
+// ext.neighbour's window (this fork, docs/fork/NEIGHBOUR_TOWNS.md sections 17 and 18): it parses; its
+// dialog has no flags (a building's window: not modal, not pausing, not hiding the town's windows); its
+// rows come from the dialog's templates; its four tabs are the building windows' tab control with the
 // stockpile's tab button; the Trading Post's count and spinner are derived (text_reader.cpp learned
 // NumberDescription and SpinnerDescription for them); the pieces the lobby derives from are kept.
 UNIT_TEST(ext_rsc_text_parse_neighbour_panel) {
@@ -60,16 +60,20 @@ UNIT_TEST(ext_rsc_text_parse_neighbour_panel) {
     if (dlg) {
         CHECK(dlg->body.Find("_flags") == nullptr);
         const Field* tpl = dlg->body.Find("_templates");
-        CHECK(tpl && tpl->isArray && tpl->tokens.size() == 3 && tpl->tokens[0].text == "rowGoods" &&
-              tpl->tokens[1].text == "rowPerson" && tpl->tokens[2].text == "rowLog");
+        // The controller's kTemplate* indices: 0..2 since §17, the livestock and seed rows after them (§18).
+        CHECK(tpl && tpl->isArray && tpl->tokens.size() == 5 && tpl->tokens[0].text == "rowGoods" &&
+              tpl->tokens[1].text == "rowPerson" && tpl->tokens[2].text == "rowLog" &&
+              tpl->tokens[3].text == "rowLivestock" && tpl->tokens[4].text == "rowSeed");
     }
     const Object* tabs = f.Find("tabNeighbour");
     CHECK(tabs && tabs->type == "TabDescription" && tabs->base == "StandardDialog.rsc:pageTab");
     if (tabs) {
         const Field* list = tabs->body.Find("_tabs");
-        CHECK(list && list->isArray && list->blocks.size() == 3);
-        if (list && list->blocks.size() == 3) {
-            const Field* content = list->blocks[1].Find("_content");
+        CHECK(list && list->isArray && list->blocks.size() == 4);
+        if (list && list->blocks.size() == 4) {
+            const Field* livestock = list->blocks[1].Find("_content");
+            CHECK(livestock && livestock->tokens.size() == 1 && livestock->tokens[0].text == "pageLivestock");
+            const Field* content = list->blocks[2].Find("_content");
             CHECK(content && content->tokens.size() == 1 && content->tokens[0].text == "pagePeople");
         }
     }
@@ -81,6 +85,21 @@ UNIT_TEST(ext_rsc_text_parse_neighbour_panel) {
     CHECK(stock && stock->type == "NumberDescription" && stock->base == "Trade.rsc:numberItemStoredLarge");
     const Object* check = f.Find("checkPerson");
     CHECK(check && check->type == "CheckDescription");
+    // The livestock row is a goods row's pieces; a seed row is the People tab's check box and an item label.
+    const Object* herdSpin = f.Find("spinnerLivestock");
+    CHECK(herdSpin && herdSpin->type == "SpinnerDescription" && herdSpin->base == "spinnerGoods");
+    const Object* herdCount = f.Find("numberLivestockCount");
+    CHECK(herdCount && herdCount->type == "NumberDescription" && herdCount->base == "numberGoodsStock");
+    const Object* seedCheck = f.Find("checkSeed");
+    CHECK(seedCheck && seedCheck->type == "CheckDescription" && seedCheck->base == "checkPerson");
+    const Object* seedLabel = f.Find("labelSeed");
+    CHECK(seedLabel && seedLabel->type == "LabelDescription" && seedLabel->base == "labelGoods");
+    const Object* goodsPage = f.Find("pageGoods");
+    CHECK(goodsPage != nullptr);
+    if (goodsPage) {
+        const Field* els = goodsPage->body.Find("_elements");
+        CHECK(els && els->tokens.size() == 5 && els->tokens[3].text == "boxSeeds");
+    }
     const Object* edit = f.Find("editChat");
     CHECK(edit && edit->type == "EditDescription" && edit->base == "NewGame.rsc:editName");
     // ExtensionsLobby.rsc derives from these.
@@ -159,8 +178,8 @@ UNIT_TEST(ext_rsc_text_parse_enhanced_and_strings) {
     CHECK(ParseEmbedded("Dialog/ExtensionsStringTable.rsc", s));
     CHECK(s.objects.size() == 1 && s.objects[0].type == "StringTable" && s.objects[0].name == "resource");
     const Field* strings = s.objects[0].body.Find("_strings");
-    CHECK(strings && strings->blocks.size() == 72);   // upstream's 33 + ext.neighbour's 36 + the copy / move tool's 1 + ext.auto_update's 2 (this fork)
-    if (strings && strings->blocks.size() == 72) {
+    CHECK(strings && strings->blocks.size() == 79);   // upstream's 33 + ext.neighbour's 43 + the copy / move tool's 1 + ext.auto_update's 2 (this fork)
+    if (strings && strings->blocks.size() == 79) {
         // The load notice with two parameters (found by its text: the window and page keys sit before the
         // notices, so an index into the list moves whenever one is added).
         bool found = false;
