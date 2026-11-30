@@ -128,6 +128,7 @@ extern "C" void BuildingGoal_Probe(const char* templateName);  // src/game/Goal/
 #include "ext/registry.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTSCAFFOLD.md): Ext::UnlockForGame
 #include "ext/background_save/background_save.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/HITCH_SAVESNAP.md): ext.background_save, the frozen Update / Draw alpha
 #include "ext/eye_camera/eye_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): ext.eye_camera, Update step 6 / Draw steps 4 and 7
+#include "ext/free_camera/free_camera.h"   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera, Update step 6 / Draw step 4
 #include "ext/sharp_ui/sharp_ui.h"       // EXT SEAM (NOT RETAIL, docs/extensions/handins/SHARPUI.md): ext.sharp_ui, Draw step 12
 #include "ext/ambient_occlusion/ambient_occlusion.h"     // EXT SEAM (NOT RETAIL, docs/extensions/AO.md): ext.ambient_occlusion, Draw step 7
 #include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
@@ -1036,6 +1037,10 @@ bool GameUpdateLoop::Update(const System::Time& timeRef) {
             // camera write (retail's CalcTransform still runs inside Apply).
             if (Ext::Ext().eye_camera && Ext::EyeCamera::Active()) {
                 Ext::EyeCamera::Apply(*playerCtrl);
+            } else if (Ext::FreeCamera::On()) {
+                // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera transform (retail's
+                // CalcTransform still runs inside Apply for the saved +0x00 transform).
+                Ext::FreeCamera::Apply(*playerCtrl);
             } else {
                 Math::Transform transform = playerCtrl->CalcTransform();   // 0x1400983f0
                 // AsTransform3 on the result, then SetCameraToWorld
@@ -1403,6 +1408,9 @@ void GameUpdateLoop::Draw(float alpha) {
     // builds the eye at the renderer's alpha and the near plane 0.1 per frame.
     if (Ext::Ext().eye_camera && Ext::EyeCamera::Active())
         Ext::EyeCamera::ApplyFrame(*m_playerController, alpha, kRdata_1401721dc, kRdata_140172240);
+    else if (Ext::FreeCamera::On())   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): close-in and flat views
+        m_playerController->UpdateCamera(kRdata_1401721dc, Ext::FreeCamera::NearPlane(),
+                                         Ext::FreeCamera::FarPlane(kRdata_140172240));   // 0x140098660
     else
         m_playerController->UpdateCamera(kRdata_1401721dc, kRdata_140172174, kRdata_140172240);   // 0x140098660
     TRACE("[GameUpdateLoop::Draw] player camera done\n");

@@ -52,6 +52,7 @@
 #include "ext/eye_camera/eye_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): ext.eye_camera's zoom
 #include "ext/better_camera/better_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): ext.better_camera's zoom range + steady tilt
 #include "ext/copy_move/copy_move.h"   // EXT SEAM (NOT RETAIL, docs/fork/COPY_MOVE.md): the copy / move tool's keys
+#include "ext/free_camera/free_camera.h"   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera
 
 extern "C" bool StartTown_GetSpawnTile(int* x, int* y);   // starttown.cpp (BANISHED_CAMERA_PIN=town)
 
@@ -178,6 +179,14 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     if (Ext::Ext().eye_camera && Ext::EyeCamera::Active())
         zoomDir = Ext::EyeCamera::Zoom(zoomDir);
 
+    // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera (always on, retail's under the gate's
+    // faithful profile) owns the zoom, the pitch and the distance; retail's block below is skipped.
+    const bool freeCam = Ext::FreeCamera::On();
+    float panSpeed;
+    if (freeCam) {
+        pc->yaw = yaw;
+        panSpeed = Ext::FreeCamera::Update(*this, *pc, *keyMap, zoomDir, dt);
+    } else {
     // ── manual pitch accumulator +0x44 (0..1) from PitchUp/PitchDown (ids 0x11/0x12) ──
     if (keyMap->Pressed(0, 0x11))
         field_0x44 += kPitchStep;
@@ -210,12 +219,13 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     field_0x40 = pitchTarget;                                // +0x40
 
     // pan speed scales with zoom (near=12, far=70)
-    const float panSpeed = normZ * kPanSpeedFar + (1.0f - normZ) * kPanSpeedNear;
+    panSpeed = normZ * kPanSpeedFar + (1.0f - normZ) * kPanSpeedNear;
 
     // commit yaw; smooth pitch and distance toward their targets
     pc->yaw = yaw;
     pc->pitch = pitchTarget * kSmoothNew + pc->pitch * kSmoothOld;
     pc->distance = pc->distance * kSmoothOld + field_0x3C * kSmoothNew;
+    }   // EXT SEAM end (ext free_camera)
 
     // ── pan: move focus along the camera's ground-plane basis ──
     // Original reads the camera right-vector from PlayerController+0x98; that field is
@@ -240,7 +250,9 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     {
         Map* grid = GameUpdateLoop::_singleton->m_game;
         if (grid) {
-            float factor = clampf(1.0f - (pc->distance - kClampBase) / kClampSpan, 0.0f, 1.0f);
+            // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera's own distance.
+            const float camDistance = freeCam ? Ext::FreeCamera::Distance() : pc->distance;
+            float factor = clampf(1.0f - (camDistance - kClampBase) / kClampSpan, 0.0f, 1.0f);
             float halfExtent = (float)grid->size * kHalf * factor;
             pc->target.x = clampf(pc->target.x, -halfExtent, halfExtent);
             pc->target.y = clampf(pc->target.y, -halfExtent, halfExtent);

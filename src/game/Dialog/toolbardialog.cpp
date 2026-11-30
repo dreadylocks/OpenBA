@@ -55,6 +55,7 @@
 #include "Game/PlayerToolManager.h"
 // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): the extension window's toolbar button
 #include "ext/toolbar/toolbar.h"
+#include "ext/free_camera/free_camera.h"   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the pause menu's and CenterOnEntity's camera write
 #include "Game/PlayerController.h"
 #include "Game/Map.h"
 #include "Entity/CitizenBehavior.h"
@@ -733,7 +734,10 @@ UI::DialogInstance* PlayerToolManager::OpenPauseMenu() {
     PlayerController* cameraSys = gameWorld->m_playerController;
 
     // The look-at transform (0x1400983f0), then the camera's world transform
-    {
+    // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera, so the paused view stays where it was.
+    if (Ext::FreeCamera::On()) {
+        Ext::FreeCamera::Apply(*cameraSys);
+    } else {
         Math::Transform viewTransform = cameraSys->CalcTransform();   // 0x1400983f0
 
         // ?AsTransform3@Transform@Math@@QEBA?AVTransform3@2@XZ  retail 0x18001fcd0
@@ -1671,7 +1675,10 @@ void PlayerToolManager::CenterOnEntity(UI::DialogInstance* const* dialog, Compon
     }
 
     // Compute camera view transform and apply
-    {
+    // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera.
+    if (Ext::FreeCamera::On()) {
+        Ext::FreeCamera::Apply(*cameraSys);
+    } else {
         Math::Transform viewTransform = cameraSys->CalcTransform();   // 0x1400983f0
 
         // ?AsTransform3@Transform@Math@@QEBA?AVTransform3@2@XZ  retail 0x18001fcd0
