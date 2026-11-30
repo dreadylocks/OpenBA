@@ -20,6 +20,7 @@
 
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include "Object/factory_registration.h"
 #include "object/TypeInfo.h"   // Object::IsDerivedFromNullSafe
 #include <cstdint>
@@ -53,7 +54,7 @@ void Init() {
     s_init = true;
     const char* e = Opt().foodDiag;
     if (!e || !e[0] || std::strcmp(e, "0") == 0) { s_period = 0; return; }
-    s_period = std::atoi(e);
+    s_period = HarnessAtoi(e);
     if (s_period <= 1) s_period = 600;
     std::fprintf(stderr, "[FoodDiag] ENABLED — dumping every %d frames\n", s_period);
     std::fflush(stderr);
@@ -67,7 +68,7 @@ struct ClassRow {
 
 // The component's embedded state node lives at comp+0x28 for every class in this
 // wave (ControllerComponent layout); the owning StateMachine carries the current
-// state id in its +0x0a byte. We read the StateMachineComponent instead, which is
+// state id in its +0x09 byte. We read the StateMachineComponent instead, which is
 // where the id is actually published — comp+0x28 is only the node.
 // Find a component of type `tid` on an entity (the +0x30 array / +0x38 count pair).
 Component* FindComp(ComponentEntity* ent, uint32_t tid) {
@@ -247,8 +248,7 @@ void DumpAll(int frame) {
                     grid && mw > 0 && radius > 0) {
                     // Retail resolves the list off the HERBALIST component's own
                     // description (comp+0x18), NOT the WorkPlaceComponent's — the work's
-                    // finder uses type id 0x1401c43a0, which is HerbalistComponent despite
-                    // the port naming its local `s_typeId_WorkplaceComponent`. `comp` here
+                    // finder uses type id 0x1401c43a0, which is HerbalistComponent. `comp` here
                     // is already that component.
                     const uint32_t tidHerbDesc = HerbalistDescription::TypeId();
                     HerbalistDescription* hdesc = nullptr;

@@ -7,14 +7,14 @@
 // PARENT `UI::Element` — READ, not inferred:
 //     ?_ParentTypeName@ContainerElement@UI@@CAPEBDXZ @0x180039c90 -> "Element"
 //
-// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, RECORDED, NOT USED (slots 1/2 keep
-// reading the minted `?_typeInfo@ContainerElement@UI@@…`, 0x1801f9dd8):
+// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, which the class's DEFINE_TYPE
+// (containerelement.cpp) carries (retail's `?_typeInfo@ContainerElement@UI@@…`, 0x1801f9dd8):
 //     ?_TypeName@ContainerElement@UI@@CAPEBDXZ       @0x180039c80 -> "ContainerElement"
 //     ?_ParentTypeName@ContainerElement@UI@@CAPEBDXZ @0x180039c90 -> "Element"
 //
 // `??_7ContainerElement@UI@@6B@` @ 0x1801564b0, TWELVE slots (B36_SLOTS.md
 // section 1; sizeof from `MOV EDX,0xd8` in slot 0 0x18003a050):
-//   [0] 0x18003a050  vector deleting dtor (deleting_dtor.cpp row)
+//   [0] 0x18003a050  vector deleting dtor (the class's own)
 //   [1] 0x180039cc0  TypeName      [2] 0x180039ca0  Type
 //   [3] 0x180116870  Element::Persist        INHERITED
 //   [4] 0x1800cc850  ComputeSize   [5] 0x1800cc620  ComputeLayout
@@ -26,7 +26,7 @@
 // own statics: every live ContainerElement -- built by the factory or by
 // `ContainerDescription::CreateInstance` -- wears the COMPILER's table. The
 // minted `??_7ContainerElement@UI@@6B@`, its RT_DELDTOR row 0x18003a050, the
-// ??0 / copy / ??1 doors and the slot doors are retired (ui-b.txt).
+// ??0 / copy / ??1 doors and the slot doors are retired.
 //
 // LAYOUT (RULE B6-8) — MOVED here from containerelement.cpp's file-local
 // constants. Evidence: `??0ContainerElement@UI@@QEAA@XZ` (0x1800ccb40), read as
@@ -55,10 +55,10 @@ public:
     // +0xc8 dword 0 ; +0xcc WORD 0 (both flags) ; +0xd0 dword 0. +0xc0/+0xc4
     // are NOT written (ContainerDescription::CreateInstance writes them).
     ContainerElement() : Element() {
-        _barSize      = 0;
-        _clampWidth   = 0;
-        _clampHeight  = 0;
-        _wheelImpulse = 0;
+        _barSize           = 0;
+        _allowShrinkWidth  = 0;
+        _allowShrinkHeight = 0;
+        _wheelImpulse      = 0;
     }
 
     // ---- the twelve slots, in measured order -------------------------------
@@ -87,29 +87,28 @@ public:
     // ---- non-virtual members -----------------------------------------------
     int32_t GetWidth() const  { return _requestedWidth; }         // 0x180039ee0 MOV EAX,[RCX+0xc0]
     int32_t GetHeight() const { return _requestedHeight; }        // 0x180039ef0 MOV EAX,[RCX+0xc4]
-    // Defined in ANOTHER BLOCK'S FILE (element.cpp, fragment pass F2); the
-    // door `RtUi_ContainerElement_SetOffsets` there delegates to it.
+    // Defined in ANOTHER BLOCK'S FILE (element.cpp, fragment pass F2).
     void SetOffsets(int32_t x, int32_t y);                        // 0x1800cc1e0
     // Exported, not ported (inlined by ComboDialog's ctor): declared, undefined.
     void SetSize(int32_t w, int32_t h);                           // 0x180039eb0
 
     ContainerElement(const ContainerElement& src);                // 0x180039f00  not ported (no caller)
     ContainerElement& operator=(const ContainerElement& src);     // 0x180039f90  not ported
-    // 0x180039cb0 -- over the minted `?_typeInfo@` record until the W3 fold.
+    // 0x180039cb0 -- TypeId (DECLARE_TYPE).
     // Retail's factory pair (B39_RULES D2), containerelement.cpp.
 
 private:
 
 public:
     // ---- the 0x18 bytes after Element --------------------------------------
-    int32_t  _requestedWidth;    // +0xc0  NOT written by the ctor; GetWidth
-    int32_t  _requestedHeight;   // +0xc4  NOT written by the ctor; GetHeight
-    int32_t  _barSize;           // +0xc8  ctor 0; the scroll-bar gutter
-    uint8_t  _clampWidth;        // +0xcc  ctor 0 (one WORD store with +0xcd)
-    uint8_t  _clampHeight;       // +0xcd  ctor 0
-    uint8_t  _padce[2];          // +0xce  written by nothing
-    int32_t  _wheelImpulse;      // +0xd0  ctor 0; ±7 per wheel event, spent one per frame
-    uint32_t _padd4;             // +0xd4  written by nothing
+    int32_t  _requestedWidth;     // +0xc0  NOT written by the ctor; GetWidth
+    int32_t  _requestedHeight;    // +0xc4  NOT written by the ctor; GetHeight
+    int32_t  _barSize;            // +0xc8  ctor 0; the scroll-bar gutter
+    uint8_t  _allowShrinkWidth;   // +0xcc  ctor 0 (one WORD store with +0xcd)
+    uint8_t  _allowShrinkHeight;  // +0xcd  ctor 0
+    uint8_t  _padce[2];           // +0xce  written by nothing
+    int32_t  _wheelImpulse;       // +0xd0  ctor 0; ±7 per wheel event, spent one per frame
+    uint32_t _padd4;              // +0xd4  written by nothing
 };
 
 static_assert(sizeof(ContainerElement) == 0xd8,
@@ -119,11 +118,11 @@ static_assert(offsetof(ContainerElement, _padce) == 0xCE, "ContainerElement::_pa
 static_assert(offsetof(ContainerElement, _padd4) == 0xD4, "ContainerElement::_padd4");
 static_assert(alignof(ContainerElement) == 8, "UI::ContainerElement aligns to 8");
 static_assert(offsetof(ContainerElement, _requestedWidth) == sizeof(Element), "");
-static_assert(offsetof(ContainerElement, _requestedWidth)  == 0xc0, "");
-static_assert(offsetof(ContainerElement, _requestedHeight) == 0xc4, "");
-static_assert(offsetof(ContainerElement, _barSize)         == 0xc8, "");
-static_assert(offsetof(ContainerElement, _clampWidth)      == 0xcc, "");
-static_assert(offsetof(ContainerElement, _clampHeight)     == 0xcd, "");
-static_assert(offsetof(ContainerElement, _wheelImpulse)    == 0xd0, "");
+static_assert(offsetof(ContainerElement, _requestedWidth)    == 0xc0, "");
+static_assert(offsetof(ContainerElement, _requestedHeight)   == 0xc4, "");
+static_assert(offsetof(ContainerElement, _barSize)           == 0xc8, "");
+static_assert(offsetof(ContainerElement, _allowShrinkWidth)  == 0xcc, "");
+static_assert(offsetof(ContainerElement, _allowShrinkHeight) == 0xcd, "");
+static_assert(offsetof(ContainerElement, _wheelImpulse)      == 0xd0, "");
 
 }  // namespace UI

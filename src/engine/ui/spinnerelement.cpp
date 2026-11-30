@@ -4,7 +4,7 @@
 //
 // `??_7SpinnerElement@UI@@6B@` (retail 0x180157660):
 //
-//   0  vector deleting dtor  0x18004b3b0  -> deleting_dtor.cpp row (this batch)
+//   0  vector deleting dtor  0x18004b3b0  the compiler's (virtual ~SpinnerElement)
 //   1  TypeName              0x18004b110  here
 //   2  Type                  0x18004b0f0  here
 //   4  ComputeSize           0x1800d83b0  here
@@ -14,9 +14,9 @@
 //
 // plus ??0SpinnerElement (0x1800d8670) and ??1SpinnerElement (0x1800d8640).
 //
-// ENDGAME B.3.6 block C5: the six slot bodies MOVED into the members of the
-// real `UI::SpinnerElement`; each registered door is a one-line QUALIFIED
-// delegation. The ctor / dtor stay doors (B4b-2).
+// ENDGAME B.3.6 block C5: the six slot bodies are the members of the real
+// `UI::SpinnerElement`. The ctor is inline in SpinnerElement.h; the dtor is in
+// this file.
 //
 // A spinner is THREE children and one int, exactly as
 // src/engine/ui/SpinnerElement.h describes: children[0] is the
@@ -54,14 +54,23 @@ namespace {
 constexpr int kIncrement = 0xC0;
 static_assert(kIncrement == offsetof(UI::SpinnerElement, _increment), "");
 
+// EXT SEAM (NOT RETAIL): ext.phone_menu's side-by-side buttons (SpinnerElement.h `_extSideBySide`).
+bool SideBySide() {
+    const bool* on = UI::SpinnerElement::_extSideBySide;
+    return on != nullptr && *on;
+}
 
 }  // namespace
 
 namespace UI {
 
+// EXT SEAM (NOT RETAIL, issue #73): ext.phone_menu's touch size, null by default (SpinnerElement.h);
+// set by Ext::PhoneMenu::Sync.
+const bool* SpinnerElement::_extSideBySide = nullptr;
+
 // [4] 0x1800d83b0
 void SpinnerElement::ComputeSize() {
-    if ((_flags & kFlagNeedsSizeCalc) == 0) return;
+    if ((_flags & UI::kElementFlagNeedsSizeCalc) == 0) return;
 
     Element* const* kids = _children.GetData();
 
@@ -70,12 +79,23 @@ void SpinnerElement::ComputeSize() {
     InlineGetPaddedSize(kids[1], &w1, &h1);
     InlineGetPaddedSize(kids[2], &w2, &h2);
 
+    if (SideBySide()) {
+        // EXT SEAM: the edit field, then up, then down, in one row.
+        _layoutWidth = w0 + w1 + w2;
+        int32_t h = h0;
+        if (h < h1) h = h1;
+        if (h < h2) h = h2;
+        _flags &= ~UI::kElementFlagNeedsSizeCalc;
+        _layoutHeight = h;
+        return;
+    }
+
     if (w2 < w1) w2 = w1;
     _layoutWidth = w2 + w0;
 
     int32_t h = h2 + h1;
     if (h < h0) h = h0;
-    _flags &= ~kFlagNeedsSizeCalc;
+    _flags &= ~UI::kElementFlagNeedsSizeCalc;
     _layoutHeight = h;
 }
 
@@ -98,17 +118,27 @@ void SpinnerElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t 
     const int32_t aw = (right  - _rightPad)  - px;
     const int32_t ah = (bottom - _bottomPad) - py;
 
-    if ((_flags & kFlagStretchX) != 0) w = aw;
-    if ((_flags & kFlagStretchY) != 0) h = ah;
+    if ((_flags & UI::kElementFlagAlignArg1) != 0) w = aw;
+    if ((_flags & UI::kElementFlagAlignArg2) != 0) h = ah;
 
     switch (align) {
-        case 1: case 4: case 7: px = ((aw >> 1) - (w >> 1)) + px; break;
-        case 2: case 5: case 8: px = (right - _rightPad) - w; break;
+        case ElementDescription::TopCenter:
+        case ElementDescription::MidCenter:
+        case ElementDescription::BottomCenter:
+            px = ((aw >> 1) - (w >> 1)) + px;
+            break;
+        case ElementDescription::TopRight:
+        case ElementDescription::MidRight:
+        case ElementDescription::BottomRight:
+            px = (right - _rightPad) - w;
+            break;
         default: break;
     }
-    if (align > 2) {
-        if (align < 6)      py = ((ah >> 1) - (h >> 1)) + py;
-        else if (align < 9) py = (bottom - _bottomPad) - h;
+    if (align > ElementDescription::TopRight) {
+        if (align < ElementDescription::BottomLeft)
+            py = ((ah >> 1) - (h >> 1)) + py;
+        else if (align <= ElementDescription::BottomRight)
+            py = (bottom - _bottomPad) - h;
     }
 
     _layoutTop    = py;
@@ -120,12 +150,21 @@ void SpinnerElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t 
     int32_t ew = 0, eh = 0;
     InlineGetPaddedSize(kids[0], &ew, &eh);          // only the WIDTH is used
     int32_t bw = 0, bh = 0;
-    InlineGetPaddedSize(kids[1], &bw, &bh);          // only the HEIGHT is used
+    InlineGetPaddedSize(kids[1], &bw, &bh);          // only the HEIGHT is used (retail's arm)
     int32_t dw = 0, dh = 0;
     InlineGetPaddedSize(kids[2], &dw, &dh);          // measured and discarded
 
     const int32_t xmid = ew + _layoutLeft;
     const int32_t ymid = _layoutTop + bh;
+
+    if (SideBySide()) {
+        // EXT SEAM: up at the edit field's right, down at up's right.
+        const int32_t xdown = xmid + bw;
+        _children.GetData()[0]->ComputeLayout(_layoutLeft, _layoutTop, xmid, _layoutBottom);
+        _children.GetData()[1]->ComputeLayout(xmid, _layoutTop, xdown, _layoutBottom);
+        _children.GetData()[2]->ComputeLayout(xdown, _layoutTop, _layoutRight, _layoutBottom);
+        return;
+    }
 
     // The array is RE-READ before each of the three calls (slot 5, virtual).
     _children.GetData()[0]->ComputeLayout(_layoutLeft, _layoutTop, xmid, _layoutBottom);
@@ -184,9 +223,9 @@ void SpinnerElement::Update(const System::Time& time, UserInterface* ui,
     }
 
     int32_t step;
-    if ((_children.GetData()[1]->_flags & kFlagWasActivated) != 0) {
+    if ((_children.GetData()[1]->_flags & UI::kElementFlagWasActivated) != 0) {
         step = _increment;
-    } else if ((_children.GetData()[2]->_flags & kFlagWasActivated) != 0) {
+    } else if ((_children.GetData()[2]->_flags & UI::kElementFlagWasActivated) != 0) {
         step = -_increment;
     } else {
         return;
@@ -200,11 +239,11 @@ void SpinnerElement::Update(const System::Time& time, UserInterface* ui,
     UserInterface::Event ev;
     ev.dialog   = dialog->Get();
     ev.element  = this;
-    ev.eventId  = 0x15;
-    ev.arg14    = _elementId;
-    ev.arg18    = state.mouseX;
-    ev.arg1C    = state.mouseY;
-    ev.arg20    = 0;
+    ev.eventId  = UI::EventId::ValueChanged;
+    ev.elementId    = _elementId;
+    ev.mouseX    = state.mouseX;
+    ev.mouseY    = state.mouseY;
+    ev.value    = 0;
     ev.userData = nullptr;
     rtcoll::RtColl_ArraySetSizeFill_180033690(&ui->_events, ui->_events._size + 1, &ev);
 }

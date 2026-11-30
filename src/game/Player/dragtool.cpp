@@ -4,12 +4,12 @@
 // DragTool (ABSTRACT, 0x38 bytes) — base class for click-and-drag placement tools.
 // Extends Tool (0x28 bytes), vtable at 0x140161c10 (15 slots).
 //
-// Sub-classes: BridgeTool, RoadTool, WallTool, etc.
+// Sub-classes: BridgeTool, RoadTool, RemovalTool, FencedTool, DragPlacementTool (and the ext RoadUpgradeTool).
 // DragTool::OnKey implements the shared drag lifecycle:
 //   1. key==0 (key up): close dialog if open, check Released -> reset dragState
-//   2. key!=0 && dragState==0 (idle): check Pressed -> pick start cell, open dialog
-//   3. key!=0 && dragState==1 (dragging): update end cell, call virtual BuildPath,
-//      update UI via operator_impl_fc60, handle release -> commit or cancel
+//   2. key!=0 && dragState==Idle: check Pressed -> pick start cell, open dialog
+//   3. key!=0 && dragState==Dragging: update end cell, call virtual CalcCost,
+//      update UI via PlayerToolManager::UpdateCreateBar, handle release -> commit (CalcPath) or cancel
 //
 // Decompiled from Application-x64.exe.
 
@@ -27,6 +27,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "ui/UserInterface.h"   // ENDGAME B.3.6 UI callers (K4)
 #include "input/Input.h"        // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 #include "Object/exe_type.h"   // DEFINE_EXE_ABSTRACT_TYPE
 #include "Game/PlayerToolManager.h"
 #include "Component/ToolbarDescription.h"
@@ -46,28 +47,26 @@ DEFINE_EXE_ABSTRACT_TYPE(DragTool, "Tool")
 // [6] 0x1400fc6b0 OnKey and [9] 0x1400fc640 OnCancel: bodies below.
 
 // ============================================================
-// Exe helpers, called by name (Player/exe_bodies.h):
-//   0x140101270 PlayerRay_ScreenToCell_101270 -- ray-picks the map cell under the
-//               cursor: row*gridSize + col, or -1 if off-map
-//   0x1400ff9e0 ToolUI_OpenToolDialog_ff9e0 -- closes an existing dialog, loads
+// Exe helpers, called by name:
+//   0x140101270 PlayerRay_ScreenToCell_101270 (Player/exe_bodies.h) -- ray-picks the
+//               map cell under the cursor: row*gridSize + col, or -1 if off-map
+//   0x1400ff9e0 PlayerToolManager::OpenToolDialog -- closes an existing dialog, loads
 //               "Dialog/CreateBar.rsc", creates the DialogInstance with its ToolUI
 //               child, adds it to the UI manager. Args: (dialogIBP_ptr, retval_ptr,
 //               descriptionPtr)
-//   0x1400ffbf0 DragTool_PlayTickSound_ffbf0 -- the "tick" when endCell changes
+//   0x1400ffbf0 PlayerToolManager::PlayTickSound -- the "tick" when endCell changes
 //               during a drag (a timer at +0x48 on the IBP storage stops rapid-fire)
-//   0x140005160 DragTool_FindDescription_5160 -- the description (DAT_1401c7f58)
-//               search; the found pointer lands in retval
-//   0x1400ffc60 UpdateToolUI_fc60 (operator_impl_fc60) -- cost text, status text,
-//               icon tint and screen position of the placement dialog
-//   0x1400ff980 DragTool_CloseToolDialog_ff980 -- closes the dialog if open, nulls
+//   0x140005160 ComponentDescription::FindDescription<ToolbarDescription> -- the
+//               description (DAT_1401c7f58) search
+//   0x1400ffc60 PlayerToolManager::UpdateCreateBar (operator_impl_fc60) -- cost text,
+//               status text, icon tint and screen position of the placement dialog
+//   0x1400ff980 PlayerToolManager::CloseToolDialog -- closes the dialog if open, nulls
 //               the IBP
 //   0x1401000f0 DragTool_PlayPlaceSound_1000f0 / 0x140100140
-//   DragTool_PlayErrorSound_100140 -- the place / error sounds (sound ids at
-//               g_pKeyMapSingleton + 0x88 / + 0x90)
-// All eight are registered, so the SA no-op fallbacks that used to stand in for a
-// null resolve are gone with the resolver.
-// Import slot 0x1401513f8 (Volume::Box::Box) is NOT filled in standalone (a STUB):
-// its reader below is its null arm.
+//   DragTool_PlayErrorSound_100140 (Player/exe_bodies.h) -- the place / error sounds
+//               (sound ids at g_pKeyMapSingleton + 0x88 / + 0x90)
+// Import slot 0x1401513f8 (Volume::Box::Box) is RtVolume_Box_Ctor (volume/Volume.h):
+// it builds the empty box below.
 // ============================================================
 
 // ============================================================
@@ -88,16 +87,16 @@ static inline const Input::KeyMap* GetKeyMap() {
 //   key != 0: key-down / held event (mouse button pressed/held)
 //
 // State machine:
-//   dragState==0 (idle):
+//   dragState==Idle:
 //     On key-down with Pressed(0,5): pick start cell, set startCell=endCell,
-//     if valid: set dragState=1, open dialog
+//     if valid: set dragState=Dragging, open dialog
 //
-//   dragState==1 (dragging):
+//   dragState==Dragging:
 //     Ensure dialog is open, pick current cell, update endCell
 //     If endCell changed: play tick, update lastEndCell
 //     Call virtual CalcCost (+0x70) for segment count + path type
 //     Find description, extract cost string
-//     Call UpdateToolUI for UI overlay
+//     Call PlayerToolManager::UpdateCreateBar for UI overlay
 //     On release: check singleClick behavior
 //
 //   key==0: close dialog if open, if Released(0,5): reset dragState+singleClick
@@ -112,26 +111,26 @@ char DragTool::OnKey(char key) {
 
         // Close dialog if the manager holds one
         // Original: CMP [RBX], 0 — dereferences the manager's +0x00
-        if (dialogPtr != nullptr && dialogPtr->field_0x00 != nullptr) {
-            Object::InternalPtr<UI::DialogInstance> tempIBP(dialogPtr->field_0x00);
+        if (dialogPtr != nullptr && dialogPtr->toolDialog != nullptr) {
+            Object::InternalPtr<UI::DialogInstance> tempIBP(dialogPtr->toolDialog);
             GameUpdateLoop::_singleton->m_userInterface->CloseDialog(&tempIBP);
-            dialogPtr->field_0x00 = nullptr;   // write the null IBP back
+            dialogPtr->toolDialog = nullptr;   // write the null IBP back
         }
 
         // Check if the primary action button was released
         // ENDGAME B.3.7: fn_KeyMap_Released was bound only to the unregistered exe
         // slot 0x1401528f0 and was always null, so this reset never ran; the member
         // call restores retail's key-up path (CALLER_SURFACE.md 6, defect 1).
-        if (keyMap->Released(0, 5)) {
+        if (keyMap->Released(0, ToUnderlying(GameKey::MouseLeft))) {
             // Reset both dragState and singleClick (original does MOV word [self+0x28], 0)
-            dragState = 0;
+            dragState = DragState::Idle;
             singleClick = 0;
         }
     }
-    else if (dragState == 0) {
+    else if (dragState == DragState::Idle) {
         // ---- Idle state: check for drag start ----
         // KeyMap::Pressed at dispatch 0x140151758 — checks if button newly pressed
-        bool pressed = keyMap->Pressed(0, 5);
+        bool pressed = keyMap->Pressed(0, ToUnderlying(GameKey::MouseLeft));
         if (pressed) {
             int cell = PlayerRay_ScreenToCell_101270(keyMap);
             startCell = cell;
@@ -139,7 +138,7 @@ char DragTool::OnKey(char key) {
 
             if (cell >= 0) {
                 // Begin dragging: set state, open placement dialog
-                dragState = 1;
+                dragState = DragState::Dragging;
                 singleClick = 0;
                 UI::DialogInstance* retval;
                 // Original: FUN_1400ff9e0(*(longlong**)(self+0x10), &retval, *(self+0x20))
@@ -152,7 +151,7 @@ char DragTool::OnKey(char key) {
 
         // Ensure dialog is open (re-open if it was somehow closed)
         // Original: CMP [manager], 0
-        if (dialogPtr->field_0x00 == nullptr) {
+        if (dialogPtr->toolDialog == nullptr) {
             UI::DialogInstance* tempStr;
             dialogPtr->OpenToolDialog(&tempStr, descriptionPtr);
         }
@@ -204,7 +203,7 @@ char DragTool::OnKey(char key) {
             ::Box box;              // Volume::Box
             RtVolume_Box_Ctor(&box);   // ??0Box@Volume@@QEAA@XZ 0x180011ea0 (import 0x1401513f8, 0x1400fc890): the empty box
 
-            // ---- Call UpdateToolUI (operator_impl_fc60 at 0x1400ffc60) ----
+            // ---- Call PlayerToolManager::UpdateCreateBar (operator_impl_fc60 at 0x1400ffc60) ----
             dialogPtr->UpdateCreateBar(// param_1
                 tileH[0],                              // param_2
                 tileW[0],                              // param_3
@@ -224,7 +223,7 @@ char DragTool::OnKey(char key) {
         if (singleClick != 0) {
             // Single-click mode: waiting for second click to confirm placement.
             // Original uses KeyMap::Pressed (dispatch 0x140151758).
-            bool pressed = keyMap->Pressed(0, 5);
+            bool pressed = keyMap->Pressed(0, ToUnderlying(GameKey::MouseLeft));
             if (pressed) {
                 if (currentCell < 0) {
                     // Invalid target cell
@@ -242,7 +241,7 @@ char DragTool::OnKey(char key) {
 
                 // Reset both dragState and singleClick, close dialog
                 // Original: MOV word ptr [RDI + 0x28], 0x0
-                dragState = 0;
+                dragState = DragState::Idle;
                 singleClick = 0;
                 dialogPtr->CloseToolDialog();
             }
@@ -251,9 +250,9 @@ char DragTool::OnKey(char key) {
             // Original checks: Released(0,5) || GetValue(0,5)==0
             // ENDGAME B.3.7: Released used to be always false (see the key-up
             // branch above); it now reports the release itself.
-            bool released = keyMap->Released(0, 5);
+            bool released = keyMap->Released(0, ToUnderlying(GameKey::MouseLeft));
             if (!released) {
-                short value = keyMap->GetValue(0, 5);
+                short value = keyMap->GetValue(0, ToUnderlying(GameKey::MouseLeft));
                 released = (value == 0);
             }
 
@@ -279,7 +278,7 @@ char DragTool::OnKey(char key) {
                     // Close dialog and reset dragState
                     // Original: MOV byte ptr [RDI + 0x28], 0x0 (only dragState, keeps singleClick)
                     dialogPtr->CloseToolDialog();
-                    dragState = 0;
+                    dragState = DragState::Idle;
                 }
             }
         }
@@ -299,14 +298,14 @@ char DragTool::OnKey(char key) {
 // The Tool_Ret0 stub in that slot meant a right-click mid-drag tore the tool down
 // with the cost dialog still open — the "icon left on screen" dismiss bug.
 char DragTool::OnCancel() {
-    if (dragState == 0) return 0;
-    dragState = 0;
+    if (dragState == DragState::Idle) return 0;
+    dragState = DragState::Idle;
     singleClick = 0;   // retail: MOV word ptr [self+0x28], 0
     PlayerToolManager* owner = dialogPtr;
-    if (owner && owner->field_0x00) {
-        Object::InternalPtr<UI::DialogInstance> tempIBP(owner->field_0x00);
+    if (owner && owner->toolDialog) {
+        Object::InternalPtr<UI::DialogInstance> tempIBP(owner->toolDialog);
         GameUpdateLoop::_singleton->m_userInterface->CloseDialog(&tempIBP);
-        owner->field_0x00 = nullptr;
+        owner->toolDialog = nullptr;
     }
     return 1;
 }

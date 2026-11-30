@@ -1,12 +1,8 @@
 // src/game/Work/work_base_reimpl.cpp
 // Shared Work base-class / ECS helpers referenced from many Work classes.
 //
-// These exe sub-helpers are resolved via ResolveAddr(Module::Exe, 0xADDR) from
-// nearly every src/game/Work/*.cpp. They resolve to 0 (silently skipped) unless
-// registered.
-// This file provides faithful reimplementations and a single registration point
-// (RegisterWorkBaseBatch in standalone/reg_work_base.cpp) so the shared call sites
-// fire real logic in the standalone exe.
+// These exe sub-helpers are called by name from nearly every src/game/Work/*.cpp.
+// This file provides their faithful reimplementations.
 //
 #include "Work/exe_bodies.h"
 // Wave 2 (Work) — shared base-helper sub-batch. Each function is a 1:1 port of the
@@ -17,8 +13,8 @@
 #include "Entity/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "system/MemoryAllocator.h"
-#include "Action/exe_bodies.h"      // B3R: Pf_IsDstReachable_f810, Pf_ZoneRefresh_9c480
-#include "Component/exe_bodies.h"   // B3R: FloorComponent_FindResData
+#include "Action/exe_bodies.h"
+#include "Component/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include <cstdint>
 #include <cmath>
@@ -41,6 +37,7 @@
 #include "Component/MapComponent.h"                  // B4 WORK-c: Work::InitFromEntity
 #include "Action/Action.h"
 #include "Game/Map.h"                                // B4 WORK-c: Map, MapCell
+#include "ext/winter_ice/walk_type.h"   // EXT SEAM (NOT RETAIL, WINTERICE.md 5.2): ext.walk_on_ice, a frozen lake cell reads as type 9
 
 
 // (FUN_140002ed0 = ComponentEntity::FindComponent<InteractComponent>(): its B4 FORWARD
@@ -62,29 +59,29 @@
 // real leaf (LocationWork / ClearStorage / FireWork) through `Work(void*)`.
 void Work::InitFromEntity(ComponentEntity* const* pEntityIBP) {
     ComponentEntity* const* entityRef = pEntityIBP;   // LEFT: SIG Work::InitFromEntity(void*) / Work(void*): the leaves' builders (resourceproduce_creatework.cpp, tradecomponent_states.cpp, cropfieldcomponent_states.cpp ...) hand the entity reference untyped
-    field_10 = nullptr;
-    field_10 = *entityRef;   // 0x1400f731a MOV RAX,[RSI]: no test (B6 14d G21)
-    field_18 = nullptr;
-    field_20 = -1;
-    field_24 = 0;
-    field_28 = -1;
-    field_2c = 0;
-    field_30._ticks = 0;
-    field_38._ticks = 0;
-    field_40 = 0;
+    _entity = nullptr;
+    _entity = *entityRef;   // 0x1400f731a MOV RAX,[RSI]: no test (B6 14d G21)
+    _workComponent = nullptr;
+    _workId = -1;
+    _queueOrder = 0;
+    _cell = -1;
+    _lastRejectStep = 0;
+    _waitTime._ticks = 0;
+    _waitBaseTime._ticks = 0;
+    _tooFarCount = 0;
 
-    if (field_10 != nullptr) {
+    if (_entity != nullptr) {
         // 0x140004680 = FindComponent<MapComponent>, called twice as retail does
         // (0x1400f7361 / 0x1400f737f); the first result is tested (0x1400f7366), the
         // second and [0x1401c3dd8]+0xf8 are read with no test (0x1400f7390-0x1400f73b0).
-        if (field_10->FindComponent<MapComponent>() != nullptr) {
-            MapComponent* footprint = field_10->FindComponent<MapComponent>();
+        if (_entity->FindComponent<MapComponent>() != nullptr) {
+            MapComponent* footprint = _entity->FindComponent<MapComponent>();
             Map* map = GameUpdateLoop::_singleton->m_game;
-            field_28 = (((int)footprint->tileY1 >> 1) + (int)footprint->tileY0) * map->size +
+            _cell = (((int)footprint->tileY1 >> 1) + (int)footprint->tileY0) * map->size +
                        (((int)footprint->tileX1 >> 1) + (int)footprint->tileX0);
         }
         // 0x140003050 = FindComponent<WorkComponent>, on the entity re-read from *param_2.
-        field_18 = (*entityRef)->FindComponent<WorkComponent>();
+        _workComponent = (*entityRef)->FindComponent<WorkComponent>();
     }
 }
 
@@ -103,7 +100,7 @@ void Work::InitFromEntity(ComponentEntity* const* pEntityIBP) {
 // The receiver is the action stack embedded in CharacterComponent at +0x48
 // (CharacterComponent::actionStack, Action.h's ActionStack).
 void ActionStack::Clear() {
-    // ⚠ Retail re-reads BOTH the array pointer (*param_1) and the capacity
+    // ⚠ Retail re-reads BOTH the array pointer (*param_1) and the count
     // ((int)param_1[1]) on EVERY iteration — the +0x40 Cancel vcalls below can
     // push onto this same list (FUN_1400c54e0) and grow/realloc it mid-loop.
     // An earlier port cached both once; the first cancel-push that forced a
@@ -125,18 +122,13 @@ void ActionStack::Clear() {
         *slot = ::Object::InternalPtr<Action>(nullptr);
     }
     current = -1;
-    if (field_0x10 != nullptr) {
-        field_0x10.DeletePtr();
+    if (completionAction != nullptr) {
+        completionAction.DeletePtr();
         Action* nul = nullptr;
         new (&nul) ::Object::InternalBasePtr(nullptr);
-        field_0x10 = nul;
+        completionAction = nul;
     }
 }
-
-// standalone/work_ser_probe.cpp - BANISHED_WORK_SER_PROBE=1 stale-target census.
-// ⚠ NOT a null-guard on the derefs below: with the env var unset (the default) this
-// returns immediately and the faithful retail deref stands untouched. It exists only
-// to turn "save crashed" into a log line naming the stale Work while diagnosing.
 
 // Reimpl of FUN_1400f7400 (Work::Serialize) — serialize a Work task (version 3 stream).
 // Two task-target IBPs at +0x10 (must derive ComponentEntity) and +0x18 (must derive
@@ -149,27 +141,27 @@ void Work::Persist(IO::Stream& stream) {
     // +0x10 / +0x18 are InternalPtrs retail serializes through
     // InternalBasePtr::Serialize (the typed wrapper's Serialize(ser, typeId) hides
     // it; the tree validates with IsDerivedFromNullSafe below).
-    field_10.Object::InternalBasePtr::Serialize(ser);
-    if (field_10) {
-        if (!Object::IsDerivedFromNullSafe(field_10.Get(), ComponentEntity::TypeId()))
-            field_10 = nullptr;
+    _entity.Object::InternalBasePtr::Serialize(ser);
+    if (_entity) {
+        if (!Object::IsDerivedFromNullSafe(_entity, ComponentEntity::TypeId()))
+            _entity = nullptr;
     }
-    field_18.Object::InternalBasePtr::Serialize(ser);
-    if (field_18) {
-        if (!Object::IsDerivedFromNullSafe(field_18.Get(), WorkComponent::TypeId()))
-            field_18 = nullptr;
+    _workComponent.Object::InternalBasePtr::Serialize(ser);
+    if (_workComponent) {
+        if (!Object::IsDerivedFromNullSafe(_workComponent, WorkComponent::TypeId()))
+            _workComponent = nullptr;
     }
-    ser.Serialize(field_20, nullptr);
-    ser.Serialize(field_28, nullptr);
+    ser.Serialize(_workId, nullptr);
+    ser.Serialize(_cell, nullptr);
     int ver = ser.GetVersion();
     if (ver < 1)
-        field_24 = field_20;
+        _queueOrder = _workId;
     else
-        ser.Serialize(field_24, nullptr);
+        ser.Serialize(_queueOrder, nullptr);
     if (ser.GetVersion() > 2) {
-        field_30.Serialize(ser);
-        field_38.Serialize(ser);
-        ser.Serialize(field_40, nullptr);
+        _waitTime.Serialize(ser);
+        _waitBaseTime.Serialize(ser);
+        ser.Serialize(_tooFarCount, nullptr);
     }
 }   // ~Serializer after the last field, as retail
 
@@ -181,9 +173,7 @@ bool Work::ValidateTask(void* /*unusedRdx*/, CitizenComponent** citizen, Complet
     if (!(*citizen)->IsA(CitizenComponent::TypeId())) return false;
 
     CharacterComponent* character = (*citizen)->character.Get();
-    // 0x1401c5e50 (CompleteTask's own cell) is UNREGISTERED -- the old raw-.rdata read
-    // always failed and fell through to this same CompleteTask::TypeId() call, so
-    // calling it directly is not a behaviour change (ENDGAME B.3.9 D5 note).
+    // 0x1401c5e50 (CompleteTask's own cell): CompleteTask::TypeId().
     uint32_t completeTaskTid = CompleteTask::TypeId();
     // The bound (+0x60 + 1) is re-read every pass, as retail (0x1400f7204).
     for (int i = 0; i < character->actionStack.current + 1; i++) {
@@ -191,7 +181,7 @@ bool Work::ValidateTask(void* /*unusedRdx*/, CitizenComponent** citizen, Complet
         // The tid arm is the tree's guard; retail calls IsDerivedFrom directly.
         CompleteTask* task = (completeTaskTid && Object::IsDerivedFromNullSafe(action, completeTaskTid))
                                  ? static_cast<CompleteTask*>(action) : nullptr;
-        if (task != nullptr && task->taskIndex == field_20) {
+        if (task != nullptr && task->taskIndex == _workId) {
             if (out) *out = task;
             return true;
         }
@@ -218,8 +208,8 @@ int Map::CalcDistance(uint32_t cellA, uint32_t cellB) {
     return cost;
 }
 
-// FUN_14009c480 — connectivity/zone refresh for the (pathType, destCell, srcCell) query:
-// Pf_ZoneRefresh_9c480 (Action/exe_bodies.h), called by name with all four arguments.
+// FUN_14009c480 — connectivity/zone refresh: Map::FillZones (Game/Map.h), called by name
+// with no arguments.
 
 // Reimpl of FUN_1400a00f0 (Map::CanPathTo / WorldGrid_ValidateCell) — are two cells
 // mutually reachable? Refreshes connectivity (FUN_14009c480), then ORs the two cells'
@@ -229,7 +219,7 @@ int Map::CalcDistance(uint32_t cellA, uint32_t cellB) {
 // Caller: bool fn(Map* map, uint32_t pathType, uint32_t destCell, int srcCell)
 //   (low byte of the returned uint64 is the bool; the WorldGrid_ValidateCell int-variant
 //    callers read the low 32 bits).
-uint64_t Map::ValidateCell(uint32_t pathType, uint32_t destCell, int srcCell) {
+uint64_t Map::ValidateCell(PathBits passFlags, uint32_t destCell, int srcCell) {
     // 0x1400a00f0 tests neither cell: FillZones, then [RCX+0x80] indexed by both
     // (B9 RES row 1120 dropped the port's range test; its route, a FindComponent<MapComponent>
     // with an unfilled type id, no longer exists).
@@ -240,14 +230,14 @@ uint64_t Map::ValidateCell(uint32_t pathType, uint32_t destCell, int srcCell) {
     const MapCell& recSrc  = cells.GetData()[srcCell];
     const MapCell& recDest = cells.GetData()[static_cast<int>(destCell)];
 
-    uint32_t typeSrc  = 1u << (recSrc.terrainType & 0x1f);
-    uint32_t typeDest = 1u << (recDest.terrainType & 0x1f);
-    uint32_t combined = typeDest | typeSrc;
-    uint64_t ret = combined;
+    PathBits typeSrc  = PathBitOf(Ext::WalkOnIce::TypeOf(recSrc));
+    PathBits typeDest = PathBitOf(Ext::WalkOnIce::TypeOf(recDest));
+    PathBits combined = typeDest | typeSrc;
+    uint64_t ret = Bits(combined);
 
-    uint32_t mask = pathType | combined;
-    if ((mask & typeDest) && (mask & typeSrc)) {
-        if (mask & 0x1e0u) return (ret & 0xffffffffffffff00ull) | 1u;
+    PathBits mask = passFlags | combined;
+    if (Any(mask & typeDest) && Any(mask & typeSrc)) {
+        if (Any(mask & PathBits::Zoneless)) return (ret & 0xffffffffffffff00ull) | 1u;
         uint16_t regionDest = recDest.zone;
         if (regionDest != 0) {
             uint16_t regionSrc = recSrc.zone;

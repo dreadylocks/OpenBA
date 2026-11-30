@@ -4,15 +4,17 @@
 // EditTool (0x38 bytes) extends Tool (0x28 bytes) directly.
 // Handles entity selection and editing in-game.
 //
-// Vtable at 0x140161ca0 (13 slots). Four are reimplemented here:
-//   Slot0   Dtor       (0x14002db00) — scalar deleting destructor
+// Vtable at 0x140161ca0 (14 slots). Four are reimplemented here:
+//   Slot5   Shutdown   (0x1400fd2e0) — deselect + close the info dialog
 //   Slot6   OnKey      (0x1400fd030) — entity selection via ray picking
-//   Slot7   Startup    (0x1400fcda0) — dialog positioning near entity
-//   Slot10  Serialize  (0x1400fd290) — compare entity reference
+//   Slot7   Update     (0x1400fcda0) — dialog positioning near entity
+//   Slot10  IsSelected (0x1400fd290) — compare entity reference
+// Slot0, the scalar deleting destructor (0x14002db00), is defaulted in EditTool.h.
 //
 // Decompiled from Application-x64.exe.
 
 #include "Player/edittool_funcs.h"
+#include "Player/edittool_anchor.h"   // review F-166: the citizen fallback's display test
 #include "options.h"
 #include "EditTool.h"
 #include "Player/dragtool.h"   // Tool + DragTool (ENDGAME B.3.8 TOOL)
@@ -39,11 +41,13 @@
 #include "ui/UserInterface.h"  // ENDGAME B.3.6 UI callers (K4)
 #include "picking/Scene.h"     // ENDGAME B.3.7 callers (K2)
 #include "input/Input.h"       // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 #include "video/Device.h"   // ENDGAME B.3.9 SS2: Video::Device::_singleton
 #include "Entity/ComponentEntity.h"
 #include "Game/WorldGeometry.h"
 #include "ext/registry.h"                 // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): Ext::Ext()
 #include "ext/eye_camera/eye_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): ext.eye_camera's followed entity
+#include "ext/radius_all/radius_all.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/RADIUSALL.md): ext.radius_all's Shift+click
 #include "Game/Map.h"
 #include "Game/PlayerController.h"   // PlayerController::WorldToScreen (0x140098210)
 
@@ -81,18 +85,18 @@ bool EditTool::IsSelected(ComponentEntity* const* ref) {
 }
 
 // ============================================================
-// Exe helpers for Startup and OnKey, called by name (Player/exe_bodies.h unless
+// Exe helpers for Update and OnKey, called by name (Player/exe_bodies.h unless
 // noted):
-//   0x140100380 PlayerScreenRect_Entity_0380 -- entity screen bounding rectangle
-//   0x140098210 PlayerScreenRect_WorldToScreen_098210 -- project a world Vector3
-//               through the camera (citizen fallback, TryProjectEntityModelPos)
+//   0x140100380 PlayerScreenRect_EntityRect_0380 -- entity screen bounding rectangle
+//   0x140098210 PlayerController::WorldToScreen (Game/PlayerController.h) -- project a
+//               world Vector3 through the camera (citizen fallback, TryProjectEntityModelPos)
 //   0x140066800 EntityUI::SetPinned -- check the pin box, sync the pin
 //   0x1401005a0 PlayerRay_GetMouseRay_1005a0 -- camera ray from the mouse position
-//   0x1400aa530 PlayerRay_TerrainMarch_aa530 -- map hit test (was a dropped-page
-//               typo 0x14010a530 once; the CALL at 0x1400fd12a in EditTool_Draw)
-//   0x1400a0280 PlayerEdit_EntityAtCell_a0280 -- entity at a world cell
-//   0x1400fcb40 HighlightClear_Impl -- clear the selection highlight
-//   0x1400fd3b0 EditTool_SelectEntity_Impl (Dialog/exe_bodies.h)
+//   0x1400aa530 WorldGeometry::TerrainMarch (Game/WorldGeometry.h) -- map hit test (was a
+//               dropped-page typo 0x14010a530 once; the CALL at 0x1400fd12a in EditTool::OnKey)
+//   0x1400a0280 Map::EntityAtCell (Game/Map.h) -- entity at a world cell
+//   0x1400fcb40 EditTool::HighlightClear (tool_base_render.cpp) -- clear the selection highlight
+//   0x1400fd3b0 EditTool::SelectEntity (Dialog/edittool_select.cpp)
 // Import slots: 0x1401528a8 Volume::Rectangle's ctor (RtVolume_Rectangle_Ctor),
 // 0x140152a98 Object::Base::IsDerivedFrom (Object::IsDerivedFromNullSafe),
 // 0x140152a90 Object::InternalBasePtr's ctor (placement new).
@@ -103,7 +107,7 @@ bool EditTool::IsSelected(ComponentEntity* const* ref) {
 // ============================================================
 
 // ============================================================
-// EditTool::Startup (vtable +0x38, Slot7) — Dialog positioning near entity
+// EditTool::Update (vtable +0x38, Slot7) — Dialog positioning near entity
 // ============================================================
 // Gets dialog controller via IBP at self+0x28, casts with IsDerivedFrom
 // to ToolUI and PageToggleUI types. If ToolUI controller's flag at +0x40
@@ -111,13 +115,11 @@ bool EditTool::IsSelected(ComponentEntity* const* ref) {
 //
 // Original: 0x1400fcda0
 // Per-frame selection-outline follow re-sync (tool_base_render.cpp). Keeps a
-// moving selected entity's yellow outline glued to it as it walks. Self-gates on
-// BANISHED_SELECTION_OUTLINE, so it is a no-op on the shipping default path.
+// moving selected entity's yellow outline glued to it as it walks. A no-op when
+// nothing is selected or the selected entity's highlight is not active.
 extern "C" void HighlightFollow_Impl(EditTool* self);
 
-// Resolve the ModelComponent class type-id: prefer the raw .rdata DWORD; in the
-// standalone exe that constant is null, so fall back to the live factory tree by
-// name (the same reason 0x140003f60's registered reimpl finds nothing in SA).
+// Resolve the ModelComponent class type-id from the class's record.
 static uint32_t ModelComponentTypeId() {
     return ModelComponent::TypeId();   // ENDGAME B.3.8 callers: the class's record
 }
@@ -127,13 +129,14 @@ static uint32_t ModelComponentTypeId() {
 // static footprint / model box). Reads the origin (translation) of the entity's
 // ModelComponent world Transform — ModelComponent+0x148 is a Math::Transform (0x1C),
 // whose last 3 floats (+0x158/+0x15c/+0x160) are the world x/y/z — and projects it
-// through the camera. Returns false (caller leaves the panel at its default position)
-// if the component is missing or the point is behind the camera.
+// through the camera. Returns false (the caller then closes the panel, as retail does for
+// an entity with no screen rect) if the component is missing or the point is behind the
+// camera or off the display.
 static bool TryProjectEntityModelPos(const ComponentEntity* entityObj, float* outX, float* outY) {
     if (!entityObj) return false;
 
     // Scan the entity's components (+0x30 array, +0x38 count) for its ModelComponent.
-    // This mirrors 0x140003f60 with the type id taken from the factory tree.
+    // This mirrors 0x140003f60 with the type id from ModelComponent::TypeId().
     const uint32_t modelTid = ModelComponentTypeId();
     if (!modelTid) return false;
 
@@ -157,6 +160,12 @@ static bool TryProjectEntityModelPos(const ComponentEntity* entityObj, float* ou
 
     float screen[2] = { 0.0f, 0.0f };
     if (!camHolder->WorldToScreen(&worldPos, screen)) return false;
+    // NOT RETAIL (review F-166): a point off the display (or inf / NaN) is refused, as
+    // 0x1400fe960 refuses an off-display box; Update would cast it to int out of range.
+    // WorldToScreen returned 1, so the device is present.
+    const ::Video::Device* disp = ::Video::Device::_singleton;
+    if (!EditToolAnchor::OnDisplay(screen[0], screen[1], disp->backBufferWidth, disp->backBufferHeight))
+        return false;
     *outX = screen[0];
     *outY = screen[1];
     return true;
@@ -176,8 +185,8 @@ static bool TryProjectEntityModelPos(const ComponentEntity* entityObj, float* ou
 // Callers, as retail's: EditTool::Update (0x1400fcda0) on the dead-entity branch and
 // when the entity has no screen rect, and Shutdown (slot 5, the 0x1400fd2e0 thunk).
 void EditTool::CloseInfoDialog() {
-    // (1) clear selection highlight (0x1400fcb40, registered unconditionally by
-    // RegisterPlayerRenderBatch).
+    // (1) clear selection highlight (0x1400fcb40, EditTool::HighlightClear in
+    // tool_base_render.cpp).
     HighlightClear();
 
     // The open dialog, read once after the clear (0x1400fcc9e MOV RAX,[RBX+0x28]).
@@ -220,7 +229,7 @@ void EditTool::CloseInfoDialog() {
     fflush(stdout);
 }
 
-// One-shot bounded reposition tracer (BANISHED_SELECT_DIAG). Startup runs every
+// One-shot bounded reposition tracer (BANISHED_SELECT_DIAG). Update runs every
 // frame, so cap output to a handful of lines.
 static bool RepoDiag() {
     if (!SelDiagOn()) return false;
@@ -241,28 +250,10 @@ void EditTool::Update(const System::Time*, char) {
     if (entityRef == nullptr)
         return;
 
-    // Resolve lazy/weak pointer
-
-    // If the referenced info dialog was destroyed while this EditTool kept its
-    // selection — in standalone the panel's close (ToolUI CloseDialog) does NOT tear
-    // the tool down the way retail's EntityUI::Slot9 -> SetEditMode(0) does — CheckPtr
-    // marks the IBP with the -1 "dead reference" sentinel (0xffffffffffffffff). The
-    // code below dereferences it and calls GetController(-1,...), which faults deep in
-    // the Runtime. Treat a dead / non-canonical ref as "nothing selected": clear it so
-    // the per-frame tick becomes a safe no-op (line above already early-outs on 0).
-    // (Retail destroys the tool on close, so the dialog is always live there and
-    // this guard never triggers.)
-    {
-        uintptr_t resolved = reinterpret_cast<uintptr_t>(entityRef);   // CAST-OK: ptr_int (the tree's dead-reference probe)
-        if (resolved < 0x10000 || resolved > 0x00007FFFFFFFFFFFULL) {
-            entityRef = nullptr;
-            // Drop the selected-entity ref too: leaving +0x30 set blocks re-selecting
-            // the same building (EditTool::OnKey's `lastEntityRef != foundEntity`
-            // guard and d3b0's step-1 early-out both see it as still selected).
-            lastEntityRef = nullptr;
-            return;
-        }
-    }
+    // Resolve lazy/weak pointer (CheckPtr, a bare RET). Retail 0x1400fcda0 tests +0x28
+    // for null only (0x1400fcdac) and has no address-range test: the panel's close
+    // button runs EntityUI::OnElementEvent's id-1 arm, SelectTool(0), which destroys
+    // this tool, so +0x28 never outlives its dialog (review F-190).
 
     // Get ToolUI controller from dialog.
     UI::DialogInstance* dialog = entityRef;
@@ -294,18 +285,10 @@ void EditTool::Update(const System::Time*, char) {
     REPO_DIAG("[Repos] entityRef(dialog)=%p toolUIIBP=%p pageToggleIBP=%p\n",
               static_cast<void*>(dialog), static_cast<void*>(toolUI), static_cast<void*>(pageToggle));
 
-    // Standalone safety: this reposition only runs once an entity's info dialog is open, a
-    // path never exercised until GUI select landed. If either controller came back null (a
-    // missing standalone controller, or an entity whose dialog lacks a ToolUI/EntityUI), we
-    // cannot position — skip rather than deref a null IBP. The dialog still shows at its .rsc
-    // default position. Retail always has both controllers.
-    if (toolUI == nullptr || pageToggle == nullptr) {
-        REPO_DIAG("[Repos] BAIL: null controller (toolUI=%p pageToggle=%p)\n",
-                  static_cast<void*>(toolUI), static_cast<void*>(pageToggle));
-        return;
-    }
-
-    // Check the ToolUI's pinned flag (+0x40)
+    // Check the ToolUI's pinned flag (+0x40). Retail reads it with no test of the
+    // narrowed controller (0x1400fce7e MOV RAX,[RBP-0x30] / 0x1400fce82 CMP byte ptr
+    // [RAX+0x40],0), and later reads the EntityUI's +0x30 the same way (0x1400fcea0 /
+    // 0x1400fceac): every info dialog carries both controllers (review F-190).
     if (toolUI->pinned != 0) {
         // Flag is set — skip positioning
         REPO_DIAG("[Repos] BAIL: toolUI+0x40 pinned flag set\n");
@@ -418,28 +401,11 @@ void EditTool::Update(const System::Time*, char) {
     // Get UI scale factor from dialog's UI instance (dialog+0x10 = UI, UI+0xdc = scale).
     float uiScale = dialog->_ui->_uiScale;
 
-    // Apply scale and set position
+    // Apply scale and set position. Retail 0x1400fcf8e-0x1400fcfcf goes from the two
+    // DIVSS / CVTTSS2SI straight to SetUpperLeft(x, y, true): no clamp here; the edge
+    // handling is SetUpperLeft's own (review F-191).
     int scaledX = (int)((float)posX / uiScale);
     int scaledY = (int)((float)posY / uiScale);
-
-    // Keep the panel on-screen. The anchor projects to wherever the entity is, which can
-    // be near (or past) a screen edge — most visibly for citizens, whose anchor is a
-    // single projected point rather than a clamped footprint box. Clamp the upper-left to
-    // [0, screen-dialog] in UI space so the whole panel stays visible. Positions already
-    // inside the screen are unaffected, so building placement is unchanged.
-    if (uiScale > 0.0f && ::Video::Device::_singleton) {
-        const ::Video::Device* disp = ::Video::Device::_singleton;
-        int screenW = disp->backBufferWidth;
-        int screenH = disp->backBufferHeight;
-        if (screenW > 0 && screenH > 0) {
-            int maxX = (int)((float)screenW / uiScale) - dialogWidth;
-            int maxY = (int)((float)screenH / uiScale) - dialogHeight;
-            if (maxX < 0) maxX = 0;
-            if (maxY < 0) maxY = 0;
-            if (scaledX < 0) scaledX = 0; else if (scaledX > maxX) scaledX = maxX;
-            if (scaledY < 0) scaledY = 0; else if (scaledY > maxY) scaledY = maxY;
-        }
-    }
 
     REPO_DIAG("[Repos] SETPOS midX=%.1f rectTop=%.1f dlgW=%d dlgH=%d uiScale=%.3f "
               "-> scaled=(%d,%d)\n", midX, rectTop, dialogWidth,
@@ -458,7 +424,7 @@ void EditTool::Update(const System::Time*, char) {
 // ============================================================
 // If param2 is true and tool is in a valid state, reads KeyMap,
 // computes camera ray, does map hit test + picking scene intersection
-// to find entities under cursor. Calls fn_EditTool_SelectEntity to
+// to find entities under cursor. Calls EditTool::SelectEntity to
 // select/deselect the found entity.
 //
 // Original: 0x1400fd030
@@ -478,8 +444,8 @@ char EditTool::OnKey(char param2) {
 
     // Check the tool manager's state (Tool +0x10)
     PlayerToolManager* manager = dialogPtr;
-    bool flag80 = manager->field_0x80 != 0;
-    if (flag80 && manager->field_0x90 == nullptr) {
+    bool flag80 = manager->tutorialRestricted != 0;
+    if (flag80 && manager->tutorialSelectTarget == nullptr) {
         return 1;
     }
 
@@ -489,7 +455,7 @@ char EditTool::OnKey(char param2) {
     const Input::KeyMap* keyMap = Input::Configuration::_singleton->_keyMap;
 
     // Check KeyMap::Pressed(keyMap, 0, 5)
-    bool pressed = keyMap->Pressed(0, 5);
+    bool pressed = keyMap->Pressed(0, ToUnderlying(GameKey::MouseLeft));
     if (SelDiagOn() && pressed)
         printf("[SelDiag] action-5 PRESSED (keyMap=%p) — running pick\n", static_cast<const void*>(keyMap));
     if (!pressed) return 1;
@@ -516,7 +482,7 @@ char EditTool::OnKey(char param2) {
     PlayerRay_GetMouseRay_1005a0(keyMap, rayOrigin, rayDir);
 
     // Map hit test to find world position under cursor
-    // MUST be 4 floats, matching retail EditTool::Draw's `float local_58[4]` (0x1400fd030).
+    // MUST be 4 floats, matching retail EditTool::OnKey's `float local_58[4]` (0x1400fd030).
     // MapHitTest's callee (retail 0x1400aaa20) writes a full Vector3 through this out-param
     // on EVERY call, hit or miss — its tail is
     // `MOVSS [RCX],XMM1 / [RCX+4],XMM0 / [RCX+8],XMM2` at 0x1400aad2a-33. On a MISS t == 0,
@@ -629,9 +595,16 @@ char EditTool::OnKey(char param2) {
                 return 1;
             }
             // The entity's description (+0x28) against the manager's pending group (+0x90).
-            if (foundEntity->_description != manager->field_0x90) {
+            if (foundEntity->_description != manager->tutorialSelectTarget) {
                 return 1;  // type mismatch, skip
             }
+        }
+
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/RADIUSALL.md): with ext.radius_all a Shift+click (a long
+        // press of a finger) on a building that has a work circle shows or hides the circles of every building
+        // of its kind and selects nothing. Row off, no Shift, or no circle: retail's selection below.
+        if (Ext::Ext().radius_all && Ext::RadiusAll::Click(foundEntity, keyMap)) {
+            return 1;
         }
 
         // Check if entity is different from last selected
@@ -665,8 +638,7 @@ char EditTool::OnKey(char param2) {
 // that is HOW retail clears the selection outline AND closes the panel when the
 // player right-clicks. NOT the same as registering 0x1400fcc90 by address: that
 // address also backs a per-frame deactivate slot on a DIFFERENT table
-// (0x1401ee710), and registering it made cc90 run every frame
-// (reg_player_render.cpp records the measurement). Retail reads the dialog IBP
+// (0x1401ee710), and registering it made cc90 run every frame. Retail reads the dialog IBP
 // from +0x28 itself.
 void EditTool::Shutdown() { CloseInfoDialog(); }
 
@@ -704,7 +676,7 @@ extern "C" bool EditTool_IsEditTool(Tool* tool) {
 // edit mode first — SetEditMode(pc, 0) destroys that tool and installs an EditTool —
 // rather than reinterpreting it. Returns null if no EditTool could be activated.
 // B4 P2 T1: typed (the tool manager in, the EditTool out). extern "C" keeps the link name
-// the harnesses' local declarations bind to (several still spell the two pointers void*).
+// edittool_funcs.h declares for the harnesses.
 extern "C" EditTool* EditTool_HarnessAcquire(PlayerToolManager* entityUI) {
     if (!entityUI) return nullptr;
     PlayerToolManager* manager = entityUI;
@@ -748,11 +720,11 @@ extern "C" int EditTool_HarnessSelectEntity(EditTool* editTool, ComponentEntity*
 }
 
 // Drive the select path on a CITIZEN. Citizens aren't in the region-map cell array
-// (they move) — they register in the Picking::Scene via PickingComponent OnAdded /
-// the move-tick (see citizenai_executor.cpp RegisterCitizenPickMesh). Their pick
+// (they move) — they register in the Picking::Scene via PickingComponent::OnAdded at
+// RegisterEntity; the move-tick (citizenai_executor.cpp) pushes their transform. Their pick
 // userData is the entity backref we can recover with Picking::Scene::GetUserData.
 // This bypasses the cursor ray (headless harness) but exercises the exact chain a
-// real click uses: pick userData -> EditTool_SelectEntity -> CitizenUI dialog.
+// real click uses: pick userData -> EditTool::SelectEntity -> CitizenUI dialog.
 extern "C" int EditTool_HarnessSelectCitizen(EditTool* editTool) {
     if (!editTool) { printf("[EditSel] no active EditTool\n"); return 0; }
     Picking::Scene* scene = GameUpdateLoop::_singleton->m_pickingScene;

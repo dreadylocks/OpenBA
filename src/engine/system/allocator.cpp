@@ -5,7 +5,7 @@
 // Retail: Runtime-x64.dll, image base 0x180000000. The complete reverse
 // engineering — tag bit layout, bins, the free-list encoding, the arena
 // lifecycle — is in src/engine/system/MemoryAllocator.h. Read that first;
-// this file is the transcription and the shadow oracle, not the explanation.
+// this file is the transcription, not the explanation.
 //
 // Address map (all verified against the export table with pefile, not guessed):
 //
@@ -56,9 +56,16 @@
 //    that returns null on miss and is then dereferenced unguarded. Retail does
 //    not check it and neither do we (CLAUDE.md: do not "fix" a faithful crash).
 //  * Free decrements _allocCount/_allocatedBytes BEFORE coalescing.
-//  * GetBinForLargeSize' bit-scan loop is transcribed literally rather than
-//    replaced with a clz, so no boundary case can disagree between builds.
 //  * No exceptions anywhere (PLAN.md §4.3 risk 5).
+//
+// THE HOT PATH (2026-11-18). Allocate, Free, GetFreeTagForSize, Link/UnlinkFreeTag and the
+// bin and page arithmetic compute retail's results with cheaper instructions: a
+// count-leading-zeros for GetBinForLargeSize' bit-scan loop, a shift / mask for a 64-bit
+// DIV whose divisor is a power of two, and an index of non-empty bins (binGroups, retail's
+// pad at +0x62c) in place of stepping over empty free-list heads. Every block, tag, list
+// link and counter is what the transcription produces, for any call sequence:
+// tests/unit/allocator_hot_path_test.cpp keeps the transcription as its oracle
+// (tests/unit/allocator_oracle.h) and compares the two after every call.
 // ============================================================================
 
 #include <cstdio>
@@ -79,14 +86,44 @@ using rt::system::kTagThisFree;
 using rt::system::kTagPrevHiMask;
 using rt::system::kSizeBytesMask;
 using rt::system::kThisFreeShl2;
+using rt::system::kTagPrevSizeShift;
+using rt::system::kLinkDeltaHiMask;
+using rt::system::kFreeListBinCount;
 
 // ?_singleton@MemoryAllocator@System@@0PEAV12@EA (0x1801fc718): BSS in retail,
 // zero until the ctor below runs (B3R W0-SM M1: was the mint's storage cell).
 System::MemoryAllocator* System::MemoryAllocator::_singleton = nullptr;
 
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): null by default; ext.heap_slack
+// sets it once at boot through RtSystemAllocatorSetCommitSeam (end of this file).
+const rt::system::MemoryAllocatorCommitSeam* System::MemoryAllocator::_extCommitSeam = nullptr;
+
 // The instrument seat (MemoryAllocator.h): STANDALONE DEVIATION, instrument
 // seat, retail has no such branch. Constant-initialised null; armed at boot only.
+// The AddressSanitizer build (CMakeLists.txt BANISHED_SANITIZE=asan|fuzz) arms the seat from the
+// start with the C heap: ASan cannot see inside this allocator's boundary-tag blocks (an overrun
+// lands in the neighbour's tag, a freed block is reused at once), and through malloc / free every
+// engine allocation gets ASan's redzones, quarantine and leak report. Nothing outside this file
+// reads the tags (GetAllocationSize / GetMemoryRange have no other caller), and every engine
+// allocation and free goes through MemAlloc / MemFree. Not in any shipped build.
+#if BANISHED_ASAN_HEAP
+#include <cstdlib>
+namespace {
+void* AsanMemAlloc(uint64_t size, int align) {
+    size_t a = align < 16 ? 16 : static_cast<size_t>(align);
+    void* p = nullptr;
+    if (posix_memalign(&p, a, size == 0 ? 1 : static_cast<size_t>(size)) != 0)
+        std::abort();
+    return p;
+}
+void AsanMemFree(void* p) {
+    std::free(p);
+}
+}  // namespace
+System::MemoryAllocatorInstrument System::g_memoryAllocatorInstrument = { AsanMemAlloc, AsanMemFree };
+#else
 System::MemoryAllocatorInstrument System::g_memoryAllocatorInstrument = { nullptr, nullptr };
+#endif
 
 // ---------------------------------------------------------------------------
 // Platform seam (see MemoryAllocator.h). Null until the host installs it.
@@ -116,8 +153,8 @@ inline uint64_t  TagC(const uint8_t* t)      { return *reinterpret_cast<const ui
 inline uint64_t& Node(uint8_t* freeTag)      { return *reinterpret_cast<uint64_t*>(freeTag); }  // CAST-OK: alloc_header
 
 // The file-static at Runtime 0x1801ff300: largest `size` ever requested.
-// Nothing in retail reads it; it is maintained because it is an observable
-// store the shadow oracle can compare.
+// Nothing in retail reads it, and nothing in the tree does; the store is kept
+// because retail makes it.
 uint64_t g_largestRequestedSize = 0;
 
 // Retail's fatal path. This comment used to end "after cutover this becomes our
@@ -141,7 +178,7 @@ void SetPrevTagInfo(uint8_t* next, const uint8_t* prev) {
     Tag(next) |= kTagPrevFree;
     uint64_t v = Tag(next);
     if ((TagC(prev) & kTagSizeMask) < 5) {
-        uint64_t enc = static_cast<uint64_t>((next - prev) >> 2) << 41;
+        uint64_t enc = static_cast<uint64_t>((next - prev) >> 2) << kTagPrevSizeShift;
         Tag(next) = ((enc ^ v) & kTagPrevSizeMask) ^ v;
     } else {
         *reinterpret_cast<int64_t*>(next - 8) = next - prev;  // CAST-OK: alloc_header
@@ -151,6 +188,167 @@ void SetPrevTagInfo(uint8_t* next, const uint8_t* prev) {
 
 inline MemoryTag* AsTag(uint8_t* p)  { return reinterpret_cast<MemoryTag*>(p); }  // CAST-OK: alloc_header
 inline FreeTag*   AsNode(uint8_t* p) { return reinterpret_cast<FreeTag*>(p); }  // CAST-OK: alloc_header
+
+// ---------------------------------------------------------------------------
+// THE HOT-PATH HELPERS (NOT RETAIL CODE, RETAIL RESULTS). Each one computes exactly what
+// the retail instruction sequence it replaces computes, for every input; the proof is
+// tests/unit/allocator_hot_path_test.cpp, which runs the frozen transcription
+// (tests/unit/allocator_oracle.h) beside these bodies and compares every address and the
+// whole heap after every step.
+// ---------------------------------------------------------------------------
+
+// `(x / d) * d` and `x / d` where retail executes a 64-bit DIV. Every divisor the hot path
+// meets is a power of two (the page size; align8 for every aligned request), where the
+// quotient is a shift and the product a mask, exactly. Any other divisor, 0 included, takes
+// the DIV: align == 0 makes retail divide by zero (DIV RCX at 0x1800c6f66 with RCX = 0), and
+// so does this.
+inline bool IsPowerOfTwo(uint64_t d) {
+    return d != 0 && (d & (d - 1)) == 0;
+}
+
+inline uint64_t DivideU64(uint64_t x, uint64_t d) {
+    if (IsPowerOfTwo(d)) return x >> __builtin_ctzll(d);
+    return x / d;
+}
+
+inline uint64_t RoundDownU64(uint64_t x, uint64_t d) {
+    if (IsPowerOfTwo(d)) return x & ~(d - 1);
+    return (x / d) * d;
+}
+
+// GetBinForSize (0x1800c78d0) / GetBinForLargeSize (0x1800c7920). The large path's
+// bit-scan loop ends at 119 + floor(log2 n) == 0xb6 - clz64(n) for n != 0 and at 118 ==
+// 0xb6 - 64 for n == 0 (MemoryAllocator.h, THE BINS).
+inline int BinForLargeSize(uint64_t n) {
+    const int lz = n == 0 ? 64 : __builtin_clzll(n);
+    return 0xb6 - lz;
+}
+
+inline int BinForSize(uint64_t n) {
+    if (n < 0x201) return static_cast<int>(static_cast<int32_t>(n)) >> 2;
+    return BinForLargeSize(n);
+}
+
+// ---------------------------------------------------------------------------
+// THE BIN GROUPS (NOT RETAIL: MemoryAllocator::binGroups, retail's never-written pad at
+// +0x62c). Bit g is set exactly when one of freeLists[8g .. 8g+7] is non-null. Every
+// store that can turn a head null or non-null updates it (LinkFreeTag sets the bit,
+// UnlinkFreeTag re-tests the group when it nulls a head), and Construct zeroes it with the
+// heads. With that invariant, NextNonEmptyBin(from) is the first bin >= from whose head is
+// non-null, or kFreeListBinCount when there is none -- the bin retail's linear scans
+// (GetFreeTagForSize's `continue` on a null head, UnlinkFreeTag's minBin walk) stop at,
+// without reading the empty heads in between. In the work-search pattern (a tree of 0x30
+// nodes allocated from the one big block and freed back into it) GetFreeTagForSize used to
+// step over ~120 empty heads per allocation.
+// ---------------------------------------------------------------------------
+constexpr int kBinGroupShift = 3;   // 8 bins per bit, 24 bits for 192 bins
+
+inline void MarkBinNonEmpty(MemoryAllocator* self, int bin) {
+    self->binGroups |= 1u << (bin >> kBinGroupShift);
+}
+
+// Called after freeLists[bin] was set to null.
+inline void NoteBinEmptied(MemoryAllocator* self, int bin) {
+    FreeTag* const* group = &self->freeLists[bin & ~((1 << kBinGroupShift) - 1)];
+    uintptr_t any = 0;
+    for (int i = 0; i < (1 << kBinGroupShift); ++i)
+        any |= reinterpret_cast<uintptr_t>(group[i]);  // CAST-OK: ptr_int
+    if (any == 0) self->binGroups &= ~(1u << (bin >> kBinGroupShift));
+}
+
+inline int NextNonEmptyBin(const MemoryAllocator* self, int from) {
+    if (from >= kFreeListBinCount) return kFreeListBinCount;
+    if (self->freeLists[from] != nullptr) return from;   // the common case: the exact bin
+    const int group = from >> kBinGroupShift;
+    uint32_t groups = self->binGroups;
+    if ((groups & (1u << group)) != 0) {
+        const int groupEnd = (group + 1) << kBinGroupShift;
+        for (int bin = from; bin < groupEnd; ++bin) {
+            if (self->freeLists[bin] != nullptr) return bin;
+        }
+    }
+    groups &= ~((2u << group) - 1u);   // the groups above `group` (group <= 23)
+    if (groups == 0) return kFreeListBinCount;
+    int bin = __builtin_ctz(groups) << kBinGroupShift;
+    while (self->freeLists[bin] == nullptr) ++bin;   // the group's bit says one head is set
+    return bin;
+}
+
+// LinkFreeTag (0x1800c7310), the body. Push `tag` onto the head of its bin. Blocks under
+// 16 bytes are never linked.
+inline void LinkBlock(MemoryAllocator* self, uint8_t* tag) {
+    uint64_t bytes = (Tag(tag) & kTagSizeMask) * 4;
+    if (bytes < 0x10) return;
+
+    uint8_t* node = tag + 8;
+    int bin = BinForSize(bytes);
+    FreeTag** head = &self->freeLists[bin];
+
+    if (*head == nullptr) {
+        Node(node) = 0;
+        Tag(tag) &= ~kTagPrevHiMask;          // clear the prev-link high bits
+        if (bin < self->minBin) self->minBin = bin;
+        MarkBinNonEmpty(self, bin);           // NOT RETAIL: the bin-group index
+    } else {
+        uint8_t* oldHead = reinterpret_cast<uint8_t*>(*head);  // CAST-OK: alloc_header
+        Node(node) = static_cast<uint64_t>(oldHead - node) & kTagSizeMask;
+        Tag(tag) &= ~kTagPrevHiMask;
+
+        uint64_t back = static_cast<uint64_t>(node - oldHead);
+        Node(oldHead) &= kTagSizeMask;
+        Node(oldHead) |= back << 41;
+        Tag(oldHead - 8) &= ~kTagPrevHiMask;
+        Tag(oldHead - 8) |= (back & kLinkDeltaHiMask) << 23;
+    }
+    *head = AsNode(node);
+    self->freeTagCount++;
+}
+
+// UnlinkFreeTag(FreeTag*, FreeTag*) (0x1800c7410), the body.
+inline void UnlinkNode(MemoryAllocator* self, uint8_t* node) {
+    const uint64_t tagv  = Tag(node - 8);
+    const uint64_t nodev = Node(node);
+    int bin = BinForSize((tagv & kTagSizeMask) * 4);
+
+    uint64_t pdelta = (static_cast<uint64_t>(static_cast<int64_t>(tagv) >> 23) &
+                       kLinkDeltaHiMask) | (nodev >> 41);
+    uint8_t* prev = pdelta ? node + static_cast<int64_t>(pdelta) : nullptr;
+
+    int64_t ndelta = static_cast<int64_t>(nodev << 23) >> 23;
+    uint8_t* next = ndelta ? node + ndelta : nullptr;
+
+    if (prev == nullptr) {
+        if (next == nullptr) {
+            self->freeLists[bin] = nullptr;
+            NoteBinEmptied(self, bin);        // NOT RETAIL: the bin-group index
+        } else {
+            self->freeLists[bin] = AsNode(next);
+            Node(next) &= kTagSizeMask;
+            Tag(next - 8) &= ~kTagPrevHiMask;
+        }
+    } else {
+        Node(prev) &= ~kTagSizeMask;        // drop prev's next field
+        if (next != nullptr) {
+            Node(prev) |= static_cast<uint64_t>(next - prev) & kTagSizeMask;
+            uint64_t back = static_cast<uint64_t>(prev - next);
+            Node(next) &= kTagSizeMask;
+            Node(next) |= back << 41;
+            Tag(next - 8) &= ~kTagPrevHiMask;
+            Tag(next - 8) |= (back & kLinkDeltaHiMask) << 23;
+        }
+    }
+
+    Node(node) = 0;
+    Tag(node - 8) &= ~kTagPrevHiMask;
+
+    // Retail walks minBin up one bin at a time while its head is null, stopping at the
+    // first non-null head or at kFreeListBinCount (192, one past the last bin):
+    //     while (cursor < 192 && freeLists[minBin] == null) { cursor = minBin + 1; minBin = cursor; }
+    // NextNonEmptyBin lands on the same bin.
+    if (bin == self->minBin && self->freeLists[bin] == nullptr)
+        self->minBin = NextNonEmptyBin(self, bin);
+    self->freeTagCount--;
+}
 
 }  // namespace
 
@@ -163,20 +361,16 @@ inline FreeTag*   AsNode(uint8_t* p) { return reinterpret_cast<FreeTag*>(p); }  
 // ===========================================================================
 
 // --- GetBinForLargeSize (0x1800c7920) / GetBinForSize (0x1800c78d0) ---------
+// Retail is the binary-search bit scan
+//     shift = 32; bits = 64; do { if (n >> shift) { bits -= shift; n >>= shift; } shift >>= 1; } while (shift);
+//     return (int)n - bits + 0xb6;
+// computed here with a count-leading-zeros (BinForLargeSize above, MemoryAllocator.h THE BINS).
 int MemoryAllocator::GetBinForLargeSize(uint64_t n) const {
-    int shift = 0x20;
-    int bits  = 0x40;
-    do {
-        uint64_t v = n >> shift;
-        if (v != 0) { bits -= shift; n = v; }
-        shift >>= 1;
-    } while (shift != 0);
-    return static_cast<int>(n) - bits + 0xb6;
+    return BinForLargeSize(n);
 }
 
 int MemoryAllocator::GetBinForSize(uint64_t n) const {
-    if (n < 0x201) return static_cast<int>(static_cast<int32_t>(n)) >> 2;
-    return GetBinForLargeSize(n);
+    return BinForSize(n);
 }
 
 // --- GetMemoryRange (0x1800c71f0) ------------------------------------------
@@ -200,13 +394,14 @@ int64_t MemoryAllocator::GetAllocatedSize() const { return allocatedBytes; }
 // --- GetFreeTagForSize (0x1800c7230) ---------------------------------------
 // Returns a FreeTag* (== tag + 8), i.e. the USER pointer of a free block whose
 // byte size is >= `want`. First fit within a bin, then the next bin up.
+// Retail steps `++bin` over every bin and `continue`s on a null head; NextNonEmptyBin
+// visits the same non-null heads in the same order without reading the null ones.
 FreeTag* MemoryAllocator::GetFreeTagForSize(uint64_t want) {
-    int bin = GetBinForSize(want);
+    int bin = BinForSize(want);
     if (bin < minBin) bin = minBin;
 
-    for (; bin < 0xc0; ++bin) {
+    for (bin = NextNonEmptyBin(this, bin); bin < kFreeListBinCount; bin = NextNonEmptyBin(this, bin + 1)) {
         uint8_t* cur = reinterpret_cast<uint8_t*>(freeLists[bin]);  // CAST-OK: alloc_header
-        if (cur == nullptr) continue;
         for (;;) {
             if (((TagC(cur - 8) & kTagSizeMask) << 2) >= want) return AsNode(cur);
             int64_t next = static_cast<int64_t>(Node(cur) << 23) >> 23;
@@ -220,98 +415,39 @@ FreeTag* MemoryAllocator::GetFreeTagForSize(uint64_t want) {
 
 // --- LinkFreeTag (0x1800c7310) ---------------------------------------------
 // Push `tag` onto the head of its bin. Blocks under 16 bytes are never linked.
+// The body is LinkBlock (above), shared with Allocate and Free so they inline it.
 void MemoryAllocator::LinkFreeTag(MemoryTag* tagp) {
-    uint8_t* tag = reinterpret_cast<uint8_t*>(tagp);  // CAST-OK: alloc_header
-    uint64_t bytes = (Tag(tag) & kTagSizeMask) * 4;
-    if (bytes < 0x10) return;
-
-    uint8_t* node = tag + 8;
-    int bin = GetBinForSize(bytes);
-    FreeTag** head = &freeLists[bin];
-
-    if (*head == nullptr) {
-        Node(node) = 0;
-        Tag(tag) &= 0x00003fffffffffffull;          // clear the prev-link high bits
-        if (bin < minBin) minBin = bin;
-    } else {
-        uint8_t* oldHead = reinterpret_cast<uint8_t*>(*head);  // CAST-OK: alloc_header
-        Node(node) = static_cast<uint64_t>(oldHead - node) & kTagSizeMask;
-        Tag(tag) &= 0x00003fffffffffffull;
-
-        uint64_t back = static_cast<uint64_t>(node - oldHead);
-        Node(oldHead) &= kTagSizeMask;
-        Node(oldHead) |= back << 41;
-        Tag(oldHead - 8) &= 0x00003fffffffffffull;
-        Tag(oldHead - 8) |= (back & 0xffffffffff800000ull) << 23;
-    }
-    *head = AsNode(node);
-    freeTagCount++;
+    LinkBlock(this, reinterpret_cast<uint8_t*>(tagp));  // CAST-OK: alloc_header
 }
 
 // --- UnlinkFreeTag(FreeTag*, FreeTag*) (0x1800c7410) -----------------------
-// The second parameter is unused by retail; kept for ABI shape.
+// The second parameter is unused by retail; kept for ABI shape. The body is UnlinkNode
+// (above), shared with Allocate and Free so they inline it.
 void MemoryAllocator::UnlinkFreeTag(FreeTag* nodep, FreeTag* /*unused*/) {
-    uint8_t* node = reinterpret_cast<uint8_t*>(nodep);  // CAST-OK: alloc_header
-    uint64_t bytes = (TagC(node - 8) & kTagSizeMask) * 4;
-    int bin = GetBinForSize(bytes);
-
-    const uint64_t tagv  = Tag(node - 8);
-    const uint64_t nodev = Node(node);
-
-    uint64_t pdelta = (static_cast<uint64_t>(static_cast<int64_t>(tagv) >> 23) &
-                       0xffffffffff800000ull) | (nodev >> 41);
-    uint8_t* prev = pdelta ? node + static_cast<int64_t>(pdelta) : nullptr;
-
-    int64_t ndelta = static_cast<int64_t>(nodev << 23) >> 23;
-    uint8_t* next = ndelta ? node + ndelta : nullptr;
-
-    if (prev == nullptr) {
-        if (next == nullptr) {
-            freeLists[bin] = nullptr;
-        } else {
-            freeLists[bin] = AsNode(next);
-            Node(next) &= kTagSizeMask;
-            Tag(next - 8) &= 0x00003fffffffffffull;
-        }
-    } else {
-        Node(prev) &= 0xfffffe0000000000ull;        // drop prev's next field
-        if (next != nullptr) {
-            Node(prev) |= static_cast<uint64_t>(next - prev) & kTagSizeMask;
-            uint64_t back = static_cast<uint64_t>(prev - next);
-            Node(next) &= kTagSizeMask;
-            Node(next) |= back << 41;
-            Tag(next - 8) &= 0x00003fffffffffffull;
-            Tag(next - 8) |= (back & 0xffffffffff800000ull) << 23;
-        }
-    }
-
-    Node(node) = 0;
-    Tag(node - 8) &= 0x00003fffffffffffull;
-
-    int cursor = minBin;
-    if (bin == cursor && freeLists[bin] == nullptr) {
-        while (cursor < 0xc0 && freeLists[minBin] == nullptr) {
-            cursor = minBin + 1;
-            minBin = cursor;
-        }
-    }
-    freeTagCount--;
+    UnlinkNode(this, reinterpret_cast<uint8_t*>(nodep));  // CAST-OK: alloc_header
 }
 
 // --- UnlinkFreeTag(MemoryTag*) (0x1800c7580) -------------------------------
 void MemoryAllocator::UnlinkFreeTag(MemoryTag* tagp) {
     uint8_t* tag = reinterpret_cast<uint8_t*>(tagp);  // CAST-OK: alloc_header
-    if (3 < (Tag(tag) & kTagSizeMask)) UnlinkFreeTag(AsNode(tag + 8), nullptr);
+    if (3 < (Tag(tag) & kTagSizeMask)) UnlinkNode(this, tag + 8);
 }
 
 // --- CommitToPage (0x1800c7bd0) --------------------------------------------
+// Retail: need = ((page - base - 1 + upTo) / page) * page, a 64-bit DIV; RoundDownU64 is
+// the same value (a mask for the power-of-two page every platform reports).
 void MemoryAllocator::CommitToPage(MemoryRange* range, void* upTo) {
     uint64_t page = pageSize;
     uint64_t have = range->committed;
-    uint64_t need = ((page - reinterpret_cast<uint64_t>(range->base) - 1 +  // CAST-OK: alloc_header
-                      reinterpret_cast<uint64_t>(upTo)) / page) * page;  // CAST-OK: alloc_header
+    uint64_t need = RoundDownU64(page - reinterpret_cast<uint64_t>(range->base) - 1 +  // CAST-OK: alloc_header
+                                     reinterpret_cast<uint64_t>(upTo), page);  // CAST-OK: alloc_header
     if (have <= need && need - have != 0) {
-        g_plat.commit(range->base + have, need - have);
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): ext.heap_slack decides
+        // what reaches the platform; retail's mark is stored either way.
+        if (_extCommitSeam != nullptr)
+            _extCommitSeam->commit(g_plat, range->base, have, need);
+        else
+            g_plat.commit(range->base + have, need - have);
         range->committed = need;
     }
 }
@@ -319,10 +455,15 @@ void MemoryAllocator::CommitToPage(MemoryRange* range, void* upTo) {
 // --- ReleaseToPage (0x1800c7c80) -------------------------------------------
 void MemoryAllocator::ReleaseToPage(MemoryRange* range, void* downTo) {
     uint64_t page = pageSize;
-    uint64_t need = ((page - reinterpret_cast<uint64_t>(range->base) - 1 +  // CAST-OK: alloc_header
-                      reinterpret_cast<uint64_t>(downTo)) / page) * page;  // CAST-OK: alloc_header
+    uint64_t need = RoundDownU64(page - reinterpret_cast<uint64_t>(range->base) - 1 +  // CAST-OK: alloc_header
+                                     reinterpret_cast<uint64_t>(downTo), page);  // CAST-OK: alloc_header
     if (need < range->committed) {
-        g_plat.decommit(range->base + need, range->committed - need);
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): ext.heap_slack may keep
+        // the pages committed; retail's mark is lowered either way.
+        if (_extCommitSeam != nullptr)
+            _extCommitSeam->decommit(g_plat, range->base, need, range->committed);
+        else
+            g_plat.decommit(range->base + need, range->committed - need);
         range->committed = need;
     }
 }
@@ -341,7 +482,11 @@ bool MemoryAllocator::ExpandMemoryRangeTable() {
     ranges = static_cast<MemoryRange*>(dst);  // CAST-OK: alloc_header
     if (dst == nullptr) return false;
 
-    std::memcpy(dst, src, static_cast<size_t>(oldCap) * 0x18);
+    // NOT RETAIL (review F-003, undefined behaviour): the first table grows from capacity 0,
+    // whose `ranges` is null, and memcpy from a null pointer is undefined even for 0 bytes.
+    // Retail copies unguarded; skipping the empty copy changes no byte.
+    if (oldCap != 0)
+        std::memcpy(dst, src, static_cast<size_t>(oldCap) * 0x18);
     std::memset(static_cast<uint8_t*>(dst) + static_cast<size_t>(oldCap) * 0x18, 0,  // CAST-OK: alloc_header
                 static_cast<size_t>(rangeCapacity - oldCap) * 0x18);
     if (oldCap != 0) g_plat.release(src);
@@ -370,9 +515,9 @@ bool MemoryAllocator::AddNewMemoryRange(uint64_t want) {
         range->end = base + size;
         CommitToPage(range, base + 0x10);
         Tag(base) = (((size & kSizeBytesMask) | kThisFreeShl2) >> 2) |
-                    (Tag(base) & 0xffffe00000000000ull);
+                    (Tag(base) & (kTagPrevHiMask | kTagThisFree));
         Node(base + 8) = 0;
-        Tag(base) &= 0x00003fffffffffffull;
+        Tag(base) &= ~kTagPrevHiMask;
         LinkFreeTag(AsTag(base));
         totalReserved += size;
     } else {
@@ -384,6 +529,18 @@ bool MemoryAllocator::AddNewMemoryRange(uint64_t want) {
 // --- Allocate (0x1800c6e60) ------------------------------------------------
 void* MemoryAllocator::Allocate(uint64_t size, int align) {
     if (g_largestRequestedSize < size) g_largestRequestedSize = size;
+
+    // NOT RETAIL (review F-102, size wrap): retail computes `size + 7` and `total + 8` below
+    // unchecked, so a request near 2^64 (an int -1 or a negative count sign-extended into a
+    // size) wraps to a tiny block, or to a zero `want` whose block stays on the free list and
+    // is handed out twice. No tag can describe a block past kSizeBytesMask, so such a request
+    // ends where retail's own out-of-memory path ends.
+    if (size > kSizeBytesMask) {
+        FatalOutOfMemory(
+            "Failed to allocate memory. Either too many packages (mods) are loaded, "
+            "no more memory is available, or an error has occured.", true);
+        return nullptr;
+    }
 
     const uint32_t align8 = (static_cast<uint32_t>(align) + 7u) & 0xfffffff8u;
 
@@ -403,7 +560,7 @@ void* MemoryAllocator::Allocate(uint64_t size, int align) {
                 "no more memory is available, or an error has occured.", true);
         }
     }
-    UnlinkFreeTag(freeTag, nullptr);
+    UnlinkNode(this, reinterpret_cast<uint8_t*>(freeTag));   // UnlinkFreeTag(freeTag, nullptr)  // CAST-OK: alloc_header
 
     uint8_t* tag = reinterpret_cast<uint8_t*>(freeTag) - 8;  // CAST-OK: alloc_header
 
@@ -416,17 +573,19 @@ void* MemoryAllocator::Allocate(uint64_t size, int align) {
         }
     }
 
-    // Alignment padding: 64-bit DIV, 32-bit IMUL/SUB. The truncation is retail's.
+    // Alignment padding: 64-bit DIV, 32-bit IMUL/SUB. The truncation is retail's. The
+    // divide is DivideU64: a shift for a power-of-two align8, the DIV otherwise (align8 == 0
+    // divides by zero, as retail's DIV RCX does).
     uint8_t* user = tag + 8;
-    uint64_t quot = (static_cast<uint64_t>(static_cast<int64_t>(
-                         static_cast<int32_t>(align8 - 1u))) +
-                     reinterpret_cast<uint64_t>(user)) /  // CAST-OK: alloc_header
-                    static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(align8)));
+    uint64_t quot = DivideU64(static_cast<uint64_t>(static_cast<int64_t>(
+                                  static_cast<int32_t>(align8 - 1u))) +
+                                  reinterpret_cast<uint64_t>(user),  // CAST-OK: alloc_header
+                              static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(align8))));
     int32_t pad = static_cast<int32_t>(static_cast<uint32_t>(quot) * align8) -
                   static_cast<int32_t>(static_cast<uint32_t>(reinterpret_cast<uint64_t>(user)));  // CAST-OK: alloc_header
 
     if (pad == 0) {
-        Tag(tag) &= 0xffffc1ffffffffffull;   // clear prevSize, PREV_FREE, THIS_FREE
+        Tag(tag) &= ~(kTagPrevSizeMask | kTagPrevFree | kTagThisFree);   // clear prevSize, PREV_FREE, THIS_FREE
     } else {
         const uint64_t orig     = Tag(tag);
         const uint64_t origBytes = (orig & kTagSizeMask) * 4;
@@ -434,8 +593,8 @@ void* MemoryAllocator::Allocate(uint64_t size, int align) {
 
         // The head of the block becomes a `pad`-byte free block …
         Tag(tag) = (((static_cast<uint64_t>(padS) & kSizeBytesMask) | kThisFreeShl2) >> 2) |
-                   (orig & 0xffffe00000000000ull);
-        LinkFreeTag(AsTag(tag));
+                   (orig & (kTagPrevHiMask | kTagThisFree));
+        LinkBlock(this, tag);                 // LinkFreeTag
 
         // … and the aligned remainder becomes the block we hand out.
         uint8_t* newTag = tag + (Tag(tag) & kTagSizeMask) * 4;
@@ -464,7 +623,7 @@ void* MemoryAllocator::Allocate(uint64_t size, int align) {
 
         uint8_t* rem = tag + nq * 4;
         uint64_t remBytes = (sizeQ * 4 - (Tag(tag) & kTagSizeMask) * 4) & kSizeBytesMask;
-        Tag(rem) = ((remBytes | kThisFreeShl2) >> 2) | (Tag(rem) & 0xffffe00000000000ull);
+        Tag(rem) = ((remBytes | kThisFreeShl2) >> 2) | (Tag(rem) & (kTagPrevHiMask | kTagThisFree));
 
         uint8_t* next = rem + (Tag(rem) & kTagSizeMask) * 4;
         if (next != range->end) {
@@ -473,7 +632,7 @@ void* MemoryAllocator::Allocate(uint64_t size, int align) {
                 uint64_t s = nextv | kTagPrevFree;
                 Tag(next) = s;
                 if ((Tag(rem) & kTagSizeMask) < 5) {
-                    uint64_t enc = static_cast<uint64_t>((next - rem) >> 2) << 41;
+                    uint64_t enc = static_cast<uint64_t>((next - rem) >> 2) << kTagPrevSizeShift;
                     Tag(next) = ((enc ^ s) & kTagPrevSizeMask) ^ s;
                 } else {
                     *reinterpret_cast<int64_t*>(next - 8) = next - rem;  // CAST-OK: alloc_header
@@ -481,18 +640,22 @@ void* MemoryAllocator::Allocate(uint64_t size, int align) {
                 }
             }
         }
-        LinkFreeTag(AsTag(rem));
+        LinkBlock(this, rem);                 // LinkFreeTag
     }
 
-    // Inlined CommitToPage over the block we are handing out.
+    // Inlined CommitToPage over the block we are handing out (retail's DIV: RoundDownU64).
     {
         uint64_t page = pageSize;
         uint64_t have = range->committed;
-        uint64_t need = (((Tag(tag) & kTagSizeMask) * 4 -
-                          reinterpret_cast<uint64_t>(range->base) - 1 + page +  // CAST-OK: alloc_header
-                          reinterpret_cast<uint64_t>(tag)) / page) * page;  // CAST-OK: alloc_header
+        uint64_t need = RoundDownU64((Tag(tag) & kTagSizeMask) * 4 -
+                                         reinterpret_cast<uint64_t>(range->base) - 1 + page +  // CAST-OK: alloc_header
+                                         reinterpret_cast<uint64_t>(tag), page);  // CAST-OK: alloc_header
         if (have <= need && need - have != 0) {
-            g_plat.commit(range->base + have, need - have);
+            // EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): as in CommitToPage.
+            if (_extCommitSeam != nullptr)
+                _extCommitSeam->commit(g_plat, range->base, have, need);
+            else
+                g_plat.commit(range->base + have, need - have);
             range->committed = need;
         }
     }
@@ -531,7 +694,7 @@ void MemoryAllocator::Free(void* p) {
             back = static_cast<uint64_t>(static_cast<uint32_t>(tv >> 0x27) & 0x1c);
 
         blk = tag - back;
-        if (3 < (Tag(blk) & kTagSizeMask)) UnlinkFreeTag(AsNode(blk + 8), nullptr);
+        if (3 < (Tag(blk) & kTagSizeMask)) UnlinkNode(this, blk + 8);       // UnlinkFreeTag
         uint64_t pv = Tag(blk);
         Tag(blk) = ((((Tag(tag) + pv) & 0x3fffffffffffffffull) ^ pv) & kTagSizeMask) ^ pv;
     }
@@ -546,7 +709,7 @@ void MemoryAllocator::Free(void* p) {
             uint64_t s = nv | kTagPrevFree;
             Tag(next) = s;
             if ((Tag(blk) & kTagSizeMask) < 5) {
-                uint64_t enc = static_cast<uint64_t>((next - blk) >> 2) << 41;
+                uint64_t enc = static_cast<uint64_t>((next - blk) >> 2) << kTagPrevSizeShift;
                 Tag(next) = ((enc ^ s) & kTagPrevSizeMask) ^ s;
             } else {
                 *reinterpret_cast<int64_t*>(next - 8) = next - blk;  // CAST-OK: alloc_header
@@ -555,7 +718,7 @@ void MemoryAllocator::Free(void* p) {
         } else {
             // Forward coalesce, then repeat the bookkeeping on the block after.
             Tag(blk) = ((((nv + bv) & 0x3fffffffffffffffull) ^ bv) & kTagSizeMask) ^ bv;
-            if (3 < (Tag(next) & kTagSizeMask)) UnlinkFreeTag(AsNode(next + 8), nullptr);
+            if (3 < (Tag(next) & kTagSizeMask)) UnlinkNode(this, next + 8);  // UnlinkFreeTag
             next = next + (Tag(next) & kTagSizeMask) * 4;
             if (next != range->end) {
                 uint64_t n2 = Tag(next);
@@ -563,7 +726,7 @@ void MemoryAllocator::Free(void* p) {
                     uint64_t s = n2 | kTagPrevFree;
                     Tag(next) = s;
                     if ((Tag(blk) & kTagSizeMask) < 5) {
-                        uint64_t enc = static_cast<uint64_t>((next - blk) >> 2) << 41;
+                        uint64_t enc = static_cast<uint64_t>((next - blk) >> 2) << kTagPrevSizeShift;
                         Tag(next) = ((enc ^ s) & kTagPrevSizeMask) ^ s;
                     } else {
                         *reinterpret_cast<int64_t*>(next - 8) = next - blk;  // CAST-OK: alloc_header
@@ -577,8 +740,8 @@ void MemoryAllocator::Free(void* p) {
     if (blk + (Tag(blk) & kTagSizeMask) * 4 == range->end)
         ReleaseToPage(range, blk + 0x10);
 
-    Tag(blk) = (Tag(blk) & 0xffffe1ffffffffffull) | kTagThisFree;
-    LinkFreeTag(AsTag(blk));
+    Tag(blk) = (Tag(blk) & ~(kTagPrevSizeMask | kTagPrevFree)) | kTagThisFree;
+    LinkBlock(this, blk);                     // LinkFreeTag
 }
 
 // --- Startup (0x1800c7620) -------------------------------------------------
@@ -606,8 +769,9 @@ MemoryAllocator* MemoryAllocator::Get() {
 
 // --- MemAlloc (0x1800c7a50) / MemFree (0x1800c7ad0) ------------------------
 // Both open with the instrument seat (MemoryAllocator.h): STANDALONE DEVIATION,
-// instrument seat, retail has no such branch. Null unless BANISHED_REDZONE or
-// BANISHED_ALLOC_STATS armed it at boot; the armed hook does the whole call.
+// instrument seat, retail has no such branch. Null unless the AddressSanitizer
+// build (BANISHED_ASAN_HEAP, above), BANISHED_REDZONE or BANISHED_ALLOC_STATS armed
+// it; the armed hook does the whole call.
 void* MemoryAllocator::MemAlloc(uint64_t size, int align) {
     if (System::g_memoryAllocatorInstrument.memAlloc)                // STANDALONE DEVIATION
         return System::g_memoryAllocatorInstrument.memAlloc(size, align);
@@ -636,9 +800,10 @@ int64_t MemoryAllocator::PointerOffset(void* a, void* b) {
 }
 
 // --- The Platform* family (0x1800c7b30 / b50 / b60 / bb0 / c40 / c70) ------
-// These six are defined in src/platform/win/allocator_win.cpp. They are the
-// platform seam the ORIGINAL authors drew, and PLAN.md 4.1's `_win` rule falls
-// on the same line, so the OS header goes there and nowhere else.
+// These six are defined in each platform twin: src/platform/win/allocator_win.cpp,
+// src/platform/posix/allocator_posix.cpp and src/platform/darwin/allocator_darwin.cpp.
+// They are the platform seam the ORIGINAL authors drew, and PLAN.md 4.1's `_win` rule
+// falls on the same line, so the OS headers go there and nowhere else.
 
 // ===========================================================================
 // rtalloc:: — what is left of the free-function door.
@@ -657,12 +822,13 @@ void Construct(MemoryAllocator* self) {
     self->minRangeSize = 0;
     self->maxTotalSize = 0;
     self->totalReserved = 0;
-    self->minBin = 0xbf;
+    self->minBin = kFreeListBinCount - 1;
     self->allocatedBytes = 0;
     self->allocCount = 0;
     self->freeTagCount = 0;
     g_plat.lockInit(&self->lock);
     std::memset(self->freeLists, 0, sizeof(self->freeLists));
+    self->binGroups = 0;                      // NOT RETAIL: the bin-group index, empty with the heads
     MemoryAllocator::_singleton = self;
     self->pageSize = 0;                       // inlined PlatformConstruct
 }
@@ -672,9 +838,9 @@ void Destruct(MemoryAllocator* self) {
     g_plat.lockDelete(&self->lock);
 }
 
-// --- The cutover armer's pair ---------------------------------------------
-// g_armCutover composes the locked entry points from these two `self`-explicit
-// bodies. B3R RT-Core: the other fifteen registration thunks went with their
+// --- The `self`-explicit pair ----------------------------------------------
+// Nothing calls these two `self`-explicit bodies (no header declares them).
+// B3R RT-Core: the other fifteen registration thunks went with their
 // rows, which had no reader.
 void*    Allocate(MemoryAllocator* self, uint64_t size, int align) { return self->Allocate(size, align); }
 void     Free(MemoryAllocator* self, void* p)                      { self->Free(p); }
@@ -715,6 +881,20 @@ extern "C" void RtSystemAllocatorSetCutoverArmer(RtAllocCutoverArmer fn) {
     g_armCutover = fn;
 }
 
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md). The store is made under the live
+// allocator's lock: a commit or decommit already inside Allocate / Free finishes under the policy
+// it started with, and every later one sees the new seam.
+void RtSystemAllocatorSetCommitSeam(const rt::system::MemoryAllocatorCommitSeam* seam) {
+    MemoryAllocator* self = MemoryAllocator::Get();
+    if (self == nullptr || !g_platInstalled) {
+        MemoryAllocator::_extCommitSeam = seam;
+        return;
+    }
+    g_plat.lockEnter(&self->lock);
+    MemoryAllocator::_extCommitSeam = seam;
+    g_plat.lockLeave(&self->lock);
+}
+
 // WAVE 22 LANE ALLOC -- SELF-ATTESTATION, and why it is fprintf and not printf.
 //
 // Every [RtAlloc] line in this file that reports the outcome of arming is a
@@ -736,10 +916,11 @@ static void AttestArming(const char* verdict) {
 }
 
 void RtSystemAllocatorArm() {
-    // Every platform installs its seam here: allocator_win.cpp (Win32) or allocator_posix.cpp
-    // (mmap / pthread). The Wave 2 `#if defined(_WIN32)` around this call predates any POSIX
-    // body; off Windows it left the seam empty, the arm refused, MemoryAllocator::_singleton
-    // stayed null and the first allocation called through it (Phase D.4 LINUX-1's first boot).
+    // Every platform installs its seam here: allocator_win.cpp (Win32), allocator_posix.cpp or
+    // allocator_darwin.cpp (mmap / pthread). The Wave 2 `#if defined(_WIN32)` around this call
+    // predates any POSIX body; off Windows it left the seam empty, the arm refused,
+    // MemoryAllocator::_singleton stayed null and the first allocation called through it
+    // (Phase D.4 LINUX-1's first boot).
     if (!g_platInstalled) RtSystemAllocatorInstallPlatform();
     if (!g_platInstalled) {
         const char* missing = PlatformSeamMissing();
@@ -771,73 +952,16 @@ void RtSystemAllocatorArm() {
     AttestArming("ARMED (cutover, DLL absent)");
 }
 
-// ============================================================================
-// The ADDRESS registrations — cutover only, and the "only" is the whole point
-// ============================================================================
-//
-// Wave 9, attempt 13. The DLL-less boot got eight frames past attempt 12 and
-// then died `EXEC of 0` at `rtcoll::MemAlloc +0x81`:
-//
-//     #4 AppendFilename +0x2D  ->  #3 RtColl_ArraySetSizeFill_180026880 +0x39
-//     #2 rtcoll::SetSizeCore +0x181  ->  #1 rtcoll::MemAlloc +0x81
-//
-// Nothing was missing a NAME. `src/engine/collection/array.cpp` reaches the
-// allocator through the two exported statics BY ADDRESS, deliberately (read its
-// "THE ALLOCATOR BOUNDARY" banner), and its own comment states this dependency
-// in advance: "At cutover ResolveAddr(Module::Runtime, 0x1800c7a50) resolves
-// nothing, because there is no DLL. These two accessors MUST be repointed at
-// lane E's allocator in the same commit that arms it." That commit is this one.
-// No name-based instrument could ever have seen it, because the call site does
-// not mention a name — which is also why gate row E named the wrong mechanism
-// (it predicted an unminted `?_singleton@`; that symbol IS minted).
-//
-// The four addresses, and who reaches each:
-//
-//   0x1800c7a50  ?MemAlloc@ (static, locking)  src/engine/collection/array.cpp
-//                                              src/engine/graphics/scene.cpp
-//   0x1800c7ad0  ?MemFree@  (static, locking)  src/engine/collection/array.cpp
-//                                              src/engine/ui/widgets_input.cpp
-//                                              standalone/filename_runtime_hook.cpp
-//   0x1800c6e60  ?Allocate@ (member)           engine/funcs/engine_funcs.cpp:1631
-//   0x1800c6c00  ?Free@     (member)           (no live reader today; registered
-//                                              so the pair cannot drift apart)
-//
-// The member pair gets `allocateEntry`/`freeEntry`, which on this path are the
-// COMPOSED (locked) stubs — the same pointers `?Allocate@`/`?Free@` are given
-// three lines above. The static pair gets rtalloc::MemAlloc/MemFree, which take
-// the critical section themselves exactly as retail's statics do. So both doors
-// into the free list are locked, which is the invariant WAVE2_ALLOCATOR.md §4
-// exists to protect.
-//
-// *** WHY THIS IS NOT CALLED ON THE DLL-PRESENT PATH ***
-//
-// Two reasons, and the second is a live hazard, not a preference:
-//
-//  1. It is unnecessary. With the DLL present the swap is a DETOUR: retail's
-//     bytes at 0x1800c6e60/0x1800c6c00 JMP to our composed stubs. An
-//     unregistered `ResolveAddr` there hands back the DLL's address, and calling
-//     it lands in our port anyway. The heap is entirely ours either way.
-//  2. It would collide with standalone/allocator_lock.cpp, which resolves those
-//     same two addresses in order to PATCH the prologue it finds there.
-//     `ResolveAddr(Module::Runtime, ...)` consults this registry FIRST
-//     ([[reference-resolveaddr-consults-port-registry-first]]), so registering
-//     them would hand the patcher OUR function to patch. Its memcmp guard would
-//     refuse — safely, but the refusal would read as a mysterious prologue
-//     mismatch rather than as what it is.
-//
-// At cutover neither reason applies: there is no DLL to detour and no prologue
-// for allocator_lock to have patched (it prints "could not resolve" and stands
-// down, which is the correct behaviour and was never the wall).
 // 0x180009c30 -- the allocator-lock Free wrapper, and a TRAP worth spelling out
 //
 // Retail's body is `if (p) { Enter; Free(_singleton, p); Leave; }` -- byte for
-// byte the `?MemFree@` static registered above -- but its SIGNATURE is not the
+// byte the `?MemFree@` static -- but its SIGNATURE is not the
 // same. It takes TWO parameters and ignores the first: retail's
 // RemoveGlobalObject tail-calls it passing `this` in RCX and the pointer in RDX
-// (see src/engine/graphics/scene.cpp:238, `RtFreeLocked(void*, void*)`).
+// (the shim below, `rtalloc::FreeLockedIgnoringSelf(void*, void*)`).
 //
-// So registering `rtalloc::MemFree` here -- which is what "it is exactly the
-// MemFree static" invites -- would be silently, catastrophically wrong. Our
+// So substituting `MemoryAllocator::MemFree` for it -- which is what "it is
+// exactly the MemFree static" invites -- would be silently, catastrophically wrong. Our
 // MemFree reads its one argument from RCX, which at this call site holds the
 // IGNORED `this`. It would free an object pointer instead of the buffer, leave
 // the buffer leaked, and corrupt the free list with a block the allocator never
@@ -869,28 +993,8 @@ void RtSystemAllocatorArm() {
 //     unarmed run was already mutating retail's arena with our code, by a route
 //     no kill switch could reach and no counter reported.
 //
-// The fix is the rule this file's own neighbours already state
-// (src/engine/collection/linkedlist.cpp:153, src/engine/graphics/
-// scene_grid.cpp:181): reach the heap through the ONE door
-// `RegisterAllocatorAddresses()` arms, never by binding to our body directly.
-// Retail's 0x180009c30 IS `Enter; Free(_singleton, p); Leave`, i.e. byte for
-// byte `?MemFree@` at 0x1800c7ad0, so resolving that address is also the
-// FAITHFUL port and not a workaround:
-//   * unarmed, DLL present — the door hands back retail's MemFree, which calls
-//     retail's Free through its patched entry: observed, and identical to what
-//     retail's own 0x180009c30 would have done;
-//   * armed / at cutover — `RegisterAllocatorAddresses()` has registered
-//     0x1800c7ad0 -> `rtalloc::MemFree`, so the door hands back exactly the
-//     body this code used to call directly. Behaviour there is unchanged.
-//
-// RETRIES A NULL rather than caching one, for the reason linkedlist.cpp gives:
-// this registration is unconditional and can run before the allocator's arming
-// path supplies the address, and a caller that ran first would otherwise freeze
-// a null in for the life of the process.
-//
-// B3R W0-A0: the static, called directly. The by-address door above was bound
-// to this same function (RegisterAllocatorAddresses), and the instrument seat
-// now lives inside it, so the "observed" property the banner asks for holds.
+// B3R W0-A0: the static, called directly; the instrument seat lives inside
+// MemoryAllocator::MemFree, so a free through this shim reaches it.
 // B3R RT-Core: external linkage, declared in src/engine/system/
 // MemoryAllocator.h, so its readers call it by name.
 namespace rtalloc {

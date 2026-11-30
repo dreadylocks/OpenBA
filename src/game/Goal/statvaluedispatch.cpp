@@ -13,10 +13,7 @@
 // 0x14011e710, the FindComponent<T> instances 0x140004680 / 0x140003ea0);
 // those are ported here too, typed.
 //
-// B.4 TUT: every field is read by name. LEFT (raw): the two CitizenBehavior
-// trees (+0x100, +0x160; WORK-a's header declares them `void*`, no node type)
-// and WorldGeometry's +0x220 int array (GAME-c's header holds it as an untyped
-// {data, count|cap} Header).
+// B.4 TUT: every field is read by name.
 
 #include "Goal/StatGoal.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
@@ -52,6 +49,7 @@
 #include "Game/Profession.h"
 #include "Game/TerrainGenerator.h"
 #include "Game/ClimateGenerator.h"
+#include "Component/BuildingState.h"
 
 // Float constants used by 0x1400d8c50 (season-progress weighting): the .rdata
 // cells 0x14017225c (3600.0f) and 0x1401721e4 (48.0f), exe_constants.h.
@@ -88,10 +86,10 @@ static T* FindSubDescription(const ComponentDescription* desc) {
 // The state byte the state machine reports: the pending state, or the last
 // input when nothing is pending (`MOVZX [RCX+0x52]; TEST; JNS; MOVZX [RCX+0x50]`,
 // 0x14011e740).
-static inline int8_t ReportedState(const StateMachineComponent* sm) {
+static inline BuildingState ReportedState(const StateMachineComponent* sm) {
     int8_t c = sm->stateMachine.pendingState;
     if (c < 0) c = sm->stateMachine.currentInput;
-    return c;
+    return static_cast<BuildingState>(c);
 }
 
 // The CitizenBehavior entity-bucket trees: Goal/goal_exe_helpers.h.
@@ -260,12 +258,13 @@ static bool Avl_Insert(DedupNode** root, const ComponentDescription* key) {
 
 // 0x14011e710 — a DestroyComponent member in retail (COMP's class; kept
 // file-local, typed): the owning entity's StateMachineComponent
-// (FindComponent<StateMachineComponent>, 0x140003ea0) reports state 3, 4 or 5.
+// (FindComponent<StateMachineComponent>, 0x140003ea0) reports Demolish, HaulAway or Deconstruct
+// (states 3, 4 or 5).
 static int DestroyComponent_InState345_e710(const DestroyComponent* destroy) {
     StateMachineComponent* sm = destroy->_entity->FindComponent<StateMachineComponent>();
-    if (ReportedState(sm) != 3) {
-        if (ReportedState(sm) != 4) {
-            if (ReportedState(sm) != 5) return 0;
+    if (ReportedState(sm) != BuildingState::Demolish) {
+        if (ReportedState(sm) != BuildingState::HaulAway) {
+            if (ReportedState(sm) != BuildingState::Deconstruct) return 0;
         }
     }
     return 1;
@@ -294,7 +293,7 @@ static int Cemetery_CountBurials_6dd0(const CemeteryComponent* cemetery) {
 // file-local, typed): sum the int series `series` of the +0x150 table over the
 // [first..last] index window, two columns at a time.
 static int CitizenBehavior_SumSeries_0f20(const CitizenBehavior* cb, int series, int first, int last) {
-    const Collection::Array<int32_t>& row = cb->field_0x150._data[series];
+    const Collection::Array<int32_t>& row = cb->statHistory._data[series];
     if (first < 0) first = 0;
     int rowCount = row.GetSize();
     if (rowCount <= last) last = rowCount - 1;
@@ -350,16 +349,18 @@ static uint32_t Helper_a410() {
 static uint32_t Helper_a2a0(const Object::External* ext) {
     CitizenBehavior* cb = Citizens();
     int n = cb->citizens._size;
+    // The narrowed container and its RawMaterialDescription are read with no test:
+    // `*(int*)(container + 0x30)` and, per adult, `*(int*)(prof + 0x54)`.
     const ComponentDescription* container = AsType<ComponentDescription>(ext);
-    RawMaterialDescription* prof = container ? FindSubDescription<RawMaterialDescription>(container) : nullptr;
+    RawMaterialDescription* prof = FindSubDescription<RawMaterialDescription>(container);
     int count = 0;
     for (int i = 0; i < n; i++) {
         const CitizenComponent* c = cb->citizens._data[i].Get();
         if (IsAdultNotInSchool(c)) {
-            int homeId = c->field_0xA8;
-            int wantId = prof ? prof->_i54 : 0;
+            int homeId = c->toolGrade;
+            int wantId = prof->_useValue;
             if (homeId == wantId) { count++; continue; }
-            if (c->field_0xA8 < 0) count++;
+            if (c->toolGrade < 0) count++;
         }
     }
     return (uint32_t)count;
@@ -369,16 +370,16 @@ static uint32_t Helper_a2a0(const Object::External* ext) {
 static uint32_t Helper_a150(const Object::External* ext) {
     CitizenBehavior* cb = Citizens();
     int n = cb->citizens._size;
+    // No test of the container or the RawMaterialDescription: `(*(uint*)(prof + 0x5c)
+    // & 0x8000)` is read per citizen, for the states that test it.
     const ComponentDescription* container = AsType<ComponentDescription>(ext);
-    RawMaterialDescription* prof = container ? FindSubDescription<RawMaterialDescription>(container) : nullptr;
+    RawMaterialDescription* prof = FindSubDescription<RawMaterialDescription>(container);
     int count = 0;
-    uint32_t flag = prof ? prof->_flags : 0;
     for (int i = 0; i < n; i++) {
         const CitizenComponent* c = cb->citizens._data[i].Get();
-        int state = c->field_0x1E0;
-        bool hi = (flag & 0x8000) != 0;
-        if ((((state - 2U) & 0xfffffffd) == 0 && hi) ||
-            ((state == 1 || state == 4) && !hi)) {
+        int state = c->clothingType;
+        if ((((state - 2U) & 0xfffffffd) == 0 && (prof->_flags & 0x8000) != 0) ||
+            ((state == 1 || state == 4) && (prof->_flags & 0x8000) == 0)) {
             count++;
         }
     }
@@ -488,11 +489,11 @@ static uint32_t Helper_9b80() {
 // list; count those whose SelectDescription +0x40 == `wantState`.
 static int LimitedResourceCount(uint32_t wantState) {
     CitizenBehavior* cb = Citizens();
-    int n = cb->field_0x120._size;
+    int n = cb->availableFarmTypes._size;
     int count = 0;
     for (int i = 0; i < n; i++) {
-        SelectDescription* comp = FindSubDescription<SelectDescription>(cb->field_0x120._data[i]);
-        if (comp && comp->_u40 == wantState) count++;
+        SelectDescription* comp = FindSubDescription<SelectDescription>(cb->availableFarmTypes._data[i]);
+        if (comp && comp->_group == wantState) count++;
     }
     return count;
 }
@@ -534,7 +535,7 @@ uint32_t StatGoal::CountDistinctTracked(const Object::External* ext) const {
         // BST lookup at +0x100 keyed by regionKey -> bucket count.
         int bucketCount = 0;
         {
-            ProfessionBucket* node = cb->field_0x100._root;
+            ProfessionBucket* node = cb->workplacesByProfession._root;
             while (node) {
                 if (regionKey < node->element.key) node = node->left;
                 else if (regionKey <= node->element.key) { bucketCount = node->element.entities._size; break; }
@@ -543,7 +544,7 @@ uint32_t StatGoal::CountDistinctTracked(const Object::External* ext) const {
         }
         for (int bi = 0; bi < bucketCount; bi++) {
             // re-lookup node, then bucket entry [bi].
-            ProfessionBucket* node = cb->field_0x100._root;
+            ProfessionBucket* node = cb->workplacesByProfession._root;
             ProfessionBucket* match = nullptr;
             while (node) {
                 if (regionKey < node->element.key) node = node->left;
@@ -562,7 +563,7 @@ uint32_t StatGoal::CountDistinctTracked(const Object::External* ext) const {
                 const ComponentDescription* childObj = tracker->displayed._data[ci]._resource;
                 RawMaterialDescription* prof = FindSubDescription<RawMaterialDescription>(childObj);
                 uint32_t selfFlags = (uint32_t)statFlags;
-                uint32_t profFlags = prof ? prof->_flags : 0;
+                uint32_t profFlags = prof->_flags;   // +0x5c, no test
                 if ((selfFlags & profFlags) != 0) {
                     if (Avl_Insert(&dedupRoot, childObj)) distinct++;
                 }
@@ -601,8 +602,10 @@ uint32_t StatGoal::SumProductionWindow() const {
     float mul = RdataF(kRdata_1401721e4);   // 0x1401721e4
     int frac = (int)((secs / div) * mul);
     if (frac >= 0x30) frac = 0;
-    int lo = ((clock->year - statSubType) - 1) * 0x30;
-    int hi = dayOfYear * 0x30 - 0x30 + frac;
+    // NOT RETAIL (review F-165): the window ends wrap as retail's 32-bit arithmetic
+    // does instead of overflowing int (StatGoal.h).
+    int lo = ProductionWindowLo(clock->year, statSubType);
+    int hi = ProductionWindowHi(dayOfYear, frac);
     return (uint32_t)CitizenBehavior_SumSeries_0f20(cb, col, lo, hi);
 }
 
@@ -613,14 +616,14 @@ uint32_t StatGoal::SumTrackedForProfession(const Object::External* ext) const {
     WorkPlaceDescription* stockComp = nullptr;
     {   // FindSubDescription<WorkPlaceDescription> on ext
         const ComponentDescription* container = AsType<ComponentDescription>(ext);
-        stockComp = container ? FindSubDescription<WorkPlaceDescription>(container) : nullptr;
+        stockComp = FindSubDescription<WorkPlaceDescription>(container);   // no test of the container
     }
     Profession* key = stockComp->_profession0;
 
     // BST at +0x100 keyed by `key` -> bucket count.
     int bucketCount = 0;
     {
-        ProfessionBucket* node = cb->field_0x100._root;
+        ProfessionBucket* node = cb->workplacesByProfession._root;
         while (node) {
             if (key < node->element.key) node = node->left;
             else if (key <= node->element.key) { bucketCount = node->element.entities._size; break; }
@@ -629,12 +632,12 @@ uint32_t StatGoal::SumTrackedForProfession(const Object::External* ext) const {
     }
     int total = 0;
     for (int bi = 0; bi < bucketCount; bi++) {
-        ProfessionBucket* node = cb->field_0x100._root;
+        ProfessionBucket* node = cb->workplacesByProfession._root;
         while (node) {
             if (key < node->element.key) node = node->left;
             else { if (key <= node->element.key) break; node = node->right; }
         }
-        ComponentEntity* entityRef = node ? node->element.entities._data[bi].Get() : nullptr;
+        ComponentEntity* entityRef = node->element.entities._data[bi].Get();   // no test of the node
         if (ext != nullptr) {
             if (entityRef->_description != ext) continue;
         }
@@ -645,7 +648,7 @@ uint32_t StatGoal::SumTrackedForProfession(const Object::External* ext) const {
             const ComponentDescription* childObj = tracker->displayed._data[ci]._resource;
             RawMaterialDescription* prof = FindSubDescription<RawMaterialDescription>(childObj);
             uint32_t selfFlags = (uint32_t)statFlags;
-            uint32_t profFlags = prof ? prof->_flags : 0;
+            uint32_t profFlags = prof->_flags;   // +0x5c, no test
             if ((selfFlags & profFlags) != 0) {
                 total += tracker->displayed._data[ci]._count;
             }
@@ -661,13 +664,13 @@ static uint32_t Helper_86e0(const Object::External* ext) {
     WorkPlaceDescription* stockComp = nullptr;
     {
         const ComponentDescription* container = AsType<ComponentDescription>(ext);
-        stockComp = container ? FindSubDescription<WorkPlaceDescription>(container) : nullptr;
+        stockComp = FindSubDescription<WorkPlaceDescription>(container);   // no test of the container
     }
     Profession* key = stockComp->_profession0;
 
     int bucketCount = 0;
     {
-        ProfessionBucket* node = cb->field_0x100._root;
+        ProfessionBucket* node = cb->workplacesByProfession._root;
         while (node) {
             if (key < node->element.key) node = node->left;
             else if (key <= node->element.key) { bucketCount = node->element.entities._size; break; }
@@ -676,12 +679,12 @@ static uint32_t Helper_86e0(const Object::External* ext) {
     }
     int total = 0;
     for (int bi = 0; bi < bucketCount; bi++) {
-        ProfessionBucket* node = cb->field_0x100._root;
+        ProfessionBucket* node = cb->workplacesByProfession._root;
         while (node) {
             if (key < node->element.key) node = node->left;
             else { if (key <= node->element.key) break; node = node->right; }
         }
-        ComponentEntity* entityRef = node ? node->element.entities._data[bi].Get() : nullptr;
+        ComponentEntity* entityRef = node->element.entities._data[bi].Get();   // no test of the node
         WorkPlaceComponent* comp = entityRef->FindComponent<WorkPlaceComponent>();
         total += comp->workers._size;
     }
@@ -704,19 +707,19 @@ uint32_t StatGoal::ReadSubTypeEntry() const {
 // is null, returns the raw count.
 static uint32_t Helper_85f0(const Object::External* ext) {
     CitizenBehavior* cb = Citizens();
-    int n = cb->field_0x20._size;
+    int n = cb->residences._size;
     if (ext == nullptr) return (uint32_t)n;
     int count = 0;
     for (int i = 0; i < n; i++) {
-        if (cb->field_0x20._data[i]->_description == ext) count++;
+        if (cb->residences._data[i]->_description == ext) count++;
     }
     return (uint32_t)count;
 }
 
 // The common head of 0x1400d81b0 and 0x1400d7cf0: the bucket entity is
 // finished (no BuildComponent, or the description's cost times costMultiplier
-// <= laborProgress) and its DestroyComponent's entity reports neither state 6
-// nor 7 (then again not 6). Returns the DestroyComponent, or null to skip.
+// <= laborProgress) and its DestroyComponent's entity reports neither Collapse
+// (6) nor Rubble (7) (then again not Collapse). Returns the DestroyComponent, or null to skip.
 static DestroyComponent* FinishedStanding(ComponentEntity* entRef) {
     BuildComponent* work = entRef->FindComponent<BuildComponent>();
     DestroyComponent* destroy = entRef->FindComponent<DestroyComponent>();
@@ -726,19 +729,19 @@ static DestroyComponent* FinishedStanding(ComponentEntity* entRef) {
         done = true;
     } else {
         const BuildDescription* desc = AsType<BuildDescription>(work->_description);
-        int needed = desc ? (desc->_i30 * work->costMultiplier) : 0;
+        int needed = desc->_workRequired * work->costMultiplier;   // no test of the BuildDescription narrow
         done = (needed <= work->laborProgress);
     }
     if (!done) return nullptr;
 
-    // the destroy component's entity: skip state 6 or 7.
+    // the destroy component's entity: skip Collapse (6) or Rubble (7).
     StateMachineComponent* cat = destroy->_entity->FindComponent<StateMachineComponent>();
-    if (ReportedState(cat) == 6) return nullptr;
-    if (ReportedState(cat) == 7) return nullptr;
+    if (ReportedState(cat) == BuildingState::Collapse) return nullptr;
+    if (ReportedState(cat) == BuildingState::Rubble) return nullptr;
 
-    // second state fetch (local_50) — skip if 6.
+    // second state fetch (local_50) — skip if Collapse.
     StateMachineComponent* cat2 = destroy->_entity->FindComponent<StateMachineComponent>();
-    if (ReportedState(cat2) == 6) return nullptr;
+    if (ReportedState(cat2) == BuildingState::Collapse) return nullptr;
     return destroy;
 }
 
@@ -751,7 +754,7 @@ static uint32_t Helper_81b0(const Object::External* ext) {
     // BST at +0x160 keyed by keyObj -> bucket count.
     int bucketCount = 0;
     {
-        TemplateBucket* node = cb->field_0x160._root;
+        TemplateBucket* node = cb->entitiesByTemplate._root;
         while (node) {
             if (keyObj < node->element.key) node = node->left;
             else if (keyObj <= node->element.key) { bucketCount = node->element.entities._size; break; }
@@ -760,7 +763,7 @@ static uint32_t Helper_81b0(const Object::External* ext) {
     }
     int result = 0;
     for (int bi = 0; bi < bucketCount; bi++) {
-        TemplateBucket* node = cb->field_0x160._root;
+        TemplateBucket* node = cb->entitiesByTemplate._root;
         ComponentEntity* entRef = nullptr;
         while (node) {
             if (keyObj < node->element.key) node = node->left;
@@ -784,7 +787,7 @@ static uint32_t Helper_7cf0(const Object::External* ext) {
 
     int bucketCount = 0;
     {
-        TemplateBucket* node = cb->field_0x160._root;
+        TemplateBucket* node = cb->entitiesByTemplate._root;
         while (node) {
             if (keyObj < node->element.key) node = node->left;
             else if (keyObj <= node->element.key) { bucketCount = node->element.entities._size; break; }
@@ -793,7 +796,7 @@ static uint32_t Helper_7cf0(const Object::External* ext) {
     }
     int result = 0;
     for (int bi = 0; bi < bucketCount; bi++) {
-        TemplateBucket* node = cb->field_0x160._root;
+        TemplateBucket* node = cb->entitiesByTemplate._root;
         ComponentEntity* entRef = nullptr;
         while (node) {
             if (keyObj < node->element.key) node = node->left;
@@ -829,7 +832,7 @@ uint32_t StatGoal::SumStorageAmounts(const Object::External* ext) const {
     // A flat array of the three lists' entities: +0x00, +0x10, +0x30.
     int total = 0;
     {
-        int c0 = cb->field_0x00._size, c1 = cb->field_0x10._size, c2 = cb->field_0x30._size;
+        int c0 = cb->storageLocations._size, c1 = cb->marketLocations._size, c2 = cb->tradePosts._size;
         total = c0 + c1 + c2;
     }
     ComponentEntity** gathered = nullptr;
@@ -838,12 +841,12 @@ uint32_t StatGoal::SumStorageAmounts(const Object::External* ext) const {
     }
     int gi = 0;
     if (gathered) {
-        int c0 = cb->field_0x00._size;
-        for (int i = 0; i < c0; i++) gathered[gi++] = cb->field_0x00._data[i].Get();
-        int c1 = cb->field_0x10._size;
-        for (int i = 0; i < c1; i++) gathered[gi++] = cb->field_0x10._data[i].Get();
-        int c2 = cb->field_0x30._size;
-        for (int i = 0; i < c2; i++) gathered[gi++] = cb->field_0x30._data[i].Get();
+        int c0 = cb->storageLocations._size;
+        for (int i = 0; i < c0; i++) gathered[gi++] = cb->storageLocations._data[i].Get();
+        int c1 = cb->marketLocations._size;
+        for (int i = 0; i < c1; i++) gathered[gi++] = cb->marketLocations._data[i].Get();
+        int c2 = cb->tradePosts._size;
+        for (int i = 0; i < c2; i++) gathered[gi++] = cb->tradePosts._data[i].Get();
     }
 
     int result = 0;
@@ -858,7 +861,7 @@ uint32_t StatGoal::SumStorageAmounts(const Object::External* ext) const {
             const StorageComponent::Item& slot = storage->storageSlots[ci];
             RawMaterialDescription* prof = FindSubDescription<RawMaterialDescription>(slot._resource);
             uint32_t selfFlags = (uint32_t)statFlags;
-            uint32_t profFlags = prof ? prof->_flags : 0;
+            uint32_t profFlags = prof->_flags;   // +0x5c, no test
             if ((selfFlags & profFlags) != 0) {
                 result += slot._count;
             }
@@ -887,7 +890,7 @@ uint32_t StatGoal::StatValue(uint32_t statType, const Object::External* ext) con
     case 0xa:  return Helper_9c80(ext);
     case 0xb:  return Helper_9c10(ext);
     case 0xc:  return Helper_9b80();
-    case 0xd:  return (uint32_t)loop->m_citizenList->field_0x1AC;
+    case 0xd:  return (uint32_t)loop->m_citizenList->totalTradeValue;
     case 0xe:  return SumStorageAmounts(ext);
     case 0xf:  return Helper_9560();
     case 0x10: return Helper_9470();
@@ -902,7 +905,7 @@ uint32_t StatGoal::StatValue(uint32_t statType, const Object::External* ext) con
     case 0x19: return Helper_81b0(ext);
     case 0x1a: return (uint32_t)loop->m_dayCounter->year;
     case 0x1b: return (uint32_t)loop->m_mapSize;
-    case 0x1c: return (uint32_t)loop->m_citizenList->field_0x1B0;
+    case 0x1c: return (uint32_t)loop->m_citizenList->totalNomadsAccepted;
     case 0x1d: return Helper_7cf0(ext);
     default:   return 0;
     }

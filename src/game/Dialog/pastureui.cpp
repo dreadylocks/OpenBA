@@ -1,4 +1,4 @@
-// engine/src/ui/pastureui.cpp
+// src/game/Dialog/pastureui.cpp
 // Clean reimplementation of PastureUI game logic.
 //
 // PastureUI (0x40 bytes) — pasture animal selection panel.
@@ -15,7 +15,7 @@
 #include "Entity/exe_bodies.h"
 #include "Dialog/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Entity/CitizenBehavior.h"   // m_citizenList->field_0x120 (B4 DLG-d merge fix)
+#include "Entity/CitizenBehavior.h"   // m_citizenList->availableFarmTypes (B4 DLG-d merge fix)
 #include "system/String.h"
 #include <cstdint>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
@@ -31,6 +31,8 @@
 #include "Component/Component.h"   // B.3.x W0: Component::Command by name
 #include "Component/PastureComponent.h"
 #include "Component/ComponentDescription.h"
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the item rows
+#include "ext/item_limits/item_limits.h"
 
 // ============================================================
 // PastureUI::UpdateSlider (FUN_1400b4fa0)
@@ -39,7 +41,7 @@
 // Updates the slider element (+0x38):
 //   _minimum = 0
 //   _maximum = (float)PastureComponent::ComputeCapacity
-//   _value   = (float)pastureComp->currentAnimalCount (+0x40)
+//   _value   = (float)pasture->capacity (+0x40)
 //
 // Original: FUN_1400b4fa0.
 //
@@ -88,7 +90,8 @@ static void Trace(const char* what, void* self) {
 //
 // Original: 0x1400B5090.
 
-// [4] 0x1400b5090
+// [4] 0x1400b5090. NOT RETAIL (docs/known_port_issues.md row 1430): the `_dialog`
+// null return below; retail goes straight to the base OnCreated (0x1400b50a7).
 void PastureUI::OnCreated() {
     if (!_dialog) {
         pastureui_sa::Trace("Slot4 SKIP (no DialogInstance)", this);
@@ -104,7 +107,9 @@ void PastureUI::OnCreated() {
 
     UI::Element* rawElem = _container->FindElement(nameBuf).Get();
 
-    // Store slider element at +0x38 (skip IsDerivedFrom, null check only)
+    // Store the element at +0x38. NOT RETAIL (docs/known_port_issues.md row 1430):
+    // retail keeps it only when IsDerivedFrom(SliderElement) holds and stores null
+    // otherwise (0x1400b50ec..0x1400b5116); this stores it untested.
     slider = static_cast<UI::SliderElement*>(rawElem);
 
     // Set slider element ID to 501 (0x1f5)
@@ -112,6 +117,8 @@ void PastureUI::OnCreated() {
 
     // Update slider display with current/max animal counts
     UpdateSlider();
+
+    Ext::ItemLimits::PastureOpened(this);   // EXT SEAM (NOT RETAIL, ITEMLIMITS.md): the item limit rows
 }
 
 // ============================================================
@@ -159,6 +166,8 @@ void PastureUI::OnUpdateLayout() {
         System::String fmtStr = System::String::Format("%i", comp->capacity);
         sliderElem->SetParameter(1, fmtStr);
     }
+
+    Ext::ItemLimits::PastureLayout(this);   // EXT SEAM (NOT RETAIL, ITEMLIMITS.md): follow the livestock
 }
 
 // ============================================================
@@ -243,11 +252,12 @@ ComponentDescription** PastureUI::GetResource(ComponentDescription** param2) {
 // Original: 0x1400B4E20.
 
 // [9] 0x1400b4e20
-void PastureUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4,
+void PastureUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4,
                                int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     pastureui_sa::Trace("Slot9(event)", this);
+    if (Ext::ItemLimits::PastureEvent(this, param3, param4)) return;   // EXT SEAM (NOT RETAIL, ITEMLIMITS.md)
 
-    if (param3 == 0x14 && param4 == 500) {
+    if (param3 == UI::EventId::SelectionChanged && param4 == 500) {
         // Combo selection: get selected resource, call Slot11 via vtable
         const UI::ComboElement* comboElem = selectResource;
         int currentItem = comboElem->GetCurrentItem();
@@ -256,11 +266,11 @@ void PastureUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, in
 
         // The town's template list (CitizenBehavior +0x120)
         GameUpdateLoop* world = GameUpdateLoop::_singleton;
-        ComponentDescription* resourceType = world->m_citizenList->field_0x120._data[resourceIndex];
+        ComponentDescription* resourceType = world->m_citizenList->availableFarmTypes._data[resourceIndex];
 
         SetResource(resourceType);   // slot 11, virtual (as retail)
     }
-    else if (param3 == 0x17 && param4 == 501) {
+    else if (param3 == UI::EventId::SliderChanged && param4 == 501) {
         // Slider change: read slider value, update max count on PastureComponent
         Object::Base* entity = _dataSource;
         bool isEntity = ::Object::IsDerivedFromNullSafe(entity, ComponentEntity::TypeId());
@@ -304,16 +314,6 @@ int PastureUI::GetCategory() {
 
 
 
-// [8] STANDALONE DEVIATION (retail inherits the base slot) — the tree's wiring, kept.
-void PastureUI::OnUpdate(const System::Time& time) {
-    if (!SA_DialogEntityAlive(this)) return;
-    if (!slider) {
-        PastureUI::OnCreated();
-        if (!slider) return;   // still no slider — dialog lacks it
-    }
-    if (selectResource)
-        SelectResourceUI::OnUpdate(time);
-}
 
 
 

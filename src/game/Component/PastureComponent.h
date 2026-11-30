@@ -5,7 +5,7 @@
 // `PastureComponent` (a pasture: its livestock, capacity and herder commands) as a
 // real C++ class with a compiler-generated vtable and its state controller as an
 // EMBEDDED MEMBER at +0x48, after the class's own 0x20 bytes (B38_RULES.md D1-D6;
-// there is no multiple inheritance). The engine/types POD is a forwarder.
+// there is no multiple inheritance).
 //
 // RETAIL (B38_SLOTS.md §2 / §6, bytes read 2026-09-26):
 //   reflected "PastureComponent", parent "ControllerComponent", ti 0x1401c7ba0
@@ -64,7 +64,7 @@ public:
     void          Command(int command) override;                        // [14] 0x140127a60
     void          OnMessage(int message, void* data,
                             uint32_t arg0, uint32_t arg1) override;     // [15] 0x140127720
-    int         GetDefaultState() const override { return 2; }          // [16] 0x1400026c0
+    int         GetDefaultState() const override { return SmId(BuildingState::Built); }          // [16] 0x1400026c0
     Controller* GetController() override { return &_controller; }       // [17] 0x140036770
 
     // ---- non-virtual members (retail addresses; pasturecomponent*.cpp) ----
@@ -75,9 +75,9 @@ public:
     void SpawnLivestock(AnimalComponent* const* parent);           // 0x140128670
     int  FindOldestLivestock() const;                              // 0x140128350 the oldest cullable animal's index, -1 if none
     // The state table's handlers (the controller hands them this component).
-    char EnterOperational();                                       // 0x1401270c0 state 2
+    char EnterOperational();                                       // 0x1401270c0 state Built
     char TickOperational();                                        // 0x1401267e0
-    char EnterTeardown();                                          // 0x140126e40 state 3
+    char EnterTeardown();                                          // 0x140126e40 state Demolish
 
     // PUBLIC while the ported bodies read them (B38 decision 1). Types from Persist
     // 0x140127f40 (ExternalPtr +0x28; the +0x30 InternalPtr array validated against
@@ -86,7 +86,7 @@ public:
     using AnimalList = Collection::Array<Object::InternalPtr<LivestockComponent>, Collection::DefaultAllocator,
                                          Collection::ExplicitSpec<&rtcoll::kSpec_PtrZero>>;
     AnimalList            animals;          // +0x30 Array<InternalPtr<LivestockComponent>> (count +0x38, capacity +0x3c)
-    int32_t               capacity;         // +0x40 ComputeCapacity (OnAdded); not written by the ctor
+    int32_t               capacity;         // +0x40 ComputeCapacity (OnAdded); retail's ctor leaves it unwritten
     int32_t               production;       // +0x44 credited by LivestockComponent::Update, spent by TickOperational
     StateController _controller;   // +0x48 the embedded controller (D6)
 };

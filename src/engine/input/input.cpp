@@ -17,8 +17,7 @@
 //
 // ENDGAME B.3.7 block B5: the bodies are MEMBERS of the real classes
 // `Input::KeyMap` / `Input::Device` / `Input::Configuration`
-// (src/engine/input/Input.h, Device.h); the registered free functions are
-// one-line doors. `KeyMap::Released` (0x1800a79b0) is new here.
+// (src/engine/input/Input.h, Device.h). `KeyMap::Released` (0x1800a79b0) is new here.
 // ============================================================================
 
 #include <cstdint>
@@ -33,10 +32,6 @@
 using Input::Binding;
 using Input::BindingNode;
 using State = Input::Device::State;
-
-// Already-ported Wave 4 IO::Persistence entry points (src/engine/io/
-// persistence.cpp). Not declared in any header there; redeclared here with
-// the exact signature, same pattern rt_port.h's own Module/ResolveAddr use.
 
 namespace {
 
@@ -86,8 +81,7 @@ BindingNode* Successor(BindingNode* n) {
 }
 
 // Device::_singleton, an exported DATA symbol (retail 0x1801fe770), read
-// through the port-aware data door (carry-over 5: it stays a slot until the
-// end of B.3), exactly like engine_funcs.cpp's own g_pInputDeviceSingleton.
+// as the class static.
 Input::Device* DeviceSingleton() {
     return ::Input::Device::_singleton;
 }
@@ -103,9 +97,9 @@ Input::Device* DeviceSingleton() {
 // (d + joystick * 0x1b0, d + 0x6c0, d + 0x1098) and tests neither.
 const State* DeviceArrayBase(const Input::Device* d, int32_t device, int32_t joystick) {
     switch (device) {
-        case 0: return d->_joystick[joystick];
-        case 1: return d->_keyboard;
-        case 2: return d->_mouse;
+        case static_cast<int32_t>(Input::Device::InputDevice::Joystick): return d->_joystick[joystick];
+        case static_cast<int32_t>(Input::Device::InputDevice::Keyboard): return d->_keyboard;
+        case static_cast<int32_t>(Input::Device::InputDevice::Mouse):    return d->_mouse;
         default: return nullptr;
     }
 }
@@ -144,7 +138,8 @@ T ReadBoundState(const Input::KeyMap* km, int32_t joystick, int32_t id, Read rea
         // Faithful to retail: a missing id leaves n == nullptr and this reads
         // through a near-null address — the same crash retail would take.
         const int8_t device = static_cast<int8_t>(n->element.device[slot]);
-        if (km->_suspendCount > 0 && device == 1) return T();
+        if (km->_suspendCount > 0 && device == static_cast<int8_t>(Input::Device::InputDevice::Keyboard))
+            return T();
         if (device < 0) continue;
         const State* base = DeviceArrayBase(dev, device, joystick);
         const T v = read(base[n->element.inputId[slot]]);
@@ -156,8 +151,7 @@ T ReadBoundState(const Input::KeyMap* km, int32_t joystick, int32_t id, Read rea
 }  // namespace
 
 // ############################################################################
-// Input::KeyMap — the member bodies (ENDGAME B.3.7 block B5: moved off the
-// registered free functions, which are one-line doors at the bottom).
+// Input::KeyMap — the member bodies (ENDGAME B.3.7 block B5).
 // ############################################################################
 namespace Input {
 
@@ -166,15 +160,15 @@ namespace Input {
 //
 // A full teardown of the binding tree. The recursive subtree-destroy and the
 // single-node free are Collection::Set<Binding> internals shared with every
-// other Set instantiation in the DLL, called by address exactly as retail's
-// own disassembly does — both take `&this->_root` as their first argument
+// other Set instantiation in the DLL, called by name with retail's arguments
+// — both take `&this->_root` as their first argument
 // (0x1800a7d20: `LEA RBX,[RCX+8]` feeds RCX at both call sites), not `this`.
 // NOT CONVERTED to a `Collection::Set` member (ENDGAME B.3.2 step 2):
 // `Binding`'s key is an unsigned BYTE id compared with a plain unsigned
 // less-than, not `Collection::AVLCompare`'s string compare, so it would need a
 // new `Compare` policy (Collection.h's `detail` namespace) before
 // `Collection::Set<Binding, ByteIdCompare>::Clear` could stand in for these
-// address doors. That is Collection-side policy work, not Input's.
+// calls. That is Collection-side policy work, not Input's.
 void KeyMap::ClearAll() {
     void* setPtr = &_root;
     BindingNode* root = _root;
@@ -193,7 +187,7 @@ void KeyMap::ClearAll() {
 // write targets address (0+slot+0x10/0x12) — the same crash retail would take.
 void KeyMap::ClearInput(int32_t id, int32_t slot) {
     BindingNode* n = FindBinding(this, static_cast<uint8_t>(id));
-    n->element.device[slot]  = 0xFF;
+    n->element.device[slot]  = Binding::kUnboundDevice;
     n->element.inputId[slot] = 0;
 }
 
@@ -209,7 +203,7 @@ void KeyMap::ClearInput(int32_t id, int32_t device, int32_t input) {
         int8_t  d = static_cast<int8_t>(n->element.device[slot]);
         uint8_t k = n->element.inputId[slot];
         if (d == device && k == input) {
-            n->element.device[slot] = 0xFF;
+            n->element.device[slot] = Binding::kUnboundDevice;
             n->element.inputId[slot] = 0;
         }
     }
@@ -265,7 +259,7 @@ void KeyMap::RegisterInput(int32_t id, int32_t device, int32_t input,
     elem.exclusive   = static_cast<uint8_t>(exclusive);
     elem.description = name;
     elem.device[0]   = static_cast<uint8_t>(device);
-    elem.device[1]   = 0xFF;
+    elem.device[1]   = Binding::kUnboundDevice;
     elem.inputId[0]  = static_cast<uint8_t>(input);
     elem.inputId[1]  = 0;
 
@@ -421,7 +415,7 @@ void Device::ResetState() {
 // `CALL 0x1800a7520` (KeyMap::Save, a near call) then three Persistence::Set
 // bools. The KeyMap call used to be a by-address `ResolveAddr(0x1800a7520)`
 // door; it is now the direct member call (the door resolved to the same body,
-// keymap_save.cpp's). The Persistence singleton read stays a data slot.
+// keymap_save.cpp's). The Persistence singleton is read as the class static.
 void Configuration::Save() {
     _keyMap->Save();
 
@@ -435,9 +429,6 @@ void Configuration::Save() {
 
 }  // namespace Input
 
-// ============================================================================
-// Register
-// ============================================================================
 // ---------------------------------------------------------------------------
 // Input::Configuration::~Configuration() - retail 0x1800E0E10, ord 555.
 // WAVE 23 LANE TAIL.
@@ -458,11 +449,10 @@ void Configuration::Save() {
 // with pefile; the `UEAA` virtual spelling is absent and would resolve NULL.
 //
 // The address written is `?_singleton@Configuration@Input@@0PEAV12@EA`
-// (0x1801FE768, ord 4802) - another of this lane's DATA rows - so the store
-// goes through RT_DATA_SLOT for the same reason the Audio twin's does. Note
-// that this file's existing `input_device_update.cpp` already documents
-// 0x1801FE768 under that name, which is an independent confirmation of the
-// identity rather than a second reading of the same source.
+// (0x1801FE768, ord 4802), the class static `Input::Configuration::_singleton`.
+// `input_device_update.cpp` already documents 0x1801FE768 under that name,
+// which is an independent confirmation of the identity rather than a second
+// reading of the same source.
 // ---------------------------------------------------------------------------
 void RtInput_Configuration_Dtor(void* /*selfPtr - never read*/) {
           // unconditional; there is no branch
@@ -476,5 +466,5 @@ void RtInput_Configuration_Dtor(void* /*selfPtr - never read*/) {
 ::Input::Configuration* ::Input::Configuration::_singleton = nullptr;
 
 // ?_singleton@Device@Input@@0PEAV12@EA (0x1801fe770) -- the class static (ENDGAME B.3.9 ENG, B39_RULES D7);
-// RtInputPortInit redirects the minted storage row onto it.
+// set by Ctor_InputDevice (singleton_ctors.cpp).
 ::Input::Device* ::Input::Device::_singleton = nullptr;

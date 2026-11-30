@@ -2,16 +2,15 @@
 // ext.anim_batch (class B), docs/extensions/handins/PERFXEXT.md.
 #include "render_culling.h"
 #include "graphics/Mesh.h"   // ENDGAME B.3.9 SS2: MeshInstance::_rootOnlyUpdates
-// ENDGAME B.3.5: Graphics::Camera / Renderer / Geometry, ahead of the
-// <windows.h> that "resolve.h" pulls in — <wingdi.h> declares a FUNCTION named
-// Rectangle, which breaks Volume.h's Volume::Rectangle (the <windows.h> trap).
+// ENDGAME B.3.5: Graphics::Camera / Renderer / Geometry.
 #include "graphics/Camera.h"
 #include "graphics/Geometry.h"
 #include <cstdint>
 #include "system/Value.h"
 #include <cstdio>
 #include <cstring>
-#include <new>       // placement new — the retslot door body at the call site
+#include <algorithm>   // std::remove / remove_if (Forget*)
+#include <new>       // placement new — the Frustum built into camFrustum (RefreshFrustum)
 #include <vector>
 #include "math/Math.h"       // -Iruntime/types
 #include "volume/Volume.h"   // B3R: RtVolume_Frustum_MulTransform3
@@ -38,7 +37,7 @@ namespace {
 // Runtime 0x1800f8e80: inside side is n.p - d > 0), plus one trailing dword; 0x64 bytes.
 // Camera::GetFrustum copies 0x64 bytes; MulTransform3 with the camera-to-world Transform3
 // at camera+0x64 (48 bytes) gives world-space planes — the same math as
-// GeomDraw_CollectDraw (src/game/Game/geometry_draw.cpp).
+// WorldGeometry::AddDrawItems (src/game/Game/geometry_draw.cpp).
 float    s_planes[6][4];
 bool     s_haveFrustum = false;
 unsigned s_frameSerial = 0;
@@ -108,15 +107,14 @@ void FlushCulled() {
         // GEOM_CULL left the render-scene transform stale: push model+0x148 first.
         // The receiver is the Geometry the vtable dispatch below also drives: every
         // drawable component in this port embeds its Geometry at owner+0x28
-        // (scene_watch.cpp:176-178 and engine/types/ModelComponent.h).
+        // (src/diag/scene_watch.cpp and src/game/Component/ModelComponent.h).
         if (g_flags.geomCull)
             geo->SetTransform(model->transform);   // +0x148
         // ENDGAME B.3.5 caller batch, COORDINATOR RULING. This was a hand-inlined
         // read of slot 1 (`vt + 0x8`) on the same proved `Graphics::Geometry` at
         // owner+0x28, guarded by `if (upd)` — a test of the OBJECT'S OWN VTABLE
         // SLOT, not of a door pointer. Slot 1 is `_purecall` only on the abstract
-        // bases, and every live Geometry in this process wears a complete minted
-        // table (`[RtMint] 152 of 152 vtables COMPLETE`), so that guard tested
+        // bases, and no live Geometry is of an abstract class, so that guard tested
         // nothing that can happen and it goes with the inlined dispatch. It is now
         // the virtual call it always was. The OBJECT-pointer reasoning above — the
         // receiver is proved from the code that produced it, not from its name —
@@ -265,6 +263,9 @@ void AnimBatchSimCheck(const ModelComponent* model, int64_t pending) {
 
 } // namespace
 
+static_assert(kMainViewShader == static_cast<int32_t>(::Graphics::MaterialPass::Normal),
+              "render_culling_rules.h kMainViewShader is Graphics::MaterialPass::Normal");
+
 bool RootOnlyNow() { return *RootOnlyByte() != 0; }
 bool* RootOnlyFlag() { return RootOnlyByte(); }
 
@@ -299,7 +300,13 @@ void BeginFrame(::Graphics::Renderer* renderer) {
 static float s_diagPlanes[6][4];
 static bool  s_diagHave = false;
 
-void SetWorldFrustum(const void* frustum) {
+void SetWorldFrustum(const void* frustum, int32_t groupShader) {
+    // The sim's off-screen tests are about the MAIN view. The shadow map's and the reflection's draw
+    // groups run the same terrain collect pass with their own cull cameras. Taking theirs (the last one
+    // fed won, and ext.staggered_passes changes which is last from frame to frame) called a model in the
+    // view off-screen on some ticks: its node pose pair was left stale while it was drawn, and a falling
+    // tree flipped between upright and fallen with the frame's blend factor.
+    if (!IsMainViewEntry(groupShader)) return;
     if (g_compProfOn >= 2 && frustum) {
         std::memcpy(s_diagPlanes, frustum, sizeof(s_diagPlanes));
         float mag = 0.0f;
@@ -323,6 +330,32 @@ void Reset() {
     s_deferredReplays.clear();
     s_haveFrustum = false;
     s_simRanThisFrame = false;
+}
+
+void ForgetModel(ModelComponent* model) {
+    if (!s_culledModels.empty())
+        s_culledModels.erase(std::remove(s_culledModels.begin(), s_culledModels.end(), model),
+                             s_culledModels.end());
+    if (!s_deferredPicks.empty())
+        s_deferredPicks.erase(std::remove_if(s_deferredPicks.begin(), s_deferredPicks.end(),
+                                             [model](const DeferredPick& d) { return d.model == model; }),
+                              s_deferredPicks.end());
+}
+
+void ForgetPick(Picking::Scene* scene, uint32_t id) {
+    if (s_deferredPicks.empty()) return;
+    s_deferredPicks.erase(std::remove_if(s_deferredPicks.begin(), s_deferredPicks.end(),
+                                         [scene, id](const DeferredPick& d) {
+                                             return d.scene == scene && d.id == id;
+                                         }),
+                          s_deferredPicks.end());
+}
+
+void ForgetIcon(StatusIconComponent* obj) {
+    if (s_deferredReplays.empty()) return;
+    s_deferredReplays.erase(std::remove_if(s_deferredReplays.begin(), s_deferredReplays.end(),
+                                           [obj](const DeferredReplay& d) { return d.obj == obj; }),
+                            s_deferredReplays.end());
 }
 
 static inline bool PlanesVisible(const float* p, float m) {

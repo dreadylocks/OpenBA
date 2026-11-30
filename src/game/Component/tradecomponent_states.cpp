@@ -2,11 +2,9 @@
 // TradeComponent's controller state machine — the thing that makes a trading post
 // drive itself instead of waiting for the player to poke the work toggle.
 //
-// tradecomponent.cpp deliberately left the controller sub-object inert:
-//   "DELIBERATELY NOT applied: +0x88 (the controller sub-object's own vtable) and
-//    +0xa0 (its self back-pointer). ... They stay inert until someone ports the
-//    controller."
-// This file is that port. Node offset 0x88 and default state 2 are not guesses —
+// The controller sub-object is TradeComponent::_controller (TradeComponent.h), the member at
+// +0x88 with its back-pointer at +0xa0; this file builds its state table. Node offset 0x88
+// and default state 2 are not guesses —
 // TradeComponent's retail vtable 0x14015acd0 holds slot 16 = 0x1400026c0
 // (`MOV EAX,2; RET`) and slot 17 = 0x14000dba0 (`LEA RAX,[RCX+0x88]; RET`).
 //
@@ -43,31 +41,12 @@
 //     event 0xa  b240  player dismissed the merchant -> 2 (inline SM tick)
 //   every state carries transition 3 -> b160, the shared teardown.
 //
-// ── WHAT IS PORTED HERE, AND WHAT IS NOT ─────────────────────────────────────────
-// This is layer 1 of the wave: the table, the node wiring, and the state-2 self-drive
-// path. Ported and wired: abd0, aa50, a780, a9c0, plus the leaves abd0 needs
-// (0x14005b450 timer arm, 0x14005b4f0 tier pick, 0x1400f6ea0 TradeWork ctor).
-//
-// NOT ported, and therefore registered as NULL handlers (which the dispatcher treats
-// as a graceful no-op, exactly as retail treats an unregistered slot):
-//   0x14005aa60  state-2 per-frame merchant spawn — blocked on 0x1400456e0, the river
-//                route builder (~1.5 KB, two 4096-int stack maps). Without it a boat
-//                can be created but not routed, so the whole spawn is held back rather
-//                than half-done.
-//   0x14005b160  shared teardown — also calls 0x1400456e0 (with a null ref, its
-//                "release the boat" branch).
-//   0x14005b240  dismiss event — retail inlines the whole of StateMachine::Tick here.
-//   (0x14005a850, the dock event-log line, WAS in this list — ported 2026-08-22 once the
-//    boat state machine gave it a caller; it reuses eventlog.cpp's AddEvent.)
-//
-// So with this layer alone the machine runs, sits in state 2, and re-posts trade work
-// on its own; it does not yet advance to 0x12/0x13. That is a real behaviour change
-// (today NOTHING posts trade work except the player clicking the toggle) and a
-// deliberately visible stopping point, not a silent partial.
-//
-// GATED: BANISHED_LIVE_TRADE_CTRL. GRADUATED 2026-08-22 into the default-on table, so it is
-// now a KILL-SWITCH (=0), not an opt-in. Proven end to end: timer -> merchant spawn ->
-// route -> dock -> manifest -> auto-trade delivering goods.
+// ── WHAT IS PORTED HERE ──────────────────────────────────────────────────────────
+// The table, the node wiring and the handlers: abd0, aa60, aa50, a850, a9c0, a780,
+// b240 and b160, plus the leaves abd0 needs (0x14005b450 timer arm, 0x14005b4f0 tier
+// pick, 0x1400f6ea0 TradeWork ctor). a850 reuses eventlog.cpp's AddEvent; a800 and
+// a6d0 are in tradecomponent_dock.cpp. The machine runs end to end: timer -> merchant
+// spawn -> route -> dock -> manifest -> auto-trade.
 
 #include "Component/controller_state_table.h"
 #include "Component/TradeComponent.h"
@@ -96,6 +75,8 @@
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
 #include "Component/CitizenComponent.h"   // B4 S4 RT2: InternalPtr<CitizenComponent>::Get() needs the class complete
 #include "Game/EventLog.h"   // EventLog::AddEvent (0x140095580)
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C)
+#include "ext/trader_request/trader_request.h"
 
 // TradeCtrlTag lives in TradeComponent.h (the member type needs it).
 using TradeDispatch = ::ControllerLive::Dispatcher<TradeCtrlTag>;
@@ -147,7 +128,6 @@ void TradeCtrlReport(const TradeComponent* comp, bool tried, const void* work, b
 // of the first tier whose threshold (+0x00) is above the town's current population
 // figure at *(gameWorld+0xf0)+0xa8; if none is, the last tier. A negative population
 // short-circuits to the current index, which is retail's behaviour on an unbuilt town.
-// LEFT: the town manager (GameUpdateLoop::m_citizenList) is void* (GAME-a).
 int TradeComponent::PickMerchantTier() {
     TradeDescription* desc = TradeDesc(this);
 
@@ -203,9 +183,7 @@ void TradeComponent::ArmMerchantTimer() {
 // ============================================================
 // THE self-drive step. On entering idle: if the scheduler is not already holding a
 // work slot and the workplace is accepting, allocate a TradeWork and post it. Then
-// arm the merchant countdown. Today nothing does this without the player clicking
-// the work toggle (TradeComponent::Command), which is why a post that has never been
-// toggled never fetches anything.
+// arm the merchant countdown.
 //
 // Returns 0 in AL — retail's tail is `CALL 0x14005b450; XOR AL,AL; RET`.
 char TradeComponent::EnterIdle() {
@@ -237,7 +215,7 @@ char TradeComponent::EnterIdle() {
         // OUTCOME, not intent: report whether a TradeWork was really constructed and
         // whether the scheduler is holding one AFTER the post. "accepting was set" and
         // "a work object exists" are different claims, and only the readback proves the
-        // second. See reference_diagnostics_must_report_outcomes.
+        // second.
         TradeCtrlReport(this, true, work, sched2->IsWorkPosted());
     } else {
         TradeCtrlReport(this, false, nullptr, false);
@@ -265,7 +243,7 @@ char TradeComponent::TickDocked(StateMachine* sm, const System::Time* deltaTime)
     const int64_t dt = deltaTime ? deltaTime->_ticks : 0;
     merchantTimer._ticks -= dt;
     if (merchantTimer._ticks < 1 && !tradeFlag) {
-        ::ControllerLive::RequestStateTransition(sm, 2);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     }
     return 1;
 }
@@ -300,7 +278,7 @@ char TradeComponent::OnMerchantDocked(StateMachine* sm) {
         gw->m_eventNotifier->AddEvent(0xd, 2, &entityIBP);
     }
 
-    ::ControllerLive::RequestStateTransition(sm, 0x13);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::MerchantDocked);
     std::fprintf(stderr, "[TradeCtrl] event 9: MERCHANT DOCKED comp=%p -> state 0x13\n",
                  static_cast<void*>(this));
     std::fflush(stderr);
@@ -314,7 +292,7 @@ char TradeComponent::OnMerchantDocked(StateMachine* sm) {
 // and go back to idle.
 char TradeComponent::OnMerchantLost(StateMachine* sm) {
     merchant = nullptr;
-    ::ControllerLive::RequestStateTransition(sm, 2);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     return 1;
 }
 
@@ -323,19 +301,19 @@ char TradeComponent::OnMerchantLost(StateMachine* sm) {
 // ============================================================
 // Retail inlines the whole of StateMachine::Tick after the request, which is why
 // the body is ~90 decompiled lines for what is a two-step handler. Read against
-// our own StateMachine::Tick (statemachinecomponent.cpp) the inlined
+// our own StateMachine::Tick (statemachine_tick.cpp) the inlined
 // loop matches EXACTLY, with time = System::Time(0.0), param3 = 0 (it dispatches
 // node slot +0x30, not +0x38) and param4 = 1 (the `bVar2 = true` that is cleared
 // after one pass). So retail 0x14005b240 is, in full:
 //
-//   local = 2;                                   // the desired state
+//   local = 2;                                   // the desired state (Built)
 //   if (sm[+9] < 0) StateMachine_Tick(sm, Time(0), 0, 0);   // drain a pending enter
 //   i = node->slot08(node, sm[+9], &local);
 //   if (i >= 0) { sm[+0xb] = i; sm[+0xa] = local; }         // == RequestStateTransition(sm, 2)
 //   StateMachine_Tick(sm, Time(0), 0, 1);                   // run it NOW, not next frame
 //   return 1;
 //
-// RequestStateTransition (controller_state_table.h:317) already replicates the
+// RequestStateTransition (controller_state_table.h) already replicates the
 // first four lines including the nested drain tick and the node re-read, so the
 // only thing this handler adds over its 0xb sibling is the immediate tick — which
 // is the point: dismissing a merchant has to take effect on the click, not on the
@@ -345,7 +323,7 @@ char TradeComponent::OnMerchantLost(StateMachine* sm) {
 // builds Time(0.0f) at [RSP+0x38] (0x14005b2a5) and passes it in R8 to node slot +0x30
 // (0x14005b3cc-0x14005b3d7), run flag SIL = 1 (0x14005b2b4) cleared after one pass.
 static char TradeCtrl_Event0A_Dismissed(TradeComponent* /*self*/, StateMachine* smV) {
-    ::ControllerLive::RequestStateTransition(smV, 2);
+    ::ControllerLive::RequestStateTransition(smV, BuildingState::Built);
     System::Time t0 = {0};
     RtSystem_Time_Ctor(&t0, 0.0f);
     smV->Tick(&t0, 0, 1);
@@ -361,11 +339,18 @@ static char TradeCtrl_Event0A_Dismissed(TradeComponent* /*self*/, StateMachine* 
 //
 // RETURN VALUE: retail always returns a value whose LOW BYTE is zero - the not-yet
 // branch returns the delta-time with the low byte masked off, and the fired branch masks
-// the transition result the same way. So: 0, on every path. The null delta test is the
-// tree's.
+// the transition result the same way. So: 0, on every path. The delta is read
+// unguarded (0x14005aa82).
 char TradeComponent::TickIdle(StateMachine* smV, const System::Time* deltaTime) {
-    const int64_t dt = deltaTime ? deltaTime->_ticks : 0;
-    merchantTimer._ticks -= dt;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a world with no boat polyline (a custom
+    // map with no water path) has no route to build; the route builder reads the missing polyline and
+    // crashes. The post waits, its timer held, as it would for a merchant that never comes. This runs with
+    // the row off too (a custom map's save loads with it off); MerchantRouteExists keeps its answer per
+    // world, so with a boat route, as in every retail map, the cost is one compare per tick.
+    if (!MerchantRouteExists()) {
+        return 0;
+    }
+    merchantTimer._ticks -= deltaTime->_ticks;
     if (merchantTimer._ticks >= 1) return 0;
 
     TradeDescription* desc = TradeDesc(this);
@@ -381,35 +366,15 @@ char TradeComponent::TickIdle(StateMachine* smV, const System::Time* deltaTime) 
     // Route it to THIS post. The destination is the trading post's own entity (+0x10).
     Object::InternalPtr<ComponentEntity> destIBP(_entity);
     BoatComponent* boatComp = merchant->FindComponent<BoatComponent>();   // 0x14000eb20
-    // Retail derefs the BoatComponent unguarded because a merchant template always
-    // carries one.
-    //
-    // The guard below is a STANDALONE-ONLY difference, not a softened retail deref: the
-    // BoatComponent type-id slot (0x1401c4020) is seeded behind BANISHED_LIVE_TRADE_TIDS,
-    // and with that gate off the finder matches nothing and hands back 0. Crashing on a
-    // gate the player can turn off is not a faithful reproduction of anything, so say
-    // which gate is missing instead. If this fires with TRADE_TIDS on, the merchant
-    // template genuinely lacks the component and THAT is the bug.
-    if (boatComp) {
-        boatComp->SetDestination(&destIBP);   // 0x1400456e0
-    } else {
-        std::fprintf(stderr, "[TradeCtrl] merchant has NO BoatComponent "
-                             "(the template lacks it) — "
-                             "boat spawned with no route\n");
-        std::fflush(stderr);
-    }
+    // Unguarded (0x14005ab29): a merchant template always carries a BoatComponent.
+    boatComp->SetDestination(&destIBP);   // 0x1400456e0
 
     // Publish the entity. The category is the template's own (template+0x20).
     Object::InternalPtr<ComponentEntity> regIBP = merchant;
-    GameUpdateLoop* gw = GameUpdateLoop::_singleton;
-    if (gw && desc) {
-        ComponentDescription* tmpl = desc->_merchantTemplate;
-        gw->m_entityList->RegisterEntity(&regIBP,
-                                       static_cast<int>(tmpl->_category));
-    }
-
-    // OUTCOME, not intent: the route point count is the only thing that says the boat can
-    // actually sail. "A boat was allocated" and "a boat has a route" are different claims.
+    // The description and the world are read unguarded (0x14005ab31..0x14005ab58).
+    ComponentDescription* tmpl = desc->_merchantTemplate;
+    GameUpdateLoop::_singleton->m_entityList->RegisterEntity(&regIBP,
+                                                            static_cast<int>(tmpl->_category));
 
     // Retail ticks the machine once first when it has no current state yet
     // (`if (*(char*)(sm+9) < 0)` at 14005ab6a), then requests 0x12.
@@ -419,7 +384,7 @@ char TradeComponent::TickIdle(StateMachine* smV, const System::Time* deltaTime) 
         // 0x14005ab6b-0x14005ab87: `LEA RDX,[RSP+0x60]` -- the ADDRESS of the stack Time(0).
         smV->Tick(&zeroTime, 0, 0);   // 0x1400a9660
     }
-    ::ControllerLive::RequestStateTransition(smV, 0x12);
+    ::ControllerLive::RequestStateTransition(smV, BuildingState::MerchantInbound);
     return 0;
 }
 
@@ -435,11 +400,15 @@ char TradeComponent::TickIdle(StateMachine* smV, const System::Time* deltaTime) 
 // BoatComponent's route head, which occupies the same offsets on a different object. The
 // two are easy to confuse when reading b160 and 56e0 side by side.
 char TradeComponent::Teardown() {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C), a
+    // demolished post's request goes with it
+    Ext::TraderRequest::PostRemoved(this);
+
     ComponentEntity* entityIBP = _entity.Get();
     GameUpdateLoop* gw = GameUpdateLoop::_singleton;
     if (gw) {
         // The town manager's trading-post list at +0x30.
-        gw->m_citizenList->field_0x30.Remove(entityIBP);
+        gw->m_citizenList->tradePosts.Remove(entityIBP);
     }
 
     if (merchant.Get() != nullptr) {
@@ -482,34 +451,34 @@ static void TradeCtrl_PopulateTable() {
     if (t.count != 0) return;
     using namespace ::ControllerLive;
 
-    // state 2 — idle / waiting for the next merchant
-    TableRegisterState(t, 2,
+    // state 2 (Built) — idle / waiting for the next merchant
+    TableRegisterState(t, BuildingState::Built,
         &TradeCtrl_State2_Enter,   // +0x08 enter  (abd0)
         nullptr,                                            // +0x10 trans30 (retail: 0)
         &TradeCtrl_State2_Tick,    // +0x18 trans38 (aa60)
         nullptr);                                           // +0x20 update  (retail: 0)
-    TableAddTransition(t, 3, &TradeCtrl_Teardown);   // b160
-    TableAddTransition(t, 0x12, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, &TradeCtrl_Teardown);   // b160
+    TableAddTransition(t, BuildingState::MerchantInbound, nullptr);
 
-    // state 0x12 — merchant inbound
-    TableRegisterState(t, 0x12,
+    // state 0x12 (MerchantInbound) — merchant inbound
+    TableRegisterState(t, BuildingState::MerchantInbound,
         &TradeCtrl_State12_Enter,  // aa50
         nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, &TradeCtrl_Teardown);   // b160
-    TableAddTransition(t, 0x13, nullptr);
-    TableAddTransition(t, 2, nullptr);
-    TableAddEvent(t, 9, &TradeCtrl_Event09_MerchantDocked);  // a850
-    TableAddEvent(t, 0xb, &TradeCtrl_Event0B_MerchantLost);
+    TableAddTransition(t, BuildingState::Demolish, &TradeCtrl_Teardown);   // b160
+    TableAddTransition(t, BuildingState::MerchantDocked, nullptr);
+    TableAddTransition(t, BuildingState::Built, nullptr);
+    TableAddEvent(t, BuildingEvent::MerchantDocked, &TradeCtrl_Event09_MerchantDocked);  // a850
+    TableAddEvent(t, BuildingEvent::MerchantLost, &TradeCtrl_Event0B_MerchantLost);
 
-    // state 0x13 — merchant docked
-    TableRegisterState(t, 0x13,
+    // state 0x13 (MerchantDocked) — merchant docked
+    TableRegisterState(t, BuildingState::MerchantDocked,
         &TradeCtrl_State13_Enter,  // a800  (layer 3)
         nullptr,                                            // retail: 0
         &TradeCtrl_State13_Tick,   // a780
         &TradeCtrl_State13_Update);// a6d0  (layer 3)
-    TableAddTransition(t, 3, &TradeCtrl_Teardown);   // b160
-    TableAddTransition(t, 2, nullptr);
-    TableAddEvent(t, 0xa, &TradeCtrl_Event0A_Dismissed);  // 0x14005b240
+    TableAddTransition(t, BuildingState::Demolish, &TradeCtrl_Teardown);   // b160
+    TableAddTransition(t, BuildingState::Built, nullptr);
+    TableAddEvent(t, BuildingEvent::MerchantDismissed, &TradeCtrl_Event0A_Dismissed);  // 0x14005b240
 
     std::fprintf(stderr, "[TradeCtrl] table built: %d states (2, 0x12, 0x13)\n", t.count);
     std::fflush(stderr);

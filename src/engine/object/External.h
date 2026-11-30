@@ -33,14 +33,12 @@
 
 #include "../collection/Collection.h"
 #include "../system/Filename.h"
-// ENDGAME B.3.3 step 5: hoisted from the `#include "TypeInfo.h"` that sits at
-// FILE SCOPE INSIDE `namespace RtObject` further down (the Wave 3 integration
-// block). That placement only ever worked because every real TU reached
-// TypeInfo.h first; a TU that reached External.h first would have landed
-// `Object::Base` in `RtObject::Object::Base` and this file's own `namespace
-// Object` block would then have failed to find it. The lower include is now a
-// `#pragma once` no-op and is left in place with its explanatory banner.
+// ENDGAME B.3.3 step 5: TypeInfo.h is included here, outside every namespace.
+// Included inside `namespace RtObject`, a TU that reached External.h first would
+// land `Object::Base` in `RtObject::Object::Base` and this file's own `namespace
+// Object` block would then fail to find it.
 #include "TypeInfo.h"
+#include "resource_ext.h"   // NOT RETAIL: the ext.visit_replay / ext.find_fastpath seams (VISITREPLAY.md)
 
 namespace Object { class External; }   // ResourceEntry::external
 
@@ -84,8 +82,8 @@ namespace RtObject {
 // Slot +0x28 is named by two independent uses: SaveText (0x1800bb9d0) drives it
 // with an IO::TextFileStream to write the object out as text, and
 // ExternalFactory::Add (0x1800be570) drives it with an IO::VisitorStream to
-// walk the object's resource references. See the FindOrLoad caching note in
-// src/engine/object/external.cpp.
+// walk the object's resource references. See FindOrLoad's cache-hit arm in
+// src/engine/object/external_compiled.cpp.
 // ============================================================
 // WAVE 27 LANE FRONTIER: the element is now pinned by THREE independent
 // writers, and they do not contradict each other - they split +0x08 differently
@@ -105,17 +103,17 @@ struct ExternalArrayElement {
                           //         FUN_180006ac0, copied (and delimiter-
                           //         normalised) by 0x1800067d0; the array's row
                           //         kSpec_ExtArrayElem owns the lifecycle
-    uint32_t field_0x08;  // +0x08 — SerializeUInt at 0x1800bc7fc; copied by SetSize
-    uint32_t field_0x0c;  // +0x0c — SerializeUInt at 0x1800bc811; copied by SetSize
+    uint32_t timeStampLow;  // +0x08 — SerializeUInt at 0x1800bc7fc; copied by SetSize
+    uint32_t timeStampHigh;  // +0x0c — SerializeUInt at 0x1800bc811; copied by SetSize
 };
 static_assert(sizeof(ExternalArrayElement) == 0x10,
               "the destructor's element stride is 0x10 (FUN_180006ac0), and "
               "SetSize's SHL RCX,0x4 at 0x18002c70a agrees");
 static_assert(offsetof(ExternalArrayElement, owned)  == 0x00,
               "ExternalArrayElement::owned @ +0x00 (MOV RAX,[RBX] at 0x180006b0a)");
-static_assert(offsetof(ExternalArrayElement, field_0x08) == 0x08,
+static_assert(offsetof(ExternalArrayElement, timeStampLow) == 0x08,
               "ExternalArrayElement +0x08 (MOV [R14+0x8],RAX at 0x18002c77d; 0x1800bc7fc)");
-static_assert(offsetof(ExternalArrayElement, field_0x0c) == 0x0c,
+static_assert(offsetof(ExternalArrayElement, timeStampHigh) == 0x0c,
               "ExternalArrayElement +0x0c (0x1800bc811)");
 
 }  // namespace RtObject
@@ -164,10 +162,9 @@ using ExternalRefArray = Collection::Array<ExternalArrayElement, Collection::Def
 //        an UpdateLoop's "load bit" is a slot rented out of this word.
 //  +0x08 int32  _generation
 //        Clean increments it once per sweep. This is the counter the exe's
-//        ResolveExternalByName cache compares against — see the ExternalRef
-//        layout comment in engine/funcs/engine_funcs.h, which describes "+0x08:
-//        cached generation counter (compared against ExternalFactory+0x08)".
-//        That comment is CONFIRMED by this port.
+//        by-name reference caches compare against, e.g.
+//        NamedExternalRef::ResolveDescription
+//        (src/game/Component/componentdescription.cpp).
 //  +0x10 Set<ResourceEntry> _resources    root +0x10, count +0x18
 //  +0x20 Set<ReferenceEntry> _references  root +0x20, count +0x28
 //  +0x30, +0x38  NOT PINNED by this lane. Zeroed by the ctor; no function in
@@ -195,6 +192,13 @@ using ExternalRefArray = Collection::Array<ExternalArrayElement, Collection::Def
 // at 0x18002cfdc) run ~Filename on it by hand. Nothing copies, memsets or
 // default-constructs an entry; ~Set's Clear runs after ~ExternalFactory has
 // zeroed the root, so it destroys nothing.
+}  // namespace RtObject
+namespace Object {
+// An External's referenceId with no reference (ResourceEntry::referenceId; Add seeds it).
+constexpr uint32_t kNoReferenceId = 0xFFFFFFFFu;
+}  // namespace Object
+namespace RtObject {
+
 struct ResourceEntry {
     ResourceEntry(const System::Filename& key, ::Object::External* ext,
                   uint32_t mask, uint32_t refId)
@@ -234,7 +238,7 @@ static_assert(offsetof(ReferenceEntry, _pad) == 0x4, "ReferenceEntry::_pad");
 static_assert(offsetof(ReferenceEntry, path) == 0x08, "ReferenceEntry::path @ +0x08");
 
 // The two Set instantiations. NOTE THE WAVE 2 TRAP (WAVE2.md "Notes for later
-// waves", reference_one_bst_find_two_node_layouts.md): the node's pointer tail
+// waves"): the node's pointer tail
 // offsets are a function of sizeof(T), so these two trees have DIFFERENT node
 // layouts and MSVC emits a separate find/insert/rebalance for each. One ported
 // Set body cannot serve both.
@@ -376,8 +380,8 @@ using ExternalFactory = ::Object::ExternalFactory;
 //
 // TRIVIALLY COPYABLE AND TRIVIALLY DESTRUCTIBLE, ON PURPOSE AND BY ASSERTION.
 // `Collection::Array<{String, ExternalPtr}>` bulk-moves these eight bytes with
-// a plain qword copy and an explicit "NO refcount touch"
-// (src/engine/collection/array.cpp:983). A user-provided copy constructor or
+// a plain qword copy and no refcount touch
+// (src/engine/collection/array.cpp, MaterialTextureAssign). A user-provided copy constructor or
 // destructor here would be SILENTLY BYPASSED by every array resize in the
 // engine. There is nothing to run on copy in any case: the pointer owns
 // nothing -- `Object::ExternalFactory`'s two AVL trees own every `External*`
@@ -541,16 +545,11 @@ static_assert(std::is_trivially_destructible<ExternalPtr<External> >::value,
 // ############################################################################
 // ENDGAME B.3.3 step 5 (EXTERNAL) — the real classes, under retail's names.
 //
-// Everything in `namespace RtObject` above STAYS and stays TRIVIALLY
-// DESTRUCTIBLE where it already was: B31_RULES step 1 keeps the old PODs
-// declared until their last caller converts, and `RtObject::External` in
-// particular is held by ported bodies as `RtObject::External tmp;` with
-// `RtObject_External_Dtor(&tmp)` called BY HAND — giving that POD a destructor
-// would make the compiler run a second one (the `RtSystem::String` double-free
-// lesson, B31_RULES, restated in B33_RULES §7).
+// `namespace RtObject` above keeps only the element types (ExternalArrayElement,
+// ResourceEntry, ReferenceEntry, PathStackEntry), their containers and the
+// `ExternalFactory` alias of the real class below.
 //
-// What follows is the same bytes as real C++, cross-asserted field for field
-// against the PODs so the two descriptions cannot drift.
+// What follows are the real classes, under retail's names.
 //
 // -------------------------------------------------------------------------
 // THE SLOT LISTS ARE MEASURED. `??_7External@Object@@6B@` @ 0x1801547a0, read
@@ -558,7 +557,7 @@ static_assert(std::is_trivially_destructible<ExternalPtr<External> >::value,
 // next object — B33_RULES §1.4 independently bounds it at eight):
 //
 //   [0] +0x00  0x180006640  vector deleting dtor (elem 0x20, ~External
-//                           0x1800bc950) — deleting_dtor.cpp's own row agrees
+//                           0x1800bc950)
 //   [1] +0x08  0x1800066c0  `MOV RAX,qword[0x1801f9b40]; RET`
 //                           = ?TypeName@External@Object@@UEBAPEBDXZ
 //   [2] +0x10  0x1800066d0  `MOV EAX,dword[0x1801f9b38]; RET`
@@ -576,9 +575,8 @@ static_assert(std::is_trivially_destructible<ExternalPtr<External> >::value,
 // Entry Point` reference, i.e. the address IS in the DLL's export table, and
 // the DLL-era residue traces resolved that exact mangled string to it
 // (docs/history/runtime_port/wave9_lanes.txt:263, wave9_residue_*.txt). The tree has
-// carried the name since Wave 9 lane Y — src/engine/object/external.cpp
-// registers it by name AND at 0x1800066e0, and src/game/Goal/
-// goal_exe_helpers.cpp:218 resolves it by name. Renaming it `Slot4()` would
+// carried the name since Wave 9 lane Y — `External::Compile` is defined in
+// src/engine/object/external_class.cpp. Renaming it `Slot4()` would
 // throw away a measured export name and contradict decision 5 ("names are the
 // original ones"), so the retail name is kept and §1.4 is what needs the
 // correction.
@@ -615,7 +613,7 @@ class External : public Base {
 public:
     // `?A W4CompileResult@External@Object@@` — returned BY VALUE, but a `W4`
     // enum is four bytes, so it comes back in EAX with NO hidden return slot
-    // (reference_hidden_retslot_wild_write.md checked, not assumed). The
+    // (checked, not assumed). The
     // ENUMERATOR NAMES ARE NOT RECOVERABLE from the binary — only the value 1
     // that the base's body returns — so this is spelled as the 32-bit integer
     // it is rather than an enum with invented names.
@@ -654,8 +652,8 @@ public:
     bool SaveText(const System::Filename& path, const System::Filename& name);
 
 public:
-    // ---- the 0x18 bytes External adds, spelled as RtObject::External spells
-    // them, and the two spellings are NOT interchangeable taste:
+    // ---- the 0x18 bytes External adds, and their spellings are NOT
+    // interchangeable taste:
     //
     //  * `_path` is a `System::Filename` member (B4 X-R3, H5). Retail's ctor
     //    0x1800bc9c0 stores +0x08 = 0 (0x1800bc9f0, under its own unwind
@@ -687,8 +685,8 @@ static_assert(offsetof(External, _refs) == 0x10, "External::_refs @ +0x10 (~Exte
 // re-stamp `??_7CompiledExternal@Object@@6B@` (0x180154a30), then TAIL-JMP
 // ~External. The re-stamp is not tidying — it is what makes the base dtor
 // dispatch on CompiledExternal's own table — and a real destructor chain
-// reproduces it for free. `deleting_dtor.cpp:297` records the element size as
-// 0x20, i.e. the same as External's: this class adds no data.
+// reproduces it for free. Its deleting destructor (0x18000b7e0) records the
+// element size as 0x20, i.e. the same as External's: this class adds no data.
 // ============================================================
 class CompiledExternal : public External {
     // ?_typeInfo@CompiledExternal@Object@@0VBaseTypeInfo@2@A (0x1801f9b00):
@@ -726,11 +724,8 @@ static_assert(sizeof(CompiledExternal) == 0x20,
 //
 // ENDGAME B.3.9 OBJ (B39_RULES D1/D2): CONCRETE, and every live ExternalList
 // wears the COMPILER's table. `CreateNewObject` / `CreateInPlaceObject`
-// (retail's factory pair, registered by name and VA from external_list.cpp)
-// are MemAlloc + `::new (p) ExternalList()`, replacing the FACTREST step
-// table that stamped the minted `??_7ExternalList@Object@@6B@`. The minted
-// row, its RT_DELDTOR row 0x180007800, the ??1 door and the seven slot doors
-// are retired (tools/rt_mint_retired/obj.txt).
+// (retail's factory pair, defined in external_list.cpp) are MemAlloc +
+// `::new (p) ExternalList()`.
 // ============================================================
 class ExternalList : public External {
     // ?_typeInfo@ExternalList@Object@@0VBaseTypeInfo@2@A (retail 0x1801f9be0):
@@ -799,8 +794,8 @@ namespace detail {
 
 // Retail's tree comparisons all go through the CRT's `_stricmp`, in the "C"
 // locale (the DLL never calls setlocale), so plain ASCII case folding. Spelled
-// out here for the reason src/engine/system/filename.cpp spells it out: a
-// runtime/ header must not depend on a CRT whose locale behaviour differs
+// out here for the reason src/engine/system/filename.cpp spells it out: an
+// engine header must not depend on a CRT whose locale behaviour differs
 // between toolchains (PLAN.md §4.1).
 inline int StriCmpAscii(const char* a, const char* b) {
     for (;;) {
@@ -822,7 +817,7 @@ inline bool FilenameLess(const char* a, const char* b) {
     return StriCmpAscii(a, b) < 0;
 }
 
-// *** TWO NODE LAYOUTS, TWO FINDS — reference_one_bst_find_two_node_layouts.md.
+// *** TWO NODE LAYOUTS, TWO FINDS.
 // The resource tree's element is 0x18 wide so its node tail is parent +0x18 /
 // left +0x20 / right +0x28; the reference tree's element is 0x10 wide so its
 // tail is +0x10 / +0x18 / +0x20. A find written against the wrong layout
@@ -833,15 +828,13 @@ inline bool FilenameLess(const char* a, const char* b) {
 // These are the bodies src/engine/object/external.cpp has inlined since Wave 3
 // (`ResourceSetFind`, and the integer descent in GetPathForReferenceId), lifted
 // here unchanged so the class and the C shims cannot descend differently. They
-// are header-inline and touch nothing but pointers, so `make unit` can drive
-// them against a hand-built tree with no allocator and no registry.
+// are header-inline and touch nothing but pointers, so the unit tests
+// (`tools/build.sh unit`) can drive them against a hand-built tree with no allocator.
 //
 // Each find comes in TWO spellings: one over the tree ROOT and one over the
-// `Set` header that forwards to it. That is not convenience — a `Collection::
-// Set` object has a real `~Set` that reaches `Collection::detail::SetNodeFree`
-// in set_core.cpp, which stands on the address registry and cannot link into
-// `make unit`. The root overload is what lets the test drive these bodies at
-// all; the Set overload is what the ported call sites use.
+// `Set` header that forwards to it. The root overload is what lets the unit
+// test drive these bodies against a hand-built tree; the Set overload is what
+// the ported call sites use.
 inline ResourceSet::Node* ResourceFind(ResourceSet::Node* root, const char* key) {
     ResourceSet::Node* n = root;
     while (n != nullptr) {
@@ -865,13 +858,18 @@ inline ResourceSet::Node* ResourceSuccessor(ResourceSet::Node* n) {
     return p;
 }
 // The reference tree descends on a plain integer compare, not on `_stricmp` —
-// the one Set family in this engine that does (reference_set.h's banner).
+// the one Set family in this engine that does (reference_set.h's banner). The
+// compare is SIGNED 32-bit, as retail's insert (0x18002d1d7, reference_set.cpp)
+// and retail's lookup (GetPathForReferenceId 0x1800bf1d0: `CMP R8D,EAX; JL` /
+// `CMP EAX,R8D; JGE`) order the key (review F-172).
 inline ReferenceSet::Node* ReferenceFind(ReferenceSet::Node* root, uint32_t id) {
+    const int32_t key = static_cast<int32_t>(id);
     ReferenceSet::Node* n = root;
     while (n != nullptr) {
-        if (id < n->element.id)      n = n->left;
-        else if (n->element.id < id) n = n->right;
-        else                         return n;
+        const int32_t nodeKey = static_cast<int32_t>(n->element.id);
+        if (key < nodeKey)      n = n->left;    // JL  -> +0x18
+        else if (nodeKey < key) n = n->right;   //        +0x20
+        else                    return n;       // JGE -> found
     }
     return nullptr;
 }
@@ -887,8 +885,8 @@ inline ReferenceSet::Node* ReferenceFind(const ReferenceSet* set, uint32_t id) {
 // class has no exported `??_7`. So no vtable, no reflection record, no
 // `DECLARE_TYPE`.
 //
-// Layout is `RtObject::ExternalFactory`'s, field for field and asserted against
-// it. The class is DECLARED here and its members are one-line spellings over
+// Layout is pinned field for field by the static_asserts after the class. The
+// class is DECLARED here and its members are one-line spellings over
 // the already-ported C bodies, which is the whole of what this step changes
 // about them:
 //
@@ -913,10 +911,8 @@ public:
     // ?_singleton@ExternalFactory@Object@@0PEAV12@EA — retail 0x1801fc6c8 (note
     // the `0PEAV12@EA` spelling; the obvious `1PEAV12@A` is not an export).
     // The CLASS STATIC since ENDGAME B.3.9 OBJ (B39_RULES D7): defined in
-    // external_class_doors.cpp, and RtObjectPortInit redirects the minted row
-    // onto it, so the name door, the address door and this member are the
-    // same eight bytes. Written by the ctor door (engine/singleton_ctors.cpp).
-    // PUBLIC while foreign readers still reach the cell through the doors.
+    // external_class_doors.cpp and written by the ctor (engine/singleton_ctors.cpp).
+    // PUBLIC: code outside the class reads it directly.
     static ExternalFactory* _singleton;
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/STREAMCACHE.md, DESIGN.md hook rule 5):
@@ -930,6 +926,12 @@ public:
     using ExtLoadEndFn   = void (*)(IO::CompressedFileStream& cfs, IO::Stream* alt, const External* result);
     static ExtLoadBeginFn _extLoadBegin;   // defined in external_load.cpp
     static ExtLoadEndFn   _extLoadEnd;     // defined in external_load.cpp
+
+    // EXT SEAMS (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): ext.visit_replay and
+    // ext.find_fastpath (object/resource_ext.h). Null by default and under the faithful profile;
+    // set once at boot. Defined in external_add.cpp.
+    static const ExtVisitReplay* _extVisitReplay;
+    static const ExtFindFast*    _extFindFast;
 
     // ---- the read-only half (ported bodies, src/engine/object/external.cpp)
     const External* Find(const System::Filename& path) const;      // 0x1800bdeb0
@@ -1037,11 +1039,10 @@ static_assert(offsetof(ExternalFactory, _simpleLoadEnabled)    == 0x42, "_simple
 
 }  // namespace Object
 
-// ==== B3R W0-P0c: Runtime bodies reached by retail address ====
-// ENDGAME B.3R (B3R_RULES R5): each body below is registered at the retail
-// address in its trailing comment and read through the registry today. It is
-// declared here, copied from its definition (linkage, namespace, types), so the
-// reader can call it by name. Nothing calls it through this declaration yet.
+// ==== B3R W0-P0c: Runtime bodies called by name ====
+// ENDGAME B.3R (B3R_RULES R5): each body below is declared here, copied from its
+// definition (linkage, namespace, types), so a reader can call it by name; a
+// retail body's address is its trailing comment.
 
 namespace RtObject {
 // ---- NOT RETAIL (HITCH_SAVE, docs/extensions/handins/HITCH_SAVE.md): the per-save memo of

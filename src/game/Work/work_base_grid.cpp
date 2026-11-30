@@ -26,7 +26,7 @@
 // transposed traversal); ties resolve to the first-visited minimum, so the exact order is
 // preserved here. The Map's cells, terrain type (+0x29).
 // Caller: int fn(Map* map, int srcCell, int destCell, uint32_t passFlags)
-int Map::FindCell(int srcCell, int destCell, uint32_t passFlags) {
+int Map::FindCell(int srcCell, int destCell, PathBits passFlags) {
     int gridW = size;
     int best = -1;
     int bestDist = 0;
@@ -41,8 +41,8 @@ int Map::FindCell(int srcCell, int destCell, uint32_t passFlags) {
             int row = colD + srcCell / gridW;
             if (row < 0 || col >= gridW || row >= gridW) continue;
             int cand = col + rowBase;
-            uint8_t passByte = cellArr[static_cast<uint32_t>(cand)].terrainType;
-            if (!(passFlags & (1u << (passByte & 0x1f)))) continue;
+            PathType passByte = cellArr[static_cast<uint32_t>(cand)].terrainType;
+            if (!HasType(passFlags, passByte)) continue;
             int dRow = cand / gridW - destCell / gridW;
             int dCol = cand % gridW - destCell % gridW;
             int dist = dRow * dRow + dCol * dCol;
@@ -62,8 +62,7 @@ int Map::FindCell(int srcCell, int destCell, uint32_t passFlags) {
 // (Work +0x2c) already equals the scheduler's step count (+8), it's a no-op. Otherwise
 // fire Validate [9] and Execute [4](citizen, &scheduler->time); 2 = accepted; 1 =
 // assignable -> when `flag`, fire Validate then Slot5; on success return low-byte 1,
-// else stamp the step count. RCX is the WorkScheduler (a member of it; its header is
-// GAME-a's, so this stays free).
+// else stamp the step count. RCX is the WorkScheduler (a member of it).
 // RCX = the WorkScheduler, RDX = the citizen reference (an InternalPtr<CitizenComponent>
 // slot: 0x1400f86b9 `MOV RAX,[R14]` copies it into the Execute argument), R8D = the cell id, R9B = flag.
 uint64_t WorkScheduler::TryAssignWorkplace(CitizenComponent** citizenRef, int cellId, char flag) {
@@ -81,7 +80,7 @@ uint64_t WorkScheduler::TryAssignWorkplace(CitizenComponent** citizenRef, int ce
 
     Work* work = node->work.Get();   // IBP
     uint32_t mgrGen = stepCount;
-    if (static_cast<uint32_t>(work->field_2c) == mgrGen)
+    if (static_cast<uint32_t>(work->_lastRejectStep) == mgrGen)
         return static_cast<uint64_t>(mgrGen & 0xffffff00u);
 
     // [9] Validate, RCX only (0x1400f86ad); [4] Execute(&citizen, scheduler+0x130) (0x1400f86d3).
@@ -103,7 +102,7 @@ uint64_t WorkScheduler::TryAssignWorkplace(CitizenComponent** citizenRef, int ce
                 return (assignR & 0xffffffffffffff00ull) | 1;
         }
         uVar2 = mgrGen;
-        work->field_2c = static_cast<int32_t>(mgrGen);
+        work->_lastRejectStep = static_cast<int32_t>(mgrGen);
     }
     return uVar2 & 0xffffffffffffff00ull;
 }
@@ -119,18 +118,18 @@ uint64_t WorkScheduler::TryAssignWorkplace(CitizenComponent** citizenRef, int ce
 // RCX is a Work (only its +0x10 entity is read): the Work leaves' Execute calls it
 // with `this`.
 int Work::TryAutoPickup(CitizenComponent** citizenRef) {
-    AutoPickupComponent* apComp = field_10->FindComponent<AutoPickupComponent>();   // 0x140022520
+    AutoPickupComponent* apComp = _entity->FindComponent<AutoPickupComponent>();   // 0x140022520
     // B6 (14d G22): 0x1400e3de0 / 0x1400e3de5 read the component's +0x28 with no test;
     // 0x1400e3df5 / 0x1400e3e06 read [0x1401c3dd8]+0x118 with no test.
     if (!apComp->isEnabled) return 0;
     WorkScheduler* mgr = GameUpdateLoop::_singleton->m_tutorial;
 
     int i = 0;
-    if (apComp->field30._size <= 0) return 0;
+    if (apComp->pileWorkIds._size <= 0) return 0;
 
     do {
         WorkSchedulerIdNode* node = mgr->trees[0].root;
-        int cellId = apComp->field30._data[i];
+        int cellId = apComp->pileWorkIds._data[i];
         bool keepElement = false;
         while (node != nullptr) {
             if (cellId < node->key) {
@@ -149,22 +148,22 @@ int Work::TryAutoPickup(CitizenComponent** citizenRef) {
         }
         if (!keepElement) {
             // not found in the map -> compact arr[i] out of the list
-            int count = apComp->field30._size;
+            int count = apComp->pileWorkIds._size;
             int shiftIdx = i;
             int j = i;
             while (j < count) {
                 j++;
                 if (j < count) {
-                    int32_t* p = apComp->field30._data + shiftIdx;
+                    int32_t* p = apComp->pileWorkIds._data + shiftIdx;
                     p[0] = p[1];
                 }
                 shiftIdx += 1;
             }
-            apComp->field30._size = count - 1;
+            apComp->pileWorkIds._size = count - 1;
             i -= 1;
         }
         i += 1;
-    } while (i < apComp->field30._size);
+    } while (i < apComp->pileWorkIds._size);
 
     return 0;
 }

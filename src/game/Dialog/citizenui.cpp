@@ -57,8 +57,14 @@
 #include "Player/EditTool.h"   // X::TypeId() (B.3.8 callers)
 #include "Work/Work.h"         // B.3.x W0: Work::GetTarget by name
 #include "Dialog/exe_bodies.h"
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/TOOLNAMES.md): ext.tool_names (class C)
+#include "ext/tool_names/tool_names.h"
+#include "ext/registry.h"
+#include "Component/RawMaterialDescription.h"   // the tool item: _stringTable, _name
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), the Family button
+#include "ext/family_tree/family_tree.h"
 #include "Game/exe_constants.h"   // B3R: kRdata_140172198
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // B3R: System::MemoryAllocator::MemAlloc
 #include "Component/AttendanceComponent.h"   // B4 DLG-a: CitizenComponent::school
 #include "Game/Profession.h"
 #include "Game/ProfessionList.h"
@@ -68,7 +74,7 @@
 
 // A partially-initialized standalone citizen can leave CitizenAI description/pointer
 // fields as garbage (0, the -1 unresolved-IBP sentinel, or non-canonical high values
-// like 0xfffffffffffffee7). CitizenUI_Slot7 dereferences several of these directly
+// like 0xfffffffffffffee7). CitizenUI::OnUpdateLayout dereferences several of these directly
 // (matching the original, which relies on the live game having them resolved). Reject
 // anything that isn't a plausible Win64 user-space heap pointer before dereferencing,
 // so the panel shows what it can instead of faulting.
@@ -183,8 +189,7 @@ static CitizenComponent* CitizenUI_FindCitizen(Object::Base* dataSource) {
 // ENDGAME B.3.9: ComponentEntity / CitizenDescription / CitizenComponent (was
 // TypeId_CitizenComponent_FC) / EditTool all have a ported TypeId() now.
 // B3R: the age multiplier is the .rdata constant 0x140172198 = 5.0f
-// (kRdata_140172198). The old local 1.0f fallback installed over g_pAgeMultiplier
-// when it was null never ran: the cell is registered before EngineFuncsInit binds it.
+// (kRdata_140172198).
 
 // ============================================================
 // Slot4: Setup — finds all named elements, stores pointers, sets button IDs
@@ -200,7 +205,6 @@ static CitizenComponent* CitizenUI_FindCitizen(Object::Base* dataSource) {
 
 // [4] 0x1400651a0
 void CitizenUI::OnCreated() {
-    if (!SA_DialogEntityAlive(this)) return;
     UI::DialogInstance* dialogInst = _dialog;
     UI::Element* parentElem = _container;
 
@@ -217,7 +221,7 @@ void CitizenUI::OnCreated() {
     textEducatedYes = FindElemInTree(parentElem, "textEducatedYes");
     textClothing    = static_cast<UI::TextElement*>(FindElemInTree(parentElem, "textClothing"));
     textTool        = static_cast<UI::TextElement*>(FindElemInTree(parentElem, "textTool"));
-    textNameIs      = FindElemInTree(parentElem, "textNameIs");
+    textNameIs      = static_cast<UI::TextElement*>(FindElemInTree(parentElem, "textNameIs"));
     textAction      = static_cast<UI::TextElement*>(FindElemInTree(parentElem, "textAction"));
 
     // --- Icon groups (heart/star arrays built from group children) ---
@@ -238,6 +242,9 @@ void CitizenUI::OnCreated() {
     buttonProfession->SetElementId(0x227);
     buttonHome->SetElementId(0x226);
     buttonFollow->SetElementId(0x228);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), the Family
+    // button
+    Ext::FamilyTree::CitizenPanelOpened(this);
 }
 
 // ============================================================
@@ -247,8 +254,10 @@ void CitizenUI::OnCreated() {
 
 // [6] 0x140065130
 void CitizenUI::OnClosed() {
-    if (!SA_DialogEntityAlive(this)) return;
-
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), forgets the
+    // Family button
+    Ext::FamilyTree::CitizenPanelClosed(this);
+    // No entity test: the body never reads +0x28 (0x140065136 tests only +0xE0).
     if (followDialog.Get() != nullptr) {
         // The UserInterface of the owning DialogInstance
         UI::UserInterface* userInterface = _dialog->_ui;
@@ -281,6 +290,9 @@ void CitizenUI::OnClosed() {
 // [7] 0x140064ae0
 void CitizenUI::OnUpdateLayout() {
     if (!SA_DialogEntityAlive(this)) return;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), keeps the
+    // Family button left of Follow
+    Ext::FamilyTree::CitizenPanelLayout(this);
 
     // Find the CitizenComponent of the data source (+0x28)
     CitizenComponent* ai = CitizenUI_FindCitizen(_dataSource);
@@ -306,9 +318,9 @@ void CitizenUI::OnUpdateLayout() {
     bool isMale = (ai->gender != 0);
     // if isMale, show imageMale (hide female), else show imageFemale (hide male)
     if (isMale) {
-        if (imageFemale) imageFemale->SetFlagsOnOff(1, 0);  // hide imageFemale
+        if (imageFemale) imageFemale->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide imageFemale
     } else {
-        if (imageFemale) imageFemale->SetFlagsOnOff(0, 1);  // show imageFemale
+        if (imageFemale) imageFemale->SetFlagsOnOff(0, UI::kElementFlagHidden);  // show imageFemale
     }
     if (imageMale) imageMale->SetFlagsOnOff(isMale ? 0 : 1, isMale ? 1 : 0);
 
@@ -317,9 +329,9 @@ void CitizenUI::OnUpdateLayout() {
     // the CitizenDescription; see aiDesc note above). Skip if no description resolved.
     bool isEducated = aiDesc && (ai->education < aiDesc->maxEducation);
     if (isEducated) {
-        if (textEducatedNo) textEducatedNo->SetFlagsOnOff(0, 1);  // show textEducatedNo
+        if (textEducatedNo) textEducatedNo->SetFlagsOnOff(0, UI::kElementFlagHidden);  // show textEducatedNo
     } else {
-        if (textEducatedNo) textEducatedNo->SetFlagsOnOff(1, 0);  // hide textEducatedNo
+        if (textEducatedNo) textEducatedNo->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textEducatedNo
     }
     if (textEducatedYes) textEducatedYes->SetFlagsOnOff(
                              isEducated ? 1 : 0, isEducated ? 0 : 1);
@@ -352,19 +364,31 @@ void CitizenUI::OnUpdateLayout() {
     // If tool count < 1: value = 0
     // Else: compare the tool item with the description's +0x110; 1 if same, 2 if different
     int toolValue;
-    if (ai->field_0xAC < 1) {
+    if (ai->toolUses < 1) {
         toolValue = 0;
     } else {
-        int toolItem = ai->field_0xA8;
+        int toolItem = ai->toolGrade;
         // The same checked cast of the same _description as citizenDesc above.
         // desc2 (CitizenDescription) may be null on a partially-initialized standalone
         // citizen — treat a missing description as "default tool" rather than faulting.
         CitizenDescription* desc2 = citizenDesc;
-        toolValue = desc2 ? ((toolItem != desc2->_i110) + 1) : 1;
+        toolValue = desc2 ? ((toolItem != desc2->toolQuality) + 1) : 1;
     }
     if (textTool) {
         UI::String text = textTool->_text;
         text.index = toolValue;
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/TOOLNAMES.md): ext.tool_names (class C) names the
+        // tool the citizen carries from the item's own string table; retail's word (above) when no note
+        // matches.
+        if (toolValue != 0 && ::Ext::Ext().tool_names) {
+            const RawMaterialDescription* item = ::Ext::ToolNames::ToolFor(ai, ai->toolGrade);
+            if (item != nullptr && item->_stringTable != nullptr) {
+                UI::String named(Object::ExternalPtr<UI::StringTable>(item->_stringTable), item->_name);
+                if (named.IsValid()) {
+                    text = named;
+                }
+            }
+        }
         textTool->SetText(&text);
     }
 
@@ -418,19 +442,18 @@ void CitizenUI::OnUpdateLayout() {
         buttonProfession->Enable(profEnabled);   // Element slot 8 Enable (vtable+0x40)
     }
 
-    // --- Home button virtual call ---
+    // --- Home button enabled state ---
+    // Enabled if the citizen has a home: retail 0x140064f52 CMP [citizen + 0x238],0 /
+    // SETNZ DL, then CALL [R8 + 0x40] on buttonHome.
     if (buttonHome) {
-        // Original passes result of CheckPtr on the citizen (always true if we got here)
-        buttonHome->Enable(true);   // Element slot 8 Enable (vtable+0x40)
+        buttonHome->Enable(ai->home.Get() != nullptr);   // Element slot 8 Enable (vtable+0x40)
     }
 
     // --- textNameIs: set name parameter ---
-    // In standalone the "textNameIs" element resolves to a partially-constructed
-    // TextElement whose parameter-array String entries are uninitialized (garbage buffer
-    // pointers), so SetParameter faults deep inside System::String::operator= even though
-    // the element, its param array and its parent chain all validate. It is a redundant
-    // secondary name label — the primary textName above already shows the citizen's name
-    // — so skip it in standalone. (The original keeps the CheckPtr + set here.)
+    // Retail 0x140064ae0, after buttonHome's Enable: CheckPtr(&citizen); CheckPtr(this + 0x90);
+    // TextElement::SetParameter(*(TextElement**)(this + 0x90), 0, (String*)(citizen + 0x28)). No type,
+    // address-range or parameter-array test. The status line reads "<name> is <action>": this is the name.
+    textNameIs->SetParameter(0, ai->name);
 
     // --- Action text ---
     // The citizen's entity (Component::_entity), then its CitizenAIComponent
@@ -443,12 +466,12 @@ void CitizenUI::OnUpdateLayout() {
 
     // Read the action index (CitizenAIComponent::state) -- unguarded, as retail
     // (0x140064fd6): every citizen carries one.
-    int actionIndex = aiComp->state;
+    int actionIndex = static_cast<int32_t>(aiComp->state);
 
-    // Special case: if action is 9 (idle/searching), check if citizen has a home tile
-    if (actionIndex == 9) {
+    // Special case: if action is Idle (idle/searching), check if citizen has a home tile
+    if (actionIndex == static_cast<int32_t>(CitizenAIState::Idle)) {
         Work* homeWork = nullptr;
-        int homeTile = ai->field_0x30;
+        int homeTile = ai->lastWorkId;
         if (homeTile >= 0) {
             // Look up the Work at the home tile via the world work tree (gw+0x118)
             homeWork = WorldGrid_FindEntity_Impl(GameUpdateLoop::_singleton->m_tutorial, homeTile);
@@ -486,13 +509,16 @@ void CitizenUI::OnUpdateLayout() {
 // the camera to the entity's world position or build footprint center.
 
 // [9] 0x1400650f0
-void CitizenUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4,
+void CitizenUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4,
                                int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     // Gate on datasource-alive like the sibling slots (4/6/7): a click on a dead
     // citizen's still-open panel must not drive this body into a freed entity.
     if (!SA_DialogEntityAlive(this)) return;
     // Only handle event type 0x12 (button click)
-    if (param3 != 0x12) return;
+    if (param3 != UI::EventId::Activated) return;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), the Family
+    // button
+    if (Ext::FamilyTree::CitizenPanelEvent(this, param4)) return;
 
     if (param4 == 0x227) {
         // --- buttonProfession: go to school / workplace ---
@@ -575,21 +601,17 @@ void CitizenUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, in
 }
 
 // ============================================================
-// STANDALONE promotion — real CitizenUI controller vtable
+// CitizenUI controller vtable
 // ============================================================
-// Clicking a citizen (now pickable via the Picking::Scene) opens a dialog whose
-// controller is CitizenUI. In standalone this type was a StubNop (all slots no-op)
-// so the panel opened blank. CitizenUI is a real class now (table 0x14015ba00):
+// Clicking a citizen (pickable via the Picking::Scene) opens a dialog whose
+// controller is CitizenUI (table 0x14015ba00):
 //   +0x20 (idx4) OnCreated, +0x30 (idx6) OnClosed, +0x38 (idx7) OnUpdateLayout,
-//   +0x40 (idx8) OnUpdate — retail inherits the base (a no-op); the framework
-//   dispatches ONLY +0x40 each frame (Runtime 0x180115400), so the tree drives
-//   OnUpdateLayout from it (standalone deviation), +0x48 (idx9) OnElementEvent.
-
-// [8] STANDALONE DEVIATION (retail inherits the base slot) — the tree's wiring, kept.
-void CitizenUI::OnUpdate(const System::Time& /*time*/) {
-    CitizenUI::OnUpdateLayout();
-}
-
+//   +0x48 (idx9) OnElementEvent. +0x40 (idx8) OnUpdate is 0x14003a96c, the import
+//   thunk to DialogController::OnUpdate (a RET): inherited, not declared here.
+// OnUpdateLayout runs once per frame through slot 7: UserInterface::Update
+// (Runtime 0x1801213c0) calls DialogInstance::ComputeLayout (0x180113d90, call at
+// 0x180121610) for every open dialog, which calls its own +0x30 OnUpdateLayout
+// (0x1801153a0), which calls each controller's +0x38 (0x1801153cb).
 
 // create 0x140010f80: MemAlloc(0xe8, 8), then the ctor (DialogController ->
 // Internal: AddObject, the compiler's stamps, the field initialisers).

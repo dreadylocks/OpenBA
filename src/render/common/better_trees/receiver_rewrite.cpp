@@ -1,7 +1,7 @@
 // ============================================================================
 // src/render/common/better_trees/receiver_rewrite.cpp -- receiver_rewrite.h
 // ============================================================================
-// NOT RETAIL (ext.billboard_shadow). Standard C++ only: the unit tests link it.
+// NOT RETAIL (ext.better_trees). Standard C++ only: the unit tests link it.
 // ============================================================================
 #include "better_trees/receiver_rewrite.h"
 
@@ -16,12 +16,13 @@ constexpr uint32_t kFrc = 26;   // D3D10_SB_OPCODE_FRC
 namespace OT = Dxbc::OperandType;
 
 constexpr uint32_t kOperandNull = 13;   // D3D10_SB_OPERAND_TYPE_NULL
+constexpr uint32_t kInstanceCb = 3, kTranslationRow = 3;   // tc.transforms[i] row 3 (THE HASH's T)
 
 // D3D10_SB_OPCODE_TYPE values this file needs beyond Dxbc::Op.
 enum : uint32_t {
     kBreak = 2, kBreakC = 3, kCall = 4, kCallC = 5, kCase = 6, kContinue = 7, kContinueC = 8, kCut = 9,
     kDefault = 10, kDp3 = 16, kDp4 = 17, kElse = 18, kEmit = 19, kEmitThenCut = 20, kEndIf = 21,
-    kEndLoop = 22, kEndSwitch = 23, kIf = 31, kIMul = 38, kLabel = 44, kLd = 45, kLoop = 48,
+    kEndLoop = 22, kEndSwitch = 23, kIf = 31, kIMul = 38, kItof = 43, kLabel = 44, kLd = 45, kLoop = 48,
     kRetC = 63, kSqrt = 75, kSwitch = 76, kSinCos = 77, kUDiv = 78, kUMul = 81, kDclIndexableTemp = 105,
 };
 
@@ -74,12 +75,12 @@ uint32_t RelativeReads(const uint32_t* t, uint32_t avail, std::vector<Read>* rea
     const uint32_t type = (tok >> 12) & 0xFF;
     const uint32_t dims = (tok >> 20) & 3;
     const uint32_t numComp = tok & 3;
-    if (tok & 0x80000000u) {
+    if (tok & Dxbc::kTokenExtended) {
         uint32_t ext;
         do {
             if (n >= avail) return 0;
             ext = t[n++];
-        } while (ext & 0x80000000u);
+        } while (ext & Dxbc::kTokenExtended);
     }
     if (type == OT::Imm32 || type == OT::Imm64) {
         const uint32_t comps = numComp == 1 ? 1 : (numComp == 2 ? 4 : 0);
@@ -110,11 +111,11 @@ uint32_t RelativeReads(const uint32_t* t, uint32_t avail, std::vector<Read>* rea
                 uint32_t mask = 0;
                 if (subSel == 2) mask = 1u << (subBits & 3);
                 else if (subSel == 1) for (int c = 0; c < 4; ++c) mask |= 1u << ((subBits >> (2 * c)) & 3);
-                else mask = subBits & 0xF;
+                else mask = subBits & Dxbc::Mask::XYZW;
                 // the sub-operand's register index is its first index dword
                 uint32_t k = 1;
-                if (sub & 0x80000000u) {
-                    while (t[n + k] & 0x80000000u) ++k;
+                if (sub & Dxbc::kTokenExtended) {
+                    while (t[n + k] & Dxbc::kTokenExtended) ++k;
                     ++k;
                 }
                 reads->push_back({t[n + k], mask});
@@ -142,7 +143,8 @@ bool Describe(const Dxbc::Program& p, const Dxbc::Instr& in, Info* info, std::st
     for (int i = 0; i < nd && i < static_cast<int>(in.operands.size()); ++i) {
         const Dxbc::Operand& o = in.operands[static_cast<size_t>(i)];
         if (o.type == kOperandNull) continue;
-        const uint32_t mask = o.numComp == 2 && o.selMode == 0 ? (o.compBits & 0xF) : 0xF;
+        const uint32_t mask = o.numComp == 2 && o.selMode == 0 ? (o.compBits & Dxbc::Mask::XYZW)
+                                                               : static_cast<uint32_t>(Dxbc::Mask::XYZW);
         dstUnion |= mask;
         if (o.type == OT::Temp) {
             if (o.relative) { *why = "relative temp destination"; return false; }
@@ -156,7 +158,7 @@ bool Describe(const Dxbc::Program& p, const Dxbc::Instr& in, Info* info, std::st
             return false;
         }
     }
-    if (dstUnion == 0) dstUnion = 0xF;
+    if (dstUnion == 0) dstUnion = Dxbc::Mask::XYZW;
     const int span = SourceSpan(in.opcode);
     for (size_t i = static_cast<size_t>(nd); i < in.operands.size(); ++i) {
         const Dxbc::Operand& o = in.operands[i];
@@ -172,11 +174,11 @@ bool Describe(const Dxbc::Program& p, const Dxbc::Instr& in, Info* info, std::st
         if (o.type != OT::Temp) continue;
         uint32_t mask = 0;
         if (o.numComp != 2) {
-            mask = 0xF;
+            mask = Dxbc::Mask::XYZW;
         } else if (o.selMode == 2) {
             mask = 1u << (o.compBits & 3);
         } else if (o.selMode == 0) {
-            mask = o.compBits & 0xF;
+            mask = o.compBits & Dxbc::Mask::XYZW;
         } else if (span < 0) {
             for (int c = 0; c < 4; ++c)
                 if (dstUnion & (1u << c)) mask |= 1u << o.Swz(c);
@@ -237,7 +239,7 @@ void Analyse(const uint8_t* blob, size_t size, Match* m) {
             continue;
         }
         if (IsFlowControl(in.opcode)) { Refuse(m, "flow control"); return; }
-        if (in.token & 0x80000000u) { Refuse(m, "extended opcode token"); return; }
+        if (in.token & Dxbc::kTokenExtended) { Refuse(m, "extended opcode token"); return; }
         std::string why;
         if (!Describe(p, in, &info[i], &why)) { Refuse(m, why); return; }
         if (info[i].cb0Relative) { Refuse(m, "a relative gc read (its rows cannot be told apart)"); return; }
@@ -283,7 +285,7 @@ void Analyse(const uint8_t* blob, size_t size, Match* m) {
     // definition per component).
     const uint32_t T = m->temps;
     std::vector<uint32_t> needed(T, 0);
-    uint32_t neededOut = 0xF;
+    uint32_t neededOut = Dxbc::Mask::XYZW;
     std::vector<uint8_t> inSlice(n, 0);
     for (size_t k = n; k-- > 0;) {
         const Dxbc::Instr& in = p.instrs[k];
@@ -368,6 +370,40 @@ void Analyse(const uint8_t* blob, size_t size, Match* m) {
     }
     if (!sliceReadsW2C) { Refuse(m, "the shadow output does not depend on gc.worldToCamera"); return; }
     if (m->centerIdx < 0) { Refuse(m, "no card centre found"); return; }
+
+    // THE HASH (receiver_rewrite.h): V, the vertex input the centre's register is loaded from (the last
+    // whole-xyz load of it from an input before the centre add), and T, the first read of the instance
+    // translation cb3[rI + 3] before it.
+    {
+        const Dxbc::Operand& c = p.instrs[static_cast<size_t>(m->centerIdx)].operands[static_cast<size_t>(m->centerOperand)];
+        const uint32_t centreReg = c.index[0];
+        for (int i = 0; i < m->centerIdx; ++i) {
+            const Dxbc::Instr& in = p.instrs[static_cast<size_t>(i)];
+            if (in.isDecl) continue;
+            if (in.opcode == Op::Mov || in.opcode == kItof) {
+                if (in.operands.size() == 2) {
+                    const Dxbc::Operand& d = in.operands[0];
+                    const Dxbc::Operand& s = in.operands[1];
+                    if (d.type == OT::Temp && !d.relative && d.index[0] == centreReg && d.selMode == 0 &&
+                        (d.Mask() & 7) == 7 && s.type == OT::Input && !s.relative && s.modifier == 0)
+                        m->inputIdx = i;
+                }
+            }
+            if (m->xlateIdx < 0) {
+                for (size_t k = 1; k < in.operands.size(); ++k) {
+                    const Dxbc::Operand& o = in.operands[k];
+                    if (o.type == OT::ConstantBuffer && o.relative && o.indexDim == 2 &&
+                        o.index[0] == kInstanceCb && o.index[1] == kTranslationRow) {
+                        m->xlateIdx = i;
+                        m->xlateOperand = static_cast<int>(k);
+                        break;
+                    }
+                }
+            }
+        }
+        if (m->inputIdx < 0) { Refuse(m, "the card centre is not loaded from a vertex input (no growth-stable hash)"); return; }
+        if (m->xlateIdx >= 0 && m->xlateIdx == m->inputIdx) m->xlateIdx = -1;   // a translation read cannot also be the load
+    }
     m->matched = true;
     m->why.clear();
 }
@@ -384,8 +420,8 @@ void CbSrc(std::vector<uint32_t>& t, uint32_t cb, uint32_t row, uint32_t swz) {
 bool RetargetTemp(uint32_t* t, uint32_t avail, uint32_t reg) {
     if (avail < 2) return false;
     uint32_t n = 1;
-    if (t[0] & 0x80000000u) {
-        while (n < avail && (t[n] & 0x80000000u)) ++n;
+    if (t[0] & Dxbc::kTokenExtended) {
+        while (n < avail && (t[n] & Dxbc::kTokenExtended)) ++n;
         ++n;
     }
     if (n >= avail) return false;
@@ -394,8 +430,8 @@ bool RetargetTemp(uint32_t* t, uint32_t avail, uint32_t reg) {
 }
 
 // The lookup block (receiver_rewrite.h "THE LOOKUP"): rW.xyz = P + (basis (C - P).L - e |C - P|) L with
-// e = margin + jitter (2 frc(C.K) - 1), from rP (P), rS.xyz (C, saved earlier), rV (the hash scalar)
-// and L = lc.nearPlane.xyz (cb2[3]). 10 instructions.
+// e = margin + jitter (2 frc(V.K + T.Kt) - 1), from rP (P), rS.xyz (C, saved earlier), rV (rV.x = V.K and
+// rV.w = T.Kt, written by EmitHashInput / EmitHashTree) and L = lc.nearPlane.xyz (cb2[3]). 10 instructions.
 void EmitLookup(std::vector<uint32_t>& t, uint32_t P, uint32_t S, uint32_t W, uint32_t V, const Params& k) {
     namespace E = Dxbc::Enc;
     const uint32_t XYZ = E::Swizzle(0, 1, 2, 0);
@@ -409,7 +445,7 @@ void EmitLookup(std::vector<uint32_t>& t, uint32_t P, uint32_t S, uint32_t W, ui
     ins(kDp3, [&] { E::TempDst(t, W, 8); E::TempSrc(t, W, XYZ); E::TempSrc(t, W, XYZ); });          // |d|^2
     ins(kSqrt, [&] { E::TempDst(t, W, 8); E::TempSrc(t, W, E::Rep(3)); });                          // r = |d|
     ins(kDp3, [&] { E::TempDst(t, S, 8); E::TempSrc(t, W, XYZ); CbSrc(t, kLightCb, kNearPlane, XYZ); });  // d . L
-    ins(kDp3, [&] { E::TempDst(t, V, 1); E::TempSrc(t, S, XYZ); E::Imm4(t, kHashX, kHashY, kHashZ, 0.0f); }); // C . K
+    ins(Op::Add, [&] { E::TempDst(t, V, 1); E::TempSrc(t, V, E::Rep(0)); E::TempSrc(t, V, E::Rep(3)); });  // V.K + T.Kt
     ins(kFrc, [&] { E::TempDst(t, V, 1); E::TempSrc(t, V, E::Rep(0)); });                            // h = frc
     ins(Op::Mad, [&] { E::TempDst(t, V, 1); E::TempSrc(t, V, E::Rep(0)); E::ImmScalar(t, 2.0f * k.jitter);
                        E::ImmScalar(t, k.margin - k.jitter); });                                    // e = 2j h + (m - j)
@@ -437,7 +473,40 @@ void EmitExtent(std::vector<uint32_t>& t, uint32_t out, uint32_t S, uint32_t W) 
     ins(Op::Mov, [&] { E::OutputDst(t, out, 8); E::TempSrc(t, S, E::Rep(3), 1); });                   // o.w = -(...)
 }
 
-constexpr int kAddedInstrs = 1 + 10 + 4;   // the centre save + the lookup block + the extent
+// THE HASH's V (receiver_rewrite.h): after C's input load `in`, the same load into rV.xyz and
+// rV.x = rV.xyz . K (K scaled by kInputUnit after an itof). With no translation read, rV.w = 0 too.
+// 2 or 3 instructions.
+int EmitHashInput(std::vector<uint32_t>& t, const Dxbc::Program& p, const Dxbc::Instr& in, uint32_t V, bool noTree) {
+    namespace E = Dxbc::Enc;
+    const uint32_t XYZ = E::Swizzle(0, 1, 2, 0);
+    const float unit = in.opcode == kItof ? kInputUnit : 1.0f;
+    auto ins = [&](uint32_t opc, auto body) {
+        const size_t at = t.size();
+        t.push_back(0);
+        body();
+        t[at] = E::Opcode(opc, static_cast<uint32_t>(t.size() - at));
+    };
+    ins(in.opcode, [&] { E::TempDst(t, V, 7); E::Copy(t, p, in.operands[1]); });                      // V
+    ins(kDp3, [&] { E::TempDst(t, V, 1); E::TempSrc(t, V, XYZ);
+                    E::Imm4(t, kHashX * unit, kHashY * unit, kHashZ * unit, 0.0f); });                  // V . K
+    if (!noTree) return 2;
+    ins(Op::Mov, [&] { E::TempDst(t, V, 8); E::ImmScalar(t, 0.0f); });                                // T.Kt = 0
+    return 3;
+}
+
+// THE HASH's T: before retail's first read of cb3[rI + 3] (its index register is live there),
+// rV.w = cb3[rI + 3].xyz . Kt. 1 instruction.
+void EmitHashTree(std::vector<uint32_t>& t, const Dxbc::Program& p, const Dxbc::Operand& xlate, uint32_t V) {
+    namespace E = Dxbc::Enc;
+    const size_t at = t.size();
+    t.push_back(0);
+    E::TempDst(t, V, 8);
+    E::CopyWithSwizzle(t, p, xlate, E::Swizzle(0, 1, 2, 0));
+    E::Imm4(t, kTreeX, kTreeY, kTreeZ, 0.0f);
+    t[at] = E::Opcode(kDp3, static_cast<uint32_t>(t.size() - at));
+}
+
+constexpr int kAddedInstrs = 1 + 10 + 4;   // the centre save + the lookup block + the extent (+ THE HASH's, counted per program)
 
 }  // namespace
 
@@ -450,6 +519,7 @@ bool TransformWithParams(const Match& m, std::vector<uint8_t>* out, const Params
     std::vector<uint32_t> t;
     t.reserve(p.tokens.size() + 64);
     int retargeted = 0;
+    int hashInstrs = 0;
     for (size_t i = 0; i < p.instrs.size(); ++i) {
         const Dxbc::Instr& in = p.instrs[i];
         const uint32_t* src = p.tokens.data() + in.offset;
@@ -472,8 +542,13 @@ bool TransformWithParams(const Match& m, std::vector<uint8_t>* out, const Params
             t[at] = Dxbc::Enc::Opcode(Op::Mov, static_cast<uint32_t>(t.size() - at));
         }
         if (static_cast<int>(i) == m.insertAt) EmitLookup(t, m.posReg, S, W, V, k);
+        if (static_cast<int>(i) == m.xlateIdx) {
+            EmitHashTree(t, p, in.operands[static_cast<size_t>(m.xlateOperand)], V);
+            ++hashInstrs;
+        }
         const size_t at = t.size();
         t.insert(t.end(), src, src + in.length);
+        if (static_cast<int>(i) == m.inputIdx) hashInstrs += EmitHashInput(t, p, in, V, m.xlateIdx < 0);
         if (static_cast<int>(i) == m.extentIdx) EmitExtent(t, m.shadowOut, S, W);
         // The shadow-matrix instructions read the lookup point instead of P.
         if (static_cast<int>(i) >= m.insertAt) {
@@ -515,7 +590,7 @@ bool TransformWithParams(const Match& m, std::vector<uint8_t>* out, const Params
     const Dxbc::Chunk* rs = rc.Find(shdr->fourcc);
     Dxbc::Program rp;
     if (rs == nullptr || !Dxbc::ParseProgram(*rs, &rp, &err)) return false;
-    if (rp.instrs.size() != p.instrs.size() + kAddedInstrs) return false;
+    if (rp.instrs.size() != p.instrs.size() + kAddedInstrs + static_cast<size_t>(hashInstrs)) return false;
     *out = std::move(blob);
     return true;
 }

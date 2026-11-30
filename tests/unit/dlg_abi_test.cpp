@@ -15,11 +15,8 @@
 // PART C — SHAPE. polymorphic, NOT abstract (every class here is concrete in
 //   retail), a virtual destructor (B3X W1; was "none", ENDGAME decision 2), the proved parent.
 //
-// NOT PROVEN HERE: the member bodies (they stand on the address registry and
-// the UI runtime and cannot link into a host test) and `Vtable()` against a
-// constructed object (the pilot's exe_class_abi_test.cpp PART C proves the
-// DEFINE_EXE_VTABLE mechanism on this toolchain). The real run and the resave
-// gate verify those.
+// NOT PROVEN HERE: the member bodies (they stand on the UI runtime and cannot
+// link into a host test). The real run and the resave gate verify those.
 // ============================================================================
 #include "unit.h"
 #include "slot_check.h"
@@ -189,7 +186,7 @@ template <typename T> constexpr bool InheritsOnUpdate =
     std::is_same<decltype(&T::OnUpdate), void (UI::DialogInstance::*)(const System::Time&)>::value;
 template <typename T> constexpr bool InheritsOnElementEvent =
     std::is_same<decltype(&T::OnElementEvent),
-                 void (UI::DialogInstance::*)(Object::InternalPtr<UI::Element>*, int32_t, int32_t,
+                 void (UI::DialogInstance::*)(Object::InternalPtr<UI::Element>*, UI::EventId, int32_t,
                                               int32_t, int32_t, int32_t, void*)>::value;
 }  // namespace
 

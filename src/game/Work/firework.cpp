@@ -6,7 +6,7 @@
 // Vtable: 0x1401612a0
 //
 // Fields:
-//   +0x48: int   _field48   -- max fire workers capacity
+//   +0x48: int   _maxFirefighters -- max fire workers capacity
 //   +0x50: Set   _citizens  -- the assigned citizens (root +0x50, count +0x58: the
 //                              number of currently assigned fire workers)
 //
@@ -17,7 +17,7 @@
 // Slot9 (0x1400e93c0): BST validation pass.
 //   Traverses BST at +0x50, calls validation on each entity. Removes
 //   entries where the fire has been extinguished.
-//   Returns: 1 if BST is empty after cleanup, 0 otherwise.
+//   Returns: 1 if no entry was removed (every citizen still valid), 0 otherwise.
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
@@ -38,6 +38,8 @@
 #include "Entity/CitizenBehavior.h"
 #include "Game/ProfessionList.h"
 #include "Game/Map.h"
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL): Cleanup's cancel order
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
@@ -47,18 +49,18 @@
 // ============================================================
 // Sub-functions, called by name (B3R; Work/exe_bodies.h)
 // ============================================================
-//   0x1400881d0 FireWork_helper_81d0 spiral fire search  FireWork_SpiralSearch_81d0
+//   0x1400881d0 FireWork_helper_81d0 spiral fire search  CitizenBehavior::FindWater
 //               (returns 0/1 in the low byte; the caller tests the byte)
-//   0x140122be0 walkable-position check                   WorkImpl_WalkablePos_122be0
-//   0x140122b00 recursive walkable-position check         WorkImpl_WalkablePosRecursive_122b00
-//   0x1400f6ef0 BuildStructure_impl_6ef0 validate         WorkImpl_BuildStructureStep_6ef0
+//   0x140122be0 walkable-position check                   InteractComponent::FindWalkablePos
+//   0x140122b00 recursive walkable-position check         InteractComponent::FindWalkablePosRecursive
+//   0x1400f6ef0 BuildStructure_impl_6ef0 validate         Work::StepProgress
 //               (a uint64 whose LOW BYTE is the bool; the upper bytes are garbage)
 //   0x1400ba9f0 PerformWork_Action_CopyCtor (fire queue)  WorkAct_PerformWorkCopyCtor_ba9f0
 //   0x140021a30 CitizenAI_impl_1a30 BST insert            WorkBST_RegisterWork_1a30
-//   0x1400f7100 validate the fire entitys CompleteTask   WorkBase_ValidateTask_f7100
+//   0x1400f7100 validate the fire entitys CompleteTask   Work::ValidateTask
 //   0x14001a6e0 CitizenAI_impl_a6e0 BST node remove       WorkBST_BSTRemove_a6e0
 //   0x140025520 CitizenAI_impl_5520 BST remove-by-key     WorkBST_BSTFindRemove_25520
-//   0x1400c5400 remove pending actions                    WorkBase_TaskListCleanup_c5400
+//   0x1400c5400 remove pending actions                    ActionStack::Clear
 
 // ============================================================
 // Helper: Convert world position to clamped grid cell index.
@@ -78,7 +80,7 @@ static uint32_t WorldToCell(int gridSize, float x, float z) {
 // Slot4 (0x1400e9620): Fire suppression work assignment.
 //
 // Algorithm:
-// 1. Check if at capacity (_field48 >= _citizens._count)
+// 1. Check if at capacity (_maxFirefighters <= _citizens._count)
 // 2. Get citizen position, compute grid cell
 // 3. Call FireWork_helper_81d0 to find a burning entity in spiral
 // 4. Check pathfinding accessibility (FUN_140122be0/FUN_140122b00)
@@ -89,12 +91,12 @@ static uint32_t WorldToCell(int gridSize, float x, float z) {
 // ============================================================
 int FireWork::Execute(CitizenComponent** citizenIBP, System::Time* time) {
     // CheckPtr on the entity IBP at +0x10; its InteractComponent
-    InteractComponent* posCompIBP = field_10->FindComponent<InteractComponent>();
+    InteractComponent* posCompIBP = _entity->FindComponent<InteractComponent>();
 
-    // Check capacity: _field48 (max capacity) vs _citizens._count (assigned count)
+    // Check capacity: _maxFirefighters (max capacity) vs _citizens._count (assigned count)
     // Original: if ((int)param_1[9] <= (int)param_1[0xb]) return 1;
     // i.e. if max_capacity <= assigned_count, we're at capacity.
-    int32_t maxCap   = _field48;
+    int32_t maxCap   = _maxFirefighters;
     int32_t assigned = _citizens._count;
     if (maxCap <= assigned) {
         return 1;
@@ -127,31 +129,8 @@ int FireWork::Execute(CitizenComponent** citizenIBP, System::Time* time) {
     float destPos[3] = {0.0f, 0.0f, 0.0f};
 
     // Search for a burning entity (spiral search from citizen position)
-    int searchRadius = citizenComp->_if8;
+    int searchRadius = citizenComp->maxWaterForFireSearch;
     bool found = static_cast<uint8_t>(townMgr->FindWater(centerCell, searchRadius, srcPos, destPos)) != 0;
-
-    // Outcome of the TownManager water search (0x1400881d0). This is the ONLY place
-    // that walks townMgr+0x140, so it is also the only place that proves the coarse
-    // cell index was sized at world-init (gameupdateloop_load.cpp Step 31). Before that
-    // resize landed, this call faulted at coarseCell*0x10 instead of returning.
-    // found=0 is NOT a failure by itself: with no water source registered the buckets
-    // are legitimately empty and retail returns 0 too.
-    // A first-N budget cannot measure a soak: it burns out inside the first fire and then
-    // reports nothing for the next hour. Print the first few calls in full, then a running
-    // CENSUS of both outcomes -- a run that starts finding water and later stops is
-    // invisible to a budget and obvious in a census.
-    {
-        static int s_fwCalls = 0, s_fwFound = 0, s_fwMissed = 0;
-        ++s_fwCalls;
-        if (found) ++s_fwFound; else ++s_fwMissed;
-        if (s_fwCalls <= 4 || (s_fwCalls % 250) == 0) {
-            fprintf(stderr, "[FireWork] water search #%d: townMgr=%p buckets=%p "
-                    "centerCell=%u radius=%d -> found=%d  (census: found=%d missed=%d)\n",
-                    s_fwCalls, (void*)townMgr, (void*)townMgr->field_0x140._data, centerCell,
-                    searchRadius, (int)found, s_fwFound, s_fwMissed);
-            fflush(stderr);
-        }
-    }
 
     if (!found) {
         return 0;
@@ -206,8 +185,8 @@ int FireWork::Execute(CitizenComponent** citizenIBP, System::Time* time) {
     // Set up fire suppression action queue
     // Original: local_res8 = param_1[2]; local_88 = *(int**)param_2;
     // local_88 is REASSIGNED from mapGrid to citizen entity ptr here.
-    ComponentEntity* workEntityIBP = field_10.Get();
-    int priority = field_20;
+    ComponentEntity* workEntityIBP = _entity.Get();
+    int priority = _workId;
     CitizenComponent* citizenPtr = *citizenIBP;
     WorkAct_PerformWorkCopyCtor_ba9f0(
         &citizenPtr,
@@ -222,15 +201,15 @@ int FireWork::Execute(CitizenComponent** citizenIBP, System::Time* time) {
     Profession* targetVal = *GetTarget(&targetIBP);
 
     // Set citizen flags
-    citizenVal->statusFlags |= 4;
-    citizenVal->field_0x30 = priority;
-    citizenVal->field_0xB0 = 0;
+    citizenVal->statusFlags |= Bits(CitizenStatus::TaskDone);
+    citizenVal->lastWorkId = priority;
+    citizenVal->lastErrand = CitizenErrand::None;
 
     if (targetVal == citizenVal->profession && priority >= 0) {
-        citizenVal->happinessFlags |= 0x20000;
+        citizenVal->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
     }
 
-    // Register with citizen AI BST at +0x50 (the tree helpers take the root as uintptr_t*)
+    // Register with citizen AI BST at +0x50 (the tree helper takes the Set)
     WorkCitizenSetNode* inserted;   // the out-node slot (retail reuses targetIBP's)
     WorkBST_RegisterWork_1a30(&_citizens, &inserted, citizenIBP);
 
@@ -247,7 +226,7 @@ int FireWork::Execute(CitizenComponent** citizenIBP, System::Time* time) {
 // 3. Collect invalid entities in a dynamic array
 // 4. Remove all invalid entries from BST using CitizenAI_impl_a6e0
 // 5. Free the dynamic array
-// Returns: 1 if BST is now empty, 0 otherwise.
+// Returns: 1 if no entry was removed, 0 otherwise.
 // ============================================================
 int FireWork::Validate() {
     // BST root is at +0x50
@@ -363,7 +342,7 @@ int FireWork::Validate() {
                     bstNode = bstNode->left; // left
                 } else {
                     if (removeArr[i] <= nodeKey) {
-                        // Found -- remove it (the tree helpers take the root as uintptr_t*)
+                        // Found -- remove it (the tree helper takes the Set)
                         WorkBST_BSTRemove_a6e0(&_citizens, bstNode);
                         break;
                     }
@@ -376,7 +355,7 @@ int FireWork::Validate() {
     // Free the removal array
     System::MemoryAllocator::MemFree(removeArr);
 
-    // Return 1 if BST is now empty, 0 otherwise
+    // Return 1 if no entry was removed, 0 otherwise
     return (removeCount == 0) ? 1 : 0;
 }
 
@@ -421,7 +400,7 @@ int FireWork::OnCancel(CitizenComponent** citizenIBP, ComponentEntity** /*arg2*/
 // Continues until the BST root is null.
 // ============================================================
 
-// FUN_1400c5400 = WorkBase_TaskListCleanup_c5400: remove pending action from state machine.
+// FUN_1400c5400 = ActionStack::Clear: remove pending action from state machine.
 
 int FireWork::Cleanup() {
     while (true) {
@@ -448,6 +427,12 @@ int FireWork::Cleanup() {
 
         // CheckPtr on the node, read the citizen; its CharacterComponent's action list (+0x48)
         CitizenComponent* citizen = node2->element;
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the set is keyed by pointer, so retail (0x1400e99a0) cancels the lowest ADDRESS first. With
+        // the row on, the citizen with the lowest entity id.
+        if (Ext::Fix().stable_order) {
+            citizen = Ext::StableOrder::LowestIdKey(_citizens._root);
+        }
         citizen->character->actionStack.Clear();
     }
 }
@@ -460,7 +445,7 @@ int FireWork::Cleanup() {
 // non-trivial InternalBasePtr): RCX=this, RDX=retbuf.
 // ============================================================
 Profession** FireWork::GetTarget(Profession** retbuf) {
-    *retbuf = GameUpdateLoop::_singleton->m_professionList->field_0x30;
+    *retbuf = GameUpdateLoop::_singleton->m_professionList->laborerProfession;
     return retbuf;
 }
 
@@ -479,10 +464,8 @@ Profession** FireWork::GetTarget(Profession** retbuf) {
 //   CitizenAI_impl_96b0(this + 0x50, ser)               0x1400296b0  (the BST)
 //   Serializer::Serialize(ser, (int*)(this + 0x48))                  (the capacity)
 //   ~Serializer(ser)
-// Both sub-calls are already ported and registered (reg_work_base.cpp:49,
-// reg_work_bst.cpp:19), so this is a plain transcription. ENDGAME B.3.8: the two
-// function-local lazy pointer caches are gone — the base call is the qualified
-// Work::Persist, the BST body is called by name (B38 D7).
+// Both sub-calls are ported, so this is a plain transcription: the base call is the
+// qualified Work::Persist, the BST body is called by name (B38 D7).
 void FireWork::Persist(IO::Stream& stream) {
 
     // Work::Persist (0x1400f7400, a direct call in retail — QUALIFIED here)
@@ -490,7 +473,7 @@ void FireWork::Persist(IO::Stream& stream) {
 
     IO::Serializer ser(stream, 0);
     WorkBST_BST_Serialize_296b0(&_citizens, &ser);
-    ser.Serialize(_field48, nullptr);
+    ser.Serialize(_maxFirefighters, nullptr);
 }
 
 // ============================================================
@@ -499,9 +482,7 @@ void FireWork::Persist(IO::Stream& stream) {
 // Retail body, in full: `XOR EAX,EAX ; CMP [RCX+0x58],EAX ; SETG AL ; RET`
 // i.e. `return *(int*)(this + 0x58) > 0` — "does this fire currently have any
 // firefighters assigned". +0x58 is the assigned count Slot4 compares against the
-// +0x48 capacity, NOT the +0x50 field the five FishingWork-family siblings read,
-// which is why work_base_standalone.h's Work_Slot11_HasActiveTasks helper is
-// explicitly documented as unusable here.
+// +0x48 capacity, NOT the +0x50 field the five FishingWork-family siblings read.
 int FireWork::GetPriority() {
     return _citizens._count > 0 ? 1 : 0;
 }
@@ -510,13 +491,13 @@ int FireWork::GetPriority() {
 // Ctor — the bytes the tree's factory built (Work_GenericCtor): the Work base init,
 // the leaf fields zeroed. The stamps are the compiler's.
 // ============================================================
-FireWork::FireWork() : Work(), _field48(0), _field4C(0) {
+FireWork::FireWork() : Work(), _maxFirefighters(0), _pad4C(0) {
 }
 
 // 0x1400e9bd0: `MOV dword [RDI+0x48],EBX` -- a DWORD store; +0x4C keeps whatever
 // the allocation held (retail's).
 FireWork::FireWork(ComponentEntity* const* pEntityIBP, uint32_t capacity)
-    : Work(pEntityIBP), _field48(static_cast<int32_t>(capacity)) {
+    : Work(pEntityIBP), _maxFirefighters(static_cast<int32_t>(capacity)) {
 }
 
 // ============================================================

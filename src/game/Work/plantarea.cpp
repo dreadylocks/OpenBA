@@ -14,6 +14,7 @@
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Work/PlantArea.h"
+#include "Work/work_rules.h"   // review F-199..F-206: the shared Execute decisions
 #include "object/Internal.h"
 #include "object/TypeInfo.h"
 #include "Game/exe_bodies.h"
@@ -38,6 +39,8 @@
 #include "Component/WorkComponent.h"
 #include "Component/WorkPlaceComponent.h"
 #include "Entity/ComponentEntity.h"
+#include "ext/registry.h"                                  // Ext::Fix().crop_planting_exit
+#include "ext/crop_planting_exit/crop_planting_exit_rule.h"
 #include "Component/ComponentDescription.h"   // B8 RT2: ::Object::SerializeExternal<ComponentDescription> (the downcast needs it complete)
 
 // ============================================================
@@ -79,8 +82,18 @@ static WorkCellSetNode* FindCell(WorkCellSetNode* node, int key) {
     return nullptr;
 }
 
-// LEFT (every slot below): the set bodies 0x140029a40 / 0x14001ca60 / 0x140029de0
-// keep their C signature (outside callers): the set as uintptr_t*.
+// NOT RETAIL: fix.crop_planting_exit's count of the field's slots that left "empty" (growing or
+// done), the sign that some worker reached the field.
+static int SettledSlots(const CropFieldComponent* crop) {
+    int n = 0;
+    for (int i = 0; i < crop->slots._size; i++) {
+        if (static_cast<CropSlotState>(crop->slots._data[i].state) != CropSlotState::Empty) n++;
+    }
+    return n;
+}
+
+// LEFT (every slot below): the set bodies 0x140029a40 / 0x140029de0 keep their C signature
+// (outside callers): the set as uintptr_t*; 0x14001ca60 is the template in Work/CellBst.h.
 
 
 // ============================================================
@@ -99,8 +112,8 @@ static WorkCellSetNode* FindCell(WorkCellSetNode* node, int key) {
 //
 int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) {
     // Step 1: Find components on the field entity
-    WorkComponent* workComp = field_10->FindComponent<WorkComponent>();         // 0x140003050
-    CropFieldComponent* crop = field_10->FindComponent<CropFieldComponent>();   // 0x140005380
+    WorkComponent* workComp = _entity->FindComponent<WorkComponent>();         // 0x140003050
+    CropFieldComponent* crop = _entity->FindComponent<CropFieldComponent>();   // 0x140005380
 
     // Step 2: Check max workers vs current tree count
     int treeCount = _cells._count;
@@ -109,7 +122,7 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
         workComp->workState = maxWorkers;
     }
 
-    if (treeCount >= workComp->workState) {
+    if (WorkRules::OverWorkerCap(treeCount, workComp->workState)) {   // 0x1400f407e CMP; JLE
         return 1;
     }
 
@@ -130,12 +143,12 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
     uint32_t citizenGridCell = (uint32_t)(mapSz * citizenCellY + citizenCellX);
 
     // Step 4: Iterate field cells
-    int fieldCellCount = field_58._size;
-    bool anyUnplanted = true;  // tracks if we found any cell with validity flag set
+    int fieldCellCount = _unplantedCells._size;
+    bool anyUnplanted = true;  // stays true until a flagged cell not in the set is found
 
     if (fieldCellCount > 0) {
         for (int i = 0; i < fieldCellCount; i++) {
-            bool* validityArray = field_58._data;
+            bool* validityArray = _unplantedCells._data;
             if (validityArray[i] == 0) {
                 continue;
             }
@@ -156,6 +169,10 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
                     pairedAvailable = true;
                 }
             }
+
+            // Unpaired: the slot COUNT is the pair's second index (0x1400f41e3 MOV EBX,R8D), which
+            // OnCancel / OnComplete skip; i+1 there re-offered and unclaimed slot i+1.
+            pairedIdx = WorkRules::PlantAreaPairedSlot(i, fieldCellCount, pairedAvailable);
 
             // The map cell of the field slot
             int srcCellIdx = crop->slots._data[i].cell;
@@ -180,18 +197,18 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
             }
 
             // Check pathfinding
-            int nearestCell = mapGrid->FindCell(srcCellIdx, citizenGridCell, 0xe0f);
+            int nearestCell = mapGrid->FindCell(srcCellIdx, citizenGridCell, PathBits::Walk & ~PathBits::Obstacle);
             if (nearestCell < 0) {
                 continue;
             }
 
-            bool canPath = static_cast<uint8_t>(mapGrid->ValidateCell(0xe1f, citizenGridCell, nearestCell));   // the door read AL
+            bool canPath = static_cast<uint8_t>(mapGrid->ValidateCell(PathBits::Walk, citizenGridCell, nearestCell));   // only AL is read
             if (!canPath) {
                 continue;
             }
 
             uint32_t typeConstVal = CropFieldComponent::TypeId();  // DAT_1401c7510
-            ComponentEntity* entityRef = field_10.Get();
+            ComponentEntity* entityRef = _entity.Get();
 
             // The slot indices the per-slot messages carry: primary, then paired
             uint32_t packedCells[2];
@@ -216,33 +233,33 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
             // Call ShowTool_Action_Ctor3 (0x1400bdd20) with 12 params
             WorkAct_ShowToolCtor3_bdd20(
                 &citizenBuf,                      // RCX: citizenIBP
-                field_20,                         // EDX: priority
-                field_68,                         // R8: the crop (ExternalPtr)
+                _workId,                         // EDX: priority
+                _crop,                         // R8: the crop (ExternalPtr)
                 0,                                // R9D: 0
                 pathPos,                          // [RSP+0x20]: position
                 harvestMode,                      // [RSP+0x28]: 1=single, 2=paired
                 cellPair,                         // [RSP+0x30]: ptr to {cell, pairedCell}
                 packedCellInfo,                   // [RSP+0x38]: packed cell indices
-                &entityRef,                       // [RSP+0x40]: entity ref from field_10
+                &entityRef,                       // [RSP+0x40]: entity ref from _entity
                 &typeConstVal,                    // [RSP+0x48]: type constant
                 0,                                // [RSP+0x50]: unused
                 packedCells                       // [RSP+0x58]: the slot indices, one per cell
             );
 
             // Assign work and register with AI
-            int priority = field_20;
+            int priority = _workId;
             CitizenComponent* citizenEnt = *citizenRef;
 
             // Slot 10 (GetTarget): the workplace's Profession
             Profession* workEnt = nullptr;
             GetTarget(&workEnt);
 
-            citizenEnt->statusFlags |= 4;
-            citizenEnt->field_0x30 = priority;
-            citizenEnt->field_0xB0 = 0;
+            citizenEnt->statusFlags |= Bits(CitizenStatus::TaskDone);
+            citizenEnt->lastWorkId = priority;
+            citizenEnt->lastErrand = CitizenErrand::None;
 
             if (workEnt == citizenEnt->profession && priority >= 0) {
-                citizenEnt->happinessFlags |= 0x20000;
+                citizenEnt->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
             }
 
             // Insert primary cell into the set: {cell, citizen}
@@ -272,8 +289,16 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
 
         // If we had no cells with validity flag set (anyUnplanted still true)
         // we return 1 below
+        // FIX crop_planting_exit (docs/retail_bugs.md section 11): here every slot still to plant
+        // failed the reach test for this citizen. Retail returns, so a slot no worker can reach
+        // keeps the field in state 9 for good; with the row on, once nothing is in flight and some
+        // slot was planted, the end-of-planting branch below runs instead.
         if (!anyUnplanted) {
-            return 1;
+            const bool fixOn = Ext::Fix().crop_planting_exit;
+            const int settled = fixOn ? SettledSlots(crop) : 0;
+            if (!Ext::CropPlantingExit::EndPlantingOnUnreachable(fixOn, _cells._count, settled)) {
+                return 1;
+            }
         }
     }
 
@@ -295,22 +320,8 @@ int PlantArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
 // param4 packed: low 16 = primary cell, high 16 = paired cell.
 // ============================================================
 
-// Slot-traffic census (BANISHED_PLANTAREA_TRACE). A dropped plant action leaves its
-// set entry and its cleared mark in place forever unless the cancel/validate path
-// reclaims it. Counting the three slots separates "never dispatched" from "runs and
-// does not restore".
-namespace { void PA_SlotHit(const char* which) {
-    static long long s_complete = 0, s_cancel = 0, s_validate = 0, s_n = 0;
-    if (which[0] == 'C') ++s_complete; else if (which[0] == 'X') ++s_cancel; else ++s_validate;
-    if ((++s_n % 10) == 0) {
-        std::fprintf(stderr, "[PlantSlots] OnComplete=%lld OnCancel=%lld Validate=%lld\n",
-                     s_complete, s_cancel, s_validate);
-        std::fflush(stderr);
-    }
-} }
 int PlantArea::OnComplete(CitizenComponent** /*param2*/, ComponentEntity** /*param3*/, int arg3) {
     const uint32_t param4 = static_cast<uint32_t>(arg3);
-    PA_SlotHit("C");
 
     uint32_t primaryIdx = param4 & 0xFFFF;
     uint32_t pairedIdx = (param4 >> 16) & 0xFFFF;
@@ -345,7 +356,7 @@ int PlantArea::OnComplete(CitizenComponent** /*param2*/, ComponentEntity** /*par
     // TryCompleteTask reporting false is faithful and was never the defect.
 
     // Handle paired cell (if within bounds)
-    if ((int)pairedIdx < field_58._size) {
+    if ((int)pairedIdx < _unplantedCells._size) {
         // Remove paired cell from the set
         WorkCellSetNode* node2 = _cells._root;
         while (node2 != nullptr) {
@@ -370,7 +381,6 @@ int PlantArea::OnComplete(CitizenComponent** /*param2*/, ComponentEntity** /*par
 // ============================================================
 int PlantArea::OnCancel(CitizenComponent** /*param2*/, ComponentEntity** /*param3*/, int arg3) {
     const uint32_t param4 = static_cast<uint32_t>(arg3);
-    PA_SlotHit("X");
 
     uint32_t primaryIdx = param4 & 0xFFFF;
     uint32_t pairedIdx = (param4 >> 16) & 0xFFFF;
@@ -389,11 +399,11 @@ int PlantArea::OnCancel(CitizenComponent** /*param2*/, ComponentEntity** /*param
     }
 
     // Mark primary cell as valid
-    bool* validityArray = field_58._data;
+    bool* validityArray = _unplantedCells._data;
     validityArray[primaryIdx] = 1;
 
     // Handle paired cell
-    if ((int)pairedIdx < field_58._size) {
+    if ((int)pairedIdx < _unplantedCells._size) {
         validityArray[pairedIdx] = 1;
 
         // Remove paired cell from the set
@@ -446,8 +456,6 @@ int PlantArea::Cleanup() {
 // Marks invalid cells as valid (available for re-planting).
 // ============================================================
 int PlantArea::Validate() {
-    PA_SlotHit("V");
-
     int* collectArray = nullptr;
     int* currentArray = nullptr;
     uint32_t collectCount = 0;
@@ -509,7 +517,7 @@ int PlantArea::Validate() {
             }
 
             // Mark cell as valid (available for re-planting)
-            bool* validityArray = field_58._data;
+            bool* validityArray = _unplantedCells._data;
             validityArray[node->element.cell] = 1;
         }
 
@@ -566,7 +574,7 @@ cleanup:
 // ============================================================
 Profession** PlantArea::GetTarget(Profession** outPtr) {
     // 0x140002e10 = FindComponent<WorkPlaceComponent>.
-    WorkPlaceComponent* workplace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workplace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workplace->profession;
     return outPtr;
 }
@@ -597,16 +605,16 @@ void PlantArea::Persist(IO::Stream& stream) {
     WorkCellBST_Serialize_9de0(&_cells, &ser);
 
     // Serialize field cell count at +0x60
-    int cellCountBuf[2] = { field_58._size, 0 };
+    int cellCountBuf[2] = { _unplantedCells._size, 0 };
     ser.Serialize(cellCountBuf[0], nullptr);
 
     // If reading (serializer mode == 0), resize validity array.
     // 0x14000a590 == Collection::Array<bool>::SetSize.
     if (static_cast<int>(ser.GetDirection()) == 0) {   // IO::Serializer::GetDirection, retail 0x180006210
-        field_58.SetSize(cellCountBuf[0]);
+        _unplantedCells.SetSize(cellCountBuf[0]);
     }
 
-    // Serialize validity array through the BOOL-ARRAY door.
+    // Serialize validity array through the bool-array overload.
     //
     // ENDGAME B.3.4a closing — SETTLED FROM RETAIL, not from the alias, exactly
     // as batch H settled the identical bug in harvestarea.cpp. Retail
@@ -616,9 +624,8 @@ void PlantArea::Persist(IO::Stream& stream) {
     //     1400f45b8  MOV EDX,dword ptr [RSP + 0x50] ; the count
     //     1400f45bc  LEA RCX,[RSP + 0x28]           ; the Serializer
     //     1400f45c1  CALL qword ptr [0x140151458]
-    // 0x140151458 is `?Serialize@Serializer@IO@@QEAAXHPEA_NPEBD@Z`
-    // (address_registry.cpp:1163), the FOUR-parameter (int n, bool*, const char*)
-    // array door at rw_vtbl::kArrayBool.
+    // 0x140151458 is `?Serialize@Serializer@IO@@QEAAXHPEA_NPEBD@Z`, the FOUR-parameter
+    // (int n, bool*, const char*) array overload at rw_vtbl::kArrayBool.
     //
     // `s_fn_Serializer_SerializeBoolArray` was ALIASED onto 0x140152ac8 (that alias
     // and its door are gone with the B.3.4a closing sweep), which is the
@@ -626,10 +633,10 @@ void PlantArea::Persist(IO::Stream& stream) {
     // the element COUNT landed in RDX — the register the scalar body
     // dereferences as `int*` — so this was a wild read off a small integer, not
     // a differently-shaped write. It could never have been retail behaviour.
-    ser.Serialize(cellCountBuf[0], field_58._data, nullptr);
+    ser.Serialize(cellCountBuf[0], _unplantedCells._data, nullptr);
 
     // Serialize ExternalRef at +0x68
-    ::Object::SerializeExternal<ComponentDescription>(ser, field_68);
+    ::Object::SerializeExternal<ComponentDescription>(ser, _crop);
 }   // ~Serializer
 
 
@@ -638,7 +645,7 @@ void PlantArea::Persist(IO::Stream& stream) {
 // Work dtor chain. The stamps and the `~Internal` call are the compiler's chain.
 // ============================================================
 PlantArea::~PlantArea() {
-    // The +0x58 flags are the `field_58` member's ~Array (MemFree, then +0x58 = +0x60 = 0),
+    // The +0x58 flags are the `_unplantedCells` member's ~Array (MemFree, then +0x58 = +0x60 = 0),
     // then the +0x48 set's Clear is the `_cells` member's ~Set: reverse declaration order
     // after this empty body (0x1400f4600).
 
@@ -651,7 +658,7 @@ PlantArea::~PlantArea() {
 // fields zeroed (the two stamps are the compiler's).
 PlantArea::PlantArea()
     : Work(),
-      field_68(nullptr) {
+      _crop(nullptr) {
 }
 
 // ============================================================

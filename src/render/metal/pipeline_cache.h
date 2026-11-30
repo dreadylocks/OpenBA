@@ -4,8 +4,8 @@
 // compile them on background threads before the first frame asks. File shape: a property list
 // {version: kPipelineFileVersion, records: {descriptor-json: descriptor}}. It is read once on first use and written
 // once, at shutdown (FlushPipelineRecords), never on the render thread when a pipeline is created. A file of another
-// version, a file bigger than kPipelineFileMaxBytes or one holding more than kPipelineRecordCap records is not
-// trusted: the extra records are dropped (stale ones first), the rest of the cache simply rebuilds.
+// version or bigger than kPipelineFileMaxBytes is ignored, and records past kPipelineRecordCap are not loaded; what is
+// not loaded simply rebuilds.
 constexpr int kPipelineFileVersion = 2;
 constexpr unsigned long long kPipelineFileMaxBytes = 8ull * 1024 * 1024;
 constexpr NSUInteger kPipelineRecordCap = 4096;
@@ -347,6 +347,12 @@ static id<MTLRenderPipelineState> CachedPipeline(MTLRenderPipelineDescriptor* d,
     ++statPipelinesNew;
     if (error) {
         fprintf(stderr, "[Metal] pipeline: %s\n", error.localizedDescription.UTF8String);
+    }
+    if (!state) {
+        // A descriptor Metal rejects is not kept in pipelines.txt: the next launch would replay it and fail again.
+        std::lock_guard<std::recursive_mutex> guard(pipelineMetadataMutex);
+        [pipelineRecords removeObjectForKey:@(nativeKey.c_str())];
+        pipelineRecordsDirty = true;
     }
     std::lock_guard<std::mutex> entryGuard(entry->mutex);
     entry->state = state;

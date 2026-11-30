@@ -21,8 +21,8 @@
 //
 // which is the nested modal UI ShowDialog builds for itself. Our own tree
 // already independently reached the same pair — src/game/Game/
-// gameupdateloop_load.cpp:1065 does `AllocSub(0x128, 4)` before calling the
-// ctor through `s_fn_UI_Ctor` — and the ctor's last store lands at +0x120..
+// gameupdateloop_load.cpp does `AllocSub<UI::UserInterface>(0x128, 4)` before calling the
+// ctor through `RtUi_UserInterface_Ctor` — and the ctor's last store lands at +0x120..
 // +0x127, one qword short of 0x128.
 //
 // ---------------------------------------------------------------------------
@@ -93,7 +93,7 @@
 //                                      0x118) to SpriteContext::Begin
 //
 // INDEPENDENT CROSS-CHECK from the exe side, written months before this lane
-// existed: src/game/Dialog/optionsdialog.cpp's `ApplyKeyMapToUI_Impl`
+// existed: src/game/Dialog/optionsdialog.cpp's `GameContainer::ApplyKeyMapToUI`
 // (exe 0x140099260) writes UI +0xA8/+0xB0/+0xB8/+0xC0/+0xC8 as five sound
 // effects and UI +0xDC as `settings[0] / 100.0f`. Those are sound slots 2..6
 // of the `_sounds[7]` array at +0x98 and the `_uiScale` field — both agree
@@ -102,9 +102,8 @@
 // ---------------------------------------------------------------------------
 // WHAT THE CTOR DOES *NOT* WRITE — 25 bytes, and the oracle depends on it
 // ---------------------------------------------------------------------------
-// `reference_oracle_must_not_compare_unwritten_bytes.md`: an oracle that
-// memcmps bytes NEITHER side writes fails on padding noise and reads like a
-// catastrophic port defect. The ctor leaves these ranges untouched:
+// An oracle that memcmps bytes NEITHER side writes fails on padding noise and
+// reads like a catastrophic port defect. The ctor leaves these ranges untouched:
 //
 //     0x014..0x017   _dialogs._pad14
 //     0x074..0x077   padding after _dragDropId
@@ -123,6 +122,7 @@
 #include <cstddef>
 
 #include "../collection/Collection.h"
+#include "EventId.h"                 // UI::EventId (Event::eventId)
 
 namespace UI {
 
@@ -191,11 +191,11 @@ class Element;
 struct Event {
     DialogInstancePtr dialog; // +0x00  the list's element type (B4 P2 H4: typed)
     Element* element;    // +0x08
-    int32_t  eventId;    // +0x10
-    int32_t  arg14;      // +0x14
-    int32_t  arg18;      // +0x18
-    int32_t  arg1C;      // +0x1c
-    int32_t  arg20;      // +0x20
+    EventId  eventId;    // +0x10  UI::EventId (ui/EventId.h)
+    int32_t  elementId;      // +0x14
+    int32_t  mouseX;      // +0x18
+    int32_t  mouseY;      // +0x1c
+    int32_t  value;      // +0x20
     int32_t  _pad24;     // +0x24  never written, never copied
     void*    userData;   // +0x28
 };
@@ -203,10 +203,10 @@ static_assert(sizeof(Event) == 0x30, "UI event record stride, from CleanRemovedD
 static_assert(offsetof(Event, dialog)   == 0x00, "Event::dialog @ +0x00");
 static_assert(offsetof(Event, element)  == 0x08, "Event::element @ +0x08");
 static_assert(offsetof(Event, eventId)  == 0x10, "Event::eventId @ +0x10");
-static_assert(offsetof(Event, arg14)    == 0x14, "Event::arg14 @ +0x14");
-static_assert(offsetof(Event, arg18)    == 0x18, "Event::arg18 @ +0x18");
-static_assert(offsetof(Event, arg1C)    == 0x1c, "Event::arg1C @ +0x1c");
-static_assert(offsetof(Event, arg20)    == 0x20, "Event::arg20 @ +0x20");
+static_assert(offsetof(Event, elementId)    == 0x14, "Event::elementId @ +0x14");
+static_assert(offsetof(Event, mouseX)    == 0x18, "Event::mouseX @ +0x18");
+static_assert(offsetof(Event, mouseY)    == 0x1c, "Event::mouseY @ +0x1c");
+static_assert(offsetof(Event, value)    == 0x20, "Event::value @ +0x20");
 static_assert(offsetof(Event, _pad24)   == 0x24, "Event::_pad24 @ +0x24");
 static_assert(offsetof(Event, userData) == 0x28, "Event::userData @ +0x28");
 
@@ -225,16 +225,16 @@ static_assert(offsetof(Event, userData) == 0x28, "Event::userData @ +0x28");
 // (`UpdateLoop.h`'s two by-value holders, the exe-tree readers of `_dialogs`,
 // `src/diag/mouse_inject.cpp`) compiles against the same fields.
 //
-// HELD BY VALUE (RULE B6-4.5 / B5-4): `RtEngine::DialogLoopT` (+0x40, pinned by
+// HELD BY VALUE (RULE B6-4.5 / B5-4): `Engine::DialogLoopT` (+0x40, pinned by
 // `?GetUserInterface@DialogLoopT@Engine@@` 0x18004d7c0) and
-// `RtEngine::DialogLoaderLoopT` (+0x60) embed it. So it is CONCRETE, its default
+// `Engine::DialogLoaderLoopT` (+0x60) embed it. So it is CONCRETE, its default
 // constructor is `protected` and `= default`, and the two holders are
 // `friend`s. That `= default` is NOT retail's constructor: `??0UserInterface@UI@@
 // QEAA@XZ` (0x180120de0) seeds `_uiScale = 1.0f`, `_fadeSpriteIndex = -1` and
 // `_fadeColor = 0xffffffff` and leaves 25 bytes unwritten, and it STAYS A DOOR
 // (`RtUi_UserInterface_Ctor`, userinterface.cpp — B4b-2: a C++ ctor would run a
 // second time over what the door seeded). It is constructed on the LOADER
-// thread (`src/game/Game/gameupdateloop_load.cpp`, `s_fn_UI_Ctor`) and by
+// thread (`src/game/Game/gameupdateloop_load.cpp`, `RtUi_UserInterface_Ctor`) and by
 // `ShowDialog` for its nested modal UI — both through the door.
 //
 // `??1UserInterface@UI@@QEAA@XZ` (0x180120b90) likewise STAYS A DOOR and is NOT
@@ -272,14 +272,14 @@ static_assert(offsetof(Event, userData) == 0x28, "Event::userData @ +0x28");
 //       BeginSpriteCapture 0x18011f4c0       `Video::Viewport`  MOV EAX,[R8]
 //
 // HIDDEN RETURN SLOTS (B36_SLOTS sec. 4), all NON-virtual, so the member returns
-// by value (both ends are this GCC) and the registered door keeps retail's
-// `(this, ret, …)` shape and placement-news the prvalue (B5-12):
+// by value (both ends are this GCC); the `extern "C"` RtUi_UserInterface_GetFirstDialog and
+// RtUi_UserInterface_GetFirstContainedDialog wrappers in userinterface.cpp keep retail's
+// `(this, ret, …)` shape and placement-new the prvalue (B5-12):
 //   GetFirstDialog 0x180031150 (`Iterator`), GetFirstContainedDialog 0x18011fb00,
 //   SetClipRegion x2 0x180122470 / 0x1801224d0 (`ClipRegion`).
 //
 // RULE B6-5: no member keeps a static initialiser, a lazy singleton or a
-// non-atomic first-call cache. Doors another namespace owns are resolved through
-// namespace-scope `std::atomic<void*>` slots (`rtuielem::AtomicExport`).
+// non-atomic first-call cache.
 // ############################################################################
 
 #include <type_traits>
@@ -358,7 +358,7 @@ public:
     // 0x180120410, fourteen instructions, read whole: MOV RAX,[RCX] (the head)
     // / JZ false — the argument is NOT read on an empty list — then
     // MOV RCX,[RDX] (the dialog, through the caller's InternalPtr) and a walk
-    // through `next` (+0x10). Not registered (nothing in the tree calls it).
+    // through `next` (+0x10).
     bool IsDialogOpen(Object::InternalPtr<DialogInstance>* dialog) const {
         auto* node = _dialogs._head;
         if (node == nullptr) return false;
@@ -400,9 +400,9 @@ public:
     bool WasMouseCaptured() const { return _mouseCaptured != 0; }                // 0x180031060  not registered
 
     // ---- retail `CA` (private STATIC) and `AEAA` (private) members ----------
-    // PUBLIC here, as SpriteContext.h keeps its AEAA members: the registered
-    // doors (plain functions) delegate to them, and MainLoop's callback arrays
-    // hold the DOORS, whose (context, userData) shape these statics mirror.
+    // PUBLIC here, as SpriteContext.h keeps its AEAA members. ShowDialog
+    // (userinterface_showdialog.cpp) puts the two statics in MainLoop's callback
+    // arrays, whose (context, userData) shape they mirror.
     static void DrawStandAloneUI(Video::Context& context, void* userData);       // 0x1801203f0  CA
     static void UpdateStandAloneUI(const System::Time& time, void* userData);    // 0x180120310  CA
     void CleanRemovedDialogs();                                                  // 0x18011f790  AEAA
@@ -413,6 +413,53 @@ public:
     // wrote THIS frame (docs/retail_bugs.md section 5). src/engine never
     // includes src/ext.
     static const bool* _extFixScaleLayout;
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md; DESIGN.md hook rule 5): ext.phone_menu.
+    // Null by default (always under the faithful profile). One pointer, five call points:
+    //   kExtPlaceLayout      Update, before a dialog's ComputeLayout: `rect` holds {0, 0, w, h}
+    //                        (retail's call) and may come back inset (a safe area);
+    //   kExtPlaceAfterLayout Update, after that ComputeLayout (`rect` as laid out; ignored on
+    //                        return): the ext may move elements of the laid-out tree;
+    //   kExtPlaceBackdrop    Draw, after the backdrop's cover fit: `rect` holds retail's
+    //                        {x1, y1, x2, y2} and may come back moved.
+    //   kExtPlaceBackdropLower Draw, just before the backdrop is drawn (P9): `rect` holds the
+    //                        backdrop's {x1, y1, x2, y2} (after kExtPlaceBackdrop); a different
+    //                        non-empty answer is drawn first, under it (the menus' backdrop's bottom
+    //                        border on a wide screen).
+    //   kExtPlaceUpperLeft   DialogInstance::SetUpperLeft, before the root is sized (P11b): `rect`
+    //                        holds {0, 0, w, h}, the rectangle retail clamps the upper-left into,
+    //                        and may come back inset (the same safe area kExtPlaceLayout answers).
+    // `width` / `height` are the layout-space screen. src/engine never includes src/ext.
+    enum : int32_t {
+        kExtPlaceLayout = 0,
+        kExtPlaceBackdrop = 1,
+        kExtPlaceAfterLayout = 2,
+        kExtPlaceBackdropLower = 3,
+        kExtPlaceUpperLeft = 4
+    };
+    static void (*_extDialogPlace)(int32_t point, const DialogInstance* dialog, int32_t width,
+                                   int32_t height, int32_t* rect);
+
+    // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md section 2; DESIGN.md hook rule 5): ext.touch_mode.
+    // Null by default (always under the faithful profile). A dialog's own unit space: the answer k
+    // (1.0 = retail) makes the dialog laid out, hit-tested and drawn as if the UI scale were
+    // _uiScale / k (Update: the layout rectangle and the mouse divided by k; Draw: the quads scaled
+    // by k through the context's world transform). src/engine never includes src/ext.
+    static float (*_extDialogScale)(const DialogInstance* dialog);
+    // EXT SEAM (NOT RETAIL, P11b, docs/android/P11B_POINTER.md; DESIGN.md hook rule 5): ext.phone_menu.
+    // Null by default (always under the faithful profile). DialogInstance::Update counts hover time
+    // (the tooltip delay) only with no mouse button down; a true answer lets `dialog` count it with a
+    // button down too (a finger held on a control: the press-and-hold tooltip). Main thread.
+    static bool (*_extHoverWhileDown)(const DialogInstance* dialog);
+    // EXT SEAM (NOT RETAIL, P9, docs/extensions/handins/PHONEMENU.md §3): ext.phone_menu. Null by
+    // default (always under the faithful profile). Draw, just AFTER a dialog's backdrop: `rect` holds
+    // the backdrop's {x1, y1, x2, y2} as drawn, `sheet` / `sprite` the backdrop's sprite; a true
+    // answer draws `sheet` / `sprite` (the backdrop's unless the hook names another) once more at the
+    // answered `rect`, over it and before the dialog's elements, clipped to `clip` {x, y, w, h}
+    // (layout units, the SpriteContext scissor; w <= 0: no clip). The loading screen's picture gets
+    // the menus' see-through overlay, bottom-aligned and clipped to its torn bottom border (P11).
+    static bool (*_extBackdropOver)(const DialogInstance* dialog, int32_t width, int32_t height,
+                                    int32_t* rect, int32_t* clip, SpriteSheet** sheet, int32_t* sprite);
 
 protected:
     // RULE B5-4 / B6-4.5: NOT retail's ctor (that is the door, see banner). It
@@ -560,11 +607,10 @@ static_assert(sizeof(UserInterface::Iterator) == 0x08,
 
 } // namespace UI
 
-// ==== B3R W0-P0c: Runtime bodies reached by retail address ====
-// ENDGAME B.3R (B3R_RULES R5): each body below is registered at the retail
-// address in its trailing comment and read through the registry today. It is
-// declared here, copied from its definition (linkage, namespace, types), so the
-// reader can call it by name. Nothing calls it through this declaration yet.
+// ==== B3R W0-P0c: Runtime bodies called by name ====
+// ENDGAME B.3R (B3R_RULES R5): each body below is declared here, copied from its
+// definition (linkage, namespace, types), so the reader can call it by name; its
+// retail address is in its trailing comment.
 
 // ---- ui/userinterface.cpp
 extern "C" void RtUi_UserInterface_Dtor(UI::UserInterface* self);  // 0x180120b90
@@ -573,6 +619,6 @@ extern "C" UI::UserInterface* RtUi_UserInterface_Ctor(UI::UserInterface* self); 
 // ==== end B3R W0-P0c ====
 
 
-// ==== B3R G-Game (R5): Runtime bodies code/Game calls by name ====
+// ==== B3R G-Game (R5): Runtime bodies src/game/Game calls by name ====
 extern "C" UI::UserInterface* RtUi_UserInterface_Ctor(UI::UserInterface* self);  // 0x180120de0
 // ==== end B3R G-Game ====

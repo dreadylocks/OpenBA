@@ -6,7 +6,7 @@
 // (0x1401643a0) and therefore shares ONE state table (retail DAT_1401db920,
 // count DAT_1401dc8a0). So this single file drives the Fishing Dock, the Hunting
 // Cabin and the Gatherer's Hut (HerbalistComponent), plus the other RPC subclasses
-// (Forester, Market, ConsumeProduce) once those are promoted off inert.
+// (Forester, Market, ConsumeProduce).
 //
 // Populated in retail by ResourceProduceDescription_helper_b230 (0x14012b230),
 // reached from ResourceProduceDescription_Setup (0x14014f970). The table has
@@ -43,12 +43,17 @@
 #include <cstdlib>
 #include <cstring>
 #include "Object/exe_type.h"   // DEFINE_EXE_ABSTRACT_TYPE
-#include "Component/exe_bodies.h"   // AttendanceComponent_GetJobHostComponent, CitizenAI_WorkScheduler_Post,
-                                    // WorkPlaceComponent_SetAccepting, WorkComponent_CheckWorkSlot,
-                                    // WorkComponent_RegisterWorkSlot
+#include "Component/exe_bodies.h"
 #include "Component/StateMachineComponent.h"
 #include "Component/WorkComponent.h"
 #include "Component/WorkPlaceComponent.h"
+#include "Component/InteractComponent.h"   // NodeCount / NodePosition (0x140123070 / 0x140122e20)
+#include "Game/Map.h"
+#include "Game/PathfinderThread.h"   // SetCellTerrain (0x1400a6fe0)
+#include "Action/PathSearch.h"       // RegionGraph::MarkCellDirty (0x1400a8c90)
+#include "Game/GameUpdateLoop.h"
+#include "Game/terrain_sidecar.h"     // [terrain sidecar] NoteWrite after the +0x29 store
+#include "Game/cell_stamp.h"   // AMBMEMO: CellStamp::NoteWrite after a cell store
 #include "Entity/ComponentEntity.h"
 
 // RPCtrlTag lives in ResourceProduceComponent.h (the member type needs it).
@@ -63,7 +68,7 @@ using RPDispatch = ::ControllerLive::Dispatcher<RPCtrlTag>;
 // 0x140002e10 FindComponent<WorkPlaceComponent>.
 // 0x14012ec60 CitizenAI_WorkScheduler_Post(workComp, code, flag, workIBP) — post to the ledger.
 // 0x14012fc00 WorkPlaceComponent_SetAccepting(wpc, accepting) — drives WPC+0x50.
-// 0x14012ead0 WorkComponent_CheckWorkSlot / 0x14012eb50 WorkComponent_RegisterWorkSlot —
+// 0x14012ead0 WorkComponent::IsWorkPosted / 0x14012eb50 WorkComponent::CancelWork —
 //             work-slot occupied test / release (citizen work scheduler).
 // 0x140003ea0 FindComponent<StateMachineComponent>.
 
@@ -73,7 +78,7 @@ using RPDispatch = ::ControllerLive::Dispatcher<RPCtrlTag>;
 // (the panel's pause bit), zeroed by ResourceProduceComponent_Ctor.
 static char RP_State2Enter(ResourceProduceComponent* self, StateMachine* sm) {
     const bool paused = self->produceFlag;
-    const int target = paused ? 14 : 13;
+    const int target = paused ? SmId(BuildingState::Paused) : SmId(BuildingState::Producing);
     ::ControllerLive::RequestStateTransition(sm, target);
     return 0;
 }
@@ -88,26 +93,17 @@ static char RP_State2Enter(ResourceProduceComponent* self, StateMachine* sm) {
 static char RP_State13Enter(ResourceProduceComponent* self, StateMachine* sm) {
     ResourceProduceComponent* rp = self;
 
-    // Entry trace as well as the outcome trace below: without it a crash anywhere in
-    // this body is indistinguishable from the state never being entered at all.
-
-    // The pause flag is the LOW BYTE of the qword at +0x48 (retail: `(char)param_1[9]`),
-    // and nothing in our port ever writes it non-zero. So either something retail-side
-    // sets it, or it was never initialised and we are reading whatever the allocator
-    // left. Print the WHOLE qword: a clean 1 means a deliberate pause, anything
-    // pointer-shaped means uninitialised memory. Log both arms, so "entered producing"
-    // and "bounced to paused" are distinguishable.
+    // The pause flag is the LOW BYTE of the qword at +0x48 (retail: `(char)param_1[9]`).
 
     if (rp->produceFlag) {
-        ::ControllerLive::RequestStateTransition(sm, 14);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Paused);
         return 1;
     }
 
     ComponentEntity* owner = rp->_entity.Get();
 
     // CreateWork (slot 18) — allocates the class's Work object and hands back an
-    // InternalBasePtr. Abstract in the base, so a null here means the subclass did
-    // not override it: report rather than crash on a _purecall.
+    // InternalBasePtr. Pure virtual in the base, so every concrete subclass overrides it.
     ::Object::InternalPtr<Work> workIbp;
     rp->CreateWork(&workIbp);
 
@@ -167,6 +163,47 @@ static char RP_State14Enter(ResourceProduceComponent* self, StateMachine* /*sm*/
     return 1;
 }
 
+// ── transition 2 -> 13 action — 0x14012af90 ───────────────────────────────────────
+// Stamp the building's work positions into the map (review F-179). For every
+// "create" node (kind 2) of the InteractComponent and its parts — the count re-read
+// each pass (0x14012b015: desc+0x50, plus NodeCount(2) of each +0x28 part, which is
+// NodeCount(2)'s own body) — the node's cell is retyped to 2: the walkable-zone bit
+// (old type in 0x1e0) is ORed into Map+0xa2, +0x29 = 2, the region graph is marked
+// dirty when the old type was walkable, the pathfinder is told, and the cell's
+// occupant (+0x08) is nulled. The same retype as the pasture / cemetery stampers.
+// Retail tests nothing: the InteractComponent, the map and its objects are read
+// unguarded. Dispatched through OnState, so the signature is void(data).
+static void RP_Trans2to13(ResourceProduceComponent* self) {
+    InteractComponent* interact = self->_entity->FindComponent<InteractComponent>();   // 0x140002ed0
+    Map* map = GameUpdateLoop::_singleton->m_game;                                    // +0xf8
+    for (int node = 0; node < interact->NodeCount(2); ++node) {
+        Math::Vector3 xy;
+        interact->NodePosition(&xy, 2, node, nullptr);   // 0x140122e20
+        const int dim = map->size;
+        const float half = static_cast<float>(dim >> 1);
+        int gx = static_cast<int>(xy.x + half);
+        int gy = static_cast<int>(xy.y + half);
+        if (gx < 0) gx = 0;
+        if (gx >= dim) gx = dim - 1;
+        if (gy < 0) gy = 0;
+        if (gy >= dim) gy = dim - 1;
+        const int cell = dim * gy + gx;
+
+        MapCell& rec = map->cells.GetData()[cell];
+        const uint8_t old = static_cast<uint8_t>(rec.terrainType);      // +0x29
+        const bool wasZoneless = ((1u << (old & 0x1f)) & Bits(PathBits::Zoneless)) != 0;  // old 5..8
+        map->zonesStale |= static_cast<uint8_t>(wasZoneless);           // 0x14012b112
+        rec.terrainType = PathType::Normal;
+        TerrainSidecar::NoteWrite(&rec);   // [terrain sidecar] mirror
+        CellStamp::NoteWrite(&rec);   // [AMBMEMO] cell write clock
+        if (wasZoneless)
+            map->regionGraph->MarkCellDirty(cell % map->size, cell / map->size);   // +0x70, 0x1400a8c90
+        map->pathfinder->SetCellTerrain(cell, ToUnderlying(PathType::Normal));      // +0x68, 0x1400a6fe0
+        rec.occupant = nullptr;                                                     // 0x14012b15e
+        CellStamp::NoteWrite(&rec);   // [AMBMEMO] cell write clock
+    }
+}
+
 // ── state 13 per-frame — 0x14012b190 ──────────────────────────────────────────────
 // A one-line forward to the component's ProduceTick (slot 21). The base leaves it a
 // no-op; FishingComponent is the only subclass in this wave that installs a real one.
@@ -185,9 +222,8 @@ static void RP_Trans13to3(ResourceProduceComponent* self) {
 static char RP_Event3Pause(ResourceProduceComponent* /*self*/, StateMachine* sm) {
     // Event 0 TOGGLES (13 -> pause, 14 -> resume), so a single stray post closes a
     // producing workplace: state 14 calls SetAccepting(false), which raises the
-    // "work is disabled at this location" sign AND evicts the roster. Trace the
-    // poster — an unasked-for pause is the whole bug.
-    ::ControllerLive::RequestStateTransition(sm, 14);
+    // "work is disabled at this location" sign AND evicts the roster.
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Paused);
     return 1;
 }
 
@@ -197,7 +233,7 @@ static char RP_Event3Pause(ResourceProduceComponent* /*self*/, StateMachine* sm)
 static char RP_Event3Resume(ResourceProduceComponent* self, StateMachine* sm) {
     const bool paused = self->produceFlag;
     if (!paused) {
-        ::ControllerLive::RequestStateTransition(sm, 13);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Producing);
     }
     return 1;
 }
@@ -223,9 +259,10 @@ uint32_t ResourceProduceComponent::CommandMask(int /*command*/) {
     int8_t cur = smc->stateMachine.pendingState;
     if (cur < 0) cur = smc->stateMachine.currentInput;
 
-    uint8_t mask = (cur != 14) ? 2 : 0;
+    uint8_t mask = (cur != StateByte(BuildingState::Paused)) ? 2 : 0;
     if (!produceFlag)
-        mask |= (static_cast<uint32_t>(cur - 13) < 2u) ? 1 : 0;
+        // Producing or Paused (13 / 14): retail's unsigned range test.
+        mask |= (static_cast<uint32_t>(cur - StateByte(BuildingState::Producing)) < 2u) ? 1 : 0;
     return mask;
 }
 
@@ -263,7 +300,7 @@ void ResourceProduceComponent::Command(int /*command*/) {
     if (node) {
         // node = the controller member the StateMachineComponent linked (D6); slot 2.
         const int curIdx = sm.activeState;
-        node->PostEvent(&sm, curIdx, 0);
+        node->PostEvent(&sm, curIdx, SmId(BuildingEvent::TogglePause));
     }
 
     // Force an immediate StateMachineComponent tick (its vtable slot 8) with Time(0).
@@ -283,37 +320,33 @@ static void RPCtrl_PopulateTable() {
     if (t.count != 0) return;                       // idempotent
 
     // ── state 2 — DEFAULT / idle ──────────────────────────────────────────────────
-    TableRegisterState(t, 2, &RP_State2Enter, nullptr,
+    TableRegisterState(t, BuildingState::Built, &RP_State2Enter, nullptr,
                        nullptr, nullptr);
-    // ->13 carries retail's 0x14012af90, which stamps the building's work positions
-    // into the map (terrain byte +0x29 = 2) for as many slots as the workplace wants.
-    // NOT yet ported — registered null, which ControllerLive::Dispatcher treats as a
-    // graceful no-op, exactly as the orchard table did on its first pass. The state
-    // machine still runs the real graph; only the map stamping is absent. Tracked as
-    // the next step of this wave, and the trace above will show 13 being entered.
-    TableAddTransition(t, 13, nullptr);
-    TableAddTransition(t, 14, nullptr);
-    TableAddTransition(t, 3,  nullptr);
+    // ->13 carries retail's 0x14012af90 (14012b24e LEA RDX,[0x14012af90]), which
+    // stamps the building's work positions into the map (terrain byte +0x29 = 2).
+    TableAddTransition(t, BuildingState::Producing, &RP_Trans2to13);
+    TableAddTransition(t, BuildingState::Paused, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
 
     // ── state 13 — PRODUCING ──────────────────────────────────────────────────────
-    TableRegisterState(t, 13, &RP_State13Enter, nullptr,
+    TableRegisterState(t, BuildingState::Producing, &RP_State13Enter, nullptr,
                        &RP_State13PerFrame, nullptr);
-    TableAddTransition(t, 14, nullptr);
-    TableAddTransition(t, 3,  &RP_Trans13to3);
+    TableAddTransition(t, BuildingState::Paused, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, &RP_Trans13to3);
     // Event id 0, NOT 3 — retail's registrar 0x140037f90 hardcodes 0 and discards the id
-    // argument (see the byte listing on ResourceProduceComponent_Command above). Slot 14
+    // argument (see the byte listing on ResourceProduceComponent::Command above). Slot 14
     // posts 0, so registering 3 here meant PostEvent's linear scan never matched and the
     // work pause button did nothing.
-    TableAddEvent(t, 0, &RP_Event3Pause);
+    TableAddEvent(t, BuildingEvent::TogglePause, &RP_Event3Pause);
 
     // ── state 14 — PAUSED / not accepting ─────────────────────────────────────────
-    TableRegisterState(t, 14, &RP_State14Enter, nullptr,
+    TableRegisterState(t, BuildingState::Paused, &RP_State14Enter, nullptr,
                        nullptr, nullptr);
-    TableAddTransition(t, 13, nullptr);
-    TableAddTransition(t, 3,  nullptr);
+    TableAddTransition(t, BuildingState::Producing, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
     // Event id 0 for the same reason as the pause handler above. State 13 maps 0 -> Pause
     // and state 14 maps 0 -> Resume, so the single posted event toggles.
-    TableAddEvent(t, 0, &RP_Event3Resume);
+    TableAddEvent(t, BuildingEvent::TogglePause, &RP_Event3Resume);
 }
 
 // Built ONCE at static-init time, as retail's ResourceProduceDescription setup does

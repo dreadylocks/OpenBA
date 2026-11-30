@@ -3,12 +3,11 @@
 //
 // The ABI claims block K1 makes for the exe `Description` leaves,
 // `ComponentDescription`, `EnvironmentDescription` and `ComponentEntity`,
-// measured on the SHIPPED HEADERS (the bodies stand on the address registry
-// and cannot link into a host test; the real run and the resave gate verify
-// those):
+// measured on the SHIPPED HEADERS (the real run and the resave gate verify
+// the bodies):
 //   - sizeof / alignof against B38_RULES §1.3 (the retail create's MemAlloc);
-//   - polymorphic, concrete, single inheritance from the proved parent, NO
-//     virtual destructor (D2);
+//   - polymorphic, concrete, single inheritance from the proved parent, a
+//     virtual destructor (slot_check::DtorSlotOk);
 //   - SLOT ORDER, read off pointers to virtual members (Itanium PMF = 1 +
 //     vtable byte offset, adjustment 0): every leaf's own slots land on
 //     retail's indices, and the leaf-introduced `Construct` is the LAST slot
@@ -189,6 +188,13 @@ UNIT_TEST(k1_array_and_string_description_leaves) {
     CHECK_EQ(CheckDescriptionLeaf<StatusIconDescription>(0x38), 0);
     CHECK_EQ(CheckDescriptionLeaf<RadiusDescription>(0x30), 0);
     CHECK_EQ(CheckDescriptionLeaf<ValueDescription>(0x50), 0);
+}
+
+// A road's type is a byte (a mod such as MegaMod numbers its roads 0..175; the road tool keys the road
+// texture batches by it). The bool reader keeps only byte != 0 (review F-048), so a bool member would
+// make every road type 1.
+UNIT_TEST(k1_create_road_index_is_a_byte) {
+    CHECK((std::is_same<decltype(CreateRoadDescription::_index), uint8_t>::value));
 }
 
 UNIT_TEST(k1_tool_and_work_description_leaves) {

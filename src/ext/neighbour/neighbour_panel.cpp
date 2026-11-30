@@ -102,13 +102,13 @@ enum : int32_t {
     kIdSeed0 = 9000,     // + the seeds row
 };
 constexpr int     kMaxRows         = 1000;
-constexpr int32_t kMsgPress        = 2;      // ToolUI / the extension window: a press on the drag handle
-constexpr int32_t kMsgRelease      = 5;
-constexpr int32_t kMsgFocusFirst   = 8;      // 8..10: bring the window to the front
-constexpr int32_t kMsgFocusLast    = 10;
-constexpr int32_t kMsgClick        = 0x12;
+constexpr UI::EventId kMsgPress      = UI::EventId::LeftPress;      // ToolUI / the extension window: a press on the drag handle
+constexpr UI::EventId kMsgRelease    = UI::EventId::LeftRelease;
+constexpr UI::EventId kMsgFocusFirst = UI::EventId::DialogLeftPress;      // 8..10: bring the window to the front
+constexpr UI::EventId kMsgFocusLast  = UI::EventId::DialogMiddlePress;
+constexpr UI::EventId kMsgClick      = UI::EventId::Activated;
 // An edit box's typing ended (editelement.cpp), or a spinner stepped.
-constexpr int32_t kMsgChanged      = 0x15;
+constexpr UI::EventId kMsgChanged    = UI::EventId::ValueChanged;
 
 // The People tab's family cell holds about this many characters of the small font.
 constexpr size_t kFamilyChars = 28;
@@ -204,8 +204,8 @@ struct GoodsRow {
 // and pasture windows' lists show it).
 UI::Sprite KindSprite(const ComponentDescription* tmpl) {
     const SelectDescription* sel = tmpl != nullptr ? tmpl->FindDescription<SelectDescription>() : nullptr;
-    if (sel == nullptr || sel->_ref20 == nullptr || sel->_s28._data == nullptr) return UI::Sprite();
-    return UI::Sprite(Object::ExternalPtr<UI::SpriteSheet>(sel->_ref20), sel->_s28);
+    if (sel == nullptr || sel->_spriteSheet == nullptr || sel->_spriteName._data == nullptr) return UI::Sprite();
+    return UI::Sprite(Object::ExternalPtr<UI::SpriteSheet>(sel->_spriteSheet), sel->_spriteName);
 }
 
 void SetKindIcon(UI::Element* label, const ComponentDescription* tmpl) {
@@ -275,7 +275,7 @@ public:
         UI::DialogInstance::OnClosed();
     }
 
-    void OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg, int32_t id, int32_t c,
+    void OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId msg, int32_t id, int32_t c,
                         int32_t d, int32_t e, void* userData) override {
         // A building window's manners (ToolUI::OnElementEvent): a press on the title bar starts a drag,
         // a release ends it, a focus event brings the window to the front, the close button closes it.

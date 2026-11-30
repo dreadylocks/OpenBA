@@ -3,7 +3,7 @@
 // view of AnimBatchDecide and the per-frame flags below; the bodies of both rows stay here.
 // ============================================================================
 // NOT RETAIL. "PerfX": the machinery of two extensions (docs/extensions/handins/PERFXEXT.md),
-// both default OFF like every extension:
+// both default ON (their rows in src/ext/registry.cpp):
 //
 //   ext.render_culling  class A (live)   presentation work nobody can see is skipped:
 //       animCull        an off-screen model's last-iteration MeshInstance::Update stays
@@ -70,9 +70,19 @@ inline bool ParticleCull()   { return g_flags.particleCull; }
 void BeginFrame(Graphics::Renderer* renderer);
 // Draw side: the terrain collect pass hands over the world-space Volume::Frustum it
 // computed (6 planes {nx,ny,nz,d}); the cull camera reference is only valid inside Draw.
-void SetWorldFrustum(const void* frustum);
+// `groupShader` is the current draw group's shader (Renderer::GetShader): only the main
+// view's frustum is kept (render_culling_rules.h IsMainViewEntry).
+void SetWorldFrustum(const void* frustum, int32_t groupShader);
 // World teardown: forget every cached pointer (unconditional).
 void Reset();
+// Entity removal (the components' OnRemove, at MarkForRemoval): drop every deferred entry
+// that names this component. The pick mesh is freed at once (PickingComponent::OnRemove ->
+// Scene::RemoveMesh) and the component at the next frame's removal drain, while a deferred
+// entry lives until the next sim frame's first culled tick or a flush on a frame the sim
+// did not run; replaying it then wrote through a freed pick entry (null transforms).
+void ForgetModel(ModelComponent* modelComponent);
+void ForgetPick(Picking::Scene* pickScene, uint32_t pickId);
+void ForgetIcon(StatusIconComponent* obj);
 
 // Current MeshInstance::_rootOnlyUpdates value (0 on the last iteration / speed 1).
 bool RootOnlyNow();

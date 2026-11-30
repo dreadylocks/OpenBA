@@ -7,7 +7,7 @@
 // InternalBasePtr wrappers to the citizen's action stack (CitizenComponent
 // +0x278 = its CharacterComponent, whose +0x48 is the stack). The
 // SendComponentMessage action is stored at the character's +0x58
-// (CharacterComponent::field_0x58), DeletePtr'ing the previous one first.
+// (CharacterComponent::actionStack.completionAction), DeletePtr'ing the previous one first.
 #include "Work/exe_bodies.h"
 //
 //   WorkAct_HuntWorkCtor_bbbc0   <- HuntWork_Serialize_sub_bbc0 @ 0x1400bbbc0
@@ -41,24 +41,20 @@
 // ============================================================
 // The disasm's InternalBasePtr dispatch slots (0x140152a90 ctor, 0x140152ab0 CheckPtr,
 // 0x140151ab8 DeletePtr) are the real Object::InternalBasePtr members. Every exe
-// sub-callee is one of our own bodies (Action/, Work/ exe_bodies.h):
-//   0x1400c5400 TaskListCleanup                     WorkBase_TaskListCleanup_c5400
-//   0x1400c54e0 TaskListAppend                      Pf_ActStackPush_54e0
-//   0x1400012d0 Entity_FindComponent_Family         ActMv_FindComponentFamily_12d0
-//   0x1400cb1d0 SendComponentMessage copy-ctor      Pf_SendComponentMessageCopyCtor_b1d0
-//   0x1400c5da0 CompleteTask copy-ctor              Pf_CompleteTaskCopyCtor_5da0
-//   0x140042890 ShowTool ctor (R8D=toolType)        ActChild_ShowToolCtor_42890
-//   0x1400c8400 HuntAnimal copy-ctor                ActChild_HuntAnimalCopyCtor_c8400
-//   0x1400c9720 PerformWork_Action_Ctor7            Pf_PerformWorkCtor7_9720
-//   0x1400c9170 MoveTo ctor                         Pf_MoveToCtor_9170
+// sub-callee is one of our own bodies (Action/, Entity/ headers):
+//   0x1400c5400 TaskListCleanup                     ActionStack::Clear
+//   0x1400c54e0 TaskListAppend                      ActionStackPush
+//   0x1400012d0 Entity_FindComponent_Family         ComponentEntity::FindComponent<CharacterComponent>
+//   0x1400cb1d0 SendComponentMessage copy-ctor      SendComponentMessage::SendComponentMessage
+//   0x1400c5da0 CompleteTask copy-ctor              CompleteTask::CompleteTask
+//   0x140042890 ShowTool ctor (R8D=toolType)        ShowTool::ShowTool
+//   0x1400c8400 HuntAnimal copy-ctor                HuntAnimal::HuntAnimal
+//   0x1400c9720 PerformWork_Action_Ctor7            PerformWork::PerformWork
+//   0x1400c9170 MoveTo ctor                         MoveTo::MoveTo
 // Dispatch slots: 0x140152b60 MemAlloc -> System::MemoryAllocator::MemAlloc;
 // 0x140152b00 System::Time(float) -> RtSystem_Time_Ctor.
 // .rdata: 0x140172280 = -1.0f (MoveTo speed), 0x140172178 = 2.1f (PerformWork time,
 // bdd20), 0x1401722a8 = -1000.0f (PerformWork heading const; a bit pattern).
-//
-// LEFT (both bodies): the action ctors above are ACT's C bodies taking their
-// entity references as uint64_t* / uintptr_t and returning void*; each call keeps
-// the one conversion its signature asks for.
 
 static inline float WAH_RdataF(uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof f); return f; }
 
@@ -71,8 +67,7 @@ static inline void  WAH_Append(ActionStack* list, const ::Object::InternalPtr<Ac
 }
 
 // The SendComponentMessage action goes into the character's +0x58 slot, the
-// previous one DeletePtr'd first. LEFT: CharacterComponent declares the InternalPtr
-// member as Action* (COMP-a), so DeletePtr is reached through the base view.
+// previous one DeletePtr'd first.
 
 // ============================================================
 // WorkAct_HuntWorkCtor_bbbc0 (0x1400bbbc0)
@@ -116,9 +111,9 @@ void WorkAct_HuntWorkCtor_bbbc0(CitizenComponent* const* citizenIBP, uint32_t wo
         sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
     }
     ibpA = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibpA;       // [RDI+0x10] = character+0x58
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibpA;       // [RDI+0x10] = character+0x58
 
     // --- CompleteTask action --- disasm 0x1400bbcad..0x1400bbd0f (alloc 0x38,8)
     obj = WAH_Alloc(0x38, 8);
@@ -142,7 +137,8 @@ void WorkAct_HuntWorkCtor_bbbc0(CitizenComponent* const* citizenIBP, uint32_t wo
             CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
             float speed = kRdata_140172280;  // -1.0f
             // MoveTo(self, family, Slow=1, 0, param_4, 0xe1f, 0, speed)  (disasm R8D=1, [RSP+0x28]=0xe1f)
-            mainAction = new (obj) MoveTo(&family, 1 /*Slow; disasm LEA R8D,[R9+1]*/, 0, worldPos, 0xe1f, 0, speed);
+            mainAction = new (obj) MoveTo(&family, 1 /*Slow; disasm LEA R8D,[R9+1]*/, 0, worldPos,
+                                          PathBits::Walk, 0, speed);
         }
     } else {
         // disasm 0x1400bbd98..0x1400bbdf4 (alloc 0x48,8)
@@ -224,9 +220,9 @@ void WorkAct_ShowToolCtor3_bdd20(CitizenComponent** citizenRef, uint32_t workId,
         sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
     }
     ibpA = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibpA;
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibpA;
 
     // --- CompleteTask action (param_5 = param_8) --- disasm 0x1400bde13..0x1400bde72 (alloc 0x38,8)
     obj = WAH_Alloc(0x38, 8);
@@ -312,7 +308,7 @@ void WorkAct_ShowToolCtor3_bdd20(CitizenComponent** citizenRef, uint32_t workId,
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
         float speed = kRdata_140172280;  // XMM0=[0x140172280]=-1.0
         // MoveTo(self, family, Fastest=3, 0, param_5, 0xe1f, 0, speed)  (disasm R8D=3, [RSP+0x28]=0xe1f)
-        mv = new (obj) MoveTo(&family, 3 /*Fastest; disasm LEA R8D,[R9+3]*/, 0, destination, 0xe1f, 0, speed);
+        mv = new (obj) MoveTo(&family, 3 /*Fastest; disasm LEA R8D,[R9+3]*/, 0, destination, PathBits::Walk, 0, speed);
     }
     ibpA = mv;
     WAH_Append(&character->actionStack, &ibpA);  // inlined grow-and-append in disasm

@@ -1,7 +1,7 @@
 // tests/unit/ext_sheet_builder_test.cpp -- block RSCSPRITE (KITFREE.md §3, §5).
 //
-// 1. The packer: the baked Extensions bitmaps fit the .rsc's sheet (512 x 512 since
-//    2026-10-18; 256 x 256 held 28 and refused the 29th),
+// 1. The packer: the baked Extensions bitmaps fit the .rsc's sheet (512 x 1024; 256 x 256
+//    held 28 and refused the 29th),
 //    every sprite's own pixels are its source (RGBA -> BGRA), the pad ring
 //    replicates its edge, no two sprites overlap, the records are the kit's form.
 // 2. The cross-check against the kit (KITFREE.md §5): when the kit's compiled
@@ -29,6 +29,8 @@
 
 #include "ext/resources/ext_sprites_data.h"
 #include "ext/resources/sheet_builder.h"
+#include "ext/registry.h"   // the rows whose icons the sheet must carry
+#include "io/Serializer.h"   // IO::kRecordMagic / kRecordTrailer (the BinaryWriter frame)
 #include "object/External.h"
 #include "system/Crc.h"
 #include "system/Filename.h"
@@ -131,8 +133,8 @@ struct Cur {
     // String::Serialize's record: u32 length | 0x80000000, then the bytes (nul included).
     std::string Str() {
         const uint32_t n = U32();
-        if (!(n & 0x80000000u)) { ok = false; return std::string(); }
-        const size_t len = n & 0x7fffffffu;
+        if (!(n & System::String::kSerializedUtf8Flag)) { ok = false; return std::string(); }
+        const size_t len = n & System::String::kSerializedLengthMask;
         if (o + len > d->size()) { ok = false; return std::string(); }
         std::string s(reinterpret_cast<const char*>(d->data() + o), len);
         o += len;
@@ -142,7 +144,7 @@ struct Cur {
     // The BinaryWriter frame: aaaaaaaa, length, version. Returns the version.
     int32_t Frame() {
         const uint32_t m = U32();
-        if (m != 0xaaaaaaaau) ok = false;
+        if (m != IO::kRecordMagic) ok = false;
         (void)U32();
         return I32();
     }
@@ -174,17 +176,17 @@ struct Rec {
     void Str(const System::String& s) {
         const char* p = s._data;
         const size_t n = p ? std::strlen(p) + 1 : 0;
-        U32(static_cast<uint32_t>(n) | 0x80000000u);
+        U32(static_cast<uint32_t>(n) | System::String::kSerializedUtf8Flag);
         if (n) b.insert(b.end(), p, p + n);
     }
     void ExtPtr(const Object::External* e) {
         Bool(e != nullptr);
         if (e != nullptr) Str(e->_path);
     }
-    void Begin(int32_t version) { U32(0xaaaaaaaau); lenAt = b.size(); U32(0xffffffffu); I32(version); }
+    void Begin(int32_t version) { U32(IO::kRecordMagic); lenAt = b.size(); U32(0xffffffffu); I32(version); }
     void End() {
         const uint32_t len = static_cast<uint32_t>(b.size() - (lenAt + 4));
-        U32(0xbbbbbbbbu);
+        U32(IO::kRecordTrailer);
         std::memcpy(&b[lenAt], &len, 4);
     }
 };
@@ -196,9 +198,9 @@ std::vector<uint8_t> WriteSheet(const UI::SpriteSheet& s) {
     r.Begin(0);
     r.Str(s.m_groupName);     // +0x40 first
     r.Str(s.m_textureName);   // +0x38
-    r.I32(s.m_field48);
-    r.I32(s.m_field4C);
-    r.Bool(s.m_field50);
+    r.I32(s.m_imageWidth);
+    r.I32(s.m_imageHeight);
+    r.Bool(s.m_padForFiltering);
     r.I32(s.m_sprites._size);
     for (int32_t i = 0; i < s.m_sprites._size; ++i) {
         const UI::SpriteInfo& e = s.m_sprites._data[i];
@@ -208,7 +210,7 @@ std::vector<uint8_t> WriteSheet(const UI::SpriteSheet& s) {
         r.I32(e._reserved18);   // fifth of the five ints
         r.F32(e.u0); r.F32(e.v0); r.F32(e.u1); r.F32(e.v1);
     }
-    r.ExtPtr(reinterpret_cast<const Object::External*>(s.m_field30));
+    r.ExtPtr(reinterpret_cast<const Object::External*>(s.m_materialInstance));
     r.End();
     return r.b;
 }
@@ -247,11 +249,12 @@ UI::SpriteSheet* PathStandIn(const char* path) {
 // ---------------------------------------------------------------------------
 UNIT_TEST(ext_sheet_pack_fits_pads_and_records) {
     SheetLayout l;
-    // The size the .rsc names (and the bake copied); 512 x 512 since 2026-10-18.
+    // The size the .rsc names (and the bake copied); 512 x 512 since 2026-10-18, 512 x 1024 since
+    // 2026-11-04 (the 116th sprite did not fit).
     const int W = Ext::Resources::SpritesData::kSheetWidth;
     const int H = Ext::Resources::SpritesData::kSheetHeight;
     CHECK_EQ(W, 512);
-    CHECK_EQ(H, 512);
+    CHECK_EQ(H, 1024);
     CHECK(Ext::Resources::PackSheet(ExtSpec(), Bitmaps(), BitmapCount(), l));
     CHECK_EQ(l.width, W);
     CHECK_EQ(l.height, H);
@@ -306,6 +309,28 @@ UNIT_TEST(ext_sheet_pack_fits_pads_and_records) {
     CHECK(Ext::Resources::PackSheet(nopad, Bitmaps(), BitmapCount(), l3));
     const SheetRecord r3 = Ext::Resources::RecordFor(l3, Bitmaps()[6], 6);   // the first 48 x 48
     CHECK_EQ(r3.x, 0); CHECK_EQ(r3.reserved, 0); CHECK_EQ(r3.u0, 0.0f); CHECK_EQ(r3.v0, 0.0f);
+}
+
+// Every registry row has its icon (the Extensions dialog's ExtensionsEntry_<id>, tools/ext_icons/): a row
+// added without one draws no picture (fps_cap and phone_menu had none until P9). The unit tests' own rows
+// (unit_a / unit_b / unit_c, registry.cpp under BANISHED_UNIT_TEST) are not in the exe and have none.
+UNIT_TEST(ext_sheet_every_entry_has_an_icon) {
+    for (int i = 0; i < Ext::EntryCount(); ++i) {
+        const Ext::Entry& e = Ext::EntryAt(i);
+        if (std::strncmp(e.id, "unit_", 5) == 0) continue;
+        const std::string name = std::string("ExtensionsEntry_") + e.id;
+        bool found = false;
+        for (int b = 0; b < BitmapCount(); ++b) {
+            if (name == Bitmaps()[b].name) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::fprintf(stderr, "  no icon for registry row %s\n", e.id);
+        }
+        CHECK(found);
+    }
 }
 
 // ---------------------------------------------------------------------------

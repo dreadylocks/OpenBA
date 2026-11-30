@@ -1,7 +1,7 @@
 // src/game/Game/weather_sim.cpp
 //
 // Clean reimplementation of the per-tick Weather SIMULATION driver
-// (Weather::ResetTime, exe 0x1400944e0) — the sub-simulation that evolves the
+// (WeatherSimulation::Update, exe 0x1400944e0) — the sub-simulation that evolves the
 // world temperature and writes the four terrain "weather" params the terrain
 // shader reads (snow coverage + seasonal fades + active-weather intensity).
 //
@@ -12,7 +12,7 @@
 // real, animated temperature model.
 //
 // SCOPE (decompiled from Application-x64.exe, verified in Ghidra):
-//   Weather::ResetTime has SIX logical parts. All are now ported — envRes loads
+//   WeatherSimulation::Update has SIX logical parts. All are now ported — envRes loads
 //   from Environment.rsc (GameUpdateLoop::Load Step 16), so the effect array
 //   (weather+0x50, count weather+0x58 == weatherDescCount) is live and the
 //   rain/snow particles spawn, integrate, and render:
@@ -25,17 +25,16 @@
 //     impl_42c0 effect enable/disable (2x/tick)        — ported (WeatherEffect_SetEnabled)
 //     Part 6  precipitation entity spawn               — ported (geometry)
 //
-//   The one piece still out of scope is the per-effect ambient AUDIO emitter
-//   (the entry+8 audio template + Audio::Scene registration): audio was skipped
-//   for the whole weather task. The visible falling rain/snow does not depend on
-//   it. See weather_particles.cpp (particle geometry) and weather_sun.cpp (the
-//   day-cycle lighting these effects tint).
+//   Each effect also owns an ambient-sound entity (the choice's +8 template,
+//   emitters +0x60): SetEffectEnabled registers it, Part 1 sets its volume and
+//   retires it. See weather_particles.cpp (particle geometry) and weather_sun.cpp
+//   (the day-cycle lighting these effects tint).
 //
 // Weather sim struct (gameWorld+0x130, 0x78 bytes; ctor FUN_140093f60,
 // env-bind FUN_140093e30):
 //   +0x00 envRes (Environment weather descriptors; loaded from Environment.rsc)
 //   +0x08 climateGen (ClimateGenerator resource; real, set by NewGameDialog)
-//   +0x10 state    +0x14 intensityLevel (0..5)
+//   +0x10 weatherType (WeatherType)    +0x14 intensityLevel (0..5)
 //   +0x18 temperature (accumulated by Part 3)
 //   +0x1c snowCoverage   +0x20 seasonalFadeA   +0x24 seasonalFadeB
 //   +0x28 activeWeatherIntensity   (the four terrain-shader params)
@@ -49,9 +48,6 @@
 //   +0x34 temperatureBase=50  +0x38 tempVariation=30  +0x3c precip=5  +0x40 wind=10
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Graphics::Scene is a real class.
-// This header MUST precede "resolve.h": resolve.h pulls <windows.h>, whose
-// <wingdi.h> declares a global `Rectangle` FUNCTION that hides
-// `Volume::Rectangle`'s class name in Volume.h's own static_asserts.
 #include "graphics/Scene.h"
 #include <new>
 #include "graphics/Camera.h"
@@ -70,6 +66,7 @@
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
 #include "utility/PerlinNoise.h"            // RtUtility_PerlinNoise_Ctor / _Generate
+#include "crt/msvc_libm.h"                    // MsvcLibm::Sinf (the exe's sinf 0x140131c90)
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -108,9 +105,9 @@ const float kPerlinOctaves = 4.0f;             // DAT_140172194
 const float k1_12          = f32(0x3daaaaab);  // DAT_1401720e0 = 1/12
 const float kKfCount       = 48.0f;            // DAT_1401721e4
 
-// Called by name (Entity/componententity_funcs.h): ComponentEntity_CtorFromDescription
-// (0x1400c3720, clone an entity from a template desc) and EntityList_RegisterEntity_Impl
-// (0x1400c48a0, RCX=entityList(gameWorld+0xe8), RDX=IBP*, R8D=typeId).
+// Called by name: the ComponentEntity(ComponentDescription*) ctor (Entity/ComponentEntity.h,
+// 0x1400c3720, clone an entity from a template desc) and EntityList::RegisterEntity
+// (Entity/EntityList.h, 0x1400c48a0, RCX=entityList(gameWorld+0xe8), RDX=IBP*, R8D=typeId).
 
 // Part 6 ambient-audio entity spawn: clone the environment's +0x20 template
 // (an AmbientEnvironment carrier entity — biome wind/nature beds) and register it
@@ -160,26 +157,26 @@ void WeatherTypeStateMachine(WeatherSimulation* w, GameUpdateLoop* gw, float sec
             accInt  += rng->RandFloatTol() * k1_12;   // -> +0x48
             accType += rng->RandFloatTol() * k1_12;   // -> +0x30
         }
-        w->field_0x30 = accType * c->windSpeed + c->temperatureBase;   // climate +0x40 / +0x34
-        w->field_0x48 = accInt * c->_field104;                         // climate +0x104
+        w->meanTemperatureTarget = accType * c->windSpeed + c->temperatureBase;   // climate +0x40 / +0x34
+        w->rainChanceBiasTarget = accInt * c->_rainBiasScale;                         // climate +0x104
     }
 
     float randf = rng->RandFloat();
-    w->field_0x10 = 0;
+    w->weatherType = WeatherType::Rain;
     do {
-        int type = w->field_0x10;
+        int type = static_cast<int32_t>(w->weatherType);
         int month = (kf + ((kf >> 31) & 3)) >> 2;
         // ClimateGenerator +0x44: 48 floats, four per month.
-        float thresh = w->field_0x44 + c->_climateData[(size_t)(month * 4 + type)];
+        float thresh = w->rainChanceBias + c->_climateData[(size_t)(month * 4 + type)];
         if (randf < thresh) break;
-        w->field_0x10 = type + 1;
-    } while (w->field_0x10 < 3);
+        w->weatherType = static_cast<WeatherType>(type + 1);
+    } while (static_cast<int32_t>(w->weatherType) < static_cast<int32_t>(WeatherType::Sunny));
 
-    int idx = w->field_0x10;
-    if (idx == 0) w->field_0x14 += 1;
-    else if (idx == 3) w->field_0x14 -= 1;
-    if (w->field_0x14 > 5) w->field_0x14 = 5;
-    else if (w->field_0x14 < 0) w->field_0x14 = 0;
+    WeatherType idx = w->weatherType;
+    if (idx == WeatherType::Rain) w->rainLevel += 1;
+    else if (idx == WeatherType::Sunny) w->rainLevel -= 1;
+    if (w->rainLevel > 5) w->rainLevel = 5;
+    else if (w->rainLevel < 0) w->rainLevel = 0;
 }
 
 // Part 6 chance — FUN_1400a9290(timer=+0x70, p=climate+0x108, rng). Consumes and
@@ -222,17 +219,17 @@ RtUtility::PerlinNoise NewWeatherNoise() {
 // {+0x14 = 4, +0x18 = 0}, three qword zeroes over +0x1C..+0x33, the noise,
 // then +0x44..+0x77 (the two Arrays' four zero qwords and the time) after it.
 WeatherSimulation::WeatherSimulation()
-    : environment(nullptr), climate(nullptr), field_0x10(0), field_0x14(4), temperature(0.0f),
-      field_0x1C(), field_0x2C(0.0f), field_0x30(0.0f),
+    : environment(nullptr), climate(nullptr), weatherType(WeatherType::Rain), rainLevel(4), temperature(0.0f),
+      terrainWeatherParams(), meanTemperature(0.0f), meanTemperatureTarget(0.0f),
       noise(NewWeatherNoise()),
-      field_0x44(0.0f), field_0x48(0.0f), seasonStep(-1),
+      rainChanceBias(0.0f), rainChanceBiasTarget(0.0f), seasonStep(-1),
       effects(), emitters(), disasterTime{0} {}
 
 // ============================================================
 // WeatherSimulation::Update (exe 0x1400944e0; the tree's old name for it was
 // Weather::ResetTime) — snow/temperature sub-sim
 //   this = gameWorld+0x130 (the weather sim struct)
-//   time = the tick delta — only the deferred spawn path uses it
+//   time = the tick delta — Part 1's effect Update and the +0x70 spawn accumulator read it
 // ============================================================
 void WeatherSimulation::Update(const System::Time* time) {
     // --- Game clock (seconds) — reads the sim clock at gameWorld+0x128 -> Time+8,
@@ -249,7 +246,8 @@ void WeatherSimulation::Update(const System::Time* time) {
     // --- Part 1: tick + cull the active weather effects. For each live effect,
     //     run its particle Update (vtable +0x08); if it has faded out (intensity
     //     0) or weather is disabled, remove it from the Graphics scene and
-    //     destroy it. (Per-effect audio emitter volume is out of scope.) ---
+    //     destroy it. Its sound entity (emitters[i]) takes the effect's intensity
+    //     as volume, and is retired with it. ---
     {
         int cnt = effects.GetSize();
         Graphics::Geometry** activeArray = effects._data;
@@ -259,6 +257,10 @@ void WeatherSimulation::Update(const System::Time* time) {
                 if (!geo) continue;
                 // Geometry slot 1: the particle Update(time).
                 geo->Update(*time);
+                // The effect's sound follows its intensity (+0xC0).
+                if (emitters[i] != nullptr) {
+                    SetEmitterVolume(i, EffectIntensity(geo));
+                }
                 float intensity = EffectIntensity(geo);
                 if (intensity == 0.0f || weatherSetting == 0) {
                     {
@@ -269,21 +271,32 @@ void WeatherSimulation::Update(const System::Time* time) {
                     // Geometry slot 0: the scalar deleting dtor, free = 1.
                     delete geo;
                     activeArray[i] = nullptr;
-                    // (audio IBP slot +0x60[i] stays null — no audio spawned)
+                    // The effect's sound entity is marked for removal (unless it
+                    // already is, flags bit 10) and queued on the removal list
+                    // (+0xD0), then its slot is cleared.
+                    if (emitters[i] != nullptr) {
+                        ComponentEntity* entity = emitters[i];
+                        EntityList* entityList = gw->m_entityList;
+                        if ((entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
+                            entity->MarkForRemoval();   // 0x1400c2ea0
+                            entityList->removalList.SetSize(entityList->removalList._size + 1, entity);
+                        }
+                        emitters[i] = nullptr;
+                    }
                 }
             }
         }
     }
 
     // --- Part 2: exponential smoothing of the mean-temp and precip targets. ---
-    field_0x2C = field_0x30 * kSmoothIn + field_0x2C * kSmoothOld;
-    field_0x44 = field_0x48 * kSmoothIn + field_0x44 * kSmoothOld;
+    meanTemperature = meanTemperatureTarget * kSmoothIn + meanTemperature * kSmoothOld;
+    rainChanceBias = rainChanceBiasTarget * kSmoothIn + rainChanceBias * kSmoothOld;
 
     // --- Part 3: temperature accumulation (Weather_helper_3810) -> +0x18.
     //     temp = sin(seasonalPhase) * variation + mean  +  perlin * noiseAmp   ---
     {
         ClimateGenerator* c = climate;
-        float mean = field_0x2C;
+        float mean = meanTemperature;
         float variation, noiseAmp;
         if (c) {
             variation = c->tempVariation;   // +0x38
@@ -298,7 +311,7 @@ void WeatherSimulation::Update(const System::Time* time) {
         float perlin = 0.0f;
         perlin = RtUtility_PerlinNoise_Generate(&noise, sec / kPerlinDiv, 0.0f);
         float phase = ((sec - kKfSpan) / kDayLen) * k360 * kDeg2Rad;   // radians
-        float temp = sinf(phase) * variation + mean;
+        float temp = MsvcLibm::Sinf(phase) * variation + mean;   // CALL 0x140131c90 (0x14009388e)
         temperature = perlin * noiseAmp + temp;
     }
 
@@ -333,10 +346,10 @@ void WeatherSimulation::Update(const System::Time* time) {
             }
         }
 
-        field_0x1C.x = coverage;       // +0x1C
-        field_0x1C.y = fadeA;          // +0x20
-        field_0x1C.z = fadeB;          // +0x24
-        field_0x1C.w = maxIntensity;   // +0x28
+        terrainWeatherParams.x = coverage;       // +0x1C
+        terrainWeatherParams.y = fadeA;          // +0x20
+        terrainWeatherParams.z = fadeB;          // +0x24
+        terrainWeatherParams.w = maxIntensity;   // +0x28
     }
 
     // --- Part 5: at each keyframe boundary, run the weather-type state machine
@@ -352,13 +365,13 @@ void WeatherSimulation::Update(const System::Time* time) {
 
     // --- Effect enable/disable (impl_42c0 loop). Two slots: 0 = warm precip
     //     (rain), 1 = cold precip (snow). Enable the slot whose temperature
-    //     condition matches when weather is on and the sim is idle (state 0).
-    //     State (+0x10) is re-read each iteration since SetEffectEnabled mutates it. ---
+    //     condition matches when weather is on and the weather is Rain.
+    //     The weather type (+0x10) is re-read each iteration since SetEffectEnabled mutates it. ---
     {
         bool cold = temperature <= kColdThresh;   // temp <= 34
         for (int slot = 0; slot < 2; ++slot) {
-            int state = field_0x10;
-            int enable = (weatherSetting != 0 && state == 0 &&
+            WeatherType state = weatherType;
+            int enable = (weatherSetting != 0 && state == WeatherType::Rain &&
                           ((cold ? 1 : 0) == slot)) ? 1 : 0;
             SetEffectEnabled(slot, enable != 0);
         }
@@ -370,16 +383,16 @@ void WeatherSimulation::Update(const System::Time* time) {
 
     // --- Part 6: ambient-spawn chance (FUN_1400a9290). Spawns the ambient-audio
     //     environment entity (the environment's +0x20 template) — the biome
-    //     wind/nature bed — when the roll fires in warm clear weather. ---
+    //     wind/nature bed — when the roll fires in warm Rain weather. ---
     {
         ClimateGenerator* c = climate;
         uint32_t disasterBits = gw->m_gameFlags;
         System::Random* rng = gw->m_random;
 
         if (temperature > kColdThresh &&
-            field_0x10 == 0 &&
+            weatherType == WeatherType::Rain &&
             ((disasterBits >> 7) & 1) == 0 && c && rng) {
-            if (SpawnChance(&disasterTime, c->_field108, c->_field10C, rng)) {   // climate +0x108 / +0x10C
+            if (SpawnChance(&disasterTime, c->_tornadoIntervalYears, c->_tornadoRarity, rng)) {   // climate +0x108 / +0x10C
                 SpawnAmbientEntity(this, gw);
             }
         }

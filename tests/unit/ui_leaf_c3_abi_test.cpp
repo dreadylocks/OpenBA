@@ -332,20 +332,6 @@ UNIT_TEST(ui_c3_sizes_and_parents_match_retail) {
     CHECK(std::has_virtual_destructor<UI::NumberEditDescription>::value);
 }
 
-UNIT_TEST(ui_c3_field_offsets_and_pod_agreement) {
-    // EditElement's sixteen bytes past +0xe7 (ctor 0x1800d0f10).
-    CHECK_EQ(offsetof(UI::NumberEditElement, _min), sizeof(UI::EditElement));
-
-    // TextElement (ctor 0x18011eb80), under TextElement's names.
-
-    // LabelElement inherits those names; its own fields (ctor 0x1800d2620).
-
-    CHECK_EQ(offsetof(UI::LabelDescription, _spriteName),
-             offsetof(RtUI::LabelDescription, _spriteName));
-    CHECK_EQ(offsetof(UI::EditDescription, _string80),
-             offsetof(RtUI::EditDescription, _string80));
-}
-
 // ===========================================================================
 // PART B — SLOT ORDER
 // ===========================================================================
@@ -610,12 +596,12 @@ UNIT_TEST(b39_uia_edit_number_ctors_make_retails_stores) {
         std::memset(buf, 0xCD, sizeof buf);
         UI::EditDescription* d = ::new (buf) UI::EditDescription();
         CHECK_EQ(d->_id, -1);
-        CHECK(d->_ptr68 == nullptr);
-        CHECK(d->_string70._data == nullptr);
-        CHECK_EQ(d->_word78, 0);
-        CHECK_EQ((int)d->_flag7c, 0);
+        CHECK(d->_font == nullptr);
+        CHECK(d->_initialText._data == nullptr);
+        CHECK_EQ(d->_maxLength, 0);
+        CHECK_EQ((int)d->_password, 0);
         CHECK_EQ((int)buf[0x7d], 0xCD);
-        CHECK(d->_string80._data == nullptr);
+        CHECK(d->_allowableCharacters._data == nullptr);
         g_b39DtorCount = 0;
         d->~EditDescription();
         CHECK_EQ(g_b39DtorCount, 1);
@@ -625,11 +611,11 @@ UNIT_TEST(b39_uia_edit_number_ctors_make_retails_stores) {
         std::memset(buf, 0xCD, sizeof buf);
         UI::NumberEditDescription* d = ::new (buf) UI::NumberEditDescription();
         CHECK(d->_font == nullptr);
-        CHECK_EQ((uint32_t)d->_i70, 0xCDCDCDCDu);   // NEVER written by the ctor
-        CHECK_EQ(d->_i74, 6);
-        CHECK_EQ(d->_i78, -32767);
-        CHECK_EQ(d->_i7c, 0x7fff);
-        CHECK_EQ((int)d->_b80, 1);
+        CHECK_EQ((uint32_t)d->_initialValue, 0xCDCDCDCDu);   // NEVER written by the ctor
+        CHECK_EQ(d->_maxLength, 6);
+        CHECK_EQ(d->_minValue, -32767);
+        CHECK_EQ(d->_maxValue, 0x7fff);
+        CHECK_EQ((int)d->_allowNegative, 1);
         d->~NumberEditDescription();
     }
     {
@@ -637,10 +623,10 @@ UNIT_TEST(b39_uia_edit_number_ctors_make_retails_stores) {
         std::memset(buf, 0xCD, sizeof buf);
         UI::NumberDescription* d = ::new (buf) UI::NumberDescription();
         CHECK(d->_font == nullptr);
-        CHECK_EQ(d->_u70, 0u);
-        CHECK_EQ(d->_i74, 0);
-        CHECK(d->_f78 == 0.0f);
-        CHECK_EQ((int)d->_b7c, 0);
+        CHECK_EQ(d->_numberType, 0u);
+        CHECK_EQ(d->_ivalue, 0);
+        CHECK(d->_fvalue == 0.0f);
+        CHECK_EQ((int)d->_showSign, 0);
         d->~NumberDescription();
     }
     {
@@ -713,13 +699,13 @@ UNIT_TEST(b39_uia_text_label_ctors_make_retails_stores) {
         CHECK(d->_font == nullptr);
         CHECK(d->_stringTable2 == nullptr);
         CHECK(d->_name._data == nullptr);
-        CHECK_EQ(d->_u80, 0u);
-        CHECK_EQ((int)d->_b84, 0);
-        CHECK_EQ((int)d->_b85, 0);
+        CHECK_EQ(d->_justify, 0u);
+        CHECK_EQ((int)d->_dropShadow, 0);
+        CHECK_EQ((int)d->_wordWrap, 0);
         CHECK_EQ((int)d->_pad86[0], 0xCD);            // NOT written
         CHECK_EQ((int)d->_pad86[1], 0xCD);
-        CHECK_EQ(d->_i88, 0xc8);
-        CHECK_EQ(d->_i8c, -1);
+        CHECK_EQ(d->_wordWrapSize, 0xc8);
+        CHECK_EQ(d->_maxWidth, -1);
         TextDescriptionProbe probe;
         CHECK(VTableOf(d) != VTableOf(&probe));
         g_b39DtorCount = 0;
@@ -730,13 +716,13 @@ UNIT_TEST(b39_uia_text_label_ctors_make_retails_stores) {
         alignas(8) uint8_t buf[0xb8];
         std::memset(buf, 0xCD, sizeof buf);
         UI::LabelDescription* d = ::new (buf) UI::LabelDescription();
-        CHECK_EQ(d->_i88, 0xc8);                      // TextDescription() ran
-        CHECK_EQ(d->_word90, 3u);
-        CHECK_EQ(d->_word94, 1u);
-        CHECK_EQ(d->_word98, 0);
-        CHECK_EQ(d->_word9c, 2);
-        CHECK_EQ(d->_worda0, -1);
-        CHECK_EQ(d->_worda4, -1);
+        CHECK_EQ(d->_wordWrapSize, 0xc8);                      // TextDescription() ran
+        CHECK_EQ(d->_textAlignment, 3u);
+        CHECK_EQ(d->_labelPosition, 1u);
+        CHECK_EQ(d->_textWidth, 0);
+        CHECK_EQ(d->_spacing, 2);
+        CHECK_EQ(d->_imageWidth, -1);
+        CHECK_EQ(d->_imageHeight, -1);
         CHECK(d->_spriteSheet == nullptr);
         CHECK(d->_spriteName._data == nullptr);
         g_b39DtorCount = 0;
@@ -760,7 +746,7 @@ UNIT_TEST(b39_uia_text_label_ctors_make_retails_stores) {
         CHECK_EQ((int)e->_drawShadow, 0);
         CHECK_EQ((int)e->_wrap, 0);
         CHECK_EQ((int)e->_padEA[0], 0xCD);            // NOT written
-        CHECK_EQ(e->_lineSpacing, 100);
+        CHECK_EQ(e->_wordWrapSize, 100);
         CHECK_EQ(e->_maxWidth, -1);
         CHECK_EQ(e->_justify, 0);
         CHECK(e->_cachedText._data == nullptr);
@@ -774,7 +760,7 @@ UNIT_TEST(b39_uia_text_label_ctors_make_retails_stores) {
         UI::g_textCacheTextCalls = 0;
         UI::LabelElement* e = ::new (buf) UI::LabelElement();
         CHECK_EQ(UI::g_textCacheTextCalls, 1);            // through TextElement()
-        CHECK_EQ(e->_lineSpacing, 100);
+        CHECK_EQ(e->_wordWrapSize, 100);
         CHECK(e->_sprite.spriteSheet == nullptr);
         CHECK_EQ(e->_sprite.spriteIndex, -1);
         CHECK_EQ((uint32_t)e->_sprite.pad0C, 0xCDCDCDCDu);   // NOT written

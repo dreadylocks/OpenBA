@@ -265,7 +265,7 @@ bool Placer::CheckRoad(const Rect& rect, const MoveSet* moving, std::vector<Tile
     // RoadTool::CalcPath's end-cell test (no road on forbidden ground, nothing standing there) and the
     // neighbour's land. A road already there is fine, as for the road tool: Map::PlaceRoadCell only
     // replaces a worse one and leaves the rest (a move does the same, teleport.cpp SetDownRoadCell).
-    bool ok = (kRoadForbidden & (1u << (c.terrainType & 0x1f))) == 0;
+    bool ok = (kRoadForbidden & (1u << (static_cast<uint32_t>(c.terrainType) & 0x1f))) == 0;
     ok = ok && (c.blocker.Get() == nullptr || BlockerMoves(c, moving));
     ok = ok && !Neighbour::SharedMap::PeerHoldsCell(static_cast<uint32_t>(cell));
     ok = ok && (moving != nullptr || _roadTmpl != nullptr);
@@ -359,7 +359,7 @@ bool Placer::Paste(const Item& item, const Rect& rect) {
         // then one Map::PlaceRoadCell per cell.
             GameUpdateLoop* g = GameUpdateLoop::_singleton;
             const DecalDescription* decal = _roadTmpl->FindDescription<DecalDescription>();
-            const uint8_t type = static_cast<uint8_t>(road->_b20);
+            const uint8_t type = static_cast<uint8_t>(road->_index);
             if (g->m_worldGeometry != nullptr && decal != nullptr && decal->_materials != nullptr &&
                 decal->_materialCount > 0) {
                 g->m_worldGeometry->StoreBatchMaterial(static_cast<int>(type), decal->_materials[0]);

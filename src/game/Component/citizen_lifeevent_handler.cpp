@@ -1,11 +1,10 @@
 // src/game/Component/citizen_lifeevent_handler.cpp
 // CitizenComponent_HandleLifeEvent (0x140116dd0) + its five previously-unported
 // helpers — the citizen-DEATH path, formerly a "Level-2 deep closure" defer.
-// Closure audit 2026-07-19: every sub-callee is now registered, so the whole
-// chain ports cleanly:
+// The whole chain is ported:
 //
 //   0x140116dd0 HandleLifeEvent        (this file)  — orchestrator, returns bool
-//   0x140113a70 FamilyRingOrFlag_3a70  (this file)  — OR life-event flag around the
+//   0x140113a70 OrFamilyFlags          (this file)  — OR life-event flag around the
 //                                        family ring (+0x260 head / +0x268 next)
 //   0x140089740 FindNearestWithSlot    (this file)  — nearest cemetery (path-dist,
 //                                        reachability 0xe1f, has free grave slot)
@@ -21,24 +20,26 @@
 //                                        (x,y,0x10001,yaw) + model transform via
 //                                        Transform::FromYawPitchOffset at terrain h
 //
-// Death flags OR'd into +0x88 of self/partner(+0x258)/parent(+0x250)+family ring:
+// Death flags OR'd into +0x88 of parent(+0x258)/spouse(+0x250)+both family rings:
 //   0x40 = buried (grave found), 0x02 = eventType 2 with no grave, 0x80 = other
 //   death with no grave. Then PostLifeEvent(type, severity 1) posts the event-log
-//   message and the citizen entity is queued on GameUpdateLoop+0xd0 for removal
+//   message and the citizen entity is queued on the EntityList's removal list (+0xd0)
 //   (unless entity flag bit 10 at +0x40 already marks it).
 //
-// Type-id .rdata globals (storage + fill in standalone/reg_citizen_lifeevent_handler.cpp):
-//   0x1401c7900 InteractComponent (already registered by reg_work_tail_fire)
-//   0x1401c4a30 TombstoneComponent   (NEW storage)
-//   0x1401c40c8 CemeteryDescription  (NEW storage)
+// Type-id cells (each class's own TypeId()):
+//   0x1401c7900 InteractComponent
+//   0x1401c4a30 TombstoneComponent
+//   0x1401c40c8 CemeteryDescription
 //
-// Retail callers of 0x140116dd0: CitizenComponent_Update (6 CALL sites) — already
-// resolving through the registry (citizencomponent.cpp s_fn_HandleLifeEvent).
+// Retail callers of 0x140116dd0: CitizenComponent_Update (6 CALL sites), called by name
+// from citizencomponent.cpp.
 
 // graphics/Geometry.h FIRST: it pulls src/engine/volume/Volume.h, whose
 // global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once
-// <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// <windows.h> has been seen.  ENDGAME B.3.5 caller batch I2.
 #include "graphics/Geometry.h"
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C)
+#include "ext/family_tree/family_tree.h"
 #include <new>
 #include "err_line.h"   // HITCH_POSTDRAIN: one write per diagnostic line
 #include "object/TypeInfo.h"
@@ -61,7 +62,7 @@
 #include "Game/exe_bodies.h"
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 #include "Component/CitizenComponent.h"      // B.4 W1 COMP-b: HandleLifeEvent is a member
 #include "Component/CharacterComponent.h"
 #include "Entity/ComponentEntity.h"
@@ -155,7 +156,7 @@ extern "C" CemeteryComponent** Cemetery_FindNearestWithSlot_9740(CitizenBehavior
             dist = static_cast<int>(sqrtf(static_cast<float>(dy * dy + dx * dx))) + size;
         }
         if (dist < best
-            && (mapGrid->ValidateCell(0xe1f, citizenCell, static_cast<int>(cemCell)) & 0xff) != 0) {
+            && (mapGrid->ValidateCell(PathBits::Walk, citizenCell, static_cast<int>(cemCell)) & 0xff) != 0) {
             if (static_cast<int>(Cemetery_PickFreeSlot_6c60(slot->Get())) >= 0) {
                 *out = slot->Get();
                 best = dist;
@@ -225,16 +226,16 @@ extern "C" void Cemetery_SpawnTombstone_6a90(CemeteryComponent* cem, int cell,
     ComponentEntity* nullIBP = nullptr;                          // the InternalBasePtr(nullptr) ctor
     Map* map = world->m_game;                                    // +0xf8
     MapCell* cellRec = map->cells.GetData();                               // +0x80, stride 0x30
-    uint8_t oldState = cellRec[cell].terrainType;                // +0x29
-    bool stateWasWalk = ((1u << (oldState & 0x1f)) & 0x1e0u) != 0;   // old state 5..8
-    map->field_0xA2 |= static_cast<uint8_t>(stateWasWalk);   // SETNZ AL; OR byte [map+0xa2],AL (0x140046afd)
-    cellRec[cell].terrainType = 2;
+    uint8_t oldState = static_cast<uint8_t>(cellRec[cell].terrainType);   // +0x29
+    bool stateWasZoneless = ((1u << (oldState & 0x1f)) & Bits(PathBits::Zoneless)) != 0;   // old state 5..8
+    map->zonesStale |= static_cast<uint8_t>(stateWasZoneless);   // SETNZ AL; OR byte [map+0xa2],AL (0x140046afd)
+    cellRec[cell].terrainType = PathType::Normal;
     TerrainSidecar::NoteWrite(&cellRec[cell]);   // [terrain sidecar] mirror (missing until PERFXEXT)
     CellStamp::NoteWrite(&cellRec[cell]);   // [AMBMEMO] cell write clock
     int size = map->size;
-    if (stateWasWalk)
+    if (stateWasZoneless)
         map->regionGraph->MarkCellDirty(cell % size, cell / size);   // +0x70, 0x1400a8c90
-    map->pathfinder->SetCellTerrain(cell, 2);                        // +0x68, 0x1400a6fe0
+    map->pathfinder->SetCellTerrain(cell, ToUnderlying(PathType::Normal));   // +0x68, 0x1400a6fe0
     cellRec[cell].occupant = nullIBP;  // = null (+0x08)
     CellStamp::NoteWrite(&cellRec[cell]);   // [AMBMEMO] cell write clock
     // Tombstone yaw = the cemetery's own placed rotation (position component +0x30).
@@ -246,7 +247,7 @@ extern "C" void Cemetery_SpawnTombstone_6a90(CemeteryComponent* cem, int cell,
     // the description itself is not tested (0x140046b74-0x140046b8c: CALL IsDerivedFrom, CMOVNZ).
     CemeteryDescription* cemDesc = desc->IsDerivedFrom(CemeteryDescription::TypeId())
                                    ? static_cast<CemeteryDescription*>(desc) : nullptr;
-    ComponentDescription* tombDesc = cemDesc->_ref20;            // +0x20
+    ComponentDescription* tombDesc = cemDesc->_tombstone;            // +0x20
     ComponentEntity* built = nullptr;
     ComponentEntity* mem = static_cast<ComponentEntity*>(System::MemoryAllocator::MemAlloc(0x48, 8));
     if (mem) built = ::new (mem) ComponentEntity(tombDesc);
@@ -263,6 +264,9 @@ extern "C" void Cemetery_SpawnTombstone_6a90(CemeteryComponent* cem, int cell,
 // Citizen death handler. Returns 1 (handled) or 0 when the world is in the
 // bit-8 state at +0xd0 (loading/shutdown) — retail early-outs with AL=0 there.
 uint64_t CitizenComponent::HandleLifeEvent(int eventType, const char* strParam) {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), the cause a
+    // death will be recorded with
+    Ext::FamilyTree::OnLifeEvent(this, eventType);
     void* selfV = this;
     // Row 310 (B7 RES), 0x140116dd0: no world test, the character / model read straight,
     // the second pick's slot used as is, the entity list read straight. Its tests are the
@@ -309,9 +313,9 @@ uint64_t CitizenComponent::HandleLifeEvent(int eventType, const char* strParam) 
     if (!cem) {
         flags = (eventType != 2) ? 0x80u : 0x2u;
         // eventType names the CAUSE; without it every death in the log looks alike:
-        // 0 starvation, 1 freezing (CitizenComponent +0x48 coldness), 2 old age, 3 health, 6 disease, 7 other.
+        // 0 starvation, 1 cold (CitizenComponent +0x48 coldness), 2 old age, 3 health, 6 childbirth, 7 other.
         static const char* kCause[] = {"starvation", "freezing", "old-age", "health",
-                                       "?4", "?5", "disease", "other"};
+                                       "?4", "?5", "childbirth", "other"};
         ErrLine("[Burial] NO GRAVE: citizen=%p cause=%d(%s) cell=%u "
                         "townCemeteries=%d (0 => the state-2 registrar never ran; "
                         ">0 => every cemetery is full, unreachable, or has an empty "
@@ -351,7 +355,7 @@ uint64_t CitizenComponent::HandleLifeEvent(int eventType, const char* strParam) 
     ComponentEntity* entIBP = _entity.Get();
     EntityList* loop = world->m_entityList;   // [gw+0xe8], no test
     if (entIBP != nullptr) {
-        if ((entIBP->_entityFlags >> 10 & 1) == 0) {
+        if ((entIBP->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
             entIBP->MarkForRemoval();   // 0x1400c2ea0
             loop->removalList
                 .SetSize(loop->removalList._size + 1, entIBP);   // +0xd0 / +0xd8

@@ -31,10 +31,7 @@
 //   | find              | (no door in that lane)    | 0x18002dd70 |
 //   | element+node free | (no door in that lane)    | 0x18002ee40 |
 //
-// **Registering one address to another instantiation's body would be wrong
-// even where the bytes agree**, because `RegisterRuntimeAddr` is the seam a
-// caller reaches by ADDRESS: the entry point has to exist at the address the
-// caller jumps to. Each row above is registered separately. Where two rows
+// Each row above is transcribed separately. Where two rows
 // genuinely share bytes that is recorded in the .cpp WITH the comparison, never
 // assumed — avl_trees.cpp set that precedent and gives the reason: this family
 // has already produced four near-misses that passed green runs and differed
@@ -51,18 +48,6 @@
 //     node is freed.
 // So this file uses the real `RtObject::ResourceEntry` and the layout claim is
 // the one External.h already `static_assert`s.
-//
-// ORACLE
-// ------
-// Every entry point here is a destructive mutator on one shared tree, so a live
-// replay is impossible — running ours then theirs at a real call site inserts
-// the same key twice and retail's second insert RETURNS EARLY, which makes the
-// comparison vacuously green (the trap lane D recorded on
-// `KeyMap::RegisterInput`). Verification is the LOCKSTEP SYNTHETIC-SUBJECT
-// probe in external_set_probe.cpp: two private `Set`s, the same script, ours
-// through these bodies and theirs through the shipped ones reached with
-// `ResolveRuntimeRaw`, compared AFTER EVERY STEP on shape, balance, height,
-// parent linkage AND the element payload.
 //
 // PORTABILITY: no <windows.h>, per PLAN.md §4.1 decision 1.
 // ============================================================================
@@ -184,5 +169,19 @@ namespace RtObject {
 void RtObject_ExternalFactory_Clean(ExternalFactory* self);
 // Add's HIT arm (1800be68b..1800be6c7) on a node already in hand: OR the clean
 // bit in, visit on a first touch (external_add.cpp; block VISITPASS reaches it).
-void RtObject_ExternalFactory_AddHit(ExternalFactory* self, rtresset::Node* node, ::Object::External* external);
+// `viaAdd` (NOT RETAIL) is true from Add's descent, false from the visit's shortcut.
+void RtObject_ExternalFactory_AddHit(ExternalFactory* self, rtresset::Node* node, ::Object::External* external,
+                                     bool viaAdd);
+// NOT RETAIL in shape (docs/extensions/handins/VISITREPLAY.md): the hit arm's two halves. `ArmMark`
+// ORs the clean bit in (with the arm's counters) and returns whether it was clear; `VisitRow` is the
+// first touch's reference visit.
+bool RtObject_ExternalFactory_ArmMark(ExternalFactory* self, rtresset::Node* node);
+void RtObject_ExternalFactory_VisitRow(ExternalFactory* self, rtresset::Node* node, ::Object::External* external);
+// NOT RETAIL (docs/extensions/handins/VISITREPLAY.md): `Add(found)` with found's row in hand
+// (external_add.cpp has the argument). `AddDirect` is its test plus Add's counters: true = run the
+// arm on `node`, false = run Add.
+bool RtObject_ExternalFactory_AddDirect(::Object::External* found, rtresset::Node* node);
+void RtObject_ExternalFactory_AddFound(ExternalFactory* self, ::Object::External* found, rtresset::Node* node);
+// NOT RETAIL, print-only: the per-bracket census of rows a first touch marked (external_add.cpp).
+void VisitCensusPass(const char* what, const char* loopName, int bit);
 }  // namespace RtObject

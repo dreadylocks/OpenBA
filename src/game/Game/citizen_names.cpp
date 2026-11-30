@@ -8,11 +8,8 @@
 //                                                   rejecting names in the db reject list
 //        -> FUN_1400a4880(db, rng, 3, 10, buf)   -- 4-gram Markov walk over the .ndb
 //
-// The whole retail init is guarded off in standalone (it dereferences housing /
-// animation sub-objects that are NULL), so founding colonists never get a name and
-// the CitizenUI dialog's textName is skipped (CitUI_OkString rejects the garbage
-// String at +0x28). This reproduces just the name-generation slice and constructs a
-// real System::String directly at the citizen's +0x28, so the dialog shows a name.
+// CitizenComponent::Initialize (Component/citizencomponent_lifecycle.cpp) calls
+// GenerateCitizenName below and assigns the result to the name String at +0x28.
 //
 // The .ndb name database is an Object::External. Field layout (from FUN_1400a4880 /
 // FUN_1400a4b30 disassembly):
@@ -61,7 +58,7 @@ static void MarkovGenerate(const NameDatabase* db, System::Random* rng, int minL
     uint32_t s = rng->Rand(static_cast<uint32_t>(startCnt));
     uint16_t startIdx = startArr[(int)s];
     if ((int)startIdx >= recCount) { out[0] = 0; return; }
-    uint32_t seedKey = table[startIdx].field_0x00;
+    uint32_t seedKey = table[startIdx].context;
     *(uint32_t*)out = seedKey;   // CAST-OK: byte_io (the 4-gram stored into the caller's char buffer as one dword, as retail does)
     out[0] = (char)(out[0] - 0x20);   // uppercase the first letter ('a'-0x20 = 'A')
 
@@ -91,7 +88,7 @@ static void MarkovGenerate(const NameDatabase* db, System::Random* rng, int minL
             if (mid < 0 || mid >= recCount) return;   // context not found -> stop
             // The 4-gram's bytes in memory order (little-endian: byte 0 is the
             // dword's low byte), most significant first.
-            const uint32_t rk = table[mid].field_0x00;
+            const uint32_t rk = table[mid].context;
             uint32_t rkey = ((rk & 0xFFu) << 24) | (((rk >> 8) & 0xFFu) << 16)
                           | (((rk >> 16) & 0xFFu) << 8) | (rk >> 24);
             if (rkey == ctxKey) { foundIdx = mid; break; }
@@ -100,14 +97,14 @@ static void MarkovGenerate(const NameDatabase* db, System::Random* rng, int minL
         }
 
         const NameDatabaseEntry* rec = &table[foundIdx];
-        uint32_t recKey  = rec->field_0x00;
-        uint32_t mask    = rec->field_0x08;
+        uint32_t recKey  = rec->context;
+        uint32_t mask    = rec->nextCharMask;
         // Slide the context window: drop the oldest byte (recKey byte0), keep 1..3.
         c0 = (unsigned char)(recKey >> 8);
         c1 = (unsigned char)(recKey >> 16);
         c2 = (unsigned char)(recKey >> 24);
         if (mask == 0) return;                         // no continuations
-        unsigned char flag = rec->field_0x04;   // the low byte of the old dword read at +4
+        unsigned char flag = rec->isWordEnd;   // the low byte of the old dword read at +4
         if (maxLen <= charCount && flag != 0) return;  // too long, at a word boundary
         if (flag != 0) lastBoundary = outIdx + 4;
 
@@ -199,9 +196,8 @@ static NameDatabase* LoadNameDb(const char* path) {
         return nullptr;
 
     System::Filename fname(path);
-    // ENDGAME B.3.3 step 6A: member call on the real Object::ExternalFactory.
-    // The singleton is still read through the EXISTING door, so the guard
-    // above still gates the same cell and the same registered body still runs.
+    // ENDGAME B.3.3 step 6A: member call on the real Object::ExternalFactory
+    // (the singleton null-tested above).
     // (retail's IsDerivedFrom on the result is skipped, as before: see above)
     return ::Object::ExternalFactory::_singleton
         ->FindOrLoadAs<NameDatabase>(fname);
@@ -220,8 +216,7 @@ extern "C" bool GenerateCitizenName(System::Random* rng, bool female, char* out,
 
 
 // ---- NameDatabase::GenerateName (exe 0x1400a4b30) ---------------------------
-// The retail entry point, registered at its exe address so every caller reaches
-// this port through ResolveAddr instead of a NULL function pointer. Retail
+// The retail entry point, declared in Game/exe_bodies.h and called by name. Retail
 // signature: String* GenerateName(String* retStr, NameDatabase* db, Random*,
 // int minLen, int maxLen) -- constructs the result String in `retStr` (caller
 // owns and destructs it).
@@ -246,15 +241,10 @@ extern "C" System::String* NameDB_GenerateName(System::String* retStr, const Nam
 // Retail: String* fn(String* retStr, Random* rng, char female) -- picks
 // "Game/Names/Female.ndb" or "Game/Names/Male.ndb" by the flag, FindOrLoad's it,
 // then tail-calls 0x1400a4b30 (NameDB_GenerateName) with minLen=3 / maxLen=10.
-// Same body as GenerateCitizenName above, but with retail's String return so the
-// address can be registered and reached through ResolveAddr.
+// Same body as GenerateCitizenName above, but with retail's String return.
 //
-// Registering this matters: TradeComponent::Setup (tradecomponent.cpp:326)
-// resolves 0x1400a4c60 and, while it was null, left its 8-byte String scratch
-// zeroed and assigned an EMPTY name into every merchant slot -- so every trader
-// rendered blank in the trade UI. reg_namedb.cpp used to say this address needed
-// no registration because "nothing resolves them by address"; that stopped being
-// true when the trade lane added the resolve.
+// Caller: TradeComponent::Setup (tradecomponent.cpp), which names every merchant
+// slot with it.
 extern "C" System::String* NameDB_PickAndGenerate(System::String* retStr, System::Random* rng, char female) {
     char buf[0x100];
     buf[0] = 0;

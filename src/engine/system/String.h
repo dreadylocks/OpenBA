@@ -37,10 +37,9 @@
 //     p + 8 : char data[length + 1]
 //     String::data == p + 8
 //
-// This confirms the header comment in standalone/filename_runtime_hook.cpp
-// ("refcount at buffer-4, user pointer at buffer-8") and adds the field it did
-// not name: the dword at buffer-8 is the LENGTH, which is why a `dec`/`inc` on
-// a freed String scribbles on the free-list link's high dword and not its low.
+// The dword at buffer-4 is the refcount and the dword at buffer-8 is the
+// LENGTH, which is why a `dec`/`inc` on a freed String scribbles on the
+// free-list link's high dword and not its low.
 //
 // SetLength does NOT write a terminator: every caller writes data[len] itself
 // (Set via StrCopy, SubString explicitly, operator+ explicitly).
@@ -63,13 +62,11 @@
 // the freeing branch to null would still be correct there while diverging in
 // the dtor. Reproduce it; do not tidy it.
 //
-// THE ALLOCATOR IS NOT OURS
-// -------------------------
-// Strings cross the DLL boundary constantly (the DLL makes them, we destroy
-// them, and vice versa), so every allocation and free MUST go through
-// Runtime-x64.dll's own System::MemoryAllocator, resolved through the registry (historically the raw door)
-// — never ResolveExport, which would hand back a registered port. See
-// src/engine/system/string.cpp.
+// THE ALLOCATOR
+// -------------
+// Every allocation and free goes through System::MemoryAllocator::MemAlloc /
+// MemFree (RtMemAlloc / RtMemFree below; malloc / free in the host unit test).
+// See src/engine/system/string.cpp.
 // ============================================================================
 
 #include <cstdint>
@@ -138,9 +135,7 @@ void  RtMemFree(void* p);
 // Runtime-x64.dll removed every caller and callee is compiled by the same GCC,
 // so the by-memory return is the compiler's business again and the methods
 // return `String` by value (B31_RULES.md, "The one fact that changes the rules
-// since the port"). The `RtSystem_String_*` free functions keep the old
-// (self, ret, ...) signature as one-line shims so that no caller has to move in
-// this commit.
+// since the port").
 // ============================================================================
 
 #include <cstdarg>
@@ -192,8 +187,20 @@ public:
     String operator+=(char c);                      // ??YString@System@@QEAA?AV01@D@Z       0x1800c89e0
 
     // ---- statics -----------------------------------------------------------
+    // Format is vsnprintf: each argument has its conversion's type. NOT RETAIL (UB, vararg
+    // type): the game's `%d` / `%i` callers pass `int`; the port passed retail's zero-extended
+    // 64-bit register as a uint64_t, which `%d` does not read. The printed low 32 bits are the same.
     static String Format(const char* fmt, ...);        // ?Format@..@SA?AV12@PEBDZZ         0x1800c9730
-    static String FormatIndexed(const char* fmt, ...); // ?FormatIndexed@..@SA?AV12@PEBDZZ  0x1800c8b40
+    // ?FormatIndexed@..@SA?AV12@PEBDZZ  0x1800c8b40. NOT RETAIL (review F-125, vararg
+    // over-read): retail is `(const char* fmt, ...)` and reads as many `const char*` varargs
+    // as the highest '@n' in fmt asks for, and fmt is string-table text a mod can supply.
+    // A template keeps every call site's spelling and passes the argument count; an '@n'
+    // past the arguments given reads an empty String.
+    template <typename... Args>
+    static String FormatIndexed(const char* fmt, Args... args) {
+        const char* const argv[] = {static_cast<const char*>(args)..., nullptr};
+        return FormatIndexedList(fmt, argv, static_cast<int>(sizeof...(Args)));
+    }
     static int    FormatParamCount(const char* fmt);   // ?FormatParamCount@..@SAHPEBD@Z    0x1800c8d20
     static String FormatParamList(const String& fmt,
                                   const String* params); // ?FormatParamList@..             0x1800c8dc0
@@ -201,13 +208,17 @@ public:
     static int    ToInteger(const char* s);            // ?ToInteger@String@System@@SAHPEBD@Z 0x18003f620
     static int    StrCompare(const char* a, const char* b); // ?StrCompare@..@SAHPEBD0@Z    0x1800c98a0
 
-    // The two varargs entry points have no va_list twin in retail (there is no
-    // such export). These carry the bodies so that `Format` and the transitional
-    // `RtSystem_String_Format` shim are the same code and not two transcriptions.
+    // Format's varargs entry point has no va_list twin in retail (there is no
+    // such export). This carries Format's body over a va_list.
     static String FormatV(const char* fmt, va_list ap);
-    static String FormatIndexedV(const char* fmt, va_list ap);
+    // FormatIndexed's body over the `argc` arguments its caller passed (see above).
+    static String FormatIndexedList(const char* fmt, const char* const* argv, int argc);
 
     // ---- serialization -----------------------------------------------------
+    // The u32 written before a serialized string: length + 1 (0 for null), with
+    // bit 31 set for a UTF-8 payload (clear = the legacy UTF-16 payload).
+    static constexpr uint32_t kSerializedUtf8Flag   = 0x80000000u;   // string.cpp BTS 31
+    static constexpr uint32_t kSerializedLengthMask = 0x7FFFFFFFu;   // BTR 31: the length with the terminator
     void Serialize(IO::Serializer& serializer);     // ?Serialize@..@QEAAXAEAVSerializer@IO@@@Z 0x1800c9930
 
 private:
@@ -221,8 +232,8 @@ private:
     friend class Filename;
 
 public:
-    // Retail's one and only field. PUBLIC: ported bodies and the step-1 shims
-    // still read and hand the pointer back and forth by name.
+    // Retail's one and only field. PUBLIC: ported bodies still read and hand
+    // the pointer back and forth by name.
     char* _data;
 };
 static_assert(sizeof(String) == 8, "System::String must be 8 bytes");

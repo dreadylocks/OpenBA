@@ -49,12 +49,49 @@ enum Walk : int {
 };
 
 // Batched ticks taken (or, under BANISHED_STRESS_COMPPROF=4, the ticks the shadow checked).
-// Main thread only; read by the [COMPPROF] /char walkbatch row.
+// Main thread only; nothing reads it (the /char walkbatch row reads g_profCalls / g_profTicks).
 extern long long g_batchedTicks;
-// COMPPROF >= 2: the RDTSC ticks the batched ticks charged (entitylist.cpp's bracket) and
-// their count; reset with the report window.
+// COMPPROF=2: the RDTSC ticks the batched ticks charged (TickCharacter's bracket, as
+// entitylist.cpp's TickOneComponent) and their count; reset with the report window.
 extern long long g_profTicks;
 extern long long g_profCalls;
+
+// COMPPROF=2: the decline census. One count per exit of the batched decision (Eligible in
+// walk_batch.cpp; the last five are walk_batch_rules.h's Decline, in its order) for every
+// intermediate character tick the batched walk saw, read before the tick. Printed and reset
+// with the [COMPPROF] /char walkbatch row.
+enum Census : int {
+    kCensusBatch = 0,    // batched
+    kCensusIdle,         // the stack is empty
+    kCensusUnplaced,     // no grid index
+    kCensusNullTop,      // a null top slot (the executor pops it)
+    kCensusNotMoveTo,    // the top node is not a MoveTo
+    kCensusNotEntered,   // a MoveTo not entered yet (its precheck runs)
+    kCensusChained,      // a MoveTo with a next node
+    kCensusOtherChar,    // a MoveTo that moves another character
+    kCensusPathWait,     // Decline kPathWait
+    kCensusInDestCell,   // Decline kInDestCell
+    kCensusShortPath,    // Decline kShortPath
+    kCensusPathDone,     // Decline kPathDone
+    kCensusFollow,       // Decline kFollow
+    kCensusCount
+};
+const char* CensusName(int why);
+// The node type behind a kCensusNotMoveTo (the top), kCensusNotEntered (the MoveTo) or
+// kCensusChained (the MoveTo's next node) decline; walkChain = of which the top chain holds a
+// traversing MoveTo (char_prof.h's walk class).
+struct CensusTypeRow {
+    uint32_t typeId;
+    int why;
+    long long ticks;
+    long long walkChain;
+};
+constexpr int kCensusTypeMax = 48;
+extern long long g_census[kCensusCount];
+extern CensusTypeRow g_censusTypes[kCensusTypeMax];
+extern int g_censusTypeCount;
+extern long long g_censusTypeOverflow;
+void CensusReset();
 
 // GameUpdateLoop::Update, once per frame beside Ext::RenderCulling::BeginFrame: g_frameWalk = the walk the
 // frame's intermediate iterations take. kWalkNoPlace when ext.walk_batch_grid is on (its
@@ -80,7 +117,7 @@ bool TickGrid(CharacterComponent* self, const System::Time* time);
 
 // The batched walk's slot-8 tick of a CharacterComponent: Tick (EntityList::UpdateWalkBatch)
 // or TickGrid (EntityList::UpdateWalkBatchGrid), else CharacterComponent::Tick. At
-// BANISHED_STRESS_COMPPROF >= 2 it brackets the tick as the faithful walk's TickOneComponent
+// BANISHED_STRESS_COMPPROF=2 it brackets the tick as the faithful walk's TickOneComponent
 // does (the /tree and /char rows) and charges a batched tick to g_profTicks / g_profCalls.
 // Defined here, out of line, so the walk's translation unit compiles its faithful
 // instantiation as before.

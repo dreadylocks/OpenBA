@@ -23,7 +23,7 @@
 
 class GameUpdateLoop;
 class Tool;
-namespace Graphics { class Renderer; class Material; }
+namespace Graphics { class Renderer; class Material; class Camera; }
 namespace Save { class SaveLoad; }
 
 namespace Ext {
@@ -44,7 +44,12 @@ struct Packet {
     // ---- fix 3: the context writes made before pass 2, replayed in retail's order
     float   frameTime     = 0;   // MainLoop::Frame tail: Context::_time.x
     int64_t frameStartTicks = 0; // RENDERPIPE-1: MainLoop::_frameStartTicks of the Frame that gathered it (FrameUpdateTime)
+    // ---- SMOOTHREPLAY: the display clock's inputs (display_clock.h) ----
+    int64_t stepTicks  = 0;      // MainLoop::_deltaTime: one fixed step, the alpha's unit (System::Timer ticks)
+    bool    alphaFixed = false;  // step 1 forced the alpha (a pause): the clock is not applied
+    bool    replay     = false;  // the row's replayed frames are on for this packet (render_pipe_replay)
     int64_t gameTimeTicks = 0;   // step 2: SetTime's game time (the frame time is read at emit)
+    float   seasonStamp   = 0;   // step 2: ext.better_trees' natural growth, Context::_time.y after SetTime (0: none)
     float   weather[4]    = {};  // step 5: WeatherSimulation +0x1C -> Context +0x3B8 and pixel[4]
     float   fogNear       = 0;   // step 5: SetFog
     float   fogFar        = 0;
@@ -57,8 +62,7 @@ struct Packet {
     Graphics::Material* uiMaterial = nullptr;   // step 8's ExternalPtr<Material>
     float               view[16]   = {};        // step 10: AsMatrix of the camera's transform
     float               proj[16]   = {};        // step 10: the camera's projection
-    Tool*               tool       = nullptr;   // step 11 (null: not drawn)
-    char                toolFlag   = 0;         // step 11: UI captured or paused
+    // Step 11 carries nothing: the emit reads the current tool and its flag live (EngineOps::ToolDraw).
     bool                sharpUi    = false;     // step 12: ext.sharp_ui at record time
 
     // ---- ext.ambient_occlusion (AOCORE): the game's arm, carried by value ----
@@ -67,6 +71,28 @@ struct Packet {
     // render thread never reads the main thread's static.
     bool                 aoOn = false;
     Graphics::ExtAoFrame ao   = {};
+
+    // ---- the ground draw (MAPOVERLAYS): what GameUpdateLoop::Draw step 7 would arm the static -------------
+    // Renderer::_extGroundDraw with, carried by value; pass 2 (passes.cpp) calls it. Null = none.
+    void (*groundDraw)(Video::Context&, const Graphics::Camera&) = nullptr;
+    // The scene draw (DOF.md): what step 7 would arm Renderer::_extSceneDraw with. Null = none.
+    void (*sceneDraw)(Video::Context&, const Graphics::Camera&) = nullptr;
+
+    // ---- ext.staggered_passes (issue #253): pass 1 held the sun's shadow map -------
+    // MainHalf records SunLight::ExtTakeShadowHeld after pass 1; pass 2 hands it to
+    // SunLight::ExtShadowHoldEmit on the thread that emits, so DrawShadowMap keeps the map.
+    bool shadowHeld = false;
+
+    // ---- P13_OVERLAP (docs/android/P13_OVERLAP.md) -------------------------
+    // The items point at frozen copies (snapshot.h): the emit up to Pass2 reads
+    // nothing the steps write, and the Gate holds the rest until they are over.
+    bool overlap = false;
+    // The governor asks the main half for the copies (overlap_governor.h); the main half
+    // reports their main-thread time (us) when it built them.
+    bool    snapshot = false;
+    int64_t copyUs   = 0;
+    // The main half's own wait (the frame cap's sleep, us): idle time for the governor.
+    int64_t idleUs   = 0;
 
     // ---- the RenderPipe shadow (COMPPROF=4 only) -------------------------
     bool     hashed = false;
@@ -81,6 +107,13 @@ struct Packet {
 // `Released` is not a retail step: it marks the end of what the sim may not
 // overlap (RENDERPIPE_FENCE.md). Nothing after it reads sim, scene, UI or
 // Renderer state -- only the device, the Context and MainLoop's timing fields.
+// `Gate` is not a retail step either (P13_OVERLAP.md): with a snapshot on the
+// render thread, the next Frame's steps may start during everything before it,
+// and then the emit waits there until they are over; everything after it reads
+// live UI, tool and save-load state. SMOOTHREPLAY: while it waits it may present
+// the frame and draw pass 2 again (replayed frames); false means such a frame
+// lost the device or could not begin the next, the ops reported it, and nothing
+// is begun: the emit ends there.
 template <class Ops>
 void Emit(Ops& ops, const Packet& p) {
     ops.FrameTailTime(p);              // MainLoop::Frame: Context::_time, dirty 0x800
@@ -96,6 +129,7 @@ void Emit(Ops& ops, const Packet& p) {
     ops.WeatherContext(p);             // step 5: the four floats, dirty 0x10800, SetFog
     ops.ForceSnow(p);                  // step 5: the snow diagnostic
     ops.Pass2(p);                      // step 7: Renderer::Draw pass 2
+    if (!ops.Gate(p)) return;          // (P13_OVERLAP: no step of the next Frame runs from here)
     ops.SaveLoadDraw(p);               // step 8
     ops.SetCamera(p);                  // step 10
     ops.ToolDraw(p);                   // step 11

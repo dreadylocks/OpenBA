@@ -11,9 +11,9 @@
 // Three of them are one-liners and the fourth is a flat field-init:
 //   0x140013A60  Scenario::GetDisplayName -> String(scenario + 0x58)
 //   0x140013AA0  Scenario::GetSaveName    -> String(scenario + 0x88)
-//   0x140099130  GetLoadingSoundString    -> already inline in engine_funcs.h
+//   0x140099130  GetLoadingSoundString    -> already inline in Game/exe_bodies.h
 //   0x140098060  GameUpdateLoop ctor      -> the real class (Game/GameUpdateLoop.h)
-// (See reference_stub_comment_outlived_the_port_that_replaced_it: grep the
+// (A stub comment can outlive the port that replaced it: grep the
 // retail ADDRESS, not the stub's prose.)
 //
 // Retail body, verified against the decompile of 0x1400E0D70:
@@ -23,9 +23,9 @@
 //   if saveName is empty:
 //       GameUpdateLoop(0x160) ctor'd with the scenario's worldgen params
 //   else:
-//       SaveLoad::SetOperation(3,0); SetSaveName(saveName, 2);
+//       SaveLoad::SetOperation(kOpLoadFromFile,0); SetSaveName(saveName, 2);
 //       swap Persistence+0x90 to the DATA directory, pump SaveLoad::Update
-//       until GetOperation()==0, restore Persistence+0x90;
+//       until GetOperation()==kOpNone, restore Persistence+0x90;
 //       GameUpdateLoop ctor'd from SaveLoad::GetSaveState()
 //   then GameLoadDialogLoopT(0xb60) -> LoaderLoop(0x48) -> publish on the
 //   GAME WORLD singleton (cursor + fade on its UI at +0x98, next loop at +0xC8).
@@ -36,7 +36,7 @@
 //
 // NOTE on the publish target: retail 0x1400E0D70 always uses
 // g_pGameWorldSingleton, with no controller and no +0xC0/+0xB8 test. That is why
-// this cannot simply call WorldSetup_LoadFromSave (0x1400b49f0), whose publish
+// this cannot simply call MainMenuDialog::LoadFromSave (0x1400b49f0), whose publish
 // step branches on a controller's +0xC0. SetEngineNextLoop() is byte-for-byte
 // 0D70's tail.
 
@@ -143,6 +143,15 @@ void TutorialInstance::LoadNextScenario() {
     // The scenario list is the SAME one ScenarioDialog enumerates:
     // GameContainer +0x08, its resources at +0x20.
     Object::ExternalList* scenarioList = g_gameContainer->scenarioList.Get();
+    // NOT RETAIL (review F-113): retail reads _resources[scenIdx] with no upper bound
+    // (0x1400e0dbb: MOVSXD RDX,[RDX+0x38]; MOV RCX,[RAX+0x20]; MOV RBX,[RCX+RDX*8]);
+    // an index at or past the list's count, from a tutorial resource, ends the chain here.
+    if (!ScenarioIndexValid(scenIdx, scenarioList->_count)) {
+        fprintf(stderr, "[TutNext] scenarioIndex=%d is past the %d-entry scenario list\n",
+                scenIdx, scenarioList->_count);
+        fflush(stderr);
+        return;
+    }
     Object::External* resource = scenarioList->_resources[scenIdx];
 
     Scenario* scenario = Object::IsDerivedFromNullSafe(resource, Scenario::TypeId())
@@ -162,7 +171,7 @@ void TutorialInstance::LoadNextScenario() {
 
     System::String saveNameStr("");
     // Scenario::GetSaveName (+0x88)
-    saveNameStr = ScenarioString(scenario->_field88);
+    saveNameStr = ScenarioString(scenario->saveGame);
 
     bool hasSaveState = (saveNameStr._data != nullptr && saveNameStr.GetLength() > 0);
 
@@ -186,9 +195,9 @@ void TutorialInstance::LoadNextScenario() {
         // positionally p9/p10/p11 -> loop +0x40/+0x48/+0x50, which
         // GameUpdateLoop::Load reads back in that order. Same mapping
         // ScenarioDialog::LoadSelected documents.
-        uint32_t seedVal        = static_cast<uint32_t>(scenario->_field60);
-        uint32_t terrainSizeVal = static_cast<uint32_t>(scenario->_field64);
-        bool     disasterOff    = scenario->_field68;
+        uint32_t seedVal        = static_cast<uint32_t>(scenario->randomSeed);
+        uint32_t terrainSizeVal = static_cast<uint32_t>(scenario->terrainSize);
+        bool     disasterOff    = scenario->disasters;
 
         void* gameLoop = System::MemoryAllocator::MemAlloc(0x160, 8);
         if (gameLoop) {
@@ -211,7 +220,7 @@ void TutorialInstance::LoadNextScenario() {
         }
 
         Save::SaveLoad* saveLoad = ::Save::SaveLoad::_singleton;
-        saveLoad->SetOperation(static_cast<Save::SaveLoad::Operation>(3), 0);
+        saveLoad->SetOperation(Save::SaveLoad::kOpLoadFromFile, 0);
         saveLoad->SetSaveName(saveNameStr, 2);
 
         // Tutorial saves live inside WinData/*.pkg, so Persistence+0x90 must
@@ -225,13 +234,13 @@ void TutorialInstance::LoadNextScenario() {
         System::Filename dataDirBuf(fileSystem->GetDataDirectory());
         ::IO::Persistence::_singleton->_savePath = dataDirBuf.AsString();
 
-        int operation = static_cast<int>(saveLoad->GetOperation());
+        Save::SaveLoad::Operation operation = saveLoad->GetOperation();
         int loopCount = 0;
-        while (operation != 0) {
+        while (operation != Save::SaveLoad::kOpNone) {
             System::Time zeroTime{};
             RtSystem_Time_Ctor(&zeroTime, 0.0f);
             saveLoad->Update(zeroTime);
-            operation = static_cast<int>(saveLoad->GetOperation());
+            operation = saveLoad->GetOperation();
             ++loopCount;
         }
         fprintf(stderr, "[TutNext] SaveLoad pump finished after %d iterations\n", loopCount);
@@ -262,7 +271,7 @@ void TutorialInstance::LoadNextScenario() {
         GameUpdateLoop* engine = GameUpdateLoop::_singleton;
         UI::UserInterface* ui = engine->m_userInterface;
         ui->SetCursor(g_gameContainer->cursorHourglass);
-        ui->SetFullscreenFade(true, 0xFF000000, false);
+        ui->SetFullscreenFade(true, System::kColorBlack, false);
         engine->m_nextLoop = pOuterLoop;
     }
 

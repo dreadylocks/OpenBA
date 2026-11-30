@@ -286,17 +286,17 @@ void SetOutline(ComponentEntity* entity, bool on) {
 
 bool HasRoad(int cell) {
     Map* map = TheMap();
-    return map != nullptr && map->cells.GetData()[cell].field_0x2A != 0xFF;
+    return map != nullptr && map->cells.GetData()[cell].roadType != 0xFF;
 }
 
 bool RoadPending(int cell) {
     Map* map = TheMap();
-    return map != nullptr && map->cells.GetData()[cell].field_0x2B == 0x80;
+    return map != nullptr && map->cells.GetData()[cell].roadAlpha == 0x80;
 }
 
 uint8_t RoadType(int cell) {
     Map* map = TheMap();
-    return map != nullptr ? map->cells.GetData()[cell].field_0x2A : 0xFF;
+    return map != nullptr ? map->cells.GetData()[cell].roadType : 0xFF;
 }
 
 ComponentDescription* RoadTemplate(uint8_t type) {
@@ -324,7 +324,7 @@ ComponentDescription* RoadTemplate(uint8_t type) {
             ComponentDescription* d =
                 const_cast<ComponentDescription*>(static_cast<const ComponentDescription*>(ext));
             const CreateRoadDescription* road = d->FindDescription<CreateRoadDescription>();
-            if (road != nullptr && static_cast<uint8_t>(road->_b20) == type) {
+            if (road != nullptr && static_cast<uint8_t>(road->_index) == type) {
                 found = d;
             }
         }

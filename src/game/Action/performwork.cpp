@@ -24,7 +24,7 @@
 
 #include "PerformWork.h"
 #include "object/TypeInfo.h"
-#include "Action/exe_bodies.h"   // ActMv_* helpers
+#include "Action/exe_bodies.h"
 #include "Game/exe_constants.h"  // kRdata_*
 #include "math/Math.h"           // Math::Vector3::FromYawPitch, Math::Scalar
 #include <cstring>
@@ -43,13 +43,13 @@
 
 // ============================================================
 // Helpers, called by name (B3R)
-//   0x1400012d0 ActMv_FindComponentFamily_12d0 (Entity_FindComponent_Family)
-//   0x14010a1f0 ActMv_SetAnimation_a1f0 (AnimalComponent_impl_a1f0) -- SetAnimation
+//   0x1400012d0 ComponentEntity::FindComponent<CharacterComponent>
+//   0x14010a1f0 CharacterComponent::SetAnimation -- SetAnimation
 //               (familyComponent, animId, param3, param4)
-//   0x14010a060 ActMv_SetFacingDirection_a060 (PerformWork_helper_a060) -- SetFacingDirection
+//   0x14010a060 CharacterComponent::SetFacingDirection -- SetFacingDirection
 //               (familyComponent, vector3)
 //   import slot 0x1401512a0 ?FromYawPitch@Vector3@Math@@ -> Math::Vector3::FromYawPitch
-//   0x140116650 ActMv_CitizenBreakCheck_116650 (PerformWork_helper_6650) -- citizen break
+//   0x140116650 CitizenComponent::BreakCheck -- citizen break
 //               check (entity) -- returns bool (true = needs break)
 //
 // Float constants (Game/exe_constants.h): 0x14017214c = 1.0f, 0x1401722a0 = -180.0f
@@ -84,8 +84,8 @@ void PerformWork::Persist(IO::Stream& stream) {
 
     // The working citizen (+0x20)
     workTarget.InternalBasePtr::Serialize(ser);
-    if (workTarget.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(workTarget.Get(), CitizenComponent::TypeId())) {
+    if (!workTarget.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(workTarget, CitizenComponent::TypeId())) {
             workTarget = nullptr;
         }
     }
@@ -98,7 +98,7 @@ void PerformWork::Persist(IO::Stream& stream) {
     elapsedTime.Serialize(ser);
 
     ser.Serialize(useTool, nullptr);   // +0x40 bool
-    ser.Serialize(field44, nullptr);   // +0x44 int
+    ser.Serialize(toolType, nullptr);   // +0x44 int
 }
 
 // ============================================================
@@ -131,8 +131,8 @@ int  PerformWork::AbstractImpl(ActionStack* actionStack) {
 
     // If use tool flag is set, decrement tool durability
     if (useTool) {
-        if (workTarget->field_0xAC > 0) {
-            int32_t* toolDurability = &workTarget->field_0xAC;
+        if (workTarget->toolUses > 0) {
+            int32_t* toolDurability = &workTarget->toolUses;
             (*toolDurability)--;
             if (*toolDurability < 0) {
                 *toolDurability = 0;
@@ -212,7 +212,7 @@ PerformWork::PerformWork()
       elapsedTime{0},
       useTool(false),
       _pad41{},
-      field44(-1) {}
+      toolType(-1) {}
 
 // [3] 0x1400c9550
 // [4] 0x1400c9420
@@ -250,20 +250,20 @@ PerformWork::PerformWork(CitizenComponent* const* citizen, float animIndex, uint
     requiredTime._ticks = time;
     elapsedTime._ticks = 0;
     useTool = useToolArg;
-    field44 = param_7;
+    toolType = param_7;
     if (useToolArg) {
-        if ((*citizen)->field_0xAC < 1) {
+        if ((*citizen)->toolUses < 1) {
             // 0x1400c97d1-0x1400c97ee: comp = IsDerivedFrom(desc, CitizenDescription) ? desc
             // : null (CMOVNZ), then +0x114 is read with no test (a miss faults, as retail).
             Description* obj = workTarget->_description;
             const CitizenDescription* comp =
                 obj->IsDerivedFrom(CitizenDescription::TypeId()) ? static_cast<const CitizenDescription*>(obj)
                                                                  : nullptr;
-            // 0x1400c97fb Time(comp->_f114); 0x1400c9808 / 0x1400c9814 Time::AsSeconds on
+            // 0x1400c97fb Time(comp->toolPenalty); 0x1400c9808 / 0x1400c9814 Time::AsSeconds on
             // requiredTime and on that Time; MULSS; 0x1400c9826 Time(product) into +0x30.
             System::Time scaleTime;
             scaleTime._ticks = 0;
-            RtSystem_Time_Ctor(&scaleTime, comp->_f114);
+            RtSystem_Time_Ctor(&scaleTime, comp->toolPenalty);
             float selfSecs  = requiredTime.AsSeconds();
             float scaleSecs = scaleTime.AsSeconds();
             System::Time prod;

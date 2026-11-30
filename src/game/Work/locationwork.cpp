@@ -38,15 +38,15 @@
 //   0x14012cf10 StorageComponent_QueryCount        StorageComponent::QueryCount (the member)
 //   0x140115e60 CitizenAI_State_LongTermPlan       CitizenComponent::LongTermPlan
 //   0x140002ed0 Entity_FindComponent_Interact      ComponentEntity::FindComponent<InteractComponent>
-//   0x140122be0 FindWalkablePosition               WorkImpl_WalkablePos_122be0
-//   0x140122b00 FindWalkablePosition (sub)         WorkImpl_WalkablePosRecursive_122b00
+//   0x140122be0 FindWalkablePosition               InteractComponent::FindWalkablePos
+//   0x140122b00 FindWalkablePosition (sub)         InteractComponent::FindWalkablePosRecursive
 //   0x1400bb490 Pathfinding_WalkTowards ctor       CitizenAI_Pathfinding_WalkTowards_bb490
 //               (citizenIBP, priority, position, flag1, fScale, flag2)
 //     ⚠ This read 0x1400f8620 until 2026-08-15 — a DIFFERENT function entirely
 //     (WorkGrid_TryAssignWorkplace). It never fired before because nothing had ever
-//     CONSTRUCTED a LocationWork (see reference_registered_but_never_executed).
+//     CONSTRUCTED a LocationWork.
 //   0x1400f7100 ValidateEntity                     Work::ValidateTask
-//   0x1400c5400 CancelAllWork                      WorkBase_TaskListCleanup_c5400
+//   0x1400c5400 CancelAllWork                      ActionStack::Clear
 //   0x140002e10 FindWorkPlace                      ComponentEntity::FindComponent<WorkPlaceComponent>
 //   0x14017214c g_fUVScale (.rdata, 1.0f)          kRdata_14017214c
 //
@@ -67,13 +67,13 @@ void LocationWork::Persist(IO::Stream& stream) {
     // Create serializer (version=0)
     IO::Serializer serializer(stream, 0);
 
-    // Serialize InternalBasePtr at +0x48 (the member is raw storage, H5: LEFT)
-    _field48.InternalBasePtr::Serialize(serializer);
+    // Serialize InternalBasePtr at +0x48
+    _assignedCitizen.InternalBasePtr::Serialize(serializer);
 
-    // Validate: if _field48 is non-null, check IsDerivedFrom
-    if (_field48.Get() != nullptr) {
-        if (!Object::IsDerivedFromNullSafe(_field48.Get(), CitizenComponent::TypeId())) {
-            _field48 = nullptr;
+    // Validate: if _assignedCitizen is non-null, check IsDerivedFrom
+    if (!_assignedCitizen.IsNull()) {
+        if (!Object::IsDerivedFromNullSafe(_assignedCitizen, CitizenComponent::TypeId())) {
+            _assignedCitizen = nullptr;
         }
     }
 }
@@ -93,7 +93,7 @@ void LocationWork::Persist(IO::Stream& stream) {
 // ============================================================
 int LocationWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*/) {
     // Step 1: Already has target?
-    if (_field48.Get() != nullptr) {
+    if (_assignedCitizen.Get() != nullptr) {
         return 1;
     }
 
@@ -106,7 +106,7 @@ int LocationWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context
     }
 
     // Step 3: The InteractComponent of the workplace entity (self+0x10)
-    InteractComponent* interact = field_10->FindComponent<InteractComponent>();
+    InteractComponent* interact = _entity->FindComponent<InteractComponent>();
 
     // Step 4: Get citizen's current position: CharacterComponent (+0x278) ->
     // ModelComponent (+0x68) -> the transform's translation
@@ -157,13 +157,13 @@ int LocationWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context
     // the pattern is: (citizenIBP, priority, position, 0, g_fUVScale, flag&0xffffff00)
     CitizenAI_Pathfinding_WalkTowards_bb490(
         &citizenIBPLocal,
-        field_20,                // priority from self+0x20
+        _workId,                // priority from self+0x20
         bestPos,
         0,                       // flag1
         kRdata_14017214c,            // UV scale constant
         0);                      // flag2 (cleared upper bits)
 
-    int priority = field_20;
+    int priority = _workId;
 
     // Get work entity via vtable slot +0x50 (Slot10)
     CitizenComponent* citEntPost = *citizenIBP;
@@ -172,18 +172,18 @@ int LocationWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context
     GetTarget(&workEntity);
 
     // Set citizen flags
-    citEntPost->statusFlags |= 4;
-    citEntPost->field_0x30 = priority;
-    citEntPost->field_0xB0 = 0;
+    citEntPost->statusFlags |= Bits(CitizenStatus::TaskDone);
+    citEntPost->lastWorkId = priority;
+    citEntPost->lastErrand = CitizenErrand::None;
 
     // If the work's profession matches the citizen's (+0x1f0) and priority >= 0, set
     // the owned flag
     if (workEntity == citEntPost->profession && priority >= 0) {
-        citEntPost->happinessFlags |= 0x20000;
+        citEntPost->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
     }
 
     // Store citizen as target at +0x48
-    _field48 = *citizenIBP;
+    _assignedCitizen = *citizenIBP;
 
     return 2;
 }
@@ -194,7 +194,7 @@ int LocationWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context
 // Constructs null InternalBasePtr into +0x48 (a plain null store).
 // ============================================================
 int LocationWork::OnComplete(CitizenComponent** /*arg1*/, ComponentEntity** /*arg2*/, int /*arg3*/) {
-    _field48 = nullptr;
+    _assignedCitizen = nullptr;
     return false;
 }
 
@@ -204,7 +204,7 @@ int LocationWork::OnComplete(CitizenComponent** /*arg1*/, ComponentEntity** /*ar
 // Constructs null InternalBasePtr into +0x48 (a plain null store).
 // ============================================================
 int LocationWork::OnCancel(CitizenComponent** /*arg1*/, ComponentEntity** /*arg2*/, int /*arg3*/) {
-    _field48 = nullptr;
+    _assignedCitizen = nullptr;
     return 0;
 }
 
@@ -214,11 +214,11 @@ int LocationWork::OnCancel(CitizenComponent** /*arg1*/, ComponentEntity** /*arg2
 // If the target at +0x48 exists, cancels its action list (CharacterComponent +0x48).
 // ============================================================
 int LocationWork::Cleanup() {
-    if (_field48.Get() == nullptr) {
+    if (_assignedCitizen.Get() == nullptr) {
         return 0;
     }
 
-    CitizenComponent* targetEntity = _field48.Get();
+    CitizenComponent* targetEntity = _assignedCitizen.Get();
     targetEntity->character->actionStack.Clear();
     return 0;
 }
@@ -231,7 +231,7 @@ int LocationWork::Cleanup() {
 // Returns true if valid (or no target).
 // ============================================================
 int LocationWork::Validate() {
-    CitizenComponent* targetIBP = _field48.Get();
+    CitizenComponent* targetIBP = _assignedCitizen.Get();
 
     if (targetIBP == nullptr) {
         return true;  // No target — considered valid (nothing to invalidate)
@@ -242,7 +242,7 @@ int LocationWork::Validate() {
 
     if (!stillValid) {
         // Clear the target (a null InternalBasePtr)
-        _field48 = nullptr;
+        _assignedCitizen = nullptr;
         return false;
     }
 
@@ -252,11 +252,11 @@ int LocationWork::Validate() {
 
 // ============================================================
 // LocationWork::Slot10 (0x1400efb40) — the entity's (+0x10) WorkPlaceComponent
-// (0x140002e10), its profession (+0x48) into the return slot (void* in Work.h's
-// slot: LEFT). IDENTICAL to HuntWork/PastureWork Slot10.
+// (0x140002e10), its profession (+0x48) into the return slot. IDENTICAL to
+// HuntWork/PastureWork Slot10.
 // ============================================================
 Profession** LocationWork::GetTarget(Profession** outPtr) {
-    WorkPlaceComponent* workPlace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workPlace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workPlace->profession;
     return outPtr;
 }
@@ -266,18 +266,19 @@ Profession** LocationWork::GetTarget(Profession** outPtr) {
 // Slot 5 is Work's (0x1400f7540, `XOR AL,AL; RET`): the old dead
 // LocationWork_Execute_Impl copy of it is gone.
 // ============================================================
-// Slot12 (+0x60) — retail 0x1400efae0, this class's own `RET 0` (every other Work
-// table shares 0x140006b10). The same behaviour; declared so the table matches.
+// Slot12 (+0x60) — retail 0x1400efae0, this class's own `RET 0` (ConsumeProduce and Pickup
+// have their own [12] too; the other Work tables share 0x140006b10). The same behaviour;
+// declared so the table matches.
 void LocationWork::Slot12(int /*version*/) {}
 
 
 // ============================================================
 // LocationWork::Slot11 (0x1400295a0) — checks +0x48 != 0
 // Returns true if target entity reference is non-null.
-// Too small to hook (10 bytes).
+// 10 bytes.
 // ============================================================
 int LocationWork::GetPriority() {
-    return _field48.Get() != nullptr ? 1 : 0;
+    return _assignedCitizen.Get() != nullptr ? 1 : 0;
 }
 // ~LocationWork is defaulted: the LocationWork then Work stamps and `~Internal` are the
 // compiler's chain — all retail's 0x14002a850 does before the free.
@@ -285,10 +286,10 @@ int LocationWork::GetPriority() {
 
 // Ctor — the bytes the tree's factory built (Work_GenericCtor): the Work base init,
 // the leaf field zeroed. The stamps are the compiler's.
-LocationWork::LocationWork() : Work(), _field48(nullptr) {
+LocationWork::LocationWork() : Work(), _assignedCitizen(nullptr) {
 }
 
-LocationWork::LocationWork(ComponentEntity* const* pEntityIBP) : Work(pEntityIBP), _field48(nullptr) {
+LocationWork::LocationWork(ComponentEntity* const* pEntityIBP) : Work(pEntityIBP), _assignedCitizen(nullptr) {
 }
 
 // ============================================================

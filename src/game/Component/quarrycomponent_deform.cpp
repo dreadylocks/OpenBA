@@ -24,15 +24,15 @@
 // Same shape as the tunnel TerraformComponent carve, and it reuses that wave's
 // heightmap idiom deliberately (see src/game/Component/terraformcomponent.cpp).
 //
-// Closure — every callee was already ported AND registered by an earlier wave:
-//   0x14000b630 FindComponent<Decal>   (reg_destroy_sm)
-//   0x14000b6f0 FindConsumeProduce     (reg_action_child_ctors2)
-//   0x140003f60 FindComponent<Model>   (reg_action_cnr)
-//   0x140004680 FindComponent<Map>     (reg_component_nature)
+// Closure — the callees, by retail address:
+//   0x14000b630 FindComponent<Decal>
+//   0x14000b6f0 FindConsumeProduce
+//   0x140003f60 FindComponent<Model>
+//   0x140004680 FindComponent<Map>
 //   0x14009f3e0 MapGetTerrainPos       (mapquery)
-//   0x1400aaa20 cell-quad ray          (reg_pf_road)   0x1400aa810 ray/tri (reg_pf_geom)
-//   0x1400ab150 region recalc          (reg_component_gap_D)
-//   0x1400a8c90 fine-cell dirty        (reg_pf_road)   0x1400a6fe0 pf cmd2 (reg_pf_astar)
+//   0x1400aaa20 cell-quad ray          0x1400aa810 ray/tri
+//   0x1400ab150 region recalc
+//   0x1400a8c90 fine-cell dirty        0x1400a6fe0 pf cmd2
 //
 // Decompiled from Application-x64.exe; the slope test and the cell-stamp tail are
 // pinned against the disassembly (see the notes at each site).
@@ -47,7 +47,7 @@
 #include "Game/terrain_sidecar.h"
 #include "Object/factory_registration.h"
 #include "picking/PickingMesh.h"   // ENDGAME B.3.7 callers (K2)
-#include "Action/exe_bodies.h"      // Pf_CellQuadRay_aa20
+#include "Action/exe_bodies.h"
 #include "Action/PathSearch.h"       // RegionGraph::MarkCellDirty
 #include "Game/PathfinderThread.h"   // PathfinderThread::SetCellTerrain
 #include "Component/ModelComponent.h"
@@ -144,33 +144,27 @@ void QuarryDecalResume(DecalComponent* decal) {
 // The clamp is what makes the pit deepen: `depth` starts at _initialDepth (-1.4) and
 // falls toward _maxDepth (-7.0), so as it drops, progressively more of the floor
 // mesh's low geometry is allowed through and the floor sinks.
+//
+// As retail: the description is narrowed with IsDerivedFrom (null when it is not a
+// QuarryDescription) and its +0x20 read untested; the ModelComponent, the world's
+// terrain (+0x110), the mesh and the height array are all used with no test.
 void QuarryComponent::ApplyDepth(float depth) {
     Description* descRaw = _description;
-    const uint32_t tidDesc = QuarryDescription::TypeId();
-    if (tidDesc == 0) { QuarryBail("ApplyDepth", "QuarryDescription type id is 0"); return; }
-    if (!descRaw || !descRaw->IsDerivedFrom(tidDesc)) {
-        QuarryBail("ApplyDepth", "component +0x18 is not a QuarryDescription"); return;
-    }
-    QuarryDescription* desc = static_cast<QuarryDescription*>(descRaw);
+    QuarryDescription* desc = descRaw->IsDerivedFrom(QuarryDescription::TypeId())
+        ? static_cast<QuarryDescription*>(descRaw) : nullptr;
 
-    ModelComponent* model = _entity ? _entity->FindComponent<ModelComponent>() : nullptr;   // 0x140003f60
-    if (!model) { QuarryBail("ApplyDepth", "owner has no ModelComponent (finder 0x140003f60 returned null)"); return; }
+    ModelComponent* model = _entity->FindComponent<ModelComponent>();   // 0x140003f60
 
     // Retail copy-constructs a Transform on the stack (??0Transform@Math@@QEAA@AEBV01@@Z,
     // slot 0x140151418) from the ModelComponent's transform.
     const Math::Transform xform(model->transform);
 
-    if (GameUpdateLoop::_singleton == nullptr) return;
-    WorldGeometry* terrain = GameUpdateLoop::_singleton->m_worldGeometry;
-    if (!terrain) { QuarryBail("ApplyDepth", "gameWorld+0x110 terrain grid null"); return; }
-
-    const Picking::PickingMesh* mesh = desc->_floorMesh;
-    if (!mesh) { QuarryBail("ApplyDepth", "desc+0x20 _floorMesh is null"); return; }
+    const Picking::PickingMesh* mesh = desc->_floorMesh;   // +0x20
+    WorldGeometry* terrain = GameUpdateLoop::_singleton->m_worldGeometry;   // +0x110
 
     int16_t* heightArray = terrain->_heights.data;   // +0xD8 the height array
-    const int       stride      = terrain->_fieldD0;
+    const int       stride      = terrain->_heightRowStride;
     const float     half        = static_cast<float>(terrain->_gridSize >> 1);
-    if (!heightArray) { QuarryBail("ApplyDepth", "terrainGrid+0xD8 heightmap null"); return; }
 
     // Picking::PickingMesh::Vertices (import slot 0x140151478) — a reference return.
     const int vertCount = mesh->Vertices(0).GetSize();
@@ -178,12 +172,11 @@ void QuarryComponent::ApplyDepth(float depth) {
     for (int i = 0; i < vertCount; ++i) {
         // Re-query per iteration exactly as retail does.
         const ::Vector3* data = mesh->Vertices(0).GetData();
-        if (!data) break;
 
         // Transform::operator*(const Vector3&) — slot 0x140151470. LEFT: the picking
         // mesh's element is the global engine Vector3, Math::Vector3's layout twin.
         const Math::Vector3 world =
-            xform * data[i];   // ::Vector3 is Math::Vector3 (engine/types/common.h alias)
+            xform * data[i];   // ::Vector3 is Math::Vector3 (engine/global_types.h alias)
 
         float z = world.z;
         if (z < depth) z = depth;          // floor clamp — this IS the progressive dig
@@ -242,7 +235,7 @@ void QuarryComponent::OnMessage(int /*message*/, void* /*data*/, uint32_t /*arg0
     if (!qDesc) { QuarryBail("Slot15", "no QuarryDescription in the entity description list"); return; }
 
     const int produced = cp->consumeState;   // +0x68: the production count this sink reads
-    const int maxProd  = cpDesc->_i48;       // +0x48 _maximumProduction
+    const int maxProd  = cpDesc->_maximumProduction;       // +0x48 _maximumProduction
     // Retail divides unguarded; _maximumProduction is authored non-zero on every quarry
     // template. Guarded only because a zero here would be OUR resolution failure.
     if (maxProd == 0) { QuarryBail("Slot15", "cpDesc+0x48 _maximumProduction is 0"); return; }
@@ -319,13 +312,13 @@ void QuarryComponent::OnMessage(int /*message*/, void* /*data*/, uint32_t /*arg0
                 if (!(probe[2] < s_slopeCut)) continue;
 
                 MapCell* cell = &tileData[static_cast<int64_t>(cellIdx)];
-                const uint8_t  oldType = cell->terrainType;
+                const uint8_t  oldType = static_cast<uint8_t>(cell->terrainType);
                 const uint32_t oldMask = 1u << (oldType & 0x1f);
                 // newType 5 always lands in 0x1e0, so f2f0's two-sided boundary rule
                 // reduces to "was the old type in 0xe1f" — which is what retail inlines.
-                const uint8_t dirty = ((oldMask & 0xe1f) != 0) ? 1u : 0u;
-                tileGrid->field_0xA2 |= dirty;
-                cell->terrainType = 5;
+                const uint8_t dirty = ((oldMask & Bits(PathBits::Walk)) != 0) ? 1u : 0u;
+                tileGrid->zonesStale |= dirty;
+                cell->terrainType = PathType::Immovable;
                 TerrainSidecar::NoteWrite(cell);   // [terrain sidecar] mirror
                 CellStamp::NoteWrite(cell);   // [AMBMEMO] cell write clock
 
@@ -335,7 +328,7 @@ void QuarryComponent::OnMessage(int /*message*/, void* /*data*/, uint32_t /*arg0
                 }
                 PathfinderThread* pfThread = tileGrid->pathfinder;
                 if (pfThread)
-                    pfThread->SetCellTerrain(static_cast<int>(cellIdx), 5);   // 0x1400a6fe0 (Pf_EnqueueCmd2_a6fe0's body)
+                    pfThread->SetCellTerrain(static_cast<int>(cellIdx), ToUnderlying(PathType::Immovable));   // 0x1400a6fe0 (Pf_EnqueueCmd2_a6fe0's body)
 
                 // MapCell::occupant (+0x08) is the ENTITY raster — the quarry claims the dug cell.
                 cell->occupant = entity;

@@ -23,7 +23,7 @@
 //
 // The helpers the slots call (show-listed 0x1400e29f0, open-highlight
 // 0x1400e2700, set-all-flags 0x1400e2330, find-highlight 0x1400e24f0) are
-// ported in tutorial_wave.cpp and reached through engine_funcs' fn_TSD_*.
+// the non-virtual members below, defined in tutorial_wave.cpp.
 // ============================================================================
 
 #include <cstddef>
@@ -62,6 +62,12 @@ public:
     Object::InternalPtr<UI::DialogInstance> FindHighlightDialog(); // 0x1400e24f0
     void OpenHighlightDialog(char checkExisting);                  // 0x1400e2700
     void ShowListedElements();                                     // 0x1400e29f0
+
+    // OpenHighlightDialog's toolbar-cell test: the template bucket's entity count
+    // against toolbarIndex (0x1400e2805: `CMP EAX,[RDI+0x70]; JLE`).
+    // NOT RETAIL (review F-114): retail tests `count > index` only; a negative
+    // toolbarIndex from a tutorial resource read before the entity array.
+    static bool ToolbarCellInRange(int count, int index) { return index >= 0 && count > index; }
 
     // The +0x40 String. Defined in tutorialsetupdialog.cpp.
     System::String& HighlightPath();

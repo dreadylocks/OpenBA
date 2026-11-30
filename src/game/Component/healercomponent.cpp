@@ -6,7 +6,7 @@
 //
 // Vtable at 0x140159730:
 //   [3] Shutdown  = 0x14004aeb0 -- two empty serializer blocks
-//   [7] OnCreate  = 0x14004ae70 -- registers with healer list
+//   [7] OnRemove  = 0x14004ae70 -- erases from the healer list
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
@@ -26,7 +26,7 @@
 
 // FUN_140003110 was Collection::Array<void*>::SetSize(n, fill) monomorphised
 // into the exe (ENDGAME B.3.2 step 2) — converted at its call site below.
-// DAT_1401c3dd8 (the game world) is engine_funcs' g_pGameWorldSingleton.
+// DAT_1401c3dd8 (the game world) is GameUpdateLoop::_singleton.
 
 // ============================================================
 // HealerComponent::OnRemove (vtable slot [7], 0x14004ae70) — the member below
@@ -120,15 +120,15 @@ static void HealerComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = HealerCtrlDispatch::table;
     if (t.count != 0) return;                      // idempotent
-    TableRegisterState(t, 2, &Healer_StateBuiltEnter,
+    TableRegisterState(t, BuildingState::Built, &Healer_StateBuiltEnter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 13, nullptr);
-    TableRegisterState(t, 3, &Healer_StateDemolishEnter,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Producing, nullptr);
+    TableRegisterState(t, BuildingState::Demolish, &Healer_StateDemolishEnter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
 }
 static const bool s_healerStateTableBuilt = (HealerComponent_PopulateStateTable(), true);
 
@@ -173,8 +173,5 @@ void HealerComponent::OnRemove() {
             town->healers.Remove(self);   // 0x140002cc0
     }
 }
-
-// Doors kept for their by-address rows (B.3.8): standalone/reg_cemetery_healer_serialize.cpp
-// (0x14004aeb0) and standalone/reg_town_services.cpp (0x14004ae70).
 
 DEFINE_EXE_TYPE(HealerComponent, "ControllerComponent")

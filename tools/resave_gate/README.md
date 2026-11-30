@@ -11,6 +11,14 @@ Run it under `tools/game_dir_lock.sh` (or a dir from `tools/game_dirs.sh`). It n
 golden was cut against md5 `68f99e06e6cdce6c17a8fb06e867b2c8`, a copy of the 2026-09-12
 autosave; copy any save to that name and delete the golden to start over). Exit 0 is PASS.
 
+## The golden was re-cut on 2026-11-03 (review F-186, PR #135) -- same fixture
+Golden md5 `971aaec2cf95f5f730bb1cd1a4fa8428` -> `4986645d9649c3e4a6bc9d8aed9f5b03` (23,453,453 bytes, size
+unchanged, the same `Gate.sav`). WHY: `EntityList::Serialize` (retail 0x1400c462c) sign-extends the 24-bit bucket
+index in `_handle` (`SHL ECX,8 / SAR ECX,8`); the port zero-extended it, so every entity with bucket index -1
+saved `FF FF FF 00` where retail saves `FF FF FF FF`. The whole diff is 3,334 single-byte `00 -> FF` runs in
+that field (offsets 13,833,058..14,380,719, 20 / 40-byte entity-record strides); nothing else moved. The old
+golden carried the port's bytes. Reproduced on two runs before the re-cut.
+
 ## The class C golden: GateRestrictedFoods (2026-10-21, block EXTHOSTS)
 
 DESIGN.md's Gates ask every shipped class C extension for its own golden. `GateRestrictedFoods.sav`
@@ -25,6 +33,19 @@ save's own manifest decides the B / C set):
 Golden md5 `a5a1dc485139a26f3190cfcf89f9d350` (23,440,348 bytes), mods parked; PASS on the run after
 NEW-GOLDEN. A change to the restricted_foods payload or the toolbar host record is a DIFF here and a
 PASS on `Gate`.
+
+## The class C golden: GateWalkOnIce (2026-11-07, WINTERICE.md section 5)
+
+`GateWalkOnIce.sav` (in the save directory, beside `Gate.sav`; md5 `8d09e149a9505b87060183d757962d8a`) is
+a new seed town played at speed 10 with only `ext.walk_on_ice` requested among the B / C rows (and
+`ext.winter_ice` at its default), autosaved on the first frame its lake was walkable (9709 cells). Its
+tail carries the `walk_on_ice` record: the two ice fronts and the walk set as runs of cells. Run it under
+the forced all-on profile, as GateRestrictedFoods:
+
+    GATE_PROFILE=/profile:all tools/resave_gate/resave_gate.sh GateWalkOnIce
+
+Golden md5 `9a70f72514b73d63a8b29d2d1bcf400f` (23,322,111 bytes, tail 1,248); PASS on the run after
+NEW-GOLDEN. A change to the walk_on_ice payload is a DIFF here and a PASS on `Gate`.
 
 ## The golden was re-cut on 2026-10-11 (Phase D.4 close, row 1286) -- same fixture
 

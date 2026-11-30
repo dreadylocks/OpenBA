@@ -13,7 +13,7 @@
 
 // The runtime type headers come FIRST: they pull src/engine/volume/Volume.h,
 // whose global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()`
-// once <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 batch I2.
+// once <windows.h> has been seen.  ENDGAME B.3.5 batch I2.
 #include "ui/TextElement.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "ui/ComboElement.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "ui/NumberElement.h"   // ENDGAME B.3.6 UI callers (K2)
@@ -59,15 +59,15 @@
 #include "engine/MainLoop.h"   // ENDGAME B.3.9 SS2: Engine::MainLoop::_singleton
 #include "video/Context.h"     // Video::Context's submit counters (+0x2150..+0x215C)
 #include "Component/exe_bodies.h"             // B3R: the bodies called by name
-#include "Action/exe_bodies.h"                // B3R: Pf_RecursiveChildSum_123070
+#include "Action/exe_bodies.h"
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
-#include "Component/firecomponent_funcs.h"    // B3R: FireComponent_Ignite_610
-#include "Component/diseasecomponent_funcs.h" // B3R: DiseaseComp_Infect
+#include "Component/firecomponent_funcs.h"    // FireComponent::Ignite (Component/FireComponent.h)
+#include "Component/diseasecomponent_funcs.h" // DiseaseComponent::Infect (Component/DiseaseComponent.h)
 #include "Entity/CitizenBehavior.h"            // B4 DLG-a: the town lists
 #include "Component/PastureComponent.h"
 #include "Component/PopulationComponent.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 #include "ui/SliderElement.h"          // B4 DLG-a: the typed DebugUI fields
 #include "ui/CheckElement.h"
 #include "ui/ImageElement.h"
@@ -78,6 +78,9 @@
 #include "Game/WeatherParticleGeometry.h"
 #include "Game/ProfessionList.h"
 #include "Game/Calendar.h"              // GameUpdateLoop::m_dayCounter
+#include "ext/registry.h"                 // Ext::Fix().debug_spawn_origin
+#include "ext/debug_spawn_origin/debug_spawn_origin.h"
+#include "ext/debug_spawn_origin/debug_spawn_origin_rule.h"
 #include "Game/WeatherSimulation.h"     // GameUpdateLoop::m_weather
 #include "Game/Weather.h"               // EnvironmentDescription::WeatherChoice::weather
 #include "Component/DiseaseComponent.h" // DiseaseComponent::Infect
@@ -100,7 +103,7 @@ static int DebugUI_GetMonthFromTime_Impl(const Calendar* weatherMgr) {
 
 // The weather simulation (GameUpdateLoop +0x130, 0x78 bytes; Game/WeatherSimulation.h):
 // +0x00 the ExternalPtr<EnvironmentDescription> (the Environment.rsc keyframe
-// table), +0x10 an int state, +0x50 the per-weather particle geometries.
+// table), +0x10 the WeatherType (weatherType), +0x50 the per-weather particle geometries.
 
 // DebugUI::SetDayLighting (FUN_140061780)
 // Reads one month's lighting keyframe from the environment, writes the sliders.
@@ -222,9 +225,8 @@ void DebugUI::OnDrawComboChanged() {
 // Original: 0x1400608A0
 // ============================================================
 void DebugUI::OnWeatherComboChanged() {
-    // The DrawGeometry ctor / init are 0x1400d3f10 WeatherParticle_GeoCtor and
-    // 0x1400d3f80 WeatherParticle_Config, called by name (B3R; the old
-    // "not reimplemented" bail-out never ran: both are registered).
+    // The DrawGeometry ctor / init are 0x1400d3f10 (WeatherParticleGeometry's ctor) and
+    // 0x1400d3f80 (WeatherParticleGeometry::Configure), called by name.
 
     // Get selected combo index
     int selectedIdx = comboWeather->_currentItem;
@@ -253,7 +255,7 @@ void DebugUI::OnWeatherComboChanged() {
                 void* geomMem = System::MemoryAllocator::MemAlloc(0xf0, 8);
                 WeatherParticleGeometry* geometry = nullptr;
                 if (geomMem) {
-                    // 0x1400d3f10, the ctor (WeatherParticle_GeoCtor's body; its null
+                    // 0x1400d3f10, the WeatherParticleGeometry ctor (its null
                     // test is the `if` above)
                     geometry = ::new (geomMem) WeatherParticleGeometry();
                 }
@@ -267,8 +269,8 @@ void DebugUI::OnWeatherComboChanged() {
                 Graphics::Scene* graphicsScene = world->m_graphicsScene;
                 graphicsScene->AddGlobalObject(geometryArray[i]);
 
-                // Reset state to 0 (showing)
-                drawMgr->field_0x10 = 0;
+                // Showing: the weather is Rain
+                drawMgr->weatherType = WeatherType::Rain;
 
                 // 0x1400609a4-0x140060b4f: an entry with a sound template (the
                 // WeatherChoice's description) gets its sound entity: built from the
@@ -307,21 +309,21 @@ void DebugUI::OnWeatherComboChanged() {
             if (geometry != nullptr) {
                 // Fade direction -1.0f (0xbf800000) to hide
                 geometry->_fadeDirection = -1.0f;
-                // Set state to 3 (hiding)
-                drawMgr->field_0x10 = 3;
+                // Hiding: the weather is Sunny
+                drawMgr->weatherType = WeatherType::Sunny;
             }
         }
     }
 }
 
-// SetEngineNextLoop — now inline in engine_funcs.h as SetEngineNextLoop()
-// (was static SetEngineNextLoop_Impl here, promoted to shared inline)
+// SetEngineNextLoop is GameUpdateLoop::SetEngineNextLoop (Game/GameUpdateLoop.h, defined in
+// Game/worldsetup_reload.cpp).
 
 // ============================================================
 // Game_DestroyAllRawMaterials (FUN_140060000)
 // Iterates ExternalFactory for all entities with ComponentDescription (DAT_1401c7318).
 // For each entity, searches components for RawMaterialDescription (DAT_1401c7cb8).
-// If found, destroys the entity via Game_DestroyEntity.
+// If found, registers the description with the town (CitizenBehavior::RegisterRawMaterial).
 // ============================================================
 static void Game_DestroyAllRawMaterials_Impl() {
     ::Object::ExternalFactory* factory = ::Object::ExternalFactory::_singleton;
@@ -348,11 +350,8 @@ static void Game_DestroyAllRawMaterials_Impl() {
                 Description* rawComp = compArray[i];
                 bool isRawMat = ::Object::IsDerivedFromNullSafe(rawComp, RawMaterialDescription::TypeId());
                 if (isRawMat && rawComp != nullptr) {
-                    // Destroy the entity (re-read the list from the global each time)
-                    // The door was named fn_Game_DestroyEntity; it is bound to
-                    // 0x140091e60 RawMaterialComponent_RegisterRawMaterial (B3R: the
-                    // binding decides, INVENTORY_E §5.8).
-                    // (RawMaterialComponent_RegisterRawMaterial's member.)
+                    // Register the description with the town (re-read the list from the
+                    // global each time): 0x140091e60 CitizenBehavior::RegisterRawMaterial.
                     GameUpdateLoop::_singleton->m_citizenList->RegisterRawMaterial(buildEntity);
                 }
                 break;
@@ -395,34 +394,101 @@ static void Game_SpawnItemsInStorage_Impl() {
 
             // Spawn one item
             AnimalComponent* noParent = nullptr;   // the InternalBasePtr(nullptr) retail builds
-            storage->SpawnLivestock(&noParent);   // 0x140128670 (door misnamed fn_StorageComponent_SpawnItem)
+            storage->SpawnLivestock(&noParent);   // 0x140128670
         }
     }
 }
 
 // ============================================================
+// Game_SpawnCitizens' new citizen (inlined in retail 0x140060380): a homeless citizen of
+// random gender and age placed at `position` and registered. Shared by the use-node path and
+// fix.debug_spawn_origin's origin path, so both make the same citizen.
+// ============================================================
+static void Game_SpawnCitizenAt(System::Random* random, const Math::Vector3* position) {
+    // Random gender
+    uint32_t gender = random->Rand(static_cast<uint32_t>(2));
+    uint32_t genderFlag = (gender != 0) ? 1 : 0;
+
+    // Load citizen template
+    System::Filename filenameBuf("Template/Citizen.rsc");
+    ::Object::External* extTemplate =
+        ::Object::ExternalFactory::_singleton->FindOrLoadAs<::Object::External>(filenameBuf);
+
+    // Determine entity description (RDI in disasm)
+    // If extTemplate is null, use null.
+    // If non-null, IsDerivedFrom check; use result (may be null).
+    ComponentDescription* entityDesc = nullptr;
+    if (extTemplate == nullptr) {
+        entityDesc = nullptr;
+    } else {
+        bool isBuildDesc = ::Object::IsDerivedFromNullSafe(extTemplate, ComponentDescription::TypeId());
+        entityDesc = isBuildDesc ? static_cast<ComponentDescription*>(extTemplate) : nullptr;
+    }
+
+    // Allocate and create entity (0x48 bytes)
+    ComponentEntity* memBlock = static_cast<ComponentEntity*>(System::MemoryAllocator::MemAlloc(0x48, 8));
+    ComponentEntity* newEntity = nullptr;
+    if (memBlock != nullptr) {
+        newEntity = ::new (memBlock) ComponentEntity(entityDesc);   // 0x1400c3720
+    }
+
+    // Find the CitizenComponent (DAT_1401c7158) on the new entity:
+    // FindComponent<CitizenComponent> inlined in retail.
+    CitizenComponent* citizen = newEntity->FindComponent<CitizenComponent>();
+
+    // Get CitizenDescription (DAT_1401c7190) from Component::_description
+    Description* citDescRaw = citizen->_description;
+    bool isCitDesc = ::Object::IsDerivedFromNullSafe(citDescRaw, CitizenDescription::TypeId());
+    CitizenDescription* citDesc = isCitDesc ? static_cast<CitizenDescription*>(citDescRaw) : nullptr;
+
+    // Get profession list from game (re-read global)
+    Profession* profList = GameUpdateLoop::_singleton->m_professionList->laborerProfession;
+
+    // Null parent InternalBasePtr
+    CitizenComponent* parentIBP = nullptr;
+
+    // Read age range from CitizenDescription (+0x50 / +0x54)
+    float minAge = citDesc->minPregnancyAge;
+    float randAge = random->RandFloat();
+    float maxAge = citDesc->maxPregnancyAge;
+    float age = randAge * (maxAge - minAge) + minAge;
+
+    citizen->Initialize(position,
+                        genderFlag, '\0',
+                        age, '\x01', parentIBP,
+                        profList);   // 0x140117080
+
+    // Register entity with entity manager
+    // Use the new entity (the InternalBasePtr value) as the entity ref
+    Object::InternalPtr<ComponentEntity> entityRef = newEntity;
+    GameUpdateLoop::_singleton->m_entityList->RegisterEntity(&entityRef,
+                                                             entityDesc->_category);   // 0x1400c48a0
+}
+
+// ============================================================
 // Game_SpawnCitizens (FUN_140060380)
-// Spawns up to 4 new citizens at buildings that have residence
-// components with available capacity. Iterates all buildings,
-// spawning multiple citizens per building until full or 4 total.
+// Spawns up to 4 new citizens at the use nodes of the storage locations'
+// InteractComponents. Iterates all storage locations, spawning multiple
+// citizens per building until its nodes are used or 4 total.
 // ============================================================
 static void Game_SpawnCitizens_Impl() {
     GameUpdateLoop* game = GameUpdateLoop::_singleton;
     System::Random* random = game->m_random;
     // The building list: CitizenBehavior +0x00 / +0x08.
     CitizenBehavior* town = DebugUI_Town();
-    int buildingCount = town->field_0x00._size;
+    int buildingCount = town->storageLocations._size;
 
     if (buildingCount == 0) return;
 
     int spawnedTotal = 0; // R13D — total citizens spawned across all buildings
     do {
+        int placedThisPass = 0;   // NOT RETAIL: fix.debug_spawn_origin's test below
         // Inner loop: scan all buildings
         int buildIdx = 0; // local_res10
         if (buildingCount > 0) {
             do {
                 // The building (the array is re-read per pass)
-                ComponentEntity* building = town->field_0x00._data[buildIdx].Get();
+                ComponentEntity* building = town->storageLocations._data[buildIdx].Get();
 
                 if (building != nullptr) {
 
@@ -450,9 +516,7 @@ static void Game_SpawnCitizens_Impl() {
                                 int si = 0;
                                 do {
                                     const Object::InternalPtr<InteractComponent>* pChild = childArrayBase + si;
-                                    // 0x140123070 InteractNodeCount (the forwarder
-                                    // Pf_RecursiveChildSum_123070's body; door misnamed
-                                    // fn_ResidenceComponent_GetOccupantCount)
+                                    // 0x140123070 InteractComponent::NodeCount
                                     int occResult = pChild->Get()->NodeCount(0);
                                     capacityAccum += occResult;
                                     si++;
@@ -464,8 +528,7 @@ static void Game_SpawnCitizens_Impl() {
 
                             // Get spawn point for this slot
                             Vector3Slot spawnPos;
-                            // 0x140122e20 Pf_EntityResolvePos_2e20 (door misnamed
-                            // fn_ResidenceComponent_GetSpawnPoint)
+                            // 0x140122e20 InteractComponent::NodePosition
                             resComp->NodePosition(&spawnPos.v, 0, spawnedHere, nullptr);
 
                             // Check if we've reached the global limit of 4
@@ -477,71 +540,8 @@ static void Game_SpawnCitizens_Impl() {
                             }
 
                             spawnedTotal++;
-                            // Save spawnedTotal (R13D saved to stack, reused for gender)
-                            int savedSpawnedTotal = spawnedTotal;
-
-                            // Random gender
-                            uint32_t gender = random->Rand(static_cast<uint32_t>(2));
-                            uint32_t genderFlag = (gender != 0) ? 1 : 0;
-
-                            // Load citizen template
-                            System::Filename filenameBuf("Template/Citizen.rsc");
-                            ::Object::External* extTemplate =
-                                ::Object::ExternalFactory::_singleton->FindOrLoadAs<::Object::External>(filenameBuf);
-
-                            // Determine entity description (RDI in disasm)
-                            // If extTemplate is null, use null.
-                            // If non-null, IsDerivedFrom check; use result (may be null).
-                            ComponentDescription* entityDesc = nullptr;
-                            if (extTemplate == nullptr) {
-                                entityDesc = nullptr;
-                            } else {
-                                bool isBuildDesc = ::Object::IsDerivedFromNullSafe(extTemplate, ComponentDescription::TypeId());
-                                entityDesc = isBuildDesc ? static_cast<ComponentDescription*>(extTemplate) : nullptr;
-                            }
-
-                            // Allocate and create entity (0x48 bytes)
-                            ComponentEntity* memBlock = static_cast<ComponentEntity*>(System::MemoryAllocator::MemAlloc(0x48, 8));
-                            ComponentEntity* newEntity = nullptr;
-                            if (memBlock != nullptr) {
-                                newEntity = ::new (memBlock) ComponentEntity(entityDesc);   // 0x1400c3720
-                            }
-
-                            // Find the CitizenComponent (DAT_1401c7158) on the new entity:
-                            // FindComponent<CitizenComponent> inlined in retail.
-                            CitizenComponent* citizen = newEntity->FindComponent<CitizenComponent>();
-
-                            // Get CitizenDescription (DAT_1401c7190) from Component::_description
-                            Description* citDescRaw = citizen->_description;
-                            bool isCitDesc = ::Object::IsDerivedFromNullSafe(citDescRaw, CitizenDescription::TypeId());
-                            CitizenDescription* citDesc = isCitDesc ? static_cast<CitizenDescription*>(citDescRaw) : nullptr;
-
-                            // Get profession list from game (re-read global)
-                            Profession* profList = GameUpdateLoop::_singleton->m_professionList->field_0x30;
-
-                            // Null parent InternalBasePtr
-                            CitizenComponent* parentIBP = nullptr;
-
-                            // Read age range from CitizenDescription (+0x50 / +0x54)
-                            float minAge = citDesc->minPregnancyAge;
-                            float randAge = random->RandFloat();
-                            float maxAge = citDesc->maxPregnancyAge;
-                            float age = randAge * (maxAge - minAge) + minAge;
-
-                            citizen->Initialize(&spawnPos.v,
-                                                      genderFlag, '\0',
-                                                      age, '\x01', parentIBP,
-                                                      profList);   // 0x140117080
-
-                            // Register entity with entity manager
-                            // Use the new entity (the InternalBasePtr value) as the entity ref
-                            Object::InternalPtr<ComponentEntity> entityRef = newEntity;
-                            GameUpdateLoop::_singleton->m_entityList->RegisterEntity(&entityRef,
-                                                         entityDesc->_category);   // 0x1400c48a0
-
-                            // Restore spawnedTotal
-                            spawnedTotal = savedSpawnedTotal;
-
+                            Game_SpawnCitizenAt(random, &spawnPos.v);
+                            placedThisPass++;
                             spawnedHere++;
                         } // while(true) — per-building spawn loop
                     }
@@ -550,16 +550,28 @@ static void Game_SpawnCitizens_Impl() {
                 // Advance to next building
                 buildIdx++;
                 // Re-read building count (may change if entities are added)
-                buildingCount = town->field_0x00._size;
+                buildingCount = town->storageLocations._size;
             } while (buildIdx < buildingCount);
+        }
+        // FIX debug_spawn_origin (docs/retail_bugs.md section 29): a pass that placed nobody (no
+        // storage has a use node, e.g. only stockpiles) repeats for ever in retail and the game
+        // hangs; with the row on the rest are placed by the world origin and the press ends.
+        if (Ext::DebugSpawnOrigin::PlaceAtOrigin(Ext::Fix().debug_spawn_origin, placedThisPass)) {
+            Math::Vector3 origin;
+            if (Ext::DebugSpawnOrigin::OriginSpawnPoint(&origin)) {
+                for (int i = spawnedTotal; i < Ext::DebugSpawnOrigin::kSpawnCount; i++) {
+                    Game_SpawnCitizenAt(random, &origin);
+                }
+            }
+            return;
         }
     } while (spawnedTotal < 4);
 }
 
 // ============================================================
 // DebugUI::TriggerDisasterOnBuilding (FUN_14005FF30)
-// Picks a random building from the building list, reads disease
-// combo selection, and applies disease disaster to the building.
+// Picks a random citizen from the citizen list, reads the disease
+// combo selection, and infects the citizen with that disease.
 // ============================================================
 void DebugUI::TriggerDisasterOnBuilding() {
     GameUpdateLoop* game = GameUpdateLoop::_singleton;
@@ -587,7 +599,7 @@ void DebugUI::TriggerDisasterOnBuilding() {
     if (!building) return;
 
     // Apply disease to building
-    building->Infect(diseaseDesc);   // 0x140116b90 (door named fn_DisasterComponent_Infect)
+    building->Infect(diseaseDesc);   // 0x140116b90 (CitizenComponent::Infect)
 }
 
 // ============================================================
@@ -598,14 +610,14 @@ static void Game_StartRandomFire_Impl() {
     GameUpdateLoop* game = GameUpdateLoop::_singleton;
     // The building list: CitizenBehavior +0x20 / +0x28.
     CitizenBehavior* town = DebugUI_Town();
-    uint32_t buildingCount = (uint32_t)town->field_0x20._size;
+    uint32_t buildingCount = (uint32_t)town->residences._size;
 
     if (buildingCount == 0) return;
 
     uint32_t randIdx = game->m_random->Rand(static_cast<uint32_t>(buildingCount));
 
     // Get random building entity
-    ComponentEntity* building = town->field_0x20._data[randIdx].Get();
+    ComponentEntity* building = town->residences._data[randIdx].Get();
 
     // Find FireComponent on the building (FindComponent<FireComponent>, cell 0x1401c41e0)
     FireComponent* fireComp = building->FindComponent<FireComponent>();
@@ -652,7 +664,8 @@ static void Game_SpawnTornado_Impl() {
 
 // ============================================================
 // Game_InfectRandomCitizen (FUN_14005FE10)
-// Picks a random citizen from the citizen list, infects them.
+// Picks a random DiseaseComponent (a building's crop / livestock disease) from the
+// town's disease list, infects it.
 // ============================================================
 static void Game_InfectRandomCitizen_Impl() {
     GameUpdateLoop* game = GameUpdateLoop::_singleton;
@@ -671,7 +684,7 @@ static void Game_InfectRandomCitizen_Impl() {
     if (!citizen) return;
 
     // Infect citizen's disease component
-    citizen->Infect();   // 0x1400483a0 (DiseaseComp_Infect's member)
+    citizen->Infect();   // 0x1400483a0 (DiseaseComponent::Infect)
 }
 
 // ENDGAME B.3.9: every global the old debugui_sa::EnsureGlobals() healed now has a
@@ -682,7 +695,7 @@ static void Game_InfectRandomCitizen_Impl() {
 // TypeId_DrawableType, cell 0x1401c47c8 -- Table 1's authority), CitizenComponent
 // (0x1401c7158), and UI::Element (was TypeId_Element, healed here under the WRONG
 // by-name guess "Internal" -- the cell is exref 0x140151660, UI::Element's own
-// _typeInfo per Table 1 / standalone/reg_element_typeids.cpp, matching this file's
+// _typeInfo per Table 1, matching this file's
 // OWN correct comment on the FindElemBase guard further down). The lazy-cache
 // namespace is dead.
 
@@ -811,12 +824,12 @@ void DebugUI::OnUpdateLayout() {
 //
 // Original: 0x140060BC0
 // [9] 0x140060bc0
-void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t a, int32_t b,
+void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId a, int32_t b,
                              int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     GameUpdateLoop* game = GameUpdateLoop::_singleton;
 
     // ---- Combo change (0x14) ----
-    if (a == 0x14) {
+    if (a == UI::EventId::SelectionChanged) {
         if (b == 0x166) {
             OnDrawComboChanged();
         } else if (b == 0x163) {
@@ -827,7 +840,7 @@ void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t 
     }
 
     // ---- Slider/number change (0x17) ----
-    if (a == 0x17) {
+    if (a == UI::EventId::SliderChanged) {
         if (b == 0x154) {
             // Day slider changed → update game time and lighting
             OnDaySliderChanged();
@@ -840,10 +853,11 @@ void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t 
     }
 
     // ---- Button click (0x12) ----
-    if (a != 0x12)
+    if (a != UI::EventId::Activated)
         return;
 
-    // Range check: element IDs 300 (0x12C) through 339 (0x153)
+    // Range check: element IDs 300 (0x12C) through 357 (0x165); only 300-339 have arms,
+    // 340-357 take the jump table's default (return)
     if ((unsigned)(b - 300) > 0x39)
         return;
 
@@ -852,18 +866,19 @@ void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t 
 
     switch (b) {
     // --- Resource spawn buttons ---
-    // Each calls Game_SpawnResources(citizenList, resourceFlag, count)
-    case 300:  citizenList->SpawnResources(0x400,     50);   return;  // Logs
-    case 301:  citizenList->SpawnResources(0x800,     50);   return;  // Food
-    case 302:  citizenList->SpawnResources(0x1000,    50);   return;  // Herbs
-    case 303:  citizenList->SpawnResources(0x80,      50);   return;  // Stone
-    case 304:  citizenList->SpawnResources(0x100,     50);   return;  // Iron
-    case 305:  citizenList->SpawnResources(0x200,     50);   return;  // Firewood
-    case 306:  citizenList->SpawnResources(0x20,      1000); return;  // Tool
-    case 307:  citizenList->SpawnResources(0x2000,    25);   return;  // Coat
-    case 308:  citizenList->SpawnResources(0x4000,    25);   return;  // Leather coat
-    case 309:  citizenList->SpawnResources(0x10000,   50);   return;  // Herbs2
-    case 310:  citizenList->SpawnResources(0x20000,   100);  return;  // Ale
+    // Each calls CitizenBehavior::SpawnResources(resourceFlag, count). The comments name the
+    // element OnCreated gives the id (buttonTool -> 0x131 at 0x140061d7e, and so on in order).
+    case 300:  citizenList->SpawnResources(RawMaterialFlags::Wood,     50);   return;  // buttonWood
+    case 301:  citizenList->SpawnResources(RawMaterialFlags::Stone,    50);   return;  // buttonStone
+    case 302:  citizenList->SpawnResources(RawMaterialFlags::Iron,     50);   return;  // buttonIron
+    case 303:  citizenList->SpawnResources(RawMaterialFlags::FuelBit7, 50);   return;  // buttonFuel
+    case 304:  citizenList->SpawnResources(RawMaterialFlags::FuelBit8, 50);   return;  // buttonCoal
+    case 305:  citizenList->SpawnResources(RawMaterialFlags::Tool,     50);   return;  // buttonTool
+    case 306:  citizenList->SpawnResources(RawMaterialFlags::Edible,   1000); return;  // buttonFood
+    case 307:  citizenList->SpawnResources(RawMaterialFlags::Health,   25);   return;  // buttonHealth
+    case 308:  citizenList->SpawnResources(RawMaterialFlags::Clothing, 25);   return;  // buttonClothes
+    case 309:  citizenList->SpawnResources(RawMaterialFlags::Textile,  50);   return;  // buttonTextile
+    case 310:  citizenList->SpawnResources(RawMaterialFlags::Alcohol,  100);  return;  // buttonAlcohol
     case 311:  citizenList->SpawnResources(0x40000,   100);  return;  // Resource type 18
     case 312:  citizenList->SpawnResources(0x80000,   100);  return;  // Resource type 19
     case 313:  citizenList->SpawnResources(0x100000,  100);  return;  // Resource type 20
@@ -879,13 +894,13 @@ void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t 
     case 321:  Game_TriggerDisasterByType_Impl(0); return;  // Trigger disaster type 0
     case 322:  Game_TriggerDisasterByType_Impl(1); return;  // Trigger disaster type 1
     case 323:  Game_TriggerDisasterByType_Impl(2); return;  // Trigger disaster type 2
-    case 324:  Game_DestroyAllRawMaterials_Impl();  return;  // Destroy all loose raw material entities
+    case 324:  Game_DestroyAllRawMaterials_Impl();  return;  // Register every raw-material template
     case 325:  Game_SpawnItemsInStorage_Impl();    return;  // Spawn items in all storage
     case 326:  Game_SpawnCitizens_Impl();          return;  // Spawn new citizens
     case 327:  TriggerDisasterOnBuilding();        return;  // Disaster on random building
     case 328:  Game_StartRandomFire_Impl();        return;  // Start random fire
     case 329:  Game_SpawnTornado_Impl();           return;  // Spawn tornado
-    case 330:  Game_InfectRandomCitizen_Impl();    return;  // Infect random citizen
+    case 330:  Game_InfectRandomCitizen_Impl();    return;  // Infect a random DiseaseComponent (cropDiseaseButton)
 
     // --- Debug render flag toggles (checkboxes) ---
     // `element` points at the caller's InternalPtr (the checkbox element).
@@ -906,7 +921,7 @@ void DebugUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t 
 
 // B4 FORWARD: 1 outside caller(s) (src/diag/disaster_harness.cpp, which reaches
 // the tornado button with a null DebugUI; case 329 reads no DebugUI field).
-void DebugUI_Slot9(DebugUI* self, Object::InternalPtr<UI::Element>* element, int param3, int param4) {
+void DebugUI_Slot9(DebugUI* self, Object::InternalPtr<UI::Element>* element, UI::EventId param3, int param4) {
     self->DebugUI::OnElementEvent(element, param3, param4, 0, 0, 0, nullptr);
 }
 
@@ -970,8 +985,8 @@ static UI::Element* DebugUI_FindAndSetId(UI::Element* parentElem, const char* na
 
 // [4] 0x1400619e0
 void DebugUI::OnCreated() {
-    // Slot4 unconditionally dereferences ObjectInternal (every FindElemBase),
-    // DiseaseDescription (diseaseCombo populate) and DrawableType (drawCombo
+    // Slot4 unconditionally dereferences UI::Element's type id (every FindElemBase),
+    // Disease's (diseaseCombo populate) and PopulationDescription's (drawCombo
     // populate). Skip the whole setup rather than fault if any failed to
     // resolve; all three reliably resolve post-Engine::Startup.
     if (!UI::Element::TypeId() || !Disease::TypeId() || !PopulationDescription::TypeId()) {

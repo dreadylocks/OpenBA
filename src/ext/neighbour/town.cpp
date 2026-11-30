@@ -71,8 +71,8 @@ template <class Fn>
 void ForEachStorage(Fn fn) {
     CitizenBehavior* tm = TownMgr();
     if (tm == nullptr) return;
-    for (int i = 0; i < tm->field_0x00._size; ++i) {
-        ComponentEntity* e = tm->field_0x00._data[i].Get();
+    for (int i = 0; i < tm->storageLocations._size; ++i) {
+        ComponentEntity* e = tm->storageLocations._data[i].Get();
         if (e == nullptr) continue;
         StorageComponent* st = e->FindComponent<StorageComponent>();
         if (st != nullptr) fn(*st);
@@ -151,8 +151,8 @@ bool IsLivestockKind(const ComponentDescription* t) {
 }
 
 bool OnList(const CitizenBehavior* tm, const ComponentDescription* t) {
-    for (int i = 0; i < tm->field_0x120._size; ++i) {
-        if (tm->field_0x120._data[i] == t) return true;
+    for (int i = 0; i < tm->availableFarmTypes._size; ++i) {
+        if (tm->availableFarmTypes._data[i] == t) return true;
     }
     return false;
 }
@@ -292,8 +292,8 @@ std::vector<Citizen> ListPeople() {
     std::vector<bool> housed;
     std::set<const CitizenComponent*> seen;
     // House by house (townMgr +0x20, the residences), each household in its slot order.
-    for (int h = 0; h < tm->field_0x20._size; ++h) {
-        ComponentEntity* house = tm->field_0x20._data[h].Get();
+    for (int h = 0; h < tm->residences._size; ++h) {
+        ComponentEntity* house = tm->residences._data[h].Get();
         ResidenceComponent* rc = house != nullptr ? house->FindComponent<ResidenceComponent>() : nullptr;
         if (rc == nullptr) continue;
         for (int f = 0; f < rc->residentSlots._size; ++f) {
@@ -399,7 +399,7 @@ constexpr float kArrivalAgeShare = 0.9f;
 static float ArrivalAge(const CitizenDescription* desc, float age) {
     if (!(age >= 0.0f)) age = 0.0f;   // also NaN
     if (desc == nullptr) return age;
-    const float shortest = desc->_f38 - std::fabs(desc->_f3c);
+    const float shortest = desc->maxAge - std::fabs(desc->maxAgeTolerance);
     const float cap = shortest * kArrivalAgeShare;
     if (cap > 0.0f && age > cap) {
         fprintf(stderr, "[Neighbour] an arriving townsperson aged %.2f is past this game's shortest lifespan "
@@ -428,7 +428,7 @@ int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::str
     }
     if (model == nullptr) return 0;
     ComponentDescription* tmpl = model->_entity->_description;
-    Profession* prof = g->m_professionList != nullptr ? g->m_professionList->field_0x30 : nullptr;
+    Profession* prof = g->m_professionList != nullptr ? g->m_professionList->laborerProfession : nullptr;
 
     CitizenComponent* firstAdult = nullptr;
     CitizenComponent* secondAdult = nullptr;
@@ -463,8 +463,8 @@ int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::str
 std::string KindName(const ComponentDescription* tmpl) {
     if (tmpl == nullptr) return "?";
     const SelectDescription* sel = tmpl->FindDescription<SelectDescription>();
-    if (sel != nullptr && sel->_ref30 != nullptr && sel->_s38._data != nullptr) {
-        const System::String text = sel->_ref30->GetText(sel->_s38);
+    if (sel != nullptr && sel->_stringTable != nullptr && sel->_stringName._data != nullptr) {
+        const System::String text = sel->_stringTable->GetText(sel->_stringName);
         if (text._data != nullptr && text._data[0] != '\0') return text._data;
     }
     return FileStem(PathOf(tmpl));
@@ -479,8 +479,8 @@ std::vector<Kind> ListSeeds() {
     std::vector<Kind> out;
     CitizenBehavior* tm = TownMgr();
     if (tm == nullptr) return out;
-    for (int i = 0; i < tm->field_0x120._size; ++i) {
-        ComponentDescription* t = tm->field_0x120._data[i];
+    for (int i = 0; i < tm->availableFarmTypes._size; ++i) {
+        ComponentDescription* t = tm->availableFarmTypes._data[i];
         if (!IsSeedKind(t)) continue;
         Kind k;
         k.tmpl = t;

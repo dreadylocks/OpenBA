@@ -9,18 +9,6 @@
 // ComponentEntity (retail: IsDerivedFrom 0x140152a98 against the ComponentEntity
 // cell 0x1401c5d70, then the InternalBasePtr ctor); its TradeComponent is the
 // "trading post" every body reads (FindComponent<TradeComponent>, 0x140015140).
-//
-// READS LEFT AT AN OFFSET (B.4, owner named):
-//   TradeComponent +0x30/+0x40/+0x48/+0x50/+0x58/+0x60 (COMP-f): the order,
-//     order-amount and buy-order arrays and the storage-order tree are `void*`
-//     in TradeComponent.h, their element types undeclared.
-//   StateMachineComponent +0x50/+0x51/+0x52 (COMP-e): the state bytes are one
-//     `uint32_t stateFlags` in the header.
-//   StorageComponent::storageSlots (W0): the 0x10-byte item is raw storage.
-//   GameUpdateLoop::m_citizenList +0x110/+0x118 (CitizenBehavior, WORK-a): the
-//     raw-material list.
-//   ComponentDescription::_subDescs (COMP-c): `void**`.
-//   UI::Element::_description (R-UI-a): `void*`.
 
 #include "Dialog/ui_panels.h"
 #include "Dialog/TradeUI.h"
@@ -64,18 +52,20 @@
 #include "Component/ComponentDescription.h"
 #include "Component/RawMaterialDescription.h"   // X::TypeId() (B.3.9 CG2)
 #include "Component/StateMachineComponent.h"   // X::TypeId() (B.3.9 CG2)
+#include "Component/BuildingState.h"
 #include "Component/ComponentDescription.h"   // X::TypeId() (B.3.9 CG2)
 #include "Component/SelectDescription.h"   // X::TypeId() (B.3.9 CG2)
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemFree
 #include "Entity/CitizenBehavior.h"   // the town's raw-material list (+0x110 / +0x118)
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C), the request row
+#include "ext/trader_request/trader_request.h"
 
 
 // Retail's sell/buy tables call the min/max setter through exe .rdata dispatch slot
 // 0x140151cf8 (RefreshSellTable 0x1400841df, RefreshBuyTable 0x140083629,
 // RefreshDisplay 0x140084be8 — one shared slot for all three tables). That slot's
 // name string is literally "?SetMinMax@SpinnerElement@UI@@QEAAXHH@Z" (ordinal 3918):
-// the element is a UI::SpinnerElement (0x140151cf0 is the SpinnerElement type slot;
-// reg_element_typeids.cpp:36 documents the old "SliderElement" mislabel), so those
+// the element is a UI::SpinnerElement (0x140151cf0 is the SpinnerElement type slot), so those
 // sites call UI::SpinnerElement::SetMinMax directly (ENDGAME B.3.6).
 
 // Slot map (byte offset = slot * 8), recorded against the retail vtable 0x14015de80:
@@ -297,7 +287,7 @@ void TradeUI::RefreshSellTable()
 
     // Get resource table from game world singleton (+0xf0 = resource manager)
     CitizenBehavior* resourceMgr = GameUpdateLoop::_singleton->m_citizenList;
-    int resourceCount = resourceMgr->field_0x110._size;
+    int resourceCount = resourceMgr->knownRawMaterials._size;
 
     // Clear sell data array at +0x30 (stride 0x20)
     _sellItems.Clear();   // 0x140016050
@@ -309,7 +299,7 @@ void TradeUI::RefreshSellTable()
             RawMaterialDescription* resTypeComp = nullptr;
 
             // Get resource entity from resource table
-            ComponentDescription* resEntity = resourceMgr->field_0x110._data[ri];
+            ComponentDescription* resEntity = resourceMgr->knownRawMaterials._data[ri];
             const ComponentDescription* resKey = resEntity;
 
             // Search the post's storage BST for this resource
@@ -377,7 +367,7 @@ void TradeUI::RefreshSellTable()
         int8_t state52 = buildStateComp->stateMachine.pendingState;
         int8_t stateVal = state52;
         if (state52 < 0) stateVal = buildStateComp->stateMachine.currentInput;
-        tradeActive = (stateVal == 0x13);
+        tradeActive = (stateVal == StateByte(BuildingState::MerchantDocked));
     }
 
     // Populate sell table cells
@@ -390,7 +380,7 @@ void TradeUI::RefreshSellTable()
             int sellableCount = trade->GetResourcePrice(sellData.resource);
 
             bool hasStock = (sellableCount > 0);
-            uint32_t color = hasStock ? 0xFFFFFFFF : 0xFF808080;
+            uint32_t color = hasStock ? System::kColorWhite : System::kColorGrey;
 
             // Set sprite from ValueDescription (+0x20=spriteSheet, +0x28=spriteName)
             ValueDescription* valueDesc = sellData.value;
@@ -398,7 +388,7 @@ void TradeUI::RefreshSellTable()
             sellUI.label->SetSprite(&sprite);
 
             // Set text from ValueDescription (+0x30=stringTable, +0x38=stringName)
-            UI::String uiStr(::Object::ExternalPtr<UI::StringTable>(valueDesc->_ref30), valueDesc->_s38);
+            UI::String uiStr(::Object::ExternalPtr<UI::StringTable>(valueDesc->_stringTable), valueDesc->_stringName);
             sellUI.label->SetText(&uiStr);
 
             // Set sellable count on number element (sellUI+0x10)
@@ -543,8 +533,8 @@ void TradeUI::RefreshBuyTable()
             textElem->SetParameter(1, sysStrBuf);
         }
 
-        // Show/hide text element based on order validity
-        // vtable+0x50 is a visibility function: EDX=0 hides, EDX=-1 shows
+        // Color the text element by order validity
+        // vtable+0x50 is SetColor: EDX=0 without an order, EDX=-1 with one
         // Original asm: orderIdx<0 → XOR EDX,EDX; orderIdx>=0 → OR EDX,0xffffffff
         // Slot 10 of UI::Element is SetColor(uint32); the receiver is the
         // FindElement("textName"/"textOrder") result above.
@@ -588,7 +578,7 @@ void TradeUI::RefreshBuyTable()
             buyUI.label->SetSprite(&sprite);
 
             // Set text from ValueDescription
-            UI::String uiStr(::Object::ExternalPtr<UI::StringTable>(valDesc->_ref30), valDesc->_s38);
+            UI::String uiStr(::Object::ExternalPtr<UI::StringTable>(valDesc->_stringTable), valDesc->_stringName);
             buyUI.label->SetText(&uiStr);
 
             // Set quantity number (buyUI+0x18)
@@ -698,7 +688,7 @@ void TradeUI::RefreshBuyTable()
                     static_cast<UI::LabelElement*>(childElem)->SetSprite(&sprite);
 
                     // Set text
-                    UI::String uiStr(::Object::ExternalPtr<UI::StringTable>(valDesc->_ref30), valDesc->_s38);
+                    UI::String uiStr(::Object::ExternalPtr<UI::StringTable>(valDesc->_stringTable), valDesc->_stringName);
                     childElem->SetText(&uiStr);
                 }
 
@@ -757,33 +747,6 @@ void TradeUI::RefreshBuyTable()
             _purchaseRows[i].check->_checked = 0;
         }
     }
-}
-
-// Positive readback for the SpinnerElement::SetElementId tagging below. The override
-// (Runtime 0x1800d7e10) writes the id into TWO places: the spinner's own Element+0x88
-// and the inner edit element reached through **(spinner+0xa0). That inner write is the
-// half the Element base setter never performs, so a matching inner id is a value only
-// the faithful call can produce -- the difference between "we tagged something" and
-// "we tagged what retail tags". One line per family (row 0 only) under
-// BANISHED_TRADEUI_EVENTDIAG; every branch prints, including a MISMATCH.
-static void TradeUI_ReportSpinnerTag(const char* family, int idx, UI::SpinnerElement* spinner, int id) {
-    (void)idx;
-    if (!spinner) {
-        fprintf(stderr, "[TradeSpinnerTag] %s row0 id=%d spinner=NULL -- nothing tagged\n",
-                family, id);
-        fflush(stderr);
-        return;
-    }
-    int own = spinner->_elementId;
-    UI::Element** innerPtr = spinner->_children._data;
-    UI::Element* inner = innerPtr ? *innerPtr : nullptr;
-    int innerId = inner ? inner->_elementId : -1;
-    fprintf(stderr,
-            "[TradeSpinnerTag] %s row0 id=%d spinner=%p own(+0x88)=%d inner=%p "
-            "inner(+0x88)=%d %s\n",
-            family, id, static_cast<void*>(spinner), own, static_cast<void*>(inner), innerId,
-            (own == id && inner && innerId == id) ? "OK" : "MISMATCH");
-    fflush(stderr);
 }
 
 // [4] 0x140084dd0
@@ -884,7 +847,6 @@ void TradeUI::OnCreated() {
         // both halves of the widget answer to the same id. Faithful, verified at the four
         // retail call sites (EDX = base+0x3e8 / +0x7d0 / +0xbb8 / +0xfa0).
         if (spinner) spinner->SetElementId(baseId + 1000);
-        TradeUI_ReportSpinnerTag("purchase", row, spinner, baseId + 1000);
 
         // Build 0x20-byte entry {up, down, label, spinner} and push to the
         // order-entries array at +0x90.
@@ -958,7 +920,6 @@ void TradeUI::OnCreated() {
         // and on its inner edit element at *(spinner+0xa0). Retail call site 0x140085d40,
         // EDX = i + 0x7d0. See the tablePurchase loop above.
         e1->SetElementId(i + 2000);
-        TradeUI_ReportSpinnerTag("storage", i, e1, i + 2000);
 
         // Build 0x18-byte entry {e0, e1, e2} and push to the storage-entries array
         // at +0x80.
@@ -991,10 +952,9 @@ void TradeUI::OnCreated() {
         UI::NumberElement* numElem = static_cast<UI::NumberElement*>(rowElem->Child(2).Get());
         UI::SpinnerElement* sliderElem = static_cast<UI::SpinnerElement*>(rowElem->Child(3).Get());
 
-        // child(3) is a SpinnerElement (the "SliderElement" naming is the same mislabel
-        // reg_element_typeids.cpp:36 documents). Retail call site 0x14008614e, EDX = i+0xbb8.
+        // child(3) is a SpinnerElement (the "SliderElement" naming is a mislabel).
+        // Retail call site 0x14008614e, EDX = i+0xbb8.
         sliderElem->SetElementId(i + 3000);
-        TradeUI_ReportSpinnerTag("sell", i, sliderElem, i + 3000);
 
         // Build 0x20-byte entry {child1, child0, child2, child3} and push to the
         // sell-entries array at +0x60.
@@ -1032,7 +992,6 @@ void TradeUI::OnCreated() {
         // child(3) is a SpinnerElement (same mislabel as the sell loop).
         // Retail call site 0x14008653e, EDX = i + 0xfa0.
         sliderElem->SetElementId(i + 4000);
-        TradeUI_ReportSpinnerTag("buy", i, sliderElem, i + 4000);
 
         // Build 0x20-byte entry {child1, child2, child3, child0} and push to the
         // buy-entries array at +0x70.
@@ -1070,6 +1029,10 @@ void TradeUI::OnCreated() {
     RefreshDisplay();
     RefreshSellTable();
     RefreshBuyTable();
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C), the
+    // request row under the Orders tab's order combo
+    Ext::TraderRequest::PanelOpened(this);
 }
 
 // ============================================================
@@ -1087,14 +1050,14 @@ void TradeUI::OnCreated() {
 // buy orders: self+0x40 = ptr, self+0x48 = count, stride 0x18
 //   entry[j]: +0x00 = resource entity ptr, +0x10 = quantity int
 // resource entity: +0x28 = component array ptr, +0x30 = component count
-//   component value at +0x48 (identified by vtable+0x10 returning TypeId_RawMaterialDescription)
+//   component value at +0x48 (identified by vtable+0x10 returning RawMaterialDescription::TypeId())
 // merchant state check: BuildState component, byte at +0x52 (or +0x50 if negative)
-//   0x13 = merchant arrived (enables dismiss button)
+//   0x13 = BuildingState::MerchantDocked (enables dismiss button)
 // storage capacity: StorageComponent+0x38 vs StorageComponent_QueryCount
 //   bStorageFull = capacity < storageCount + (buyTotal - sellTotal)
 
 // Find resource value for a given resource entity ptr by searching its component array
-// Returns 0 if not found. Resource type identified via vtable+0x10 == TypeId_RawMaterialDescription.
+// Returns 0 if not found. Resource type identified via vtable+0x10 == RawMaterialDescription::TypeId().
 static int FindResourceValue(const ComponentDescription* resourceEntity) {
     if (!resourceEntity) return 0;
     int compCount = resourceEntity->_subDescCount;
@@ -1117,6 +1080,10 @@ static int FindResourceValue(const ComponentDescription* resourceEntity) {
 void TradeUI::OnUpdateLayout() {
     if (!tradeui_sa::IsSetUp(this)) return;
     tradeui_sa::Trace("Slot7-values", this);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C), the
+    // request row follows the post's request (an arrival uses a "next visit" request up)
+    Ext::TraderRequest::PanelLayout(this);
 
     // Find the TradeComponent and StorageComponent
     ::Object::Base* source = _dataSource;
@@ -1166,26 +1133,26 @@ void TradeUI::OnUpdateLayout() {
         // Buy value exceeds sell value — show "not enough" text with difference
         System::String strBuf = System::String::Format("%d", (unsigned)(displayBuyTotal - displaySellTotal));
         _textNotEnough->SetParameter(0, strBuf);
-        _textNoStorage->SetFlagsOnOff(1, 0);  // hide textNoStorage
-        _textTooMuch->SetFlagsOnOff(1, 0);    // hide textTooMuch
-        _textNotEnough->SetFlagsOnOff(0, 1);  // show textNotEnough
+        _textNoStorage->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textNoStorage
+        _textTooMuch->SetFlagsOnOff(UI::kElementFlagHidden, 0);    // hide textTooMuch
+        _textNotEnough->SetFlagsOnOff(0, UI::kElementFlagHidden);  // show textNotEnough
     } else if (bStorageFull) {
         // Storage overflow — show "no storage" text
-        _textNoStorage->SetFlagsOnOff(0, 1);  // show textNoStorage
-        _textTooMuch->SetFlagsOnOff(1, 0);    // hide textTooMuch
-        _textNotEnough->SetFlagsOnOff(1, 0);  // hide textNotEnough
+        _textNoStorage->SetFlagsOnOff(0, UI::kElementFlagHidden);  // show textNoStorage
+        _textTooMuch->SetFlagsOnOff(UI::kElementFlagHidden, 0);    // hide textTooMuch
+        _textNotEnough->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textNotEnough
     } else if (!bBuySell) {
         // Totals are equal (no net trade) — hide all warning texts
-        _textNoStorage->SetFlagsOnOff(1, 0);  // hide textNoStorage
-        _textTooMuch->SetFlagsOnOff(1, 0);    // hide textTooMuch
-        _textNotEnough->SetFlagsOnOff(1, 0);  // hide textNotEnough
+        _textNoStorage->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textNoStorage
+        _textTooMuch->SetFlagsOnOff(UI::kElementFlagHidden, 0);    // hide textTooMuch
+        _textNotEnough->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textNotEnough
     } else {
         // Sell value exceeds buy value — show "too much" text with difference
         System::String strBuf = System::String::Format("%d", (unsigned)(displaySellTotal - displayBuyTotal));
         _textTooMuch->SetParameter(0, strBuf);
-        _textNoStorage->SetFlagsOnOff(1, 0);  // hide textNoStorage
-        _textTooMuch->SetFlagsOnOff(0, 1);    // show textTooMuch
-        _textNotEnough->SetFlagsOnOff(1, 0);  // hide textNotEnough
+        _textNoStorage->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textNoStorage
+        _textTooMuch->SetFlagsOnOff(0, UI::kElementFlagHidden);    // show textTooMuch
+        _textNotEnough->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide textNotEnough
     }
 
     // --- Find BuildState (merchant) component and check merchant arrival state ---
@@ -1194,7 +1161,7 @@ void TradeUI::OnUpdateLayout() {
     // State byte at +0x52 (primary), +0x50 (fallback if negative)
     int8_t stateByte = buildState->stateMachine.pendingState;
     if (stateByte < 0) stateByte = buildState->stateMachine.currentInput;
-    bool merchantArrived = (stateByte == 0x13);
+    bool merchantArrived = (stateByte == StateByte(BuildingState::MerchantDocked));
 
     // --- Enable/disable buttonDismiss (enabled when merchant is present) ---
     _buttonDismiss->Enable(merchantArrived);
@@ -1262,19 +1229,24 @@ void TradeUI::OnUpdate(const System::Time& /*time*/) {
 //     purchase buttons (0x1f40+)
 //   eventType 0x14: comboPurchase (0x4e22), comboOrder (0x4e23), sortCombo (0xc7)
 //
-// Note: The three event type sections fall through to a shared check for
-// eventType 0x14 IDs, so eventType 0x12 events can also trigger 0x14 handlers
-// if no 0x12 match was found.
+// Note: the 0x12 and 0x14 sections both reach a shared check for eventType 0x14
+// IDs, so an eventType 0x12 event other than buttonTrade/buttonDismiss also runs
+// that check.
 
 
 // [9] 0x140081f20
-void TradeUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t eventType, int32_t eventId,
+void TradeUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId eventType, int32_t eventId,
                              int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     if (!tradeui_sa::IsSetUp(this)) return;
     tradeui_sa::Trace("Slot9-event", this);
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C), the
+    // Orders tab's request row's two combos
+    if (Ext::TraderRequest::PanelEvent(this, eventType, eventId)) return;
 
-    int switchVal = eventType - 0x12;
+
+    // The id ladder: 0 = Activated (0x12), two on = SelectionChanged, one more = ValueChanged.
+    int switchVal = static_cast<int32_t>(eventType) - static_cast<int32_t>(UI::EventId::Activated);
     if (switchVal == 0) {
         // --- eventType 0x12: click events ---
         if (eventId == 0x4e20) {
@@ -1629,11 +1601,11 @@ void TradeUI::OnDismissButton() {
     // Read merchant state byte from +0x51 (sign-extended, no fallback)
     int8_t stateByte = buildState->stateMachine.activeState;
 
-    // Post event 10 to the current controller node (dismiss notification):
+    // Post event 10 (MerchantDismissed) to the current controller node:
     // Controller slot 2, PostEvent(stateMachine, stateIndex, eventId), with the
     // state machine at +0x48 and the state byte at +0x51 (0x1400819a9..0x1400819c2).
     ControllerComponent::Controller* node = buildState->stateMachine.current;
-    node->PostEvent(&buildState->stateMachine, stateByte, 10);
+    node->PostEvent(&buildState->stateMachine, stateByte, SmId(BuildingEvent::MerchantDismissed));
 
     // Refresh display and tables
     RefreshDisplay();
@@ -1778,10 +1750,10 @@ void TradeUI::RefreshSellSpinnerValues() {
     // Check merchant state: find the state machine
     StateMachineComponent* bsComp = entity->FindComponent<StateMachineComponent>();
 
-    // Byte at +0x52 (fallback +0x50 if negative) compared to 0x13 (merchant arrived).
+    // Byte at +0x52 (fallback +0x50 if negative) compared to 0x13 (BuildingState::MerchantDocked).
     int8_t stateByte = bsComp->stateMachine.pendingState;
     if (stateByte < 0) stateByte = bsComp->stateMachine.currentInput;
-    bool merchantArrived = (stateByte == 0x13);
+    bool merchantArrived = (stateByte == StateByte(BuildingState::MerchantDocked));
 
     if (sellCount > 0) {
         for (int i = 0; i < sellCount; i++) {
@@ -1836,7 +1808,7 @@ void TradeUI::RefreshSellSpinnerValues() {
 // RefreshOrderDisplay (0x140082b20): Update order table UI rows
 // ============================================================
 // For each active order in trade.orders (+0x40, count at trade+0x48, stride 0xc):
-//   entry +0 = type index, entry +4 = resource type index, entry +8 = amount
+//   entry +0 = raw-material flag mask, entry +4 = category index, entry +8 = amount
 // Gets sprite from the TradeDescription sprite sheet and sets it on LabelElement.
 // Gets name text from the TradeDescription string table and sets it on the label.
 // Sets SpinnerElement value (order amount).
@@ -1877,7 +1849,7 @@ void TradeUI::RefreshOrderDisplay() {
         // Sprite name is at pairs + (typeIdx*3 + 1)*8 (the 0x18-stride pair array)
         TradeGoodsCategory* entriesBase = tradeDesc->_pairs;
         const System::String* spriteName = &entriesBase[typeIdx].spriteName;
-        UI::Sprite spriteTemp(::Object::ExternalPtr<UI::SpriteSheet>(tradeDesc->_ref20), *spriteName);
+        UI::Sprite spriteTemp(::Object::ExternalPtr<UI::SpriteSheet>(tradeDesc->_resourceSpriteSheet), *spriteName);
 
         // Copy constructed sprite to local for SetSprite (matches MOVAPS/MOVDQA in original)
         UI::Sprite spriteLocal = spriteTemp;
@@ -1896,7 +1868,7 @@ void TradeUI::RefreshOrderDisplay() {
         // String name is at pairs + typeIdx*0x18 + 0x10
         entriesBase = tradeDesc->_pairs;
         const System::String* stringName = &entriesBase[typeIdx].textName;
-        UI::String stringTemp(::Object::ExternalPtr<UI::StringTable>(tradeDesc->_ref28), *stringName);
+        UI::String stringTemp(::Object::ExternalPtr<UI::StringTable>(tradeDesc->_resourceStringTable), *stringName);
 
         // Copy constructed string to local for SetText (matches MOVAPS/MOVDQA in original)
         UI::String stringLocal = stringTemp;
@@ -1938,14 +1910,14 @@ void TradeUI::RefreshOrderDisplay() {
 void TradeUI::RefreshDisplay() {
     // Get the raw-material list from game world singleton (+0xF0)
     CitizenBehavior* tradeList = GameUpdateLoop::_singleton->m_citizenList;
-    int entityCount = tradeList->field_0x110._size;
+    int entityCount = tradeList->knownRawMaterials._size;
 
     // Clear display entries array at self+0x50
     _storageItems.Clear();   // 0x140016200
 
     // Build display entries: for each entity, find ResourceType + ValueDescription
     for (int i = 0; i < entityCount; i++) {
-        ComponentDescription* entity = tradeList->field_0x110._data[i];
+        ComponentDescription* entity = tradeList->knownRawMaterials._data[i];
 
         RawMaterialDescription* resourceComp = nullptr;
         {
@@ -2026,7 +1998,7 @@ void TradeUI::RefreshDisplay() {
 
         // Set text name from ValueDescription (+0x30=stringTable, +0x38=stringName)
         // Original uses fn_UIString_Ctor — TextElement::SetText expects UI::String, not System::String
-        UI::String strBuf(::Object::ExternalPtr<UI::StringTable>(valueDesc->_ref30), valueDesc->_s38);
+        UI::String strBuf(::Object::ExternalPtr<UI::StringTable>(valueDesc->_stringTable), valueDesc->_stringName);
         UI::String strVal = strBuf;
         uiRow.label->SetText(&strVal);
 
@@ -2050,7 +2022,7 @@ void TradeUI::RefreshDisplay() {
         uiRow.count->SetValue(static_cast<int32_t>(invCount));
 
         // Lookup trade order amount from TradeComponent BST (tree at +0x60)
-        // Node: {key(+0), value(+8), color(+10), left(+18), right(+20)}
+        // Node: {key(+0), value(+8), parent(+10), left(+18), right(+20)}
         int orderAmt = 0;
         const ComponentDescription* key = entry.resource;
         TradeResourceNode* bstNode = trade->stock.root;

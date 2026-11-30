@@ -46,14 +46,15 @@
 //    FromYawPitch / the Transform and Quaternion ops are NOT inlined — those carry angle
 //    and handedness conventions worth taking from the engine.
 //
-// GATED: reached only through BANISHED_LIVE_TRADE_CTRL (the state-2 merchant spawn) and
-// the controller's shared teardown. Nothing else in the build calls it.
+// Reached only from the state-2 merchant spawn (TradeComponent::TickIdle) and the
+// controller's shared teardown (TradeComponent::Teardown). Nothing else in the build calls it.
 
 #include <new>
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "system/String.h"
 #include "math/Math.h"
+#include "ext/custom_maps/bmap.h"   // NOT RETAIL: BoatRouteExists (MerchantRouteExists below)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +76,9 @@
 #include "Player/exe_bodies.h"
 #include "Work/exe_bodies.h"
 #include "system/MemoryAllocator.h"
+#include "ext/registry.h"                          // Ext::Fix().boat_reach_notice
+#include "ext/boat_reach_notice/boat_reach_notice.h"
+#include "ext/boat_lane/boat_lane_route.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/BOATLANE.md): ext.boat_lane
 
 // ── Leaves, called directly ──────────────────────────────────────────────────────
 //   0x140003ea0 PlayerPath_FindComponent_3ea0      0x140002ed0 WorkBase_FindComponent_2ed0
@@ -223,7 +227,6 @@ extern "C" int BoatRoute_NearestPointIndex(const BoatComponent* boat, const floa
 // length to decide whether either leg found anything. keystone_a_zone.cpp's port of 6e30
 // was declared void for the same reason and is widened to int alongside this file — its
 // own caller discards the value, so nothing else changes.
-// See reference_discarded_return_reenables_gated_branch.
 extern "C" int BoatRoute_FindWaterPath(Map* map, void* /*unused2*/, uint32_t fromCell,
                                        uint64_t toCell, void* /*unused5*/, int* outBuf) {
     PathfinderThread* pf = map->pathfinder;
@@ -240,7 +243,7 @@ extern "C" int BoatRoute_FindWaterPath(Map* map, void* /*unused2*/, uint32_t fro
         pf->SetStepCost(i, kCost[i]);
     pf->SetSearchFlags(1, 0, 0);   // 0x1400a68b0 (1, 0, 0)
     const int n = pf->QueryPath(static_cast<int>(fromCell), static_cast<int>(toCell & 0xffffffffu),
-                                       0x380, outBuf, 0x1000);   // 0x1400a6e30
+                                       Bits(PathBits::Boat), outBuf, 0x1000);   // 0x1400a6e30
     return n;
 }
 
@@ -304,7 +307,44 @@ inline bool TileInMap(float x, float y, int mapSize) {
     return ix >= 0 && ix < mapSize && iy >= 0 && iy < mapSize;
 }
 
+// MerchantRouteExists' answer for the world of the lock epoch it was worked out in. The boat polyline is
+// built with the world (a new game or a load) and never changes after, so the scan runs once per world and
+// not at every trading post's tick. The "no boat route" line is printed with it, once per world.
+bool g_routeKnown = false;
+bool g_routeExists = true;
+uint32_t g_routeEpoch = 0;
+
 }  // namespace
+
+// NOT RETAIL: see BoatComponent.h. The same polyline SetDestination reads below ([[wgeo+0x1e0]], record 0),
+// tested the way its own loops test a point (TileInMap's truncation). Worked out once per world: the answer
+// is kept for the lock epoch it was read in (a new game and a load both move it), so every later call of
+// that world, one per trading post tick, is a compare of two integers. A world that cannot be read yet is
+// not kept: the next call looks again.
+bool MerchantRouteExists() {
+    const uint32_t epoch = Ext::LockEpoch();
+    if (g_routeKnown && g_routeEpoch == epoch) {
+        return g_routeExists;
+    }
+    GameUpdateLoop* gw = GameUpdateLoop::_singleton;
+    if (gw == nullptr || gw->m_game == nullptr || gw->m_worldGeometry == nullptr) {
+        return true;
+    }
+    const RawArray<Math::Vector2>* poly =
+        gw->m_worldGeometry->_contourOutlines.size > 0 ? gw->m_worldGeometry->_contourOutlines.data : nullptr;
+    const bool exists = poly != nullptr && Ext::CustomMaps::BoatRouteExists(
+        poly->data != nullptr ? &poly->data[0].x : nullptr, poly->data != nullptr
+            ? static_cast<size_t>(poly->size > 0 ? poly->size : 0) : 0,
+        sizeof(Math::Vector2) / sizeof(float), static_cast<uint32_t>(gw->m_game->size));
+    g_routeKnown = true;
+    g_routeExists = exists;
+    g_routeEpoch = epoch;
+    if (!exists) {
+        std::fprintf(stderr, "[CustomMaps] this world has no boat route (no water path crosses the play "
+                             "area): trading posts will not send merchants\n");
+    }
+    return exists;
+}
 
 // Row 350 (B7 RES): 0x1400456e0 tests only the destination (0x1400456ff `lVar20 == 0`);
 // the argument, the release path's StateMachineComponent and owner node, the world, the
@@ -323,7 +363,8 @@ void BoatComponent::SetDestination(const Object::InternalPtr<ComponentEntity>* d
         StateMachineComponent* state = _entity->FindComponent<StateMachineComponent>();   // 0x140003ea0
         StateMachine* ownerSlot = &state->stateMachine;
         ControllerComponent::Controller* owner = ownerSlot->current;
-        owner->PostEvent(ownerSlot, static_cast<int>(state->stateMachine.activeState), 1);
+        owner->PostEvent(ownerSlot, static_cast<int>(state->stateMachine.activeState),
+                         static_cast<int>(BoatEvent::Abort));
         return;
     }
 
@@ -406,16 +447,21 @@ void BoatComponent::SetDestination(const Object::InternalPtr<ComponentEntity>* d
                                              static_cast<uint64_t>(static_cast<uint32_t>(mapSize * exitTy + exitTx)),
                                              nullptr, s_cellsOut);
 
-    // CONTROL PROBE (BANISHED_BOAT_TRACE only, no behaviour): both real legs end at the
-    // dock, which sits on LAND by construction — so "0 cells" there is ambiguous between
-    // "this dock is unreachable" and "water pathing does not work in standalone at all".
-    // Query between two points that are unambiguously ON the polyline centreline instead.
-    // A non-zero result here means the A* is fine and the dock is the problem; a zero
-    // means the water profile or the nav grid is, and the route builder is being blamed
-    // for someone else's gap.
-
     // BOTH legs or NEITHER — retail's gate at 140045e60.
-    if (nIn > 0 && nOut > 0) {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BOATLANE.md): ext.boat_lane. Retail's gate decides
+    // whether the legs exist; with the row on, the lane through the middle of the water takes the place
+    // of the legs' cells (the line ext.winter_ice keeps open), snapped to the terrain as retail's are.
+    std::vector<float> lane;
+    if (nIn > 0 && nOut > 0 && Ext::Ext().boat_lane &&
+        Ext::BoatLane::RoutePoints(*terrain, mapSize * entryTy + entryTx, mapSize * destTy + destTx,
+                                   mapSize * exitTy + exitTx, lane)) {
+        for (size_t i = 0; i + 1 < lane.size(); i += 2) {
+            float lanePos[3] = {lane[i], lane[i + 1], 0.0f};
+            float snapped[3] = {0.0f, 0.0f, 0.0f};
+            terrain->GetTerrainPos(snapped, lanePos, '\0', nullptr);   // 0x14009f3e0
+            AppendRoutePoint(this, snapped);
+        }
+    } else if (nIn > 0 && nOut > 0) {
         const float bias = static_cast<float>(terrain->size >> 1) - kRdata_140172114;
         for (int pass = 0; pass < 2; ++pass) {
             const int* cells = pass == 0 ? s_cellsIn : s_cellsOut;
@@ -431,6 +477,10 @@ void BoatComponent::SetDestination(const Object::InternalPtr<ComponentEntity>* d
                 AppendRoutePoint(this, snapped);
             }
         }
+    } else if (Ext::Fix().boat_reach_notice) {
+        // NOT RETAIL (fix.boat_reach_notice, docs/retail_bugs.md §28): retail drops the failed
+        // legs without a word. The event log says so; the route below is retail's.
+        Ext::BoatReachNotice::OnLegsFailed(dest);
     }
 
     // ── 3. the departure lane: the rest of the polyline ─────────────────────────

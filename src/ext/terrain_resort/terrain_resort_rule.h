@@ -16,12 +16,16 @@
 
 #include <cstdint>
 
+#include "Game/PathType.h"   // PathType (standalone: <cstdint> and EnumFlags.h only)
+
 namespace Ext {
 namespace TerrainResort {
 
-constexpr uint8_t kTypeBuildable = 2;    // MapCell +0x29
-constexpr uint8_t kTypeSteep     = 10;   // the classifier's "mountain, below 2.0"
-constexpr uint8_t kNoRoad        = 0xFF; // MapCell +0x2A
+// MapCell +0x29 as the integer the classifier returns (the rule compares ints).
+constexpr uint8_t kTypeBuildable = static_cast<uint8_t>(PathType::Normal);
+constexpr uint8_t kTypeSteep     = static_cast<uint8_t>(PathType::Walkable);   // "mountain, below 2.0"
+// MapCell +0x2A with no road: MapCell::kNoRoadBatch (Map.h is not standalone; terrain_resort.cpp asserts it).
+constexpr uint8_t kNoRoad        = 0xFF;
 
 struct CellView {
     uint8_t terrainType;      // +0x29
@@ -31,7 +35,8 @@ struct CellView {
     bool    occupied;         // +0x08 occupant set
 };
 
-constexpr uint8_t kTypeResource = 4;    // a lone occupant stands here: a tree, ore, a goods pile
+// A lone occupant stands here: a tree, ore, a goods pile.
+constexpr uint8_t kTypeResource = static_cast<uint8_t>(PathType::Obstacle);
 
 // The removal re-sort (0x14009dee0 / StartTown_UnmarkResourceCellGrid): an entity leaving a
 // type-4 cell no other entity's zone claims. World generation scatters trees and ore on ground up
@@ -41,6 +46,16 @@ constexpr uint8_t kTypeResource = 4;    // a lone occupant stands here: a tree, 
 // cell the classifier calls steep does the same when it is picked up. The fix keeps the cell
 // buildable. Only 10 is replaced; water (7, 8) and high mountain (6) stay what the classifier
 // says.
+//
+// `zoned` is ZonedByOther: another entity blocks the cell (a pasture's fence and a cemetery's stone
+// are type 4 inside their owner's zone). The Remove tool's marker is no such owner: it blocks the one
+// cell only while its resource is cleared, so stone, iron or a tree removed with the tool is a lone
+// occupant too. Without that exception every resource cleared with the tool on such ground left a
+// red cell, where the same resource taken by a forester or a gatherer left none.
+inline bool ZonedByOther(bool blockedByOther, bool blockerIsRemovalMarker) {
+    return blockedByOther && !blockerIsRemovalMarker;
+}
+
 inline int ClearedCellType(uint8_t typeBefore, int classified, bool zoned) {
     if (typeBefore != kTypeResource || zoned) return classified;
     if (classified != kTypeSteep) return classified;

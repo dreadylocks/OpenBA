@@ -52,12 +52,14 @@
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch B
 #include "io/Stream.h"      // ENDGAME B.3.4 callers batch H: IO::Stream::GetDirection
 #include <cstdint>
+#include <cstdio>
 #include <new>
+#include "system/Error.h"   // NOT RETAIL (review F-026): a damaged map record is retail's fatal error box
 #include "object/Internal.h"   // ENDGAME B.3.4 caller batch G
 #include "Entity/ComponentEntity.h"
 #include "Game/exe_bodies.h"
-#include "Action/exe_bodies.h"      // ActCNR_CheckTerrain_cb00, Pf_RoadMeshRebuild_f370
-#include "Component/exe_bodies.h"   // CreateNaturalResource_helper_e2c0
+#include "Action/exe_bodies.h"
+#include "Component/exe_bodies.h"
 #include "Component/ComponentDescription.h"   // B8 RT2: ::Object::SerializeExternal<ComponentDescription> (the downcast needs it complete)
 #include "Game/cell_stamp.h"   // AMBMEMO: CellStamp::NoteWrite after a cell store
 #include "cell_trace.h"   // red square: BANISHED_CELL_DUMP (src/diag/cell_trace.h)
@@ -67,10 +69,10 @@
 
 // ============================================================
 // Functions ported elsewhere, called by name through their declaring headers:
-//   0x14009cb00 ActCNR_CheckTerrain_cb00            terrain-occupied check (Action/exe_bodies.h)
-//   0x14009e2c0 CreateNaturalResource_helper_e2c0   per-cell terrain classify (Component/exe_bodies.h)
-//   0x140002340 Reimpl_ExternalPtr_Serialize_StringTable  ExternalPtr via the string table (Game/exe_bodies.h)
-//   0x1400af370 Pf_RoadMeshRebuild_f370             road mesh rebuild (Action/exe_bodies.h)
+//   0x14009cb00 Map::CheckCellTerrain               terrain-occupied check (Game/Map.h)
+//   0x14009e2c0 Map::ClassifyTerrain                per-cell terrain classify (Game/Map.h)
+//   0x140002340 Object::SerializeExternal<T>        ExternalPtr via the string table (object/External.h)
+//   0x1400af370 WorldGeometry::RebuildRoadMesh      road mesh rebuild (Game/WorldGeometry.h)
 //   0x14009e8c0 Pathfinder_Seed + Region_Seed  the region system build, two halves (Game/exe_bodies.h)
 // ============================================================
 
@@ -91,8 +93,8 @@
 // the block moved, init the new tail, no element destroy, free the old block
 // on a realloc (both go through the null-tolerant 0x1800c7ad0). The one
 // difference: the allocation now goes through the LOCKING static `MemAlloc`
-// (0x1800c7a50) rather than `fn_MemAllocStatic` — the same export, reached
-// through rtcoll's own resolver.
+// (0x1800c7a50) rather than `fn_MemAllocStatic` — the same export, called by
+// name from rtcoll's MemAlloc (src/engine/collection/array.cpp).
 // ============================================================
 namespace {
 
@@ -110,32 +112,32 @@ namespace {
 void CopyMapCell(MapCell* d, const MapCell* s) {
     d->blocker = s->blocker;            // +0x00
     d->occupant = s->occupant;          // +0x08
-    d->field_0x10 = s->field_0x10;      // +0x10
+    d->lastGrownDescription = s->lastGrownDescription;      // +0x10
     d->regionId = s->regionId;          // +0x18
-    d->field_0x1C = s->field_0x1C;      // +0x1C..+0x24, the 9-byte block (retail: one qword and one byte)
+    d->influenceCounts = s->influenceCounts;      // +0x1C..+0x24, the 9-byte block (retail: one qword and one byte)
 
     d->zone = s->zone;                  // +0x26
 
     d->footprintCount = s->footprintCount;   // +0x28
     d->terrainType = s->terrainType;    // +0x29
-    d->field_0x2A = s->field_0x2A;      // +0x2A
-    d->field_0x2B = s->field_0x2B;      // +0x2B
-    d->field_0x2C = s->field_0x2C;      // +0x2C
+    d->roadType = s->roadType;      // +0x2A
+    d->roadAlpha = s->roadAlpha;      // +0x2B
+    d->soilQuality = s->soilQuality;      // +0x2C
     d->floorCount = s->floorCount;      // +0x2D
 }
 // Brand-new element: zero the refs/raw block, sentinel the flag bytes.
 void ZeroMapCell(MapCell* d) {
     d->blocker = nullptr;               // +0x00
     d->occupant = nullptr;              // +0x08
-    d->field_0x10 = nullptr;            // +0x10
+    d->lastGrownDescription = nullptr;            // +0x10
     d->regionId = -1;                   // +0x18 0xffffffff
-    d->field_0x1C = {};                 // +0x1C..+0x24 zero (retail: one qword 0 and one byte 0)
+    d->influenceCounts = {};                 // +0x1C..+0x24 zero (retail: one qword 0 and one byte 0)
     d->zone = 0;                        // +0x26..+0x29 zero
     d->footprintCount = 0;
-    d->terrainType = 0;
-    d->field_0x2A = 0xff;               // +0x2A = 0xff
-    d->field_0x2B = 0;                  // +0x2B..+0x2D = 0
-    d->field_0x2C = 0;
+    d->terrainType = PathType{};
+    d->roadType = MapCell::kNoRoadBatch;   // +0x2A = 0xff
+    d->roadAlpha = 0;                  // +0x2B..+0x2D = 0
+    d->soilQuality = 0;
     d->floorCount = 0;
 }
 void AssignMapCell(uint8_t* dst, const uint8_t* src) {
@@ -171,22 +173,23 @@ static void GameGrid_SerializeCellArray_ac10(IO::Serializer* serializer, int32_t
     MapCell* elem = cells;
     for (int32_t i = 0; i < count; ++i) {
         elem->blocker.Object::InternalBasePtr::Serialize(*serializer);
-        ComponentEntity* refA = elem->blocker.Get();
-        if (refA != nullptr && !::Object::IsDerivedFromNullSafe(refA, ComponentEntity::TypeId())) {
+        // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+        // downcast to ComponentEntity*; the answer is the same.
+        if (!elem->blocker.IsNull() && !::Object::IsDerivedFromNullSafe(elem->blocker, ComponentEntity::TypeId())) {
             elem->blocker = nullptr;
             CellStamp::NoteWrite(elem);   // [AMBMEMO] cell write clock
         }
 
         elem->occupant.Object::InternalBasePtr::Serialize(*serializer);
-        ComponentEntity* refB = elem->occupant.Get();
-        if (refB != nullptr && !::Object::IsDerivedFromNullSafe(refB, ComponentEntity::TypeId())) {
+        // NOT RETAIL (F-143): as for the blocker above.
+        if (!elem->occupant.IsNull() && !::Object::IsDerivedFromNullSafe(elem->occupant, ComponentEntity::TypeId())) {
             elem->occupant = nullptr;
             CellStamp::NoteWrite(elem);   // [AMBMEMO] cell write clock
         }
 
-        ::Object::SerializeExternal<ComponentDescription>(*serializer, elem->field_0x10);
+        ::Object::SerializeExternal<ComponentDescription>(*serializer, elem->lastGrownDescription);
 
-        serializer->Serialize(9, elem->field_0x1C.data(), nullptr);
+        serializer->Serialize(9, elem->influenceCounts.data(), nullptr);
 
         serializer->Serialize(elem->zone, nullptr);
 
@@ -200,10 +203,10 @@ static void GameGrid_SerializeCellArray_ac10(IO::Serializer* serializer, int32_t
         }
 
         serializer->Serialize(elem->footprintCount, nullptr);
-        serializer->Serialize(elem->terrainType, nullptr);
-        serializer->Serialize(elem->field_0x2A, nullptr);
-        serializer->Serialize(elem->field_0x2B, nullptr);
-        serializer->Serialize(elem->field_0x2C, nullptr);
+        serializer->Serialize(reinterpret_cast<uint8_t&>(elem->terrainType), nullptr);   // the uchar door
+        serializer->Serialize(elem->roadType, nullptr);
+        serializer->Serialize(elem->roadAlpha, nullptr);
+        serializer->Serialize(elem->soilQuality, nullptr);
         serializer->Serialize(elem->floorCount, nullptr);
 
         ++elem;
@@ -223,6 +226,18 @@ void Map::Serialize(IO::Stream& stream) {
     serializer.Serialize(count, nullptr);
 
     bool isSaving = static_cast<int>(stream.GetDirection()) != 0;   // IO::Stream::GetDirection, retail 0x180006200
+    // NOT RETAIL (review F-026): a map record whose cell array does not cover its edge
+    // (Map::CellsCoverSize) is refused here, before the cells are allocated, through retail's
+    // own fatal error box (System::Error::SetText(.., true) + Display: the box, then exit), as
+    // gameupdateloop_serialize.cpp refuses a save it cannot load. The load cannot continue: the
+    // game's cell walks, cell indexes and divisions all take `size` as the edge.
+    if (!isSaving && !CellsCoverSize(size, count)) {
+        fprintf(stderr, "[Map::Serialize] FATAL: map edge %d, %d cells\n", size, count);
+        fflush(stderr);
+        System::Error::SetText("This save's map is damaged and cannot be loaded.", true);
+        System::Error::Display();   // the box; _stopApplication then exits the process
+        return;
+    }
     if (!isSaving) {
         cells.SetSize(count);   // 0x14001aa90
     }
@@ -236,11 +251,11 @@ void Map::Serialize(IO::Stream& stream) {
     if (!isSaving) StillTerrain::Bump();   // [STILLTERRAIN] size, the cell array and every floorCount were streamed in
 
     // 9 shorts at +0x90.
-    serializer.Serialize(9, field_0x90, nullptr);
+    serializer.Serialize(9, influenceTotals, nullptr);
 
     if (!isSaving) {
         // ---- LOAD-only fixup block ----
-        field_0xA2 = true;
+        zonesStale = true;
 
         int version = serializer.GetVersion();
         CellTrace::DumpCells(this, "raw", version);   // the cells as saved, before the fix-up
@@ -254,7 +269,7 @@ void Map::Serialize(IO::Stream& stream) {
                     bool occupied = CheckCellTerrain(i) != 0;   // 0x14009cb00
                     if (!occupied) {
                         int cls = ClassifyTerrain(i);   // 0x14009e2c0
-                        e->terrainType = static_cast<uint8_t>(cls);
+                        e->terrainType = static_cast<PathType>(cls);
                     }
                 }
                 // Faithful to retail: the width*width bound is re-read from
@@ -275,12 +290,13 @@ void Map::Serialize(IO::Stream& stream) {
                 }
 
                 if (e->footprintCount == 0) {
-                    uint8_t mask = static_cast<uint8_t>(1u << (e->terrainType & 0x1f));
-                    if ((mask & 2) == 0 && (mask & 1) == 0 && e->field_0x2A == 0xff) {
+                    uint8_t mask = static_cast<uint8_t>(Bits(PathBitOf(e->terrainType)));
+                    if ((mask & Bits(PathBits::Fast)) == 0 && (mask & Bits(PathBits::Faster)) == 0 &&
+                        e->roadType == MapCell::kNoRoadBatch) {
                         // Walk the AVL tree rooted at +0xe8 for key == i (the
                         // 0x28 AvlNode28 of Action/PathAvl.h: key +0, left +0x10,
                         // right +0x18).
-                        const AvlNode28* node = field_0xE8.root;
+                        const AvlNode28* node = pendingRoadCells.root;
                         while (node != nullptr) {
                             int32_t key = node->key;
                             if (i < key) {

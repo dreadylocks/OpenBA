@@ -32,21 +32,24 @@
 #include "hw_watch.h"
 #include "stress_harness.h"           // g_verifyOn (PATHDIST shadow in PathLength; one branch when off)
 #include "Action/region_search.h"     // RegionSearch::Memo* (HITCH_PAIRSPREAD, NOT RETAIL)
+#include "Action/region_pair_index.h" // RegionPairIndex (the hash mirror of RegionPairCache::index, NOT RETAIL)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include "ext/winter_ice/walk_type.h"   // EXT SEAM (NOT RETAIL, WINTERICE.md 5.2): ext.walk_on_ice, a frozen lake cell reads as type 9
 
 namespace {
 
-// MemAlloc/MemFree shorthands matching the decompile's
-// System::MemoryAllocator::MemAlloc(size, align) / MemFree(ptr) free-function form.
+// MemAlloc shorthand matching the decompile's
+// System::MemoryAllocator::MemAlloc(size, align) free-function form.
 static inline void* MemAlloc(int64_t size, int align) {
     return System::MemoryAllocator::MemAlloc(static_cast<uint64_t>(size), align);
 }
 
-// The walkable terrain types the flood fills spread over (retail's 0xe1f mask).
-inline bool Walkable(uint8_t terrainType) {
-    return ((1 << (terrainType & 0x1f)) & 0xe1fU) != 0;
+// The walkable terrain types the flood fills spread over (retail's 0xe1f mask) on a cell's terrain type
+// (+0x29), as ext.walk_on_ice's seam reads it (WINTERICE.md 5.2: a frozen lake cell reads as 9).
+inline bool Walkable(const MapCell& cell) {
+    return ((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(cell)) & 0x1f)) & Bits(PathBits::Walk)) != 0;
 }
 
 } // namespace
@@ -480,14 +483,14 @@ void RegionGraph::FloodLabel(int param_2, int param_3, uint32_t param_4, uint32_
             int64_t lVar15 = static_cast<int64_t>(param_2);
             int64_t lVar11 = static_cast<int64_t>(map->size);
             const MapCell* lVar5 = map->cells.GetData();
-            if (Walkable(lVar5[(iVar12 + lVar13) * lVar11 + lVar15 + lVar10].terrainType)) {
+            if (Walkable(lVar5[(iVar12 + lVar13) * lVar11 + lVar15 + lVar10])) {
                 uint64_t uVar4 = static_cast<uint64_t>(static_cast<uint32_t>(local_res8.x));
                 uint32_t uVar6 = uVar14;
                 if (-1 < static_cast<int>(uVar14 - 1)) {
                     const MapCell* pbVar9 = &lVar5[(iVar12 + lVar13) * lVar11 + lVar15 + lVar10] - 1;
                     do {
                         uVar6 = static_cast<uint32_t>(uVar4);
-                        if (!Walkable(pbVar9->terrainType)) break;
+                        if (!Walkable(*pbVar9)) break;
                         uVar6 = static_cast<uint32_t>(uVar4) - 1;
                         uVar4 = static_cast<uint64_t>(uVar6);
                         pbVar9 = pbVar9 - 1;
@@ -499,7 +502,7 @@ void RegionGraph::FloodLabel(int param_2, int param_3, uint32_t param_4, uint32_
                 if (iVar8 <= iVar7) {
                     const MapCell* pbVar9 = &lVar5[(iVar12 + lVar13) * lVar11 + lVar15 + lVar10] + 1;
                     do {
-                        if (!Walkable(pbVar9->terrainType)) break;
+                        if (!Walkable(*pbVar9)) break;
                         iVar8 = iVar8 + 1;
                         uVar4 = static_cast<uint64_t>(static_cast<int>(uVar4) + 1);
                         pbVar9 = pbVar9 + 1;
@@ -526,7 +529,7 @@ void RegionGraph::FloodLabel(int param_2, int param_3, uint32_t param_4, uint32_
                     for (lVar10 = static_cast<int64_t>(static_cast<int>(uVar6)); lVar10 <= iVar8; lVar10 = lVar10 + 1) {
                         if ((labels._data[static_cast<int64_t>(blockWidth) * static_cast<int64_t>(iVar12) + lVar10] == 0)
                             && Walkable(map->cells.GetData()[(iVar12 + lVar13) * static_cast<int64_t>(map->size) +
-                                                   static_cast<int64_t>(local_res10) + lVar10].terrainType)) {
+                                                   static_cast<int64_t>(local_res10) + lVar10])) {
                             PathCellXY pack;
                             pack.x = static_cast<int32_t>(uVar14);
                             pack.y = iVar12;
@@ -552,7 +555,7 @@ void RegionGraph::FloodLabel(int param_2, int param_3, uint32_t param_4, uint32_
                          lVar10 <= iVar8); lVar10 = lVar10 + 1) {
                         if ((labels._data[static_cast<int64_t>(blockWidth) * static_cast<int64_t>(iVar12) + lVar10] == 0)
                             && Walkable(map->cells.GetData()[(iVar12 + lVar13) * static_cast<int64_t>(map->size) +
-                                                   static_cast<int64_t>(param_2) + lVar10].terrainType)) {
+                                                   static_cast<int64_t>(param_2) + lVar10])) {
                             PathCellXY pack;
                             pack.x = static_cast<int32_t>(uVar6);
                             pack.y = iVar12;
@@ -607,7 +610,7 @@ int RegionGraph::LabelBlock(int block) {
             if (0 < iVar5) {
                 do {
                     if (Walkable(map->cells.GetData()[(iVar7 + lVar8) * static_cast<int64_t>(map->size) +
-                                            static_cast<int64_t>(iVar6) + lVar3].terrainType) &&
+                                            static_cast<int64_t>(iVar6) + lVar3]) &&
                         (labels._data[blockWidth * lVar8 + lVar3] == 0)) {
                         FloodLabel(iVar6, iVar7, iVar4, iVar9, uVar2);   // 0x1400a7ad0
                         uVar2 = uVar2 + 1;
@@ -807,6 +810,28 @@ int RegionGraph::PathLength(int start, uint32_t goal) {
 // 0x1400a5cc3 / 0x1400a5cc7 on store): the second qword carries RSP+0x2C, a stack dword
 // nothing initialised, into +0x0C. There is no value to copy, so the field is left as it
 // was; nothing reads it.
+//
+// NOT RETAIL (perf, region_pair_index.h): the lookup is answered by the hash mirror of `index`
+// when it owns this cache; the insert and the eviction keep the mirror in step with the tree.
+
+// COMPPROF=4 only: retail's descent of `index` for (hi, lo) against the mirror's slot.
+static void VerifyPairIndex(const RegionPairCache* cache, int hi, int lo, int mirrorSlot) {
+    const AvlNode30* node = cache->index.root;
+    int treeSlot = -1;
+    while (node != nullptr) {
+        if (hi < node->key0 || (hi == node->key0 && lo < node->key1)) {
+            node = node->left;
+        } else if (hi > node->key0 || lo > node->key1) {
+            node = node->right;
+        } else {
+            treeSlot = node->key2;
+            break;
+        }
+    }
+    const bool ok = treeSlot == mirrorSlot && cache->index.count == RegionPairIndex::Count();
+    StressHarness_Verify("PairCacheIndex", ok, (static_cast<long long>(hi) << 32) | static_cast<uint32_t>(lo));
+}
+
 void RegionPairCache::Store(int param_2, int param_3, uint32_t param_4) {
     int iVar7 = param_2;
     int iVar8 = param_3;
@@ -816,6 +841,18 @@ void RegionPairCache::Store(int param_2, int param_3, uint32_t param_4) {
     }
     AvlNode30* piVar6 = index.root;
     AvlNode30* piVar4 = piVar6;
+    const bool mirrored = RegionPairIndex::Owns(this);
+    if (mirrored) {
+        const int slot = RegionPairIndex::Find(iVar7, iVar8);
+        if (g_verifyOn) {
+            VerifyPairIndex(this, iVar7, iVar8, slot);
+        }
+        if (slot >= 0) {
+            ring.data[slot].distance = static_cast<int32_t>(param_4);
+            return;
+        }
+        piVar4 = nullptr;   // absent: skip the descent, on to the insert
+    }
     while (piVar4 != nullptr) {
         int iVar2 = piVar4->key0;
         if (iVar7 < iVar2) {
@@ -856,6 +893,9 @@ LAB_1400a5c1b:
                         if (iVar3 < piVar6->key1) goto LAB_1400a5c1b;
                         if ((iVar8b <= iVar2) && ((iVar8b < iVar2 || (iVar3 <= piVar6->key1)))) {
                             WorkCellBST_Remove_ca60(&index, piVar6);   // 0x14001ca60
+                            if (mirrored) {
+                                RegionPairIndex::Erase(iVar8b, iVar3);   // NOT RETAIL: the mirror (region_pair_index.h)
+                            }
                             break;
                         }
                     }
@@ -897,6 +937,9 @@ LAB_1400a5c1b:
     int32_t key[3] = { local_res8, iStackX_c, iVar7 };
     AvlNode30* out = nullptr;
     AvlInsert30(&index, &out, key);   // 0x14001c940
+    if (mirrored && out != nullptr) {
+        RegionPairIndex::Insert(key[0], key[1], key[2]);   // NOT RETAIL: the mirror (region_pair_index.h)
+    }
 }
 
 // ============================================================
@@ -907,6 +950,15 @@ LAB_1400a5c1b:
 uint32_t RegionPairCache::Find(int a, int b) const {
     int hi = a, lo = b;
     if (a < b) { hi = b; lo = a; }
+    // NOT RETAIL (perf, region_pair_index.h): the same (key -> ring slot) answer from the hash
+    // mirror of `index`; at COMPPROF=4 the descent below runs too and the two slots are compared.
+    if (RegionPairIndex::Owns(this)) {
+        const int slot = RegionPairIndex::Find(hi, lo);
+        if (g_verifyOn) {
+            VerifyPairIndex(this, hi, lo, slot);
+        }
+        return slot < 0 ? 0xffffffffu : static_cast<uint32_t>(ring.data[slot].distance);
+    }
     const AvlNode30* node = index.root;
     while (true) {
         if (node == nullptr) return 0xffffffffu;
@@ -935,4 +987,3 @@ uint32_t RegionPairCache::Find(int a, int b) const {
         return static_cast<uint32_t>(ring.data[idx].distance);
     }
 }
-// The B4 FORWARD C spellings of these members are defined in action_pf_astar.cpp.

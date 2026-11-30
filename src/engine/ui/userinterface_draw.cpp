@@ -17,7 +17,7 @@
 //   1. Compute the UI-space screen size from Video::Device::_singleton and
 //      `_uiScale`, and reset `_clipRegion` to {0, 0, w-1, h-1}.
 //   2. Force the Video::Context's `_color` to opaque white if it is not already,
-//      marking kDirtyMaterialConstants.
+//      marking kDirtyInstanceConstants.
 //   3. Build an ORTHOGRAPHIC Volume::Frustum covering the UI rect, construct a
 //      Graphics::Camera from it and an IDENTITY Math::Transform3, and push the
 //      camera's world matrix + projection into the context.
@@ -31,7 +31,7 @@
 //      whole render target, and free the four buffers the SpriteContext owns.
 //
 // ---------------------------------------------------------------------------
-// FACTS GHIDRA'S DECOMPILED C DROPS (reference_ghidra_c_output_vs_disassembly)
+// FACTS GHIDRA'S DECOMPILED C DROPS
 // ---------------------------------------------------------------------------
 //
 //  * **A DROPPED DEREFERENCE THAT CHANGES THE VALUE.** The layer pre-pass at
@@ -39,7 +39,7 @@
 //        MOV ECX,[RDX+0x20] ; SHR ECX,4 ; TEST CL,1 ; CMOVNZ ...
 //        MOV RCX,[RDX+0x18] ; TEST RCX,RCX ; JZ +5 ; MOV ECX,[RCX+0x34]
 //        CMP ECX,R8D
-//    When `dialog->_desc` (+0x18) is NULL the `MOV ECX,[RCX+0x34]` is SKIPPED
+//    When `dialog->_dialog` (+0x18) is NULL the `MOV ECX,[RCX+0x34]` is SKIPPED
 //    and ECX still holds `flags >> 4` — so the layer compared is the SHIFTED
 //    FLAGS WORD, not zero and not a layer. The very next block re-loads +0x18
 //    and, on the same null, assigns `XOR R8D,R8D` = 0 instead. Two different
@@ -79,50 +79,21 @@
 //    0x180122183, and the element root `[[dialog+0x50]]` at 0x180121f52.
 //
 // ---------------------------------------------------------------------------
-// THE ORACLE, AND — SAID FIRST — WHAT IT DOES NOT COVER
+// THE STATE DRAW WRITES ITSELF, BESIDE THE GEOMETRY IT SUBMITS
 // ---------------------------------------------------------------------------
-// `Draw`'s PRODUCT is submitted geometry. A predictive oracle that suppresses
-// `AddSpriteDraw` / `Flush` / the element vtable Draw verifies NONE of it. What
-// it does verify is the function's entire PERSISTENT SCALAR write set, which is
-// exactly ten locations:
+// `Draw`'s product is submitted geometry. Three pieces of scalar state that its
+// own instructions write outside its frame:
 //
-//   PREDICTED AND COMPARED
-//     this+0x0fc..+0x10c  `_clipRegion` — determined by Video::Device + _uiScale
-//                          and written BEFORE the first call, so no suppressed
-//                          callee can move it.
-//     ctx +0x408..+0x417  `_color` = opaque white — also written before the
-//                          first call. `Flush` writes `_scissor`, never
-//                          `_color` (checked in spritecontext_flush.cpp).
-//
-//   PREDICTED BUT DECLARED UNVERIFIABLE (`Exclude`, so it counts as such)
-//     ctx +0x010          `_dirty`. We predict our own `|= 0x1000`, but
-//                          `SetCamera` ORs kDirtyGlobalConstants (0x800) and
-//                          `Flush` ORs kDirtyScissor (0x400) into the SAME word
-//                          while suppressed, so the final value is not ours.
-//
-//   ABSTAINED FROM ENTIRELY IN PREDICT MODE
-//     ctx +0x1e0..+0x1ef  `_scissor`. The tail's reset is GATED on the current
-//                          scissor, and `SpriteContext::Flush` overwrites it
-//                          (spritecontext_flush.cpp:502-508) on every batch.
-//                          With Flush suppressed the branch condition is
-//                          UNKNOWABLE, so the body abstains rather than guessing
-//                          — the same rule lane UI1 applied to `Update`'s
-//                          drag-drop block. A predictor that guesses turns a
-//                          coverage hole into a false red.
-//
-// EFFECTIVENESS IS THE HONEST WEAKNESS HERE AND IT IS STATED, NOT BURIED.
-// Both compared regions are IDEMPOTENT in a steady frame: once `_clipRegion`
-// matches the resolution and `_color` is white, every later frame predicts a
-// value that is already in memory and `changed=` stops moving. `wrong=0` over
-// a thousand such rounds is a weak statement. The lane doc reports `changed=`
-// beside `rounds=` for exactly that reason, and the negative control is scored
-// against the rounds that HAD an armable subject, never against the total
-// (reference_probe_needs_an_effectiveness_control.md).
-//
-// The complement for the geometry is a live in-game run with the DETOUR ON —
-// if the layer walk, the letterbox arithmetic or the batch drain were wrong the
-// UI would be visibly wrong or absent. That is a functional check, not an
-// oracle, and the lane doc says so in those words.
+//     this+0x0fc..+0x10b  `_clipRegion` = {0, 0, w-1, h-1}, from Video::Device
+//                          and _uiScale (0x1801219c0..0x1801219ce), written
+//                          BEFORE the function's first call.
+//     ctx +0x408..+0x417  `_color` = opaque white, only when it is not already,
+//                          with `_dirty` (+0x010) |= 0x1000
+//                          (0x18012198b..0x1801219af), also before the first call.
+//     ctx +0x1e0..+0x1ef  `_scissor` = {0, 0, backBufferWidth, backBufferHeight}
+//                          with `_dirty` |= 0x400 (0x180122219..0x180122231).
+//                          The reset is GATED on the scissor as the frame's
+//                          callees left it (0x1801221f7..0x180122217).
 //
 // ============================================================================
 
@@ -142,12 +113,12 @@
 #include "ui/Cursor.h"
 #include "ui/SpriteSheet.h"
 #include "ui/SharpDraw.h"   // NOT RETAIL: ext.sharp_ui's snap origin (SpriteContext::_extSharp)
-// ENDGAME B.3.6 block E: element_common.h carries the same file-scope
-// `Module` / `ResolveAddr` declaration every other runtime/src file uses (the
-// address door lives in standalone/), and the RULE B6-5 atomic door caches.
+#include "ui/SpriteRecord.h"   // NOT RETAIL: ext.render_pipe's replayed frames (SpriteContext::_extRecord)
+#include "video/CompanionData.h"   // NOT RETAIL: ext.touch_mode resets ImageBufferData::_extPointSampling
 #include "element_common.h"
 #include "video/Device.h"   // ENDGAME B.3.9 SS1: Video::Device::_singleton
 #include "input/Device.h"   // ENDGAME B.3.9 SS1: Input::Device::_singleton
+#include "system/EnumFlags.h"   // ToUnderlying: a MouseInput as a _mouse index
 #include "input/Input.h"    // ENDGAME B.3.9 SS1: Input::Configuration::_singleton
 #include "collection/Collection.h"
 
@@ -162,7 +133,7 @@ using UI::SpriteDraw;
 // SEVEN OF THE EIGHT ARE EXPORTED, verified against the shipped export
 // directory with pefile rather than assumed — `AEAA` means PRIVATE, not
 // unexported, and both `Flush` and `AddSpriteDraw` are `AEAA` names that the DLL
-// exports all the same (reference_aeaa_is_private_not_unexported.md).
+// exports all the same.
 // B3R RT-UI: all called by name -- the Camera ctor body
 // (`??0Camera@Graphics@@QEAA@AEBVFrustum@Volume@@AEBVTransform3@Math@@_N@Z`,
 // 0x1800fe960, the Graphics::Camera ctor, constructed directly), the SpriteContext /
@@ -213,7 +184,7 @@ void UI::UserInterface::Draw(Video::Context& context) {
             context._color.y = 1.0f;
             context._color.z = 1.0f;
             context._color.w = 1.0f;
-            context._dirty |= RtVideo::kDirtyMaterialConstants;    // +0x10
+            context._dirty |= RtVideo::kDirtyInstanceConstants;    // +0x10
         }
     }
 
@@ -270,6 +241,9 @@ void UI::UserInterface::Draw(Video::Context& context) {
 
         // `?SetCamera@Context@Video@@QEAAXAEBVMatrix@Math@@0@Z` (0x18001a150).
         context.SetCamera(view, proj);
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/SMOOTHREPLAY.md): ext.render_pipe's replayed
+        // frames draw the recorded batches under this camera. Null (the faithful profile): nothing.
+        if (SpriteContext::_extRecord != nullptr) SpriteContext::_extRecord->AddCamera(view.m, proj.m);
     }
 
     // ---- 0x180121cad: the SpriteContext, built on the stack ---------------
@@ -311,7 +285,7 @@ void UI::UserInterface::Draw(Video::Context& context) {
     for (Node* n = topmost; n != nullptr; n = n->next) {
         const DialogInstance* const d = n->element;
 
-        const uint32_t shifted = d->_flags >> 4;
+        const uint32_t shifted = d->_flags >> 4;   // bit 0 of it is kDialogFlagFirstDraw
         if (shifted & 1u) topmost = n;
 
         // THE DROPPED DEREFERENCE. On a null `_dialog` (+0x18) the compared
@@ -377,8 +351,6 @@ void UI::UserInterface::Draw(Video::Context& context) {
                         // both re-load the sheet. Kept as two reads because
                         // that is two loads of `[d+0x58]` in retail. The sheet's
                         // sprite table is `SpriteSheet::m_sprites` (+0x20).
-                        // B.4 LEFT: `DialogInstance::_spriteSheet` is `void*`
-                        // (R-UI-a).
                         int32_t sw = 0, sh = 0;
                         {
                             const int64_t idx = d->_spriteIndex;
@@ -416,6 +388,17 @@ void UI::UserInterface::Draw(Video::Context& context) {
                             y2 = mid + half;
                         }
 
+                        // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): ext.phone_menu
+                        // may move the menu's backdrop so its logo is not cut off; retail's fit otherwise.
+                        if (_extDialogPlace != nullptr) {
+                            int32_t rect[4] = {x1, y1, x2, y2};
+                            _extDialogPlace(kExtPlaceBackdrop, d, width, height, rect);
+                            x1 = rect[0];
+                            y1 = rect[1];
+                            x2 = rect[2];
+                            y2 = rect[3];
+                        }
+
                         // 0x180121e7c — unguarded on +0x18, but INSIDE the
                         // sprite test: ComboDialog's ctor leaves `_dialog` NULL
                         // by design and has spriteIndex -1, so hoisting this out
@@ -435,7 +418,80 @@ void UI::UserInterface::Draw(Video::Context& context) {
                         sd.rotation    = 0.0f;
                         sd.color       = tint;
                         sd.isLine      = 0;
+                        // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): ext.phone_menu
+                        // may draw the menus' backdrop once more BEFORE retail's draw, bottom-aligned,
+                        // so its bottom border shows under the moved picture (retail's draw then covers
+                        // the extra copy's top with its own opaque top border). The hook gets retail's
+                        // rectangle and answers the extra draw's; none unless it is non-empty. Null
+                        // pointer: retail's one draw.
+                        if (_extDialogPlace != nullptr) {
+                            int32_t lower[4] = {x1, y1, x2, y2};
+                            _extDialogPlace(kExtPlaceBackdropLower, d, width, height, lower);
+                            if (lower[2] > lower[0] && lower[3] > lower[1] &&
+                                (lower[0] != x1 || lower[1] != y1 || lower[2] != x2 || lower[3] != y2)) {
+                                SpriteDraw extra = sd;
+                                extra.x1 = lower[0];
+                                extra.y1 = lower[1];
+                                extra.x2 = lower[2];
+                                extra.y2 = lower[3];
+                                sc->AddSpriteDraw(extra);
+                            }
+                        }
                         sc->AddSpriteDraw(sd);          // dialog backdrop
+                        // EXT SEAM (NOT RETAIL, P9, docs/extensions/handins/PHONEMENU.md §3):
+                        // ext.phone_menu may draw a sprite (the backdrop's, or another the hook
+                        // names) over the backdrop, clipped (the loading picture's torn bottom
+                        // border). Null pointer: retail's one draw.
+                        if (_extBackdropOver != nullptr) {
+                            int32_t r[4] = {x1, y1, x2, y2};
+                            int32_t clip[4] = {0, 0, 0, 0};
+                            SpriteSheet* overSheet = sheet;
+                            int32_t overSprite = d->_spriteIndex;
+                            if (_extBackdropOver(d, width, height, r, clip, &overSheet, &overSprite) &&
+                                r[2] > r[0] && r[3] > r[1] && overSheet != nullptr && overSprite >= 0) {
+                                SpriteDraw over = sd;
+                                over.sheet = overSheet;
+                                over.spriteIndex = overSprite;
+                                over.x1 = r[0];
+                                over.y1 = r[1];
+                                over.x2 = r[2];
+                                over.y2 = r[3];
+                                if (clip[2] > 0 && clip[3] > 0) {
+                                    Video::Viewport v;
+                                    v.x = clip[0];
+                                    v.y = clip[1];
+                                    v.width = clip[2];
+                                    v.height = clip[3];
+                                    // A scissor change flushes and forgets the batch's sheet:
+                                    // the sheet is bound again on each side of the clipped draw.
+                                    // The scissor is put back from its own device-space fields,
+                                    // not through SetScissor(saved): SetScissor hands the old rect
+                                    // back multiplied by the UI scale and truncated (2340 px x 0.42
+                                    // = 982 units), and feeding that back in leaves a scissor 2 px
+                                    // short of the screen's right edge for the rest of the frame
+                                    // (the fade then left an unfaded sliver down the right of the
+                                    // loading screen on the S25).
+                                    const int32_t keepX = sc->_scissorX;
+                                    const int32_t keepY = sc->_scissorY;
+                                    const int32_t keepW = sc->_scissorW;
+                                    const int32_t keepH = sc->_scissorH;
+                                    (void)sc->SetScissor(v);
+                                    selectSheet(overSheet);
+                                    sc->AddSpriteDraw(over);
+                                    sc->Flush();
+                                    sc->FlushDeferredFonts();
+                                    sc->_scissorX = keepX;
+                                    sc->_scissorY = keepY;
+                                    sc->_scissorW = keepW;
+                                    sc->_scissorH = keepH;
+                                    selectSheet(sheet);
+                                } else {
+                                    selectSheet(overSheet);
+                                    sc->AddSpriteDraw(over);
+                                    selectSheet(sheet);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -446,7 +502,7 @@ void UI::UserInterface::Draw(Video::Context& context) {
                     pastTopmost = true;
                 } else if (!pastTopmost) {
                     const Dialog* const desc = d->_dialog;
-                    if ((desc->_defaultFlags & 0x40) == 0) continue;   // UNGUARDED deref, +0x40
+                    if ((desc->_defaultFlags & kDialogFlagAlwaysDraw) == 0) continue;   // UNGUARDED deref, +0x40
                 }
 
                 // ---- 0x180121f32: layer test then paint ------------------
@@ -454,6 +510,30 @@ void UI::UserInterface::Draw(Video::Context& context) {
                     const Dialog* const desc  = d->_dialog;
                     const int32_t       layer = desc ? desc->_drawLevel : 0;
                     if (layer != curLayer) continue;
+                }
+
+                // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): ext.touch_mode, a dialog with its own
+                // scale k. Its quads are in its own units: the pending quads are flushed under the
+                // global scale, then the context's world transform scales by k and the scissor scale
+                // is _uiScale / k until this dialog's last flush. ext.sharp_ui's snap is off for it
+                // (retail's filtered quads). Null `_extDialogScale` (the faithful profile): nothing.
+                const float dialogScale = _extDialogScale != nullptr ? _extDialogScale(d) : 1.0f;
+                const SharpDraw* const sharpBefore = SpriteContext::_extSharp;
+                if (dialogScale != 1.0f) {
+                    sc->Flush();
+                    Matrix scaled;
+                    scaled.m[0] = dialogScale;
+                    scaled.m[5] = dialogScale;
+                    scaled.m[10] = 1.0f;
+                    scaled.m[15] = 1.0f;
+                    context.SetTransform(0, scaled);
+                    sc->_scale = _uiScale / dialogScale;
+                    SpriteContext::_extSharp = nullptr;
+                    if (::Video::ImageBufferData::_extPointSampling) {
+                        ::Video::ImageBufferData::_extPointSampling = false;
+                        context._imageBufferDirty |= RtVideo::kAllImageBufferSlotsDirty;
+                        context._dirty |= RtVideo::kDirtyImageBuffers;
+                    }
                 }
 
                 sc->_deferring = 1;
@@ -481,6 +561,19 @@ void UI::UserInterface::Draw(Video::Context& context) {
                     rtcoll::RtColl_ArraySetSize_1800783d0(&sc->_deferred);
                 }
                 sc->_deferring = 0;
+
+                // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): back to the global scale.
+                if (dialogScale != 1.0f) {
+                    sc->Flush();
+                    Matrix identity;
+                    identity.m[0] = 1.0f;
+                    identity.m[5] = 1.0f;
+                    identity.m[10] = 1.0f;
+                    identity.m[15] = 1.0f;
+                    context.SetTransform(0, identity);
+                    sc->_scale = _uiScale;
+                    SpriteContext::_extSharp = sharpBefore;
+                }
             }
 
             if (curLayer >= maxLayer) break;   // `CMP R14D,R8D; JLE` at the tail
@@ -511,7 +604,7 @@ void UI::UserInterface::Draw(Video::Context& context) {
             const int64_t a64 = static_cast<int64_t>(amount * 255.0f);
             const uint32_t color =
                 (static_cast<uint32_t>(static_cast<uint8_t>(a64)) << 24) |
-                (_fadeColor & 0x00ffffffu);
+                (_fadeColor & System::kColorRgbMask);
 
             SpriteSheet* const sheet = _fadeSpriteSheet;
             if (sheet != nullptr && _fadeSpriteIndex >= 0) {
@@ -539,9 +632,10 @@ void UI::UserInterface::Draw(Video::Context& context) {
 
             // MOVSX — SIGNED 16-bit mouse coordinates, which Ghidra prints as a
             // zero extension. A negative X off the left edge is real.
-            const int32_t rawY = in->_mouse[1].value;                     // +0x10b4
+            using MouseInput = ::Input::Device::MouseInput;
+            const int32_t rawY = in->_mouse[ToUnderlying(MouseInput::Y)].value;   // +0x10b4
             const float   uiScale = _uiScale;
-            const int32_t rawX = in->_mouse[0].value;                     // +0x109c
+            const int32_t rawX = in->_mouse[ToUnderlying(MouseInput::X)].value;   // +0x109c
 
             const int32_t x1 = static_cast<int32_t>(static_cast<float>(rawX) * uiScale)
                              - cursor->_hotSpotX;                         // +0x20
@@ -564,7 +658,7 @@ void UI::UserInterface::Draw(Video::Context& context) {
                 sd.x1 = x1; sd.y1 = y1;
                 sd.x2 = sw + x1; sd.y2 = sh + y1;
                 sd.rotation    = 0.0f;
-                sd.color       = 0xffffffffu;
+                sd.color       = System::kColorWhite;
                 sd.isLine      = 0;
                 sc->AddSpriteDraw(sd);                  // mouse cursor
             }

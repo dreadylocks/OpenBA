@@ -10,7 +10,7 @@
 //   +0xC8: int32 buttonCount (count for +0xC0 array)
 //   +0xD0: void* toolbarItems (dynamic array of ToolbarItem* ptrs)
 //   +0xD8: int32 itemCount (count for +0xD0 array)
-//   +0xE0: uint64 toolbarGroupId (which toolbar group this dialog shows)
+//   +0xE0: const Toolbar* toolbarGroup (the parent item whose group this dialog shows; null = the main bar)
 //   +0xE8: InternalBasePtr subDialog (child toolbar dialog instance)
 //   +0xF0: int32 openSubIndex (-1 = none)
 //   +0xF4: int32 currentSpeedIndex
@@ -23,7 +23,7 @@
 //     5=CenterOnPoint, 6=SpeedDown, 7=Pause, 8=Unpause, 9=SpeedUp,
 //     10=SpeedDisplay
 //   +0x4C (int32): sub-parameter (e.g., point index for CenterOnPoint)
-//   +0x58 (int64): action data (group ID, entity type, etc.)
+//   +0x58 (ComponentDescription*): the template the button acts on
 //
 // Decompiled from Application-x64.exe.
 
@@ -55,6 +55,7 @@
 #include "Game/PlayerToolManager.h"
 // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): the extension window's toolbar button
 #include "ext/toolbar/toolbar.h"
+#include "ext/dynamic_professions/dynamic_professions.h"
 #include "Game/PlayerController.h"
 #include "Game/Map.h"
 #include "Entity/CitizenBehavior.h"
@@ -86,8 +87,8 @@
 #include "ui/CheckElement.h"               // UI::CheckElement::TypeId() (ENDGAME B.3.9 TR)
 #include "video/Device.h"   // ENDGAME B.3.9 SS2: Video::Device::_singleton
 #include "Dialog/exe_bodies.h"
-#include "Player/exe_bodies.h"   // B3R: PlayerTrade_EntityUI_66b0
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "Player/exe_bodies.h"
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 
 #ifdef _DEBUG
@@ -121,7 +122,7 @@ void ToolbarDialog::CloseSubDialog() {
 // through speedValues, clamped to its ends.
 void ToolbarDialog::ChangeSpeed(int direction) {
     PlayerToolManager* toolManager = GameUpdateLoop::_singleton->m_toolManager;
-    int32_t speedVal = toolManager->field_0x34;
+    int32_t speedVal = toolManager->gameSpeed;
     int32_t count = speedValues.GetSize();
     // Find current speed in array
     int32_t idx = 0;
@@ -136,7 +137,7 @@ void ToolbarDialog::ChangeSpeed(int direction) {
         currentSpeedIndex = count - 1;
     }
     // Write new speed value
-    toolManager->field_0x34 = speedValues[currentSpeedIndex];
+    toolManager->gameSpeed = speedValues[currentSpeedIndex];
 }
 
 // The town's per-template entity tree is CitizenBehavior +0x160: its node is
@@ -145,7 +146,7 @@ void ToolbarDialog::ChangeSpeed(int direction) {
 
 // The +0x160 node of `key`, or null.
 static TemplateBucket* Toolbar_FindTemplateNode(const CitizenBehavior* town, const void* key) {
-    TemplateBucket* node = town->field_0x160._root;
+    TemplateBucket* node = town->entitiesByTemplate._root;
     while (node != nullptr) {
         const void* nodeKey = node->element.key;
         if (nodeKey > key) {
@@ -157,6 +158,13 @@ static TemplateBucket* Toolbar_FindTemplateNode(const CitizenBehavior* town, con
         }
     }
     return nullptr;
+}
+
+// The town's count of a template: the size of its +0x160 node's entity list (0 with no node). The toolbar's
+// ShowGroup and FocusEntity buttons test it, and so does the Find Buildings page (ext.building_finder).
+int32_t Toolbar_BuiltCount(const CitizenBehavior* town, const void* tmpl) {
+    const TemplateBucket* node = Toolbar_FindTemplateNode(town, tmpl);
+    return node != nullptr ? node->element.entities._size : 0;
 }
 
 // Toolbar_FindEntity (FUN_140088d40)
@@ -171,13 +179,13 @@ static ComponentEntity* Toolbar_FindEntity_Impl(const CitizenBehavior* town, con
 }
 
 // ============================================================
-// ToolbarDialog::Startup (vtable +0x20, exe 0x1400b97c0): RET 0 (3 bytes)
+// ToolbarDialog::OnOpened (vtable +0x20, exe 0x1400b97c0): RET 0 (3 bytes)
 // ============================================================
-// No-op startup; all initialization happens in the constructor (Ctor_Impl).
+// No-op startup; all initialization happens in the constructor (ToolbarDialog::ToolbarDialog).
 void ToolbarDialog::OnOpened() {}
 
 // ============================================================
-// ToolbarDialog::Shutdown (vtable +0x28, exe 0x1400b97b0): JMP rel to FUN_1400b9730
+// ToolbarDialog::OnClosed (vtable +0x28, exe 0x1400b97b0): JMP rel to FUN_1400b9730
 // ============================================================
 // Thunk to CloseSubDialog: closes any open sub-toolbar dialog.
 void ToolbarDialog::OnClosed() {
@@ -185,12 +193,13 @@ void ToolbarDialog::OnClosed() {
 }
 
 // ============================================================
-// ToolbarDialog_UpdateButtons_Impl (was fn_ToolbarDialog_UpdateButtons, FUN_1400b8fd0)
+// ToolbarDialog::UpdateButtons (FUN_1400b8fd0)
 //
 // Secondary update for ShowGroup (case 1) and FocusEntity (case 4) buttons.
 // For each toolbar item:
-//   - ShowGroup: enables button if the group has entities in the entity list BST
-//     (checks item+0x58 type against entity count in BST at entityList+0x160)
+//   - ShowGroup: enables button while the town has fewer of the template (item+0x58)
+//     than its ToolbarDescription's limit (_val0; no limit when negative or absent),
+//     counted in the BST at CitizenBehavior+0x160
 //   - FocusEntity: enables button if entities of that type exist
 // Uses the same entity BST search as Toolbar_FindEntity_Impl.
 // ============================================================
@@ -208,7 +217,7 @@ void ToolbarDialog::UpdateButtons() {
             continue;
         }
         // The item's template
-        ComponentDescription* typeId = item->_field58;
+        ComponentDescription* typeId = item->componentDescription;
 
         if (typeId == nullptr) continue;
 
@@ -229,7 +238,7 @@ void ToolbarDialog::UpdateButtons() {
             }
         }
 
-        int32_t actionType = item->_field48;
+        int32_t actionType = item->actionType;
 
         if (actionType == 1) {
             // ShowGroup: enabled while the town has fewer of the template than
@@ -238,11 +247,7 @@ void ToolbarDialog::UpdateButtons() {
             if (matchedComponent == nullptr || matchedComponent->_val0 < 0) {
                 enabled = true;
             } else {
-                // The town's count of the template
-                int entityCount = 0;
-                TemplateBucket* node = Toolbar_FindTemplateNode(town, typeId);
-                if (node != nullptr) entityCount = node->element.entities._size;
-                enabled = entityCount < matchedComponent->_val0;
+                enabled = Toolbar_BuiltCount(town, typeId) < matchedComponent->_val0;
             }
 
             // Set button enabled (Element slot 8)
@@ -255,20 +260,14 @@ void ToolbarDialog::UpdateButtons() {
             UI::Element* elem = buttonElements[i];
             if (!elem) continue;
 
-            // The town's count of the template
-            int entityCount = 0;
-            TemplateBucket* node = Toolbar_FindTemplateNode(town, typeId);
-            if (node != nullptr) entityCount = node->element.entities._size;
-
-            bool enabled = entityCount > 0;
+            bool enabled = Toolbar_BuiltCount(town, typeId) > 0;
             elem->Enable(enabled);
         }
     }
 }
 
 // ============================================================
-// PlayerToolManager::SelectTool (FUN_140102b60; the tree's Toolbar_ShowGroup_Impl /
-// EntityUI_SetEditMode_Impl, both B4 FORWARD forwarders now)
+// PlayerToolManager::SelectTool (FUN_140102b60)
 //
 // Makes the tool of a tool group (a template: the toolbar item's +0x58) the
 // current tool. Called by the toolbar's ShowGroup buttons, EntityUI, the tutorial,
@@ -286,7 +285,7 @@ void ToolbarDialog::UpdateButtons() {
 //
 // group == 0 IS A REAL LOOKUP, NOT A "CLEAR" NO-OP.
 // The tool registry always contains a node keyed 0 -> EditTool (see
-// BuildToolModeTree in tool_activation_standalone.cpp). With group 0 the
+// PlayerToolManager::Startup in entityui.cpp). With group 0 the
 // component scan finds nothing, foundTypeId stays 0, and the exact-match pass
 // below then hits that key-0 node and CREATES the EditTool. That is how the
 // default EditTool gets installed at all — retail EntityUI::Update relies on it
@@ -298,20 +297,20 @@ void ToolbarDialog::UpdateButtons() {
 void PlayerToolManager::SelectTool(ComponentDescription* group) {
     // Step 1: If the lock is set and the group is non-zero, override with the
     // locked group (the tutorial's TutorialSetupRestrictPlayer restriction —
-    // +0x80/+0x88 are written by TutorialSetupRestrictPlayer_Slot8. A step whose
+    // +0x80/+0x88 are written by TutorialSetupRestrictPlayer::Begin (slot 8). A step whose
     // setup list contains `disableSelect` locks +0x88 to NULL, which turns EVERY
     // toolbar selection into "no group".)
-    if (field_0x80 != 0 && group != nullptr) {
-        group = field_0x88;
+    if (tutorialRestricted != 0 && group != nullptr) {
+        group = tutorialTool;
     }
 
     // Step 2: Early return if same group is already active with a live tool
-    if (field_0x20 == group && currentTool != nullptr && group != nullptr) {
+    if (activeToolGroup == group && currentTool != nullptr && group != nullptr) {
         return;
     }
 
     // Step 3: Store new group, shut down and delete the current tool if any
-    field_0x20 = group;
+    activeToolGroup = group;
     if (currentTool != nullptr) {
         currentTool->Shutdown();   // slot 5
         // InternalBasePtr::DeletePtr: the scalar deleting dtor, then null
@@ -337,7 +336,7 @@ void PlayerToolManager::SelectTool(ComponentDescription* group) {
         // In-order traversal
         while (node != nullptr) {
             // Check if this node's typeId matches a sub-item in the group data
-            ComponentDescription* groupData = field_0x20;
+            ComponentDescription* groupData = activeToolGroup;
             if (groupData != nullptr) {
                 uint32_t nodeTypeId = node->typeId;
                 int32_t subCount = groupData->_subDescCount;
@@ -403,7 +402,7 @@ void PlayerToolManager::SelectTool(ComponentDescription* group) {
     // standalone genuinely differs from retail). Retail does NOT test the search
     // result — it goes straight to Factory::CreateObject and null-derefs if the
     // registry held no matching key, because retail's registry always does. Ours is
-    // built by BuildToolModeTree and can legitimately be empty or partial in a
+    // built by PlayerToolManager::Startup and can legitimately be empty or partial in a
     // standalone run, so guard the deref rather than fault.
     if (foundNode == nullptr) {
         return;
@@ -437,7 +436,7 @@ void PlayerToolManager::SelectTool(ComponentDescription* group) {
     ToolSetting* toolSettingRef = foundNode->toolSetting.Get();
     Tool* tool = currentTool.Get();
     tool->dialogPtr = this;                 // back-pointer to the manager
-    tool->descriptionPtr = field_0x20;      // the group
+    tool->descriptionPtr = activeToolGroup;      // the group
     tool->toolSetting = toolSettingRef;     // ToolSetting ref
 
     // Start the tool (slot 4)
@@ -459,7 +458,7 @@ void PlayerToolManager::SelectTool(ComponentDescription* group) {
 // template's address) keeps each utility dialog's position and open flag.
 //
 // Flow:
-//   1. FindDialogByControllerType — search open dialogs for one whose ToolUI
+//   1. FindUtilityDialog — search open dialogs for one whose ToolUI
 //      shows `description`
 //   2. If found: close the dialog, clear the set's open flag
 //   3. If not found: find the UIDescription, create the DialogInstance, look
@@ -481,7 +480,7 @@ UI::DialogInstance* PlayerToolManager::ToggleUtilityDialog(ComponentDescription*
         userInterface->CloseDialog(&closeRef);
 
         // Clear the set node's open flag
-        PinnedToolNode* node = field_0x50.root;
+        PinnedToolNode* node = pinnedToolDialogs.root;
         while (node != nullptr) {
             const void* nodeKey = node->key;
             if (key < nodeKey) {
@@ -521,6 +520,16 @@ UI::DialogInstance* PlayerToolManager::ToggleUtilityDialog(ComponentDescription*
         return nullptr;
     }
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/DYNAMICPROFESSIONS.md): ext.dynamic_professions (A) opens
+    // its own window in place of retail's Professions window (and closes it again on the next press)
+    if (Ext::DynamicProfessions::Handles(uiDescItem)) {
+        bool declined = false;
+        UI::DialogInstance* opened = Ext::DynamicProfessions::Toggle(userInterface, declined);
+        if (!declined) {
+            return opened;
+        }
+    }
+
     // Step 3: Create a new DialogInstance from the UIDescription's resource
     void* newBuf = System::MemoryAllocator::MemAlloc(0xB8, 8);
     UI::DialogInstance* dialogInst = nullptr;
@@ -544,7 +553,7 @@ UI::DialogInstance* PlayerToolManager::ToggleUtilityDialog(ComponentDescription*
 
     // Step 4: Look up the position node in the +0x50 set
     PinnedToolNode* bstNode = nullptr;
-    PinnedToolNode* current = field_0x50.root;
+    PinnedToolNode* current = pinnedToolDialogs.root;
     while (current != nullptr) {
         const void* nodeKey = current->key;
         if (key < nodeKey) {
@@ -567,7 +576,7 @@ UI::DialogInstance* PlayerToolManager::ToggleUtilityDialog(ComponentDescription*
         rec.active = 0;                                    // flags=0 (one qword with the pad)
         for (int i = 0; i < 7; ++i) rec._pad11[i] = 0;
 
-        bstNode = Avl38SetInsert(&field_0x50, rec);        // 0x140014890
+        bstNode = Avl38SetInsert(&pinnedToolDialogs, rec);        // 0x140014890
     }
 
     // Set the open flag
@@ -626,8 +635,9 @@ extern "C" void ToolbarUtility_HarnessDriveController(const char* controllerName
     uint32_t tid = ::Object::GetTypeIdByName(controllerName);
     printf("[HarnessDrive] searching open dialogs for '%s' (tid=%u)\n", controllerName, tid);
 
-    // The open-dialog collection is the _addDialogs array (+0x28) — that's where
-    // UserInterface::AddDialog (Runtime 0x180120ee0) pushes. Each element is an
+    // The dialogs added since the last UserInterface::Update are the _addDialogs
+    // array (+0x28) — that's where UserInterface::AddDialog (Runtime 0x180120ee0)
+    // pushes; Update drains them into _dialogs. Each element is an
     // InternalPtr<DialogInstance>. Enumerate it, dumping each dialog's controllers
     // to locate the (nested) MapUI.
     UI::DialogInstancePtr* data = ui->_addDialogs.GetData();
@@ -697,7 +707,7 @@ extern "C" void ToolbarUtility_HarnessDriveController(const char* controllerName
 //
 // It builds the same MainMenuDialog class the front-end menu uses, but from
 // Dialog/Pause.rsc and with +0xB8 = gameWorld (instead of +0xC0 = menu loop).
-// That +0xB8 is what makes MainMenuDialog::Setup (slot 4) light up the in-game
+// That +0xB8 is what makes MainMenuDialog::OnOpened (slot 4) light up the in-game
 // buttons -- buttonResume / buttonSave / buttonMenu / buttonQuit -- and what
 // makes OnCommand's Quit reach Application::Quit.
 //
@@ -821,7 +831,7 @@ static void DynArray_Push(T** pData, int32_t* pCount, int32_t* pCapacity, T valu
 //   1. Calls base DialogInstance ctor
 //   2. The compiler's vtable store
 //   3. Iterates all Toolbar externals whose parent group is `group`
-//   4. Sorts them by priority (_field50)
+//   4. Sorts them by priority (sortPriority)
 //   5. Determines the keyboard shortcut range from the nesting depth
 //   6. For each toolbar item, clones a UI template element, sets up
 //      name, tooltip, sprite, keyboard shortcut, and adds to table
@@ -873,9 +883,9 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
         bool isDerived = ::Object::IsDerivedFromNullSafe(ext, toolbarTypeId);
         const Toolbar* toolbarItem = isDerived ? static_cast<const Toolbar*>(ext) : nullptr;
 
-        // Check: item must be shown (_field45 != 0) and its group must match
+        // Check: item must be shown (visible != 0) and its group must match
         if (toolbarItem != nullptr) {
-            if (toolbarItem->_field45 != 0 && toolbarItem->_field60 == group) {
+            if (toolbarItem->visible != 0 && toolbarItem->parentToolbar == group) {
                 DynArray_Push(&itemList, &itemListCount, &itemListCap, toolbarItem);
             }
         }
@@ -883,7 +893,7 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
         ext = etbFactory->FindNext(toolbarTypeId, ext);
     }
 
-    // Sort the collected items by their priority field (_field50), ascending.
+    // Sort the collected items by their priority field (sortPriority), ascending.
     // The original calls fn_ToolbarSort (exe-only introsort @0x140021790, keyed on
     // the item's +0x50). Ported directly so the buttons order correctly.
     // itemListCount is small (~10) and a stable insertion sort matches the
@@ -892,9 +902,9 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
         const Toolbar** items = itemList;
         for (int i = 1; i < itemListCount; i++) {
             const Toolbar* key = items[i];
-            int32_t keyPri = key->_field50;
+            int32_t keyPri = key->sortPriority;
             int j = i - 1;
-            while (j >= 0 && items[j]->_field50 > keyPri) {
+            while (j >= 0 && items[j]->sortPriority > keyPri) {
                 items[j + 1] = items[j];
                 j--;
             }
@@ -902,10 +912,11 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
         }
     }
 
-    // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md, docs/fork/COPY_MOVE.md): our buttons
-    // (src/ext/toolbar): the extension window's in the Reports group, the fork's tool buttons in theirs. A
-    // null entry in the item list marks each slot; the readers of toolbarItems below and in UpdateButtons /
-    // OnUpdateLayout / OnElementEvent skip it. Inserted from the last slot back, so the earlier slots stay put.
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md, ROADUPGRADE.md, docs/fork/COPY_MOVE.md):
+    // our buttons (src/ext/toolbar): the extension window's in the Reports group, ext.road_upgrade's tool button
+    // in the roads group, the fork's tool buttons in theirs. A null entry in the item list marks each slot; the
+    // readers of toolbarItems below and in UpdateButtons / OnUpdateLayout / OnElementEvent skip it. Inserted
+    // from the last slot back, so the earlier slots stay put.
     {
         int extSlots[Ext::Toolbar::kMaxButtons];
         const int extCount = Ext::Toolbar::InsertAt(group, itemList, itemListCount, extSlots,
@@ -924,15 +935,15 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
     }
 
     // --- Step 6: Determine the nesting depth ---
-    // Walk the parent chain (_field60) of the first item
+    // Walk the parent chain (parentToolbar) of the first item
     int depth = 0;
     if (itemListCount > 0) {
         // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): the chain starts at `group`, the
-        // parent of every collected item (retail's `itemList[0]->_field60`). The first slot may be the
+        // parent of every collected item (retail's `itemList[0]->parentToolbar`). The first slot may be the
         // extension button's null entry. (the parent chain, ExternalPtr<Toolbar>)
         for (const Toolbar* link = group;
              link != nullptr;
-             link = link->_field60) {
+             link = link->parentToolbar) {
             depth++;
         }
     }
@@ -959,12 +970,16 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
 
     // --- Step 7: Create UI elements for each toolbar item ---
     int buttonIndex = 0;
+    int extOrdinal = 0;   // EXT SEAM (NOT RETAIL): which of our buttons the next null entry is
     for (int i = 0; i < itemListCount; i++) {
         const Toolbar* item = itemList[i];
         if (item == nullptr) {
             // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md, docs/fork/COPY_MOVE.md): one of
-            // our buttons, a utility-style button (template 3) with no Toolbar item behind it.
-            const UI::ElementDescription* extTemplate = dialog->GetTemplate(3).Get();
+            // our buttons, with no Toolbar item behind it: a utility-style button (template 3), or a clone of the
+            // tool buttons' template (2) for ext.road_upgrade's (ROADUPGRADE.md). The nulls come in the order
+            // InsertAt returned their slots, so the n-th null is its n-th button.
+            const UI::ElementDescription* extTemplate =
+                dialog->GetTemplate(Ext::Toolbar::ButtonTemplate(extOrdinal)).Get();
             Object::InternalPtr<UI::Element> extClone;
             extTemplate->CreateInstance(&extClone, dialog);
             UI::Element* extElement = extClone.Get();
@@ -972,16 +987,17 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
             toolbarItems.SetSize(toolbarItems.GetSize() + 1, nullptr);
             Object::InternalPtr<UI::Element> extPtr(extElement);
             tableElement->SetChild(&extPtr, buttonIndex);
-            Ext::Toolbar::Style(extElement, buttonIndex);
+            Ext::Toolbar::Style(extElement, buttonIndex, extOrdinal);
+            extOrdinal++;
             buttonIndex++;
             continue;
         }
         // LEFT: Toolbar's +0x30 / +0x38 Strings are declared void* (GAME-c's header,
         // H5): the button text and sprite names are read through a cast.
-        ComponentDescription* itemTemplate = item->_field58;
+        ComponentDescription* itemTemplate = item->componentDescription;
 
         // Determine template index based on action type
-        int32_t actionType = item->_field48;
+        int32_t actionType = item->actionType;
         int templateIndex;
         if (actionType == 10) {
             templateIndex = 0;  // SpeedDisplay: plain text template
@@ -1016,14 +1032,14 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
         newElement->SetName(pathIdObj.AsString());
 
         // Get toolbar item's display string and sprite
-        UI::String uiString(Object::ExternalPtr<UI::StringTable>(item->_field20),
-                            item->_field30);
+        UI::String uiString(Object::ExternalPtr<UI::StringTable>(item->textTable),
+                            item->textKey);
 #ifdef _DEBUG
         UI::Sprite uiSprite;
-        Debug_Sprite_Ctor(&uiSprite, item->_field28, &item->_field38);
+        Debug_Sprite_Ctor(&uiSprite, item->spriteSheet, &item->spriteName);
 #else
-        UI::Sprite uiSprite(Object::ExternalPtr<UI::SpriteSheet>(item->_field28),
-                            item->_field38);
+        UI::Sprite uiSprite(Object::ExternalPtr<UI::SpriteSheet>(item->spriteSheet),
+                            item->spriteName);
 #endif
 
         // --- Configure button element (skip for SpeedDisplay) ---
@@ -1070,12 +1086,12 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
             }
 
             // Assign keyboard shortcut ID
-            if (item->_field44 == 0) {
-                // Item has explicit shortcut override (_field40)
-                button->_keyIndex = item->_field40;
+            if (item->autoShortcut == 0) {
+                // Item has explicit shortcut override (shortcutKey)
+                button->_keyIndex = item->shortcutKey;
 
                 // Remove this shortcut ID from the available pool
-                int32_t targetId = item->_field40;
+                int32_t targetId = item->shortcutKey;
                 for (int j = 0; j < shortcutCount; j++) {
                     if (shortcutIds[j] == targetId) {
                         // Shift remaining elements left
@@ -1104,7 +1120,7 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
 
             button->SetToolTip(uiString);
 
-            button->SetFlagsOnOff(0x10000, 0);
+            button->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
 
             // Set sprite on all ImageElement children
             int childIdx = 0;
@@ -1158,7 +1174,7 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
     // --- Step 10: Find current game speed in speed array ---
     int32_t speedIndex = 0;
     PlayerToolManager* toolManager = GameUpdateLoop::_singleton->m_toolManager;
-    int32_t currentSpeed = toolManager->field_0x34;
+    int32_t currentSpeed = toolManager->gameSpeed;
     int32_t speedCount = speedValues.GetSize();
 
     for (int i = 0; i < speedCount; i++) {
@@ -1174,7 +1190,7 @@ ToolbarDialog::ToolbarDialog(UI::UserInterface* userInterface, const UI::Dialog*
 found_speed:
     currentSpeedIndex = speedIndex;
     // Write the speed value back to the game system
-    toolManager->field_0x34 = speedValues[speedIndex];
+    toolManager->gameSpeed = speedValues[speedIndex];
 
     // --- Cleanup ---
     System::MemoryAllocator::MemFree(shortcutIds);
@@ -1182,7 +1198,7 @@ found_speed:
 }
 
 // ============================================================
-// ToolbarDialog::Update (vtable +0x30) — Sync button states
+// ToolbarDialog::OnUpdateLayout (vtable +0x30) — Sync button states
 // ============================================================
 // Iterates toolbar items, updates button checked/enabled states
 // based on current game state (speed, pause, group visibility).
@@ -1196,24 +1212,26 @@ void ToolbarDialog::OnUpdateLayout() {
     PlayerToolManager* toolManager = gameWorld->m_toolManager;
 
     // The tool manager's active group (+0x20) and game speed (+0x34)
-    const ComponentDescription* activeDialog = toolManager->field_0x20;
-    uint32_t gameSpeed = (uint32_t)toolManager->field_0x34;
+    const ComponentDescription* activeDialog = toolManager->activeToolGroup;
+    uint32_t gameSpeed = (uint32_t)toolManager->gameSpeed;
 
     int32_t itemCount = toolbarItems.GetSize();
 
     for (int i = 0; i < itemCount; i++) {
         const Toolbar* item = toolbarItems[i];
         // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): the extension button
-        // has no Toolbar item
+        // has no Toolbar item; a tool button of the host's (ROADUPGRADE.md) is released here when its tool
+        // is no longer the one in use
         if (item == nullptr) {
+            Ext::Toolbar::SyncButton(buttonElements[i]);
             continue;
         }
-        int32_t actionType = item->_field48;
+        int32_t actionType = item->actionType;
 
         if (actionType == 1) {
             // ShowGroup: uncheck button if this group is not the active one
             // (the address compare retail makes: +0x20 against the item's template)
-            if (activeDialog != item->_field58) {
+            if (activeDialog != item->componentDescription) {
                 // The button element from the parallel array, narrowed (null when not
                 // a CheckElement) and its +0xd8 read unguarded, as retail
                 UI::Element* elem = buttonElements[i];
@@ -1268,7 +1286,7 @@ void ToolbarDialog::OnUpdateLayout() {
             UI::TextElement* textElem = isDerived ? static_cast<UI::TextElement*>(childElem) : nullptr;
 
             // Format speed string: "%ix" with gameSpeed value
-            System::String fmtStr = System::String::Format("%ix", (uint64_t)gameSpeed);
+            System::String fmtStr = System::String::Format("%ix", (int)gameSpeed);
 
             textElem->SetParameter(0, fmtStr);   // unguarded, as retail
         }
@@ -1279,25 +1297,19 @@ void ToolbarDialog::OnUpdateLayout() {
 }
 
 // ============================================================
-// ToolbarDialog::OnEvent (vtable +0x40) — Handle toolbar clicks
+// ToolbarDialog::OnElementEvent (vtable +0x40) — Handle toolbar clicks
 // ============================================================
 // Dispatches toolbar button click events to game actions.
 // Event type 0x12 = button click, 0x16 = toolbar selection change.
 //
 // Original: 0x1400b92a0.
 
-// Diagnostic only: set while TutWave_StepExecute is running a step's Undo (slot 10)
-// loop. A toolbar command dispatched with this non-zero is being handled in the middle
-// of a tutorial step transition, before the next step's Apply has armed.
-extern "C" int g_TutUndoDepth;
-extern "C" int g_TutUndoIndex;
-
-void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t p7, void* /*userData*/) {
+void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t p7, void* /*userData*/) {
     // The game world and its tool manager
     GameUpdateLoop* gameWorld = GameUpdateLoop::_singleton;
     PlayerToolManager* gameSys = gameWorld->m_toolManager;
 
-    if (eventType == 0x12) {
+    if (eventType == UI::EventId::Activated) {
         // Button click: eventData = button index
         int32_t buttonIndex = eventData;
 
@@ -1311,23 +1323,21 @@ void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
 
         if (item == nullptr) {
             // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md, docs/fork/COPY_MOVE.md): one of
-            // our buttons. Like a utility button: the extension window's opens or closes the window, a tool
-            // button starts its tool. The button is released at once; any open sub-toolbar closes as for every
-            // non-Tool button.
+            // our buttons. Like a utility button: the extension window's opens or closes the window and a fork
+            // tool button starts its tool, both released at once (the window's own close button can close it
+            // too); ext.road_upgrade's (ROADUPGRADE.md) starts its tool and stays pressed. Any open sub-toolbar
+            // closes as for every non-Tool button.
             if (subDialog.Get() != nullptr) {
                 Object::InternalPtr<UI::DialogInstance> closeRef = subDialog;
                 _ui->CloseDialog(&closeRef);
                 subDialog = Object::InternalPtr<UI::DialogInstance>(nullptr);
                 openSubIndex = -1;
             }
-            if (checkElem != nullptr) {
-                checkElem->_checked = 0;
-            }
             Ext::Toolbar::Click(_ui, elemObj);   // told apart by the button's name
             return;
         }
 
-        int32_t actionType = item->_field48;
+        int32_t actionType = item->actionType;
 
         switch (actionType) {
         case 0: {
@@ -1400,14 +1410,14 @@ void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
             // ShowGroup: select the item's tool group (null when unchecked)
             ComponentDescription* groupId = nullptr;
             if (checkElem != nullptr && checkElem->_checked != 0) {
-                groupId = item->_field58;
+                groupId = item->componentDescription;
             }
             gameSys->SelectTool(groupId);   // 0x140102b60
             break;
         }
         case 2: {
             // Utility action: toggle the item's utility dialog
-            gameSys->ToggleUtilityDialog(item->_field58);   // 0x140101a80
+            gameSys->ToggleUtilityDialog(item->componentDescription);   // 0x140101a80
             break;
         }
         case 3: {
@@ -1424,7 +1434,7 @@ void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
             UI::DialogInstance* noDialog = nullptr;
 
             // Find entity by template (0x140088d40)
-            ComponentEntity* entity = Toolbar_FindEntity_Impl(town, item->_field58, 0);
+            ComponentEntity* entity = Toolbar_FindEntity_Impl(town, item->componentDescription, 0);
 
             // Center camera on entity: retail 0x1400b92a0 hands 0x140103040 the
             // ADDRESS of 0x140088d40's result slot (the tree handed the entity
@@ -1442,10 +1452,10 @@ void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
             // Set point as active
             point->used = 1;
             // Copy the view angles from the tool manager
-            point->field_0x14 = gameSys->field_0x3C;
-            point->field_0x10 = gameSys->field_0x40;
+            point->distance = gameSys->zoomTarget;
+            point->pitch = gameSys->pitchTarget;
             // Copy the camera's yaw and look-at target
-            point->field_0x0C = cameraSys->yaw;
+            point->yaw = cameraSys->yaw;
             float camY = cameraSys->target.y;
             float camZ = cameraSys->target.z;
             point->position.x = cameraSys->target.x;
@@ -1484,7 +1494,7 @@ void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
         }
         }
     }
-    else if (eventType == 0x16 && eventData == 1000 && p7 >= 0) {
+    else if (eventType == UI::EventId::RadioSelected && eventData == 1000 && p7 >= 0) {
         // Toolbar selection change: p7 = selected item index
         int32_t selIndex = p7;
         const Toolbar* item = toolbarItems[selIndex];
@@ -1495,7 +1505,7 @@ void ToolbarDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
 
         // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): the extension button
         // acts as a Utility
-        int32_t actionType = item != nullptr ? item->_field48 : 2;
+        int32_t actionType = item != nullptr ? item->actionType : 2;
 
         // If not a Tool (case 0) and we have an open sub-dialog, close it
         if (actionType != 0 && subDialog.Get() != nullptr) {
@@ -1568,7 +1578,6 @@ void PlayerToolManager::CenterOnEntity(UI::DialogInstance* const* dialog, Compon
         // GetController's third parameter is a TYPE-ID FILTER, not an index: retail
         // 0x180113320 walks the controller array and compares the argument against
         // each controller's own type id, returning null when nothing matches.
-        // (reference_getcontroller_third_arg_is_a_type_filter.)
         // Guard the VALUE, not the pointer: a null-but-resolvable id is not a valid filter.
         const uint32_t tidEntityUI = EntityUI::TypeId();   // cell 0x1401c4f00
 
@@ -1684,7 +1693,7 @@ void PlayerToolManager::CenterOnEntity(UI::DialogInstance* const* dialog, Compon
     // EditTool::TypeId() (cell 0x1401c6dd8).
     EditTool* editTool = nullptr;
     if (currentTool) {
-        if (::Object::IsDerivedFromNullSafe(currentTool.Get(), EditTool::TypeId())) {
+        if (::Object::IsDerivedFromNullSafe(currentTool, EditTool::TypeId())) {
             editTool = static_cast<EditTool*>(currentTool.Get());
         }
     }
@@ -1696,7 +1705,7 @@ void PlayerToolManager::CenterOnEntity(UI::DialogInstance* const* dialog, Compon
         // Re-read current tool after mode switch
         editTool = nullptr;
         if (currentTool) {
-            if (::Object::IsDerivedFromNullSafe(currentTool.Get(), EditTool::TypeId())) {
+            if (::Object::IsDerivedFromNullSafe(currentTool, EditTool::TypeId())) {
                 editTool = static_cast<EditTool*>(currentTool.Get());
             }
         }

@@ -9,8 +9,9 @@
 // non-zero. The ctor zeroes it. The only two retail paths that set it both go
 // through CanCommand, which ANDs on hasType = (*(comp+0x60) != 0) — so an
 // untyped orchard (which is exactly what BANISHED_BUILD_DEMO_ORCHARD spawns) can
-// never start, by design. This harness force-sets both fields so the transition
-// can be observed without waiting on a full panel-click UI flow.
+// never start, by design. This harness gives it a tree type through the real combo-select
+// path and forces the switch on only if that path left it off, so the transition can be
+// observed without waiting on a manual panel click.
 //
 // Env:
 //   BANISHED_ORCHARD_FORCE_START=1   enable; fires once ~180 ticks after start
@@ -129,13 +130,13 @@ bool TryAssignRealTreeType(PlayerToolManager* entityUI, ComponentEntity* orchEnt
     const int wantItem = s_treeTurn % items;
     ++s_treeTurn;
     combo->SetCurrentItem(wantItem);
-    // Slot 9, OrchardUI's OnElementEvent (real class, ENDGAME B.3.8): the real
-    // combo-change event, msg 0x14 elem 500. The element argument is the address of
+    // Slot 9: SelectResourceUI's OnElementEvent (0x140078d80), which OrchardUI inherits: the
+    // real combo-change event, msg 0x14 elem 500. The element argument is the address of
     // an InternalPtr to the combo, as UpgradeUI's click in tool_harness.cpp builds one
     // (known_port_issues row 155: SelectResourceUI's body never reads it).
     Object::InternalPtr<UI::Element> comboRef(combo);   // the slot takes the element's InternalPtr (its body never reads it)
     oui->OnElementEvent(
-        &comboRef, 0x14, 500,
+        &comboRef, UI::EventId::SelectionChanged, 500,
         0, 0, 0, nullptr);
 
     ComponentDescription* treeTypeAfter = orchComp->treeType;          // +0x60
@@ -264,8 +265,7 @@ void FireForceStart(PlayerToolManager* entityUI, int frameNum) {
 
 }  // namespace
 
-// The tool manager (gameupdateloop.cpp hands its `m_toolManager`; its local
-// declaration still spells the parameter void*).
+// The tool manager (gameupdateloop.cpp hands its `m_toolManager`).
 extern "C" void OrchardForceStart_Tick(PlayerToolManager* entityUI, int frameNum) {
 
     Init();

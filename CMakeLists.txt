@@ -12,14 +12,14 @@
 # Flavours (the old Makefile target in brackets, for the history):
 #   debug   [standalone-debug]  -O0 -g -D_DEBUG, logs kept
 #   og      [standalone-og]     -Og -g -D_DEBUG, logs kept
-#   perf    [standalone-perf]   -O2 -g -DNDEBUG, logs stripped, PerfX knobs default-on
-#   release [standalone]        -O3 -DNDEBUG, logs stripped, PerfX knobs default-off
+#   perf    [standalone-perf]   -O2 -g -DNDEBUG, logs stripped (the perf baselines' build)
+#   release [standalone]        -O3 -DNDEBUG, logs stripped; on Windows and Android also PGO + LTO (below)
 #
-# Off Windows (Phase D.4 POSIX + LINUX-1; handins/LINUX-1.md has the recipe) the targets are
-# `OpenBA` (the Linux game over src/platform/posix + sdl and dxvk-native; needs
-# tools/fetch_dxvk_native.sh first) and `unit` (the host unit tests over the src/platform/posix
-# twins). src/platform/win and src/diag/win are never built there. (`linux-check`, the
-# compile-only dry run of POSIX, went when the exe linked: the exe builds every TU it did.)
+# Off Windows (Phase D.4 POSIX + LINUX-1; docs/runtime_port/phase_d/handins/LINUX-1.md has the recipe)
+# the targets are `OpenBA` (the Linux game over src/platform/posix + sdl and the Vulkan backend, the default
+# there since Vulkan P5) and `unit` (the host unit tests over the src/platform/posix twins).
+# src/platform/win and src/diag/win are never built there. (`linux-check`, the compile-only
+# dry run of POSIX, went when the exe linked: the exe builds every TU it did.)
 #   cmake -S . -B build/linux -G Ninja -DBANISHED_FLAVOUR=debug
 #   cmake --build build/linux -t unit && build/linux/unit
 #   cmake --build build/linux -t OpenBA
@@ -36,20 +36,37 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS ON)
 
+# compile_commands.json in every build dir: clang-tidy, the Clang Static Analyzer and CodeQL read it
+# (docs/history/review_20261103/README.md).
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(BANISHED_FLAVOUR "debug" CACHE STRING "debug | og | perf | release")
 set_property(CACHE BANISHED_FLAVOUR PROPERTY STRINGS debug og perf release)
 option(BANISHED_USE_CCACHE "Compile through ccache when it is on PATH" ON)
 set(BANISHED_GAME_DIR "C:/GOG Games/Banished" CACHE PATH "where sa-deploy copies the exe")
 # The debug tweak overlay (Dear ImGui, Alt+F10; src/diag/tweak_overlay.h + src/diag/win/tweak_overlay.cpp, third_party/imgui,
-# docs/reference/tweak_overlay.md): ON for the debug flavour on Windows only. OFF, not one source
+# docs/reference/tweak_overlay.md): ON for the debug flavour on Windows, whatever the backend list (each
+# backend renders it: src/render/dx11/tweak_overlay_dx11.cpp, src/render/vulkan/tweak_overlay_vulkan.cpp). OFF, not one source
 # of it is compiled and every `#if BANISHED_TWEAK_OVERLAY` site is out, so og / perf / release build
 # exactly as without it.
+# The renderer backend (src/render/common/README.md): the dual dx11+vulkan exe on Windows (both backends,
+# the renderer picked in game by ext.render_backend; the default since 1.0.3, maintainer ruling 2026-11-08,
+# so the shipped exe carries Vulkan), metal on APPLE, vulkan on every other host (Linux, since Vulkan P5).
+# A dx11-only Windows build is BANISHED_RENDER_BACKEND=dx11. The fragment itself is included further
+# down, with the sources. dx11 is Windows-only: its backend.cmake answers not-ready elsewhere.
+if(APPLE)
+  set(BANISHED_RENDER_BACKEND_DEFAULT metal)
+elseif(WIN32)
+  set(BANISHED_RENDER_BACKEND_DEFAULT dx11+vulkan)
+else()
+  set(BANISHED_RENDER_BACKEND_DEFAULT vulkan)
+endif()
+set(BANISHED_RENDER_BACKEND ${BANISHED_RENDER_BACKEND_DEFAULT} CACHE STRING "Renderer backend: src/render/<name>/backend.cmake")
 if(BANISHED_FLAVOUR STREQUAL "debug" AND WIN32)
   set(_banished_tweak_default ON)
 else()
   set(_banished_tweak_default OFF)
 endif()
-option(BANISHED_TWEAK_OVERLAY "Debug tweak overlay (Dear ImGui): debug flavour on Windows only" ${_banished_tweak_default})
+option(BANISHED_TWEAK_OVERLAY "Debug tweak overlay (Dear ImGui): debug flavour on Windows" ${_banished_tweak_default})
 
 if(BANISHED_USE_CCACHE)
   find_program(CCACHE_PROGRAM ccache)
@@ -78,12 +95,45 @@ endif()
 set(BANISHED_CXX_FLAGS
   -fexceptions -fno-strict-aliasing ${BANISHED_LIFETIME_DSE_FLAG} -ffp-contract=off
   -Wall -Wextra -Wno-cast-function-type -Wno-invalid-offsetof)
-# Off Windows, two flags pin what MinGW gives for free (plans/ABI.md C.7): `char` is signed
-# (abi.h asserts it; ARM64 Linux defaults to unsigned) and bit-fields lay out MSVC-style
+# Off Windows, two flags pin what MinGW gives for free (docs/runtime_port/phase_d/plans/ABI.md C.7):
+# `char` is signed (abi.h asserts it; ARM64 Linux defaults to unsigned) and bit-fields lay out MSVC-style
 # (the tree has none today; abi_audit keeps it that way).
 if(NOT WIN32)
   set(BANISHED_PORTABLE_FLAGS -fsigned-char -mms-bitfields)
   list(APPEND BANISHED_CXX_FLAGS ${BANISHED_PORTABLE_FLAGS})
+endif()
+# Android (P12): libmain.so exports nothing but `main` (src/app/main.cpp marks it). With the default
+# visibility a shared library's every cross-file call goes through the PLT and every global through
+# the GOT, and its dynamic symbol table runs to tens of thousands of entries the loader relocates at
+# start. Hidden is the Android norm; the crash and hang dumps still print `libmain.so + offset`,
+# which the unstripped library symbolises (docs/android/README.md). The vendored C (SDL, wmadec,
+# freetype) follows the same preset; SDL exports its API through its own macro.
+if(ANDROID)
+  set(CMAKE_C_VISIBILITY_PRESET hidden)
+  set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+  set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+endif()
+# Clang (Android, macOS): -fno-delete-null-pointer-checks. Retail calls members through a null
+# `this` its callee tests first (UI::String {null, -1} -> StringTable::GetText checks the index
+# before touching `this`, src/engine/ui/sprite.cpp); clang otherwise marks `this` dereferenceable and
+# may hoist the callee's field load above that test. The instrumented Android build did exactly
+# that and crashed at the main menu (perf/pgo/android/README.md). GCC has not been seen to do it;
+# its flags are left as measured.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  list(APPEND BANISHED_CXX_FLAGS -fno-delete-null-pointer-checks)
+endif()
+# BANISHED_THREAD_SAFETY=ON (clang only): clang's thread-safety analysis over the annotations of
+# src/engine/system/thread_annotations.h, a broken lock contract failing the build. OpenBA and unit.
+# GCC and MSVC ignore the annotations (the macros are empty there), so the option has nothing to
+# check on them. The Linux check: CMAKE_EXTRA="-DBANISHED_THREAD_SAFETY=ON" with clang.
+option(BANISHED_THREAD_SAFETY "clang: -Wthread-safety, a lock contract broken is an error" OFF)
+set(THREAD_SAFETY_FLAGS)
+if(BANISHED_THREAD_SAFETY)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "BANISHED_THREAD_SAFETY needs clang (got ${CMAKE_CXX_COMPILER_ID})")
+  endif()
+  set(THREAD_SAFETY_FLAGS -Wthread-safety -Werror=thread-safety-analysis)
+  list(APPEND BANISHED_CXX_FLAGS ${THREAD_SAFETY_FLAGS})
 endif()
 # (SHELL: keeps each `-include <file>` pair whole: CMake de-duplicates repeated option tokens,
 # which with two force-includes drops the second `-include` and leaves its path a bare input.)
@@ -107,6 +157,143 @@ elseif(BANISHED_FLAVOUR STREQUAL "release")
   set(FLAVOUR_FLAGS -O3 -DNDEBUG ${BANISHED_STRIP_LOGS})
 else()
   message(FATAL_ERROR "BANISHED_FLAVOUR must be debug, og, perf or release (got '${BANISHED_FLAVOUR}')")
+endif()
+
+# Checking builds, on top of any flavour; tools/build.sh keys their own build directory from env
+# BANISHED_SANITIZE (build/cmake-<flavour>[-<backend>]-<sanitize>):
+#   none   (default) nothing added
+#   check  libstdc++ / libc++ assertions (out-of-range operator[], bad iterators) and every
+#          uninitialised local filled with a pattern, so an uninitialised read is deterministic
+#   asan   AddressSanitizer + UBSan (the engine heap reports to ASan: src/engine/system/allocator.cpp)
+#   ubsan  UBSan alone
+#   tsan   ThreadSanitizer (not with asan; Linux only)
+#   fuzz   asan + ubsan + libFuzzer instrumentation (clang; the tests/fuzz targets)
+# Every sanitizer aborts on its first report (-fno-sanitize-recover): a report is a failed run.
+# UBSan's vptr and alignment checks are off: the binary-compatible type headers reinterpret raw
+# memory on purpose (.claude/rules/type-headers.md); they are enabled by hand for a sweep.
+set(BANISHED_SANITIZE "none" CACHE STRING "none | check | asan | ubsan | tsan | fuzz")
+set_property(CACHE BANISHED_SANITIZE PROPERTY STRINGS none check asan ubsan tsan fuzz)
+set(BANISHED_UBSAN_CHECKS
+  "bounds,null,shift,return,unreachable,vla-bound,float-cast-overflow,integer-divide-by-zero,signed-integer-overflow,bool,enum,builtin,pointer-overflow,nonnull-attribute,returns-nonnull-attribute")
+# BANISHED_SANITIZE_RECOVER=ON: a survey run that reports every finding instead of stopping at the
+# first (UBSan continues; ASan continues with ASAN_OPTIONS=halt_on_error=0).
+option(BANISHED_SANITIZE_RECOVER "checking builds: report and continue (survey) instead of aborting" OFF)
+set(BANISHED_SANITIZE_STOP -fno-sanitize-recover=all)
+if(BANISHED_SANITIZE_RECOVER)
+  set(BANISHED_SANITIZE_STOP -fsanitize-recover=all)
+endif()
+set(SANITIZE_FLAGS)
+set(SANITIZE_LINK)
+if(BANISHED_SANITIZE STREQUAL "check")
+  set(SANITIZE_FLAGS -D_GLIBCXX_ASSERTIONS -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE
+    -ftrivial-auto-var-init=pattern)
+elseif(BANISHED_SANITIZE STREQUAL "asan")
+  set(SANITIZE_FLAGS -fsanitize=address,${BANISHED_UBSAN_CHECKS} ${BANISHED_SANITIZE_STOP}
+    -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS)
+  set(SANITIZE_LINK -fsanitize=address,${BANISHED_UBSAN_CHECKS})
+elseif(BANISHED_SANITIZE STREQUAL "ubsan")
+  set(SANITIZE_FLAGS -fsanitize=${BANISHED_UBSAN_CHECKS} ${BANISHED_SANITIZE_STOP} -fno-omit-frame-pointer)
+  set(SANITIZE_LINK -fsanitize=${BANISHED_UBSAN_CHECKS})
+elseif(BANISHED_SANITIZE STREQUAL "tsan")
+  set(SANITIZE_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
+  set(SANITIZE_LINK -fsanitize=thread)
+elseif(BANISHED_SANITIZE STREQUAL "fuzz")
+  set(SANITIZE_FLAGS -fsanitize=fuzzer-no-link,address,${BANISHED_UBSAN_CHECKS} ${BANISHED_SANITIZE_STOP}
+    -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS)
+  set(SANITIZE_LINK -fsanitize=address,${BANISHED_UBSAN_CHECKS})
+elseif(NOT BANISHED_SANITIZE STREQUAL "none")
+  message(FATAL_ERROR "BANISHED_SANITIZE must be none, check, asan, ubsan, tsan or fuzz (got '${BANISHED_SANITIZE}')")
+endif()
+list(APPEND FLAVOUR_FLAGS ${SANITIZE_FLAGS})
+
+# ---------------------------------------------------------------------------------------
+# Profile-guided optimisation (perf/pgo/README.md). BANISHED_PGO:
+#   auto      (default) release flavour on Windows: `use` when BANISHED_PGO_DIR holds a profile set;
+#             release flavour on Android: `use` when BANISHED_PGO_PROFDATA exists (perf/pgo/android/
+#             README.md); otherwise, and in every other flavour / platform: off
+#   generate  instrument OpenBA; the training runs (perf/pgo/train.sh; tools/android.sh on the
+#             phone) write the profile
+#   use       compile OpenBA against the profile set in BANISHED_PGO_DIR (GCC) or the merged
+#             BANISHED_PGO_PROFDATA (clang)
+#   off       never
+# GCC (Windows): the profile set is keyed on each object's path RELATIVE to the build dir
+# (-fprofile-prefix-path), so it is written by one build dir and read by another (CI's), on the one
+# pinned compiler (tools/toolchain/install_winlibs.sh): GCC refuses a profile written by a different
+# version. A profile older than a function it describes is a warning (coverage-mismatch), not an
+# error: releases are infrequent and retrain (train.sh) every time, drift between them is accepted.
+# Clang (Android, the NDK): IR instrumentation (-fprofile-generate); the device writes one .profraw
+# per run into the app's data folder (src/platform/android/app_android.cpp), tools/android.sh
+# pgo-merge pulls and merges them with the NDK's llvm-profdata into the one .profdata the `use` build
+# reads. A stale or missing record is a warning there too (profile-instr-unprofiled / -out-of-date).
+# ---------------------------------------------------------------------------------------
+set(BANISHED_PGO "auto" CACHE STRING "auto | generate | use | off (perf/pgo/README.md)")
+set_property(CACHE BANISHED_PGO PROPERTY STRINGS auto generate use off)
+set(BANISHED_PGO_DIR "${CMAKE_SOURCE_DIR}/perf/pgo/profile" CACHE PATH "the .gcda profile set (GCC)")
+set(BANISHED_PGO_PROFDATA "${CMAKE_SOURCE_DIR}/perf/pgo/android/openba.profdata" CACHE FILEPATH
+    "the merged clang profile (Android)")
+set(PGO_MODE "${BANISHED_PGO}")
+if(PGO_MODE STREQUAL "auto")
+  file(GLOB _pgo_set "${BANISHED_PGO_DIR}/*.gcda")
+  if(WIN32 AND BANISHED_FLAVOUR STREQUAL "release" AND _pgo_set)
+    set(PGO_MODE "use")
+  elseif(ANDROID AND BANISHED_FLAVOUR STREQUAL "release" AND EXISTS "${BANISHED_PGO_PROFDATA}")
+    set(PGO_MODE "use")
+  else()
+    set(PGO_MODE "off")
+  endif()
+endif()
+set(PGO_FLAGS)
+set(PGO_LINK_FLAGS)
+# GCC compares the prefix against the object path as the compiler sees it: the build dir from
+# getcwd() in the platform's native spelling (backslashes on Windows), a plain string match.
+file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" PGO_PREFIX)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  if(PGO_MODE STREQUAL "generate")
+    set(PGO_FLAGS -fprofile-generate)
+    set(PGO_LINK_FLAGS -fprofile-generate)
+    message(STATUS "PGO: generate (clang IR instrumentation; the device writes the .profraw files)")
+  elseif(PGO_MODE STREQUAL "use")
+    if(NOT EXISTS "${BANISHED_PGO_PROFDATA}")
+      message(FATAL_ERROR "BANISHED_PGO=use: no profile at ${BANISHED_PGO_PROFDATA} (tools/android.sh pgo-merge)")
+    endif()
+    set(PGO_FLAGS "-fprofile-use=${BANISHED_PGO_PROFDATA}" -Wno-profile-instr-unprofiled
+        -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+    message(STATUS "PGO: use <- ${BANISHED_PGO_PROFDATA}")
+  elseif(NOT PGO_MODE STREQUAL "off")
+    message(FATAL_ERROR "BANISHED_PGO must be auto, generate, use or off (got '${BANISHED_PGO}')")
+  endif()
+elseif(PGO_MODE STREQUAL "generate")
+  set(PGO_FLAGS -fprofile-generate -fprofile-update=atomic
+      "-fprofile-dir=${BANISHED_PGO_DIR}" "-fprofile-prefix-path=${PGO_PREFIX}")
+  set(PGO_LINK_FLAGS -fprofile-generate)
+  message(STATUS "PGO: generate -> ${BANISHED_PGO_DIR}")
+elseif(PGO_MODE STREQUAL "use")
+  set(PGO_FLAGS -fprofile-use -fprofile-correction -Wno-missing-profile -Wno-error=coverage-mismatch
+      "-fprofile-dir=${BANISHED_PGO_DIR}" "-fprofile-prefix-path=${PGO_PREFIX}")
+  message(STATUS "PGO: use <- ${BANISHED_PGO_DIR}")
+elseif(NOT PGO_MODE STREQUAL "off")
+  message(FATAL_ERROR "BANISHED_PGO must be auto, generate, use or off (got '${BANISHED_PGO}')")
+endif()
+# Link-time optimisation, the Windows release exe (BANISHED_LTO, default ON there). Measured
+# 2026-10-26 (perf/pgo/README.md): on top of the profile set about -7% sim / -5% draw and a 14% smaller
+# exe; without the profile set LTO alone is no faster than plain -O3. Never with `generate`: the
+# profile set is recorded by the non-LTO instrumented build and read by this one (the per-function
+# records match; 0 coverage-mismatch). The static libraries must then be archived by gcc-ar / gcc-ranlib
+# (tools/build.sh passes them: plain ar does not index slim LTO objects). Off on Linux and macOS
+# until their release builds are measured.
+# Android (P12): the same rule for libmain.so, as ThinLTO (lld, the NDK's clang); the static
+# third-party libraries stay plain objects, which lld links beside the bitcode as usual.
+option(BANISHED_LTO "Link-time optimisation on the Windows release exe and the Android release library" ON)
+set(LTO_FLAGS)
+if(ANDROID AND BANISHED_LTO AND BANISHED_FLAVOUR STREQUAL "release" AND NOT PGO_MODE STREQUAL "generate")
+  set(LTO_FLAGS -flto=thin)
+  message(STATUS "LTO: on (thin, release libmain.so)")
+elseif(WIN32 AND BANISHED_LTO AND BANISHED_FLAVOUR STREQUAL "release" AND NOT PGO_MODE STREQUAL "generate")
+  set(LTO_FLAGS -flto=8 -fno-fat-lto-objects)
+  message(STATUS "LTO: on (release exe)")
+  # The parallel LTRANS stage needs a `make` on PATH (tools/toolchain/install_winlibs.sh
+  # provides it); without one GCC runs the partitions serially and the link takes ~1.5 min
+  # instead of ~10 s.
 endif()
 
 # ---------------------------------------------------------------------------------------
@@ -143,6 +330,28 @@ set(EXT_RSC_SOURCES
   ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ExtensionsStringTable.rsc
   ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ExtensionsWindow.rsc
   ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/RestrictedFoodsPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ItemPriorityPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ItemLimitsPanel.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/TraderRequestPanel.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/StorageFilterTab.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/TerrainEditPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/TouchControls.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/TouchPointer.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/PhoneScroll.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/TownScreenshotPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/FamilyTreePage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/FamilyTreeWindow.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/FamilyTreeSummary.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ShowGridPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/FpsCounterPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/StorageMetricsTab.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/BuildingFinderPage.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/FavoritesWindow.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/FullscreenMode.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/MapOverlays.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ProfessionsWindow.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/NewGameMap.rsc
+  ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/CustomMapLoad.rsc
   ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ExtensionsNeighbour.rsc
   ${CMAKE_SOURCE_DIR}/src/ext/ui/Dialog/ExtensionsLobby.rsc)
 set(EXT_RSC_GEN_DIR ${CMAKE_BINARY_DIR}/gen)
@@ -185,32 +394,111 @@ else()
       list(REMOVE_ITEM PLATFORM_SRCS ${CMAKE_SOURCE_DIR}/src/platform/posix/${posix_name})
     endforeach()
     list(APPEND PLATFORM_SRCS ${PLATFORM_DARWIN_SRCS})
+  elseif(ANDROID)
+    # src/platform/android/README.md: the darwin rule with the suffix _android. An
+    # android/<name>_android.cpp replaces posix/<name>_posix.cpp whole-file; an android file with
+    # no posix twin of the same <name> is simply added.
+    file(GLOB PLATFORM_ANDROID_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/platform/android/*.cpp)
+    foreach(android_src ${PLATFORM_ANDROID_SRCS})
+      get_filename_component(android_name ${android_src} NAME)
+      string(REGEX REPLACE "_android\\.cpp$" "" android_stem ${android_name})
+      list(REMOVE_ITEM PLATFORM_SRCS ${CMAKE_SOURCE_DIR}/src/platform/posix/${android_stem}_posix.cpp)
+    endforeach()
+    list(APPEND PLATFORM_SRCS ${PLATFORM_ANDROID_SRCS})
   endif()
 endif()
 # The renderer backend: src/render/${BANISHED_RENDER_BACKEND}/backend.cmake sets RENDER_SRCS (its own
 # sources), RENDER_BACKEND_INCLUDES and RENDER_BACKEND_READY, and its per-source properties
-# (src/render/common/README.md). dx11 by default, metal on APPLE.
+# (src/render/common/README.md). The choice (BANISHED_RENDER_BACKEND) is made near the top.
 # src/render/common is globbed here, not in the fragment: every backend links it, and the unit
 # tests and the extensions include it whichever backend is picked.
-if(APPLE)
-  set(BANISHED_RENDER_BACKEND_DEFAULT metal)
-else()
-  set(BANISHED_RENDER_BACKEND_DEFAULT dx11)
-endif()
-set(BANISHED_RENDER_BACKEND ${BANISHED_RENDER_BACKEND_DEFAULT} CACHE STRING "Renderer backend: src/render/<name>/backend.cmake")
-if(NOT EXISTS ${CMAKE_SOURCE_DIR}/src/render/${BANISHED_RENDER_BACKEND}/backend.cmake)
-  message(FATAL_ERROR "BANISHED_RENDER_BACKEND=${BANISHED_RENDER_BACKEND}: no src/render/${BANISHED_RENDER_BACKEND}/backend.cmake")
-endif()
-include(${CMAKE_SOURCE_DIR}/src/render/${BANISHED_RENDER_BACKEND}/backend.cmake)
-message(STATUS "OpenBA render backend: ${BANISHED_RENDER_BACKEND} (ready: ${RENDER_BACKEND_READY})")
+#
+# SEVERAL BACKENDS IN ONE EXE (src/render/common/README.md): BANISHED_RENDER_BACKEND may name a
+# '+'-separated list, `dx11+vulkan` (the dual Windows exe; tools/build.sh keys its own build directory).
+# Each backend's fragment is included in turn; each backend's sources get its include directories and
+# BANISHED_RENDER_IMPL_NS=impl_<name> (render_impl.h: its definitions of the backend-neutral entry points
+# go into an inline namespace of that name, so the two sets do not collide), and
+# src/render/common/multi/ defines the public names as forwards to the picked backend. A one-backend build
+# compiles src/render/common/single/ instead and leaves every backend source as it was.
+string(REPLACE "+" ";" BANISHED_RENDER_BACKENDS "${BANISHED_RENDER_BACKEND}")
+list(LENGTH BANISHED_RENDER_BACKENDS BANISHED_RENDER_BACKEND_COUNT)
+set(_render_all_srcs)
+set(_render_all_link)
+set(_render_all_unit_srcs)
+set(_render_all_unit_libs)
+set(_render_all_ready ON)
+foreach(_render_be ${BANISHED_RENDER_BACKENDS})
+  if(NOT EXISTS ${CMAKE_SOURCE_DIR}/src/render/${_render_be}/backend.cmake)
+    message(FATAL_ERROR "BANISHED_RENDER_BACKEND=${BANISHED_RENDER_BACKEND}: no src/render/${_render_be}/backend.cmake")
+  endif()
+  set(RENDER_SRCS)
+  set(RENDER_BACKEND_INCLUDES)
+  set(RENDER_BACKEND_READY OFF)
+  set(RENDER_BACKEND_LINK_LIBRARIES)
+  set(RENDER_BACKEND_UNIT_SRCS)
+  set(RENDER_BACKEND_UNIT_LIBS)
+  include(${CMAKE_SOURCE_DIR}/src/render/${_render_be}/backend.cmake)
+  message(STATUS "OpenBA render backend: ${_render_be} (ready: ${RENDER_BACKEND_READY})")
+  if(NOT RENDER_BACKEND_READY)
+    set(_render_all_ready OFF)
+  endif()
+  # The backend's include directories reach its own sources only (a source property), so every other
+  # compile line is the same whichever backend is configured, and ccache serves the second configure's
+  # objects from the first's (.github/workflows/ci.yml). Nothing outside src/render/<backend> includes a
+  # backend header (src/render/common/README.md).
+  if(RENDER_BACKEND_INCLUDES)
+    set_property(SOURCE ${RENDER_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES ${RENDER_BACKEND_INCLUDES})
+  endif()
+  if(BANISHED_RENDER_BACKEND_COUNT GREATER 1)
+    set_property(SOURCE ${RENDER_SRCS} APPEND PROPERTY COMPILE_DEFINITIONS BANISHED_RENDER_IMPL_NS=impl_${_render_be})
+  endif()
+  list(APPEND _render_all_srcs ${RENDER_SRCS})
+  list(APPEND _render_all_link ${RENDER_BACKEND_LINK_LIBRARIES})
+  list(APPEND _render_all_unit_srcs ${RENDER_BACKEND_UNIT_SRCS})
+  list(APPEND _render_all_unit_libs ${RENDER_BACKEND_UNIT_LIBS})
+endforeach()
+set(RENDER_SRCS ${_render_all_srcs})
+set(RENDER_BACKEND_READY ${_render_all_ready})
+set(RENDER_BACKEND_LINK_LIBRARIES ${_render_all_link})
+set(RENDER_BACKEND_UNIT_SRCS ${_render_all_unit_srcs})
+set(RENDER_BACKEND_UNIT_LIBS ${_render_all_unit_libs})
+# RENDER_BACKEND_OWN_SRCS (the target render-backend below) is the list before src/render/common joins it.
+set(RENDER_BACKEND_OWN_SRCS ${RENDER_SRCS})
 file(GLOB_RECURSE RENDER_COMMON_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/render/common/*.cpp)
+if(BANISHED_RENDER_BACKEND_COUNT GREATER 1)
+  list(FILTER RENDER_COMMON_SRCS EXCLUDE REGEX "/src/render/common/single/")
+  # render_backends.inc: one BANISHED_RENDER_BACKEND(<name>) line per backend, in the list's order (the
+  # fallback order), for the dispatcher.
+  set(_render_backends_inc "// Generated by CMakeLists.txt from BANISHED_RENDER_BACKEND=${BANISHED_RENDER_BACKEND}.\n")
+  foreach(_render_be ${BANISHED_RENDER_BACKENDS})
+    string(APPEND _render_backends_inc "BANISHED_RENDER_BACKEND(${_render_be})\n")
+  endforeach()
+  file(WRITE ${CMAKE_BINARY_DIR}/render_gen/render_backends.inc.tmp "${_render_backends_inc}")
+  configure_file(${CMAKE_BINARY_DIR}/render_gen/render_backends.inc.tmp
+                 ${CMAKE_BINARY_DIR}/render_gen/render_backends.inc COPYONLY)
+  set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/render/common/multi/render_backend_dispatch.cpp APPEND PROPERTY
+               INCLUDE_DIRECTORIES ${CMAKE_BINARY_DIR}/render_gen)
+else()
+  list(FILTER RENDER_COMMON_SRCS EXCLUDE REGEX "/src/render/common/multi/")
+  set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/render/common/single/render_backend_single.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS BANISHED_RENDER_BACKEND_ID="${BANISHED_RENDER_BACKEND}")
+endif()
 list(APPEND RENDER_SRCS ${RENDER_COMMON_SRCS})
 # ext.compress_ao (docs/extensions/handins/COMPRESSAO.md): the BC4 encoder and the derived cache's
 # content hash run over ~2 GB of AO maps on a large-mod boot, on the loader's critical path. They are
 # built -O2 in every flavour (debug and og included; the unit build too, as these properties are
-# per source file): at -O0 the encoder does ~7 MB/s instead of ~57 MB/s per core.
+# per source file): at -O0 the encoder does ~7 MB/s instead of ~57 MB/s per core. The BC1 / BC3
+# decoder (a GPU without BC, bc_decode.h) runs over every retail texture at load, the same way, and
+# so does the ETC2 transcode that replaces it where the GPU samples ETC2 (docs/android/P13_MEM.md).
+# ext.sharp_ui's magnified sprite sheets (the upscale, sharp_sheet.h, and the BC3 mip chain, sharp_encode.h)
+# are built at load the same way.
 set_source_files_properties(${CMAKE_SOURCE_DIR}/src/render/common/bc4/bc4.cpp
+                            ${CMAKE_SOURCE_DIR}/src/render/common/bc_decode/bc_decode.cpp
+                            ${CMAKE_SOURCE_DIR}/src/render/common/etc2/etc2.cpp
+                            ${CMAKE_SOURCE_DIR}/src/render/common/etc2/bc_to_etc2.cpp
                             ${CMAKE_SOURCE_DIR}/src/ext/derived_cache/hash64.cpp
+                            ${CMAKE_SOURCE_DIR}/src/ext/sharp_ui/sharp_encode.cpp
+                            ${CMAKE_SOURCE_DIR}/src/ext/sharp_ui/sharp_sheet.cpp
                             PROPERTIES COMPILE_OPTIONS "-O2")
 file(GLOB         APP_SRCS      CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/app/*.cpp)
 file(GLOB         DIAG_SRCS     CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/diag/*.cpp)
@@ -232,7 +520,6 @@ set(BANISHED_INCLUDES
   ${CMAKE_SOURCE_DIR}/src/game
   ${CMAKE_SOURCE_DIR}/src/engine
   ${CMAKE_SOURCE_DIR}/src/render/common
-  ${RENDER_BACKEND_INCLUDES}  # src/render/<backend>/backend.cmake (dx11: src/render/dx11)
   ${CMAKE_SOURCE_DIR}/src/app
   ${CMAKE_SOURCE_DIR}/src/diag
   ${CMAKE_SOURCE_DIR}/src/platform/common
@@ -250,12 +537,21 @@ if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/SDL/CMakeLists.txt)
   message(FATAL_ERROR "third_party/SDL is empty: run `git submodule update --init`")
 endif()
 foreach(_sdl_opt SDL_SHARED SDL_TEST_LIBRARY SDL_TESTS SDL_EXAMPLES SDL_GPU SDL_RENDER SDL_CAMERA
-                 SDL_JOYSTICK SDL_HAPTIC SDL_HIDAPI SDL_SENSOR SDL_POWER SDL_DIALOG SDL_TRAY)
+                 SDL_JOYSTICK SDL_HAPTIC SDL_HIDAPI SDL_SENSOR SDL_POWER SDL_TRAY)
   set(${_sdl_opt} OFF CACHE BOOL "Banished: SDL3 vendored build option" FORCE)
 endforeach()
+# The system's file dialog (src/platform/sdl/pick_file_sdl.cpp: ext.custom_maps' Browse button) on
+# every platform: GetOpenFileNameW, Android's document picker, the Linux portal or zenity, NSOpenPanel.
+set(SDL_DIALOG ON CACHE BOOL "Banished: SDL3 vendored build option" FORCE)
 set(SDL_STATIC ON CACHE BOOL "Banished: SDL3 vendored build option" FORCE)
+if(ANDROID)
+  # SDL's Android Java glue (SDLActivity -> HIDDeviceManager) calls into the joystick / HIDAPI
+  # natives unconditionally at startup; without them the activity dies with UnsatisfiedLinkError.
+  set(SDL_JOYSTICK ON CACHE BOOL "Banished: SDL3 vendored build option" FORCE)
+  set(SDL_HIDAPI ON CACHE BOOL "Banished: SDL3 vendored build option" FORCE)
+endif()
 if(NOT WIN32)
-  # The Linux game links SDL3 shared (dxvk-native dlopens libSDL3.so.0; see OpenBA below).
+  # The Linux game links SDL3 shared (libSDL3.so.0 beside the exe; see OpenBA below).
   set(SDL_SHARED ON CACHE BOOL "Banished: SDL3 vendored build option" FORCE)
 endif()
 if(NOT CMAKE_BUILD_TYPE)
@@ -292,7 +588,9 @@ if(Python3_Interpreter_FOUND)
     COMMENT "check_log_strip: no qualified std::printf")
 endif()
 
-if(WIN32)
+if(WIN32 AND NOT RENDER_BACKEND_READY)
+  message(STATUS "OpenBA target skipped: the ${BANISHED_RENDER_BACKEND} backend is not ready on this host (see above)")
+elseif(WIN32)
 # gen/version.rc: the VERSIONINFO resource (product name + this project's VERSION), which the
 # code-signing service checks before it signs the exe (docs/reference/code_signing.md).
 configure_file(${CMAKE_SOURCE_DIR}/src/app/version.rc.in ${EXT_RSC_GEN_DIR}/version.rc @ONLY)
@@ -301,19 +599,21 @@ add_executable(OpenBA WIN32
   ${CMAKE_SOURCE_DIR}/src/app/icon.rc ${EXT_RSC_GEN_DIR}/version.rc)
 set_target_properties(OpenBA PROPERTIES OUTPUT_NAME OpenBA RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_include_directories(OpenBA PRIVATE ${BANISHED_INCLUDES})
-target_compile_options(OpenBA PRIVATE ${BANISHED_CXX_FLAGS} ${BANISHED_ONE_WRITE_STDIO} ${FLAVOUR_FLAGS})
+target_compile_options(OpenBA PRIVATE ${BANISHED_CXX_FLAGS} ${BANISHED_ONE_WRITE_STDIO} ${FLAVOUR_FLAGS} ${PGO_FLAGS} ${LTO_FLAGS})
 # The backend's per-source properties (dx11: the verbatim ASSAO copy's silenced warnings) are set
 # by src/render/${BANISHED_RENDER_BACKEND}/backend.cmake.
 # the flavour flags are on the link line too (as the old Makefile did: -flto reaches the linker)
-target_link_options(OpenBA PRIVATE ${FLAVOUR_FLAGS} -static -static-libgcc -static-libstdc++ -mwindows)
+target_link_options(OpenBA PRIVATE ${FLAVOUR_FLAGS} ${PGO_LINK_FLAGS} ${LTO_FLAGS} -static -static-libgcc -static-libstdc++ -mwindows)
 # shell32: SHGetFolderPathW (Platform::DocumentsDir). No ole32 of ours since Phase D.4 SDL-5 D2;
 # SDL3's own system libraries still bring it.
 # gdi32: the run-time font rasteriser (src/platform/win/font_raster_win.cpp, KITFREE RSCFONT).
-target_link_libraries(OpenBA PRIVATE user32 dbghelp shell32 gdi32)
-# winhttp: the WebSocket seam (src/platform/win/websocket_win.cpp) for ext.neighbour.
-target_link_libraries(OpenBA PRIVATE winhttp)
+# winhttp: Platform::Net::HttpsGet (src/platform/win/net_win.cpp, ext.update_check) and the WebSocket seam
+# (src/platform/win/websocket_win.cpp, ext.neighbour), a system DLL.
+target_link_libraries(OpenBA PRIVATE user32 dbghelp shell32 gdi32 winhttp)
 # SDL3 static: the target carries its include directory and its system libraries
 target_link_libraries(OpenBA PRIVATE SDL3::SDL3-static)
+# The backend's own link libraries (dx11: none; vulkan: dxbc_spv, the loader is opened by SDL).
+target_link_libraries(OpenBA PRIVATE ${RENDER_BACKEND_LINK_LIBRARIES})
 # xWMA -> PCM (third_party/wmadec): the target carries its include directory
 target_link_libraries(OpenBA PRIVATE wmadec)
 # Ed25519 (third_party/monocypher): ext.auto_update's manifest signature
@@ -322,7 +622,7 @@ target_link_libraries(OpenBA PRIVATE monocypher)
 target_link_libraries(OpenBA PRIVATE freetype_min)
 if(BANISHED_TWEAK_OVERLAY)
   # Dear ImGui v1.92.9b, unmodified (third_party/imgui/README.banished.md): the core + the SDL3 and
-  # DX11 backends. Upstream's warnings are not ours to fix: silenced per file, as for ASSAO.
+  # DX11 backends (the Vulkan renderer is our own, in src/render/vulkan). Upstream's warnings are not ours to fix: silenced per file, as for ASSAO.
   set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
   set(IMGUI_SRCS ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
                  ${IMGUI_DIR}/imgui_widgets.cpp ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
@@ -347,14 +647,12 @@ add_custom_target(sa-deploy
   COMMENT "Deploy to ${BANISHED_GAME_DIR}/OpenBA.exe")
 else()
 # ---------------------------------------------------------------------------------------
-# The Linux game (Phase D.4 LINUX-1, RENDER step 4): the Windows exe's tree -- game, engine,
-# app, diag (+ src/diag/posix, the twins of src/diag/win), the dx11 renderer -- over
+# The Linux game (Phase D.4 LINUX-1): the Windows exe's tree -- game, engine, app, diag
+# (+ src/diag/posix, the twins of src/diag/win) and the renderer backend -- over
 # src/platform/posix + sdl + common. `cmake --build <dir> -t OpenBA` -> <dir>/OpenBA.
-# The renderer is the same dx11 code over dxvk-native 3.1.1 (tools/fetch_dxvk_native.sh;
-# third_party/dxvk-native/README.md); src/render/dx11/backend.cmake checks for its headers, gives
-# them to src/render/dx11 as -isystem and clears RENDER_BACKEND_READY (with the message) until
-# the fetch has run. DXVK_WSI_DRIVER=SDL3 is set by the run script (tools/linux_run.sh),
-# never read by our code (D4_RULES C11).
+# The renderer is src/render/vulkan (the default off Windows and Apple since Vulkan P5;
+# docs/vulkan/PLAN.md); the Vulkan loader is the user's own, opened by SDL at run time. macOS
+# takes this branch too, with src/render/metal.
 # ---------------------------------------------------------------------------------------
 if(RENDER_BACKEND_READY)
   file(GLOB DIAG_POSIX_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/diag/posix/*.cpp)
@@ -367,33 +665,68 @@ if(RENDER_BACKEND_READY)
       list(REMOVE_ITEM DIAG_POSIX_SRCS ${CMAKE_SOURCE_DIR}/src/diag/posix/${posix_name})
     endforeach()
     list(APPEND DIAG_POSIX_SRCS ${DIAG_DARWIN_SRCS})
+  elseif(ANDROID)
+    # The same rule with src/diag/android (docs/android/README.md).
+    file(GLOB DIAG_ANDROID_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/diag/android/*.cpp)
+    foreach(android_src ${DIAG_ANDROID_SRCS})
+      get_filename_component(android_name ${android_src} NAME)
+      string(REGEX REPLACE "_android\\.cpp$" "_posix.cpp" posix_name ${android_name})
+      list(REMOVE_ITEM DIAG_POSIX_SRCS ${CMAKE_SOURCE_DIR}/src/diag/posix/${posix_name})
+    endforeach()
+    list(APPEND DIAG_POSIX_SRCS ${DIAG_ANDROID_SRCS})
   endif()
-  add_executable(OpenBA
-    ${GAME_SRCS} ${ENGINE_SRCS} ${PLATFORM_SRCS} ${RENDER_SRCS} ${APP_SRCS} ${DIAG_SRCS}
-    ${DIAG_POSIX_SRCS})
-  # RPATH $ORIGIN: the game directory carries libSDL3.so.0 beside the exe (below).
-  set_target_properties(OpenBA PROPERTIES OUTPUT_NAME OpenBA RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-                                              BUILD_RPATH "$ORIGIN")
+  if(ANDROID)
+    # Android (docs/android/README.md): the game is libmain.so, loaded by the app's SDLActivity
+    # subclass (android/), which calls its `main` on SDL's thread. Gradle's externalNativeBuild
+    # configures this file for arm64-v8a and packages the library from where CMake puts it.
+    add_library(OpenBA SHARED
+      ${GAME_SRCS} ${ENGINE_SRCS} ${PLATFORM_SRCS} ${RENDER_SRCS} ${APP_SRCS} ${DIAG_SRCS}
+      ${DIAG_POSIX_SRCS})
+    set_target_properties(OpenBA PROPERTIES OUTPUT_NAME main)
+  else()
+    add_executable(OpenBA
+      ${GAME_SRCS} ${ENGINE_SRCS} ${PLATFORM_SRCS} ${RENDER_SRCS} ${APP_SRCS} ${DIAG_SRCS}
+      ${DIAG_POSIX_SRCS})
+    # RPATH $ORIGIN: the game directory carries libSDL3.so.0 beside the exe (below).
+    set_target_properties(OpenBA PROPERTIES OUTPUT_NAME OpenBA RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+                                                BUILD_RPATH "$ORIGIN")
+  endif()
   target_include_directories(OpenBA PRIVATE ${BANISHED_INCLUDES})
-  target_compile_options(OpenBA PRIVATE ${BANISHED_CXX_FLAGS} ${FLAVOUR_FLAGS})
+  # PGO_FLAGS / LTO_FLAGS are empty off Android (the blocks above): the Linux and macOS lines are
+  # as before.
+  target_compile_options(OpenBA PRIVATE ${BANISHED_CXX_FLAGS} ${FLAVOUR_FLAGS} ${PGO_FLAGS} ${LTO_FLAGS})
   # -rdynamic: the exe's own functions in the dynamic symbol table, so the crash and hang
   # dumps (backtrace + dladdr, src/diag/posix) name them.
   if(APPLE)
     target_link_options(OpenBA PRIVATE ${FLAVOUR_FLAGS} -Wl,-export_dynamic)
+  elseif(ANDROID)
+    # P12: hidden visibility (above) leaves `main` as the library's one export; --exclude-libs keeps
+    # the static third-party archives' symbols out of the dynamic table too. No undefined symbol may
+    # survive the link: the loader would only say so on the phone. The crash dump's dladdr no
+    # longer names a function (it prints the library offset, symbolised offline as before).
+    # --wrap=pthread_create: a new thread starts on the process's mask, not on the fastest cores its
+    # creator may be pinned to (src/platform/android/thread_start_android.h).
+    target_link_options(OpenBA PRIVATE ${FLAVOUR_FLAGS} ${PGO_LINK_FLAGS} ${LTO_FLAGS}
+                        -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,--wrap=pthread_create)
   else()
     target_link_options(OpenBA PRIVATE ${FLAVOUR_FLAGS} -rdynamic)
   endif()
   find_package(Threads REQUIRED)
-  # SDL3 SHARED here, not static: dxvk-native's SDL3 WSI dlopens libSDL3.so.0 and resolves
-  # every SDL call through that handle, so it must reach the SAME SDL instance that owns
-  # our SDL_Window (a static copy in the exe would be a second SDL with no window). It is
-  # built from the same pinned submodule; glibc's dlopen returns the copy the exe already
-  # loaded (matched by SONAME).
+  # SDL3 SHARED on Linux, built from the same pinned submodule and shipped beside the exe
+  # (libSDL3.so.0, RPATH $ORIGIN). The reason it became shared, the Phase D.4 renderer route that
+  # dlopened SDL itself, went in Vulkan P5; the game directory and the release package still
+  # carry the shared library (known_port_issues row 1284).
   if(APPLE)
     # Metal needs no dlopened SDL: SDL3 is static, and libairconv.dylib is found beside the exe.
     target_link_libraries(OpenBA PRIVATE SDL3::SDL3-static wmadec freetype_min monocypher Threads::Threads ${CMAKE_DL_LIBS})
     # Network.framework: the WebSocket seam (src/platform/darwin/websocket_darwin.cpp) for ext.neighbour.
     target_link_libraries(OpenBA PRIVATE "-framework Network")
+  elseif(ANDROID)
+    # libSDL3.so is the apk's second library (SDLActivity loads it before libmain.so); log is
+    # __android_log_write (the logcat copy of the log lines, src/platform/android). monocypher: this
+    # fork's ext.auto_update (its manifest signature check is in every build).
+    target_link_libraries(OpenBA PRIVATE SDL3::SDL3-shared wmadec freetype_min monocypher Threads::Threads
+                          ${CMAKE_DL_LIBS} log)
   else()
     target_link_libraries(OpenBA PRIVATE SDL3::SDL3-shared wmadec freetype_min monocypher Threads::Threads ${CMAKE_DL_LIBS})
     # OpenSSL, the system's shared libssl / libcrypto (libssl-dev): wss:// for the WebSocket seam
@@ -402,8 +735,10 @@ if(RENDER_BACKEND_READY)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(OpenBA PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   endif()
-  # The backend's own link libraries (metal: the Metal and QuartzCore frameworks; dx11: none).
+  # The backend's own link libraries (metal: the Metal and QuartzCore frameworks; vulkan: dxbc_spv).
   target_link_libraries(OpenBA PRIVATE ${RENDER_BACKEND_LINK_LIBRARIES})
+else()
+  message(STATUS "OpenBA target skipped: the ${BANISHED_RENDER_BACKEND} backend is not ready on this host (see above)")
 endif()
 endif()
 
@@ -419,7 +754,7 @@ if(NOT WIN32)
   # error.cpp's fallback exit is kernel32!ExitProcess on Windows and Platform::ExitProcess
   # (os_posix.cpp) here; the POSIX test file exercises the rest of os_posix.cpp.
   list(APPEND UNIT_TREE_SRCS ${CMAKE_SOURCE_DIR}/src/platform/posix/os_posix.cpp)
-  # os_posix.cpp's ReleaseModule / ExecutableImageBase (dlclose, dl_iterate_phdr).
+  # os_posix.cpp's ExecutableImageBase (dl_iterate_phdr).
   set(UNIT_POSIX_LIBS ${CMAKE_DL_LIBS})
   if(APPLE)
     # On Apple a src/platform/darwin twin, when one exists, replaces its posix twin (the
@@ -441,14 +776,42 @@ file(GLOB UNIT_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/unit/*.cpp)
 if(NOT APPLE)
   list(FILTER UNIT_SRCS EXCLUDE REGEX "/platform_mac_data_test\\.cpp$")
 endif()
-add_executable(unit EXCLUDE_FROM_ALL ${UNIT_SRCS} ${UNIT_TREE_SRCS})
+# tests/unit/vulkan_*_test.cpp test the Vulkan backend's pure parts and build only when that backend
+# is configured (vulkan in the BANISHED_RENDER_BACKEND list): they need its RENDER_BACKEND_UNIT_SRCS / _LIBS.
+if(NOT "vulkan" IN_LIST BANISHED_RENDER_BACKENDS)
+  list(FILTER UNIT_SRCS EXCLUDE REGEX "/vulkan_[a-z_]+_test\\.cpp$")
+endif()
+add_executable(unit EXCLUDE_FROM_ALL ${UNIT_SRCS} ${UNIT_TREE_SRCS} ${RENDER_BACKEND_UNIT_SRCS})
 set_target_properties(unit PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-add_dependencies(OpenBA ext-rsc-text openba-build-info)
+if(TARGET OpenBA)   # absent when the backend is not ready on this host (dx11 off Windows)
+  add_dependencies(OpenBA ext-rsc-text openba-build-info)
+endif()
 add_dependencies(unit ext-rsc-text)
+# tests/unit/screen_keyboard_race_test.cpp compiles src/platform/android/input_android.cpp with the
+# SDL calls it makes stubbed: SDL's headers only, on that one source (`unit` links no SDL).
+set_source_files_properties(${CMAKE_SOURCE_DIR}/tests/unit/screen_keyboard_race_test.cpp
+  PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/third_party/SDL/include)
 target_include_directories(unit PRIVATE ${BANISHED_INCLUDES} ${CMAKE_SOURCE_DIR}/tests/unit)
+# -Og in every flavour (it was -O0): the suite runs ~2x faster (77 s -> 37 s as one process, Linux) for
+# ~10% more compile time, every test passing; the tests run optimised code, closer to the shipped -O2 /
+# -O3 builds, and stay debuggable. The flags that keep results exact (-fno-strict-aliasing, the
+# lifetime-DSE flag, -ffp-contract=off) are the same at any level.
 target_compile_options(unit PRIVATE
   -fexceptions -fno-strict-aliasing ${BANISHED_LIFETIME_DSE_FLAG} -ffp-contract=off -Wall -Wextra -Wno-invalid-offsetof
-  -g -O0 -D_DEBUG -DBANISHED_UNIT_TEST ${BANISHED_PORTABLE_FLAGS} ${BANISHED_ONE_WRITE_STDIO})
+  -g -Og -D_DEBUG -DBANISHED_UNIT_TEST ${BANISHED_PORTABLE_FLAGS} ${BANISHED_ONE_WRITE_STDIO})
+# The checking builds reach the suite too (BANISHED_SANITIZE, above).
+target_compile_options(unit PRIVATE ${SANITIZE_FLAGS} ${THREAD_SAFETY_FLAGS})
+target_link_options(unit PRIVATE ${SANITIZE_LINK})
+# Except these, -O0: under clang they call a base class's D2 destructor by its mangled name
+# (RT_ASM_LABEL, "Clang with the Itanium ABI traps in abstract-base D1"). The base destructors are
+# inline; optimised, clang inlines them into the probes' destructors and emits no D2, and on Mach-O
+# (label prefix "_") the label is a separate symbol, left undefined at link (the macOS job). At -O0
+# the probes call D2 out of line, which emits it. A source's options follow the target's: -O0 wins.
+set_source_files_properties(
+  ${CMAKE_SOURCE_DIR}/tests/unit/rb_achievement_abi_test.cpp ${CMAKE_SOURCE_DIR}/tests/unit/rb_engine_abi_test.cpp
+  ${CMAKE_SOURCE_DIR}/tests/unit/rb_graphics_abi_test.cpp ${CMAKE_SOURCE_DIR}/tests/unit/rb_ui_abi_test.cpp
+  ${CMAKE_SOURCE_DIR}/tests/unit/rb_video_abi_test.cpp
+  PROPERTIES COMPILE_OPTIONS -O0)
 if(WIN32)
   target_link_options(unit PRIVATE -static -static-libgcc -static-libstdc++)
   target_link_libraries(unit PRIVATE gdi32)   # font_raster_win.cpp (ext_font_raster_test.cpp)
@@ -463,7 +826,24 @@ target_link_libraries(unit PRIVATE wmadec)
 target_link_libraries(unit PRIVATE freetype_min)
 # tests/unit/auto_update_test.cpp: the manifest's Ed25519 signature
 target_link_libraries(unit PRIVATE monocypher)
+# The backend's unit-only library (vulkan: dxbc_spv; the other backends set none)
+if(RENDER_BACKEND_UNIT_LIBS)
+  target_link_libraries(unit PRIVATE ${RENDER_BACKEND_UNIT_LIBS})
+endif()
 add_custom_target(run-unit COMMAND unit DEPENDS unit WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# render-backend: the backend's own sources compiled exactly as OpenBA compiles them, nothing linked
+# (`tools/build.sh backend`). CI's second Windows configure (vulkan) builds this and `unit` instead of a
+# second whole OpenBA: everything else in that exe is the dx11 configure's, and the Linux job builds
+# and links the whole vulkan OpenBA.
+if(TARGET OpenBA)
+  add_library(render-backend OBJECT EXCLUDE_FROM_ALL ${RENDER_BACKEND_OWN_SRCS})
+  target_compile_options(render-backend PRIVATE $<TARGET_PROPERTY:OpenBA,COMPILE_OPTIONS>)
+  target_compile_definitions(render-backend PRIVATE $<TARGET_PROPERTY:OpenBA,COMPILE_DEFINITIONS>)
+  target_include_directories(render-backend PRIVATE $<TARGET_PROPERTY:OpenBA,INCLUDE_DIRECTORIES>)
+  target_link_libraries(render-backend PRIVATE SDL3::SDL3-static ${RENDER_BACKEND_LINK_LIBRARIES})
+  add_dependencies(render-backend ext-rsc-text)
+endif()
 
 # ---------------------------------------------------------------------------------------
 # update_sign (ext.auto_update, docs/fork/AUTO_UPDATE.md §10): the release tool that makes the update
@@ -500,4 +880,35 @@ if(WIN32 AND BANISHED_FLAVOUR STREQUAL "debug")
   target_compile_options(font_dump PRIVATE -g -O0 -Wall -Wextra ${BANISHED_PORTABLE_FLAGS})
   target_link_options(font_dump PRIVATE -static -static-libgcc -static-libstdc++)
   target_link_libraries(font_dump PRIVATE gdi32)
+endif()
+
+# ---------------------------------------------------------------------------------------
+# Fuzz targets (BANISHED_SANITIZE=fuzz, clang on Linux; tests/fuzz/README.md). Each
+# tests/fuzz/<name>_fuzz.cpp defines LLVMFuzzerTestOneInput and becomes `fuzz_<name>`, linked
+# against the unit suite's tree sources and stubs (everything a unit test can call, a fuzz target
+# can). `cmake --build <dir> -t fuzz` builds them all. A crash input a target finds becomes a
+# unit test (tests/unit/) with the bytes inline: the failing test the fix PR carries.
+# ---------------------------------------------------------------------------------------
+if(BANISHED_SANITIZE STREQUAL "fuzz")
+  file(GLOB FUZZ_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/fuzz/*_fuzz.cpp)
+  file(GLOB FUZZ_UNIT_STUBS ${CMAKE_SOURCE_DIR}/tests/unit/*_stubs.cpp)
+  add_library(fuzz_tree STATIC EXCLUDE_FROM_ALL ${UNIT_TREE_SRCS} ${FUZZ_UNIT_STUBS})
+  target_include_directories(fuzz_tree PUBLIC ${BANISHED_INCLUDES} ${CMAKE_SOURCE_DIR}/tests/unit
+    ${CMAKE_SOURCE_DIR}/tests/fuzz)
+  target_compile_options(fuzz_tree PUBLIC
+    -fexceptions -fno-strict-aliasing ${BANISHED_LIFETIME_DSE_FLAG} -ffp-contract=off -g -O1 -D_DEBUG
+    -DBANISHED_UNIT_TEST -DBANISHED_FUZZ ${BANISHED_PORTABLE_FLAGS} ${SANITIZE_FLAGS})
+  find_package(Threads REQUIRED)
+  target_link_libraries(fuzz_tree PUBLIC Threads::Threads ${UNIT_POSIX_LIBS} wmadec freetype_min)
+  add_dependencies(fuzz_tree ext-rsc-text)
+  add_custom_target(fuzz)
+  foreach(fuzz_src ${FUZZ_SRCS})
+    get_filename_component(fuzz_name ${fuzz_src} NAME_WE)
+    string(REGEX REPLACE "_fuzz$" "" fuzz_name ${fuzz_name})
+    add_executable(fuzz_${fuzz_name} EXCLUDE_FROM_ALL ${fuzz_src})
+    set_target_properties(fuzz_${fuzz_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fuzz)
+    target_link_libraries(fuzz_${fuzz_name} PRIVATE fuzz_tree)
+    target_link_options(fuzz_${fuzz_name} PRIVATE -fsanitize=fuzzer ${SANITIZE_LINK})
+    add_dependencies(fuzz fuzz_${fuzz_name})
+  endforeach()
 endif()

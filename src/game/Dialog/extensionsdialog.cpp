@@ -42,9 +42,11 @@
 #include "Dialog/ExtensionsDialog.h"
 #include "Dialog/MainMenuDialog.h"
 #include "Dialog/MessageDialog.h"
+#include "Dialog/ModDialog.h"   // ModDialog::kRowTint* (the Mods list row colours)
 #include "ext/registry.h"
 #include "options.h"
 #include "rsc_text_check.h"   // src/diag: the KITFREE cross-check at menu time (NOT RETAIL)
+#include "platform/common/platform_app.h"   // Platform::App::HasGameFilesScreen (ext.phone_menu's menu button, issue #96)
 
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +58,7 @@ namespace {
 // Our compiled resources (src/ext/ui/Dialog/*.rsc).
 constexpr const char* kDialogRsc      = "Dialog/Extensions.rsc";
 constexpr const char* kMenuButtonRsc  = "Dialog/Extensions.rsc:buttonExtensions";
+constexpr const char* kGameFilesButtonRsc = "Dialog/Extensions.rsc:buttonGameFiles";   // ext.phone_menu (issue #96)
 constexpr const char* kStringTableRsc = "Dialog/ExtensionsStringTable.rsc";
 constexpr const char* kSpritesRsc     = "Dialog/ExtensionsSprites.rsc";
 
@@ -170,24 +173,52 @@ void ExtensionsDialog::OnOpened() {
             profile->Hide(true);
     }
 
-    _table = FindElement(System::String("tableMods"));
+    // Three tabs, one table each: Optional (defaultOn false), Default (defaultOn true) and Experimental
+    // (Ext::Experimental, whatever the default: the phone extensions and staggered passes, ruled 2026-11-08), each
+    // in registry order. The rows keep one id space (1000 + row) whichever table holds them.
+    _tableOptional = FindElement(System::String("tableOptional"));
+    _tableDefault = FindElement(System::String("tableDefault"));
+    _tableExperimental = FindElement(System::String("tableExperimental"));
     const UI::Dialog* dialog = _dialog;
-    if (_table.Get() == nullptr || dialog == nullptr) {
-        printf("[ExtDialog] no tableMods / dialog resource: empty dialog\n");
+    if (_tableOptional.Get() == nullptr || _tableDefault.Get() == nullptr || dialog == nullptr) {
+        printf("[ExtDialog] no tableOptional / tableDefault / dialog resource: empty dialog\n");
         return;
     }
+    // A resource without the third tab (an older loose Extensions.crs) keeps those rows on Optional / Default.
+    const bool experimentalTab = _tableExperimental.Get() != nullptr;
     UI::SpriteSheet* sprites = ExtSprites();
 
+    // Which tab a row goes on: 0 Optional, 1 Default, 2 Experimental.
+    auto tabOf = [experimentalTab](const Ext::Entry& e) {
+        if (experimentalTab && Ext::Experimental(e)) return 2;
+        return e.defaultOn ? 1 : 0;
+    };
+    // The registry indices in row order: Optional first, then Default, then Experimental.
+    int order[kMaxRows];
+    int orderCount = 0;
+    for (int tab = 0; tab < 3; ++tab) {
+        for (int i = 0; i < Ext::EntryCount() && orderCount < kMaxRows; ++i) {
+            if (tabOf(Ext::EntryAt(i)) == tab) order[orderCount++] = i;
+        }
+    }
+
     _rowCount = 0;
-    for (int i = 0; i < Ext::EntryCount() && _rowCount < kMaxRows; ++i) {
+    int optionalRows = 0;
+    int experimentalRows = 0;
+    for (int k = 0; k < orderCount; ++k) {
+        const int i = order[k];
         const Ext::Entry& entry = Ext::EntryAt(i);
+        const int tab = tabOf(entry);
+        UI::Element* table = tab == 2 ? _tableExperimental.Get() : tab == 1 ? _tableDefault.Get() : _tableOptional.Get();
 
         Object::ExternalPtr<UI::ElementDescription> rowTemplate = dialog->GetTemplate(0);   // entryRow
         if (rowTemplate.Get() == nullptr) break;
         Object::InternalPtr<UI::Element> row;
         rowTemplate->CreateInstance(&row, dialog);
         if (row.Get() == nullptr) break;
-        _table->AddChild(&row);
+        table->AddChild(&row);
+        if (tab == 0) ++optionalRows;
+        if (tab == 2) ++experimentalRows;
 
         auto child = [&row](const char* name) {
             return row->FindElement(System::String(name)).Get();
@@ -216,7 +247,8 @@ void ExtensionsDialog::OnOpened() {
         RefreshRow(_rowCount);
         ++_rowCount;
     }
-    printf("[ExtDialog] opened: %d row(s), game=%p locked=%d\n", _rowCount,
+    printf("[ExtDialog] opened: %d row(s) (optional %d, default %d, experimental %d), game=%p locked=%d\n",
+           _rowCount, optionalRows, _rowCount - optionalRows - experimentalRows, experimentalRows,
            (void*)GameUpdateLoop::_singleton, Ext::Locked() ? 1 : 0);
 }
 
@@ -224,7 +256,7 @@ void ExtensionsDialog::RefreshRow(int index) {
     Row& r = _rows[index];
     const Ext::Entry& e = Ext::EntryAt(r.entry);
 
-    if (::Object::IsDerivedFromNullSafe(r.check.Get(), UI::CheckElement::TypeId()))
+    if (::Object::IsDerivedFromNullSafe(r.check, UI::CheckElement::TypeId()))
         static_cast<UI::CheckElement*>(r.check.Get())->_checked = r.pending ? 1 : 0;
 
     // Enabled / disabled as the checkbox stands; a B / C row locked by the
@@ -239,7 +271,8 @@ void ExtensionsDialog::RefreshRow(int index) {
     SetTableText(r.state.Get(), state);
 
     // ModDialog's colours: green enabled, white disabled.
-    if (r.border.Get() != nullptr) r.border->SetColor(r.pending ? 0x20c0ffc0u : 0x10ffffffu);
+    if (r.border.Get() != nullptr)
+        r.border->SetColor(r.pending ? ModDialog::kRowTintEnabled : ModDialog::kRowTintIdle);
 }
 
 void ExtensionsDialog::Close() {
@@ -313,9 +346,9 @@ void ExtensionsDialog::Apply() {
     Close();
 }
 
-void ExtensionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg,
+void ExtensionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId msg,
                                       int32_t id, int32_t c, int32_t d, int32_t e, void* userData) {
-    if (msg == 0x12) {
+    if (msg == UI::EventId::Activated) {
         printf("[ExtDialog] click id=%d\n", id);
         if (id == 100) {
             Close();                                  // nothing applied
@@ -323,7 +356,7 @@ void ExtensionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element,
             Apply();
         } else if (id >= 1000 && id < 1000 + _rowCount) {
             Row& r = _rows[id - 1000];
-            if (::Object::IsDerivedFromNullSafe(r.check.Get(), UI::CheckElement::TypeId()))
+            if (::Object::IsDerivedFromNullSafe(r.check, UI::CheckElement::TypeId()))
                 r.pending = static_cast<UI::CheckElement*>(r.check.Get())->_checked != 0;
             else
                 r.pending = !r.pending;
@@ -351,8 +384,56 @@ void ExtensionsDialog_OpenFromMainMenu(MainMenuDialog* menu) {
 }
 
 // ===========================================================================
-// The menu button (the seam in MainMenuDialog::OnOpened)
+// The menu buttons (the seam in MainMenuDialog::OnOpened)
 // ===========================================================================
+
+// Instantiates `rsc` (a ButtonDescription of ours, the menu's button shape) in the menu dialog, names
+// it, gives it `id` and puts it in `after`'s list just after `after`. The button, or null (logged).
+static UI::Element* AddMenuButtonAfter(MainMenuDialog* menu, UI::Element* after, const char* rsc,
+                                       const char* name, int32_t id) {
+    const UI::ElementDescription* desc = nullptr;
+    if (::Object::ExternalFactory::_singleton) {
+        const ::Object::External* ext = ::Object::ExternalFactory::_singleton->FindOrLoad(
+            System::Filename(rsc));
+        if (::Object::IsDerivedFromNullSafe(ext, UI::ElementDescription::TypeId()))
+            desc = static_cast<const UI::ElementDescription*>(ext);
+    }
+    if (desc == nullptr) {
+        printf("[ExtMenu] %s did not load (tools/ext_resources.sh not deployed?): no %s\n", rsc, name);
+        return nullptr;
+    }
+
+    Object::InternalPtr<UI::Element> button;
+    desc->CreateInstance(&button, menu->_dialog);
+    if (button.Get() == nullptr) {
+        printf("[ExtMenu] CreateInstance failed (%s)\n", name);
+        return nullptr;
+    }
+    UI::Element* list = after->_parent;
+    button->SetName(System::String(name));
+    button->SetElementId(id);
+    list->AddChild(&button);
+
+    // Move the appended child from the end to just after `after`.
+    UI::Element** kids = list->_children.GetData();
+    const int n = list->_children.GetSize();
+    int afterIndex = -1;
+    for (int i = 0; i < n; ++i) {
+        if (kids[i] == after) {
+            afterIndex = i;
+            break;
+        }
+    }
+    if (afterIndex >= 0 && n >= 2 && kids[n - 1] == button.Get()) {
+        UI::Element* added = kids[n - 1];
+        for (int i = n - 1; i > afterIndex + 1; --i) kids[i] = kids[i - 1];
+        kids[afterIndex + 1] = added;
+    }
+    printf("[ExtMenu] %s added (id %d, list %p, after index %d of %d)\n", name, id, (void*)list,
+           afterIndex, n);
+    return button.Get();
+}
+
 void ExtensionsDialog_AttachMenuButton(MainMenuDialog* menu) {
     if (menu == nullptr || menu->_ui == nullptr || menu->_dialog == nullptr) return;
     if (Ext::GateProfileForced()) {
@@ -368,44 +449,26 @@ void ExtensionsDialog_AttachMenuButton(MainMenuDialog* menu) {
     Diag::RscTextCheckIfArmed("standalone_rsccheck_menu");
     // Our button: Dialog/Extensions.rsc:buttonExtensions, the menu's button
     // shape (MainMenu.rsc:buttonMod) with our label, icon and tooltip.
-    const UI::ElementDescription* desc = nullptr;
-    if (::Object::ExternalFactory::_singleton) {
-        const ::Object::External* ext = ::Object::ExternalFactory::_singleton->FindOrLoad(
-            System::Filename(kMenuButtonRsc));
-        if (::Object::IsDerivedFromNullSafe(ext, UI::ElementDescription::TypeId()))
-            desc = static_cast<const UI::ElementDescription*>(ext);
-    }
-    if (desc == nullptr) {
-        printf("[ExtMenu] %s did not load (tools/ext_resources.sh not deployed?): no Extensions button\n",
-               kMenuButtonRsc);
-        return;
-    }
-
-    Object::InternalPtr<UI::Element> button;
-    desc->CreateInstance(&button, menu->_dialog);
-    if (button.Get() == nullptr) {
-        printf("[ExtMenu] CreateInstance failed\n");
-        return;
-    }
-    UI::Element* list = mod->_parent;
-    button->SetName(System::String("buttonExtensions"));
-    button->SetElementId(kExtensionsMenuButtonId);
-    list->AddChild(&button);
-
-    // Beside Mods: move the appended child from the end to just after buttonMod.
-    UI::Element** kids = list->_children.GetData();
-    const int n = list->_children.GetSize();
-    int modIndex = -1;
-    for (int i = 0; i < n; ++i) if (kids[i] == mod) { modIndex = i; break; }
-    if (modIndex >= 0 && n >= 2 && kids[n - 1] == button.Get()) {
-        UI::Element* added = kids[n - 1];
-        for (int i = n - 1; i > modIndex + 1; --i) kids[i] = kids[i - 1];
-        kids[modIndex + 1] = added;
-    }
+    UI::Element* button = AddMenuButtonAfter(menu, mod, kMenuButtonRsc, "buttonExtensions",
+                                             kExtensionsMenuButtonId);
+    if (button == nullptr) return;
     // In-game the Mods button is disabled for some games (game flag bit 10);
     // follow it.
     if (!mod->IsEnabled()) button->Enable(false);
+}
 
-    printf("[ExtMenu] Extensions button added (id %d, list %p, after index %d of %d)\n",
-           kExtensionsMenuButtonId, (void*)list, modIndex, n);
+// ===========================================================================
+// ext.phone_menu's "Game files" button (issue #96)
+// ===========================================================================
+void ExtensionsDialog_AttachGameFilesButton(MainMenuDialog* menu) {
+    if (menu == nullptr || menu->_ui == nullptr || menu->_dialog == nullptr) return;
+    if (!::Ext::Ext().phone_menu || !Platform::App::HasGameFilesScreen()) return;
+    // After the Extensions button when there is one, else after Mods.
+    UI::Element* after = Find(menu, "buttonExtensions");
+    if (after == nullptr) after = Find(menu, "buttonMod");
+    if (after == nullptr || after->_parent == nullptr) {
+        printf("[ExtMenu] no buttonExtensions / buttonMod: no Game files button\n");
+        return;
+    }
+    AddMenuButtonAfter(menu, after, kGameFilesButtonRsc, "buttonGameFiles", kGameFilesMenuButtonId);
 }

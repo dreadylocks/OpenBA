@@ -408,7 +408,7 @@ follow-ups (§6).
   crash. Not checked: capital letters typed (the test script could not send Shift for letters; the
   game's key table has them); a save / load holding a v2 payload in game (covered by the unit
   test only). `Save3.sav` crashes the port while loading, with or without the extension:
-  `docs/known_port_issues.md` row 1333 (1331 until upstream took that number).
+  `docs/known_port_issues.md` row 1433 (1331, then 1333, until upstream took those numbers).
 
 ---------------------------------------------------------------------------------------------
 
@@ -600,11 +600,13 @@ From the interop working group (fran-cap/Banished-Interop-Spec: kickoff issue #1
   `LoadSeatToken` / `RememberSeat` in `neighbour.cpp`, through `Platform::WriteFileAtomic`), and a
   hello without a token in the save, or the lobby's Join, sends the stored one. Checked on the Mac:
   join, quit without saving, start a new game: the same seat came back.
-- **The same land on every platform** (`ext/neighbour/world_maths.{h,cpp}`): a lobby room's shared map
-  is built with the engine's ported MSVC maths (`MsvcLibm::Powf` / `Sinf` / `Cosf`) at the four places
-  worldgen and the start spiral call libm (`worldgen_cells.cpp` falloff, the eee0 brushes in
-  `worldgen_f390_erosion.cpp` / `worldgen_f390_rivers.cpp`, `StartTown_FindSpawnTile`); every other game
-  keeps the platform's (an ordinary seed-12345 game still builds `627a733aa4109739`). The unit test
+- **The same land on every platform**: a lobby room's shared map is built with the engine's ported MSVC
+  maths (`MsvcLibm::Powf` / `Sinf` / `Cosf`) at the four places worldgen and the start spiral call libm
+  (`worldgen_cells.cpp` falloff, the eee0 brushes in `worldgen_f390_erosion.cpp` /
+  `worldgen_f390_rivers.cpp`, `StartTown_FindSpawnTile`). This fork first did that with a switch of its
+  own (`ext/neighbour/world_maths.{h,cpp}`) for shared maps only; upstream then took the ported maths for
+  every game (2026-10-26: `MsvcLibm::Powf` in worldgen, `Math::Scalar::SinCos` through `RtLibm` in the
+  spiral), so the merge of upstream on 2026-11-29 removed the switch. The unit test
   `ext_neighbour_world_maths_same_bits_everywhere` pins a digest taken on the Mac, and CI on the fork
   (run 40050809557, 2026-10-24, all four checks green) printed the same `dddeb20c8806872b` on Windows
   (MSYS2 UCRT64 GCC) and Linux (x86-64 GCC): the PC computes a shared map exactly as the Mac does.

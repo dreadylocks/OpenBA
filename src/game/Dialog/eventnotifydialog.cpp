@@ -6,11 +6,6 @@
 //
 // Decompiled from Application-x64.exe.
 //
-// LEFT (B.4 W1 DLG-b): the event log is `GameUpdateLoop::m_eventNotifier`, a
-// `void*` with no class in the tree yet (block GAME); its reads (+0x10 the
-// category filter bytes, +0x18 the 0x28-byte entry array, +0x20 the count) stay
-// offset reads until that class exists. `m_audioScene` and `m_game` are `void*`
-// in the W0 header for the same reason.
 
 #include "ui/ImageElement.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "ui/Dialog.h"   // X::TypeId() (ENDGAME B.3.9)
@@ -38,7 +33,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "audio/Audio.h"     // ENDGAME B.3.7 callers (K4)
 #include "Dialog/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 #include "Game/exe_constants.h"   // B3R: kRdata_*
 #include <cstring>   // std::memcpy
 #include "Game/EventLog.h"   // GameUpdateLoop::m_eventNotifier, EventLogEntry
@@ -54,9 +49,9 @@
 // `External _references ["EventPopup.rsc"]`), stamps the EventPopupDialog vtable
 // and the event-log index at +0xB8, then adds it to the UserInterface.
 //
-// In standalone we load Dialog/EventPopup.rsc by path (yielding the same
-// Dialog-typed External the exe reaches via _dialog -> Dialog::GetReference)
-// and drive the EventPopupDialog ctor. Retail's shape otherwise (0x140067d88..
+// The port takes the popup template from `_dialog->GetReference(0)`, the same
+// Dialog-typed External the exe reaches via Dialog::GetReference, and drives the
+// EventPopupDialog ctor. Retail's shape otherwise (0x140067d88..
 // 0x140067e3d): IsDerivedFrom Dialog, MemAlloc(0xC0, 8), the ctor only when the
 // allocation succeeded, then AddDialog with the pointer, null or not; no test of
 // the UI, the factory or the resource.
@@ -95,32 +90,8 @@ static EventPopupDialog* EventNotifyDialog_CreatePopup(EventNotifyDialog* self, 
     return popup;
 }
 
-// ============================================================
-// EventNotifyDialog_RemoveEntry (0x140011670)
-// ============================================================
-// Removes element [removeIndex] of the +0xD8 array: the removed entry's String
-// is destroyed, every later entry is copied one slot down (its String
-// copy-CONSTRUCTED into the slot), and the count drops by one. The transcription
-// is kept exactly (Collection::Array has no remove member).
-static void EventNotifyDialog_RemoveEntry(Collection::Array<EventNotifyEntry>& entries, int removeIndex) {
-    int count = entries._size;
-
-    if (removeIndex < count) {
-        entries._data[removeIndex].text.~String();
-
-        // Shift subsequent entries down (removeIndex+1 ... count-1 -> removeIndex ... count-2)
-        for (int i = removeIndex + 1; i < count; i++) {
-            EventNotifyEntry& dst = entries._data[i - 1];
-            const EventNotifyEntry& src = entries._data[i];
-            dst.timer = src.timer;
-            dst.eventIndex = src.eventIndex;
-            dst.icon = src.icon;
-            new (&dst.text) System::String(src.text);
-            dst.color = src.color;
-        }
-    }
-    entries._size = count - 1;
-}
+// EventNotifyDialog_RemoveEntry (0x140011670): eventnotify_remove.cpp, declared in
+// EventNotifyDialog.h.
 
 // ============================================================
 // EventNotifyDialog::OnOpened (vtable +0x20) — 0x1400686d0
@@ -242,7 +213,7 @@ void EventNotifyDialog::OnUpdate(const System::Time& time) {
                     }
 
                     // Check category filter flag
-                    if (eventLogPtr->field_0x10[category] != 0 &&
+                    if (eventLogPtr->notifyCategories[category] != 0 &&
                         eventArray[scanIdx].iconIndex >= 0) {
 
                         // Check if popup needed (+0x20 field >= 0 means show popup).
@@ -261,7 +232,7 @@ void EventNotifyDialog::OnUpdate(const System::Time& time) {
 
                         // icon: "EventIcon%i" on the first slot image's sprite sheet
                         int iconIndex = eventArray[scanIdx].iconIndex;
-                        System::String iconNameStr = System::String::Format("EventIcon%i", (uint64_t)(uint32_t)iconIndex);
+                        System::String iconNameStr = System::String::Format("EventIcon%i", (int)(uint32_t)iconIndex);
 
                         UI::Sprite slotSprite =
                             static_cast<UI::ImageElement*>(slots._data[0].image.Get())->GetSprite();
@@ -274,7 +245,7 @@ void EventNotifyDialog::OnUpdate(const System::Time& time) {
                         else if (sev == 2) color = 0xFF8080FF;  // pink
                         else if (sev == 3) color = 0xFFFF6060;  // red
                         else if (sev == 4) color = 0xFFEA7517;  // orange
-                        else               color = 0xFFFFFFFF;  // white
+                        else               color = System::kColorWhite;
                         notifyEntry.color = color;
 
                         // text: strip the category prefix before ':'.
@@ -340,22 +311,22 @@ void EventNotifyDialog::OnUpdate(const System::Time& time) {
 // EventNotifyDialog::OnUpdateLayout (vtable +0x30) — 0x1400680c0
 // ============================================================
 // Each frame:
-//   1. Compute target Y for the ribbon: (parentRoot.y - selfRoot.y) + 44
-//      — positions the ribbon just below the parent dialog (toolbar).
+//   1. Compute target Y for the ribbon: (parentRoot._layoutWidth - selfRoot._layoutWidth) + 44
+//      — both roots' Element +0x60; steps 2-3 turn it into the root's top padding.
 //   2. Lerp smoothedY toward target: smoothedY = smoothedY*0.8 + targetY*0.2
 //   3. Apply smoothedY as top padding on the root element.
 //   4. Show the ribbonNotify container element.
 //   5. For each shown notification (0..entries-1):
 //      - Copy the entry's icon sprite to the slot's image.
 //      - Get child[4] of the button; if it is an ImageElement, copy the sprite to it too.
-//      - Check the event log entry's popup field at +0x18:
-//          if < 0 (no popup): hide button, show image.
-//          if >= 0 (popup active): show button, hide image.
-//      - Colour the button's border (vtable slot 11 GetBorder, slot 10 SetColor)
+//      - Check the event log entry's tile index at +0x18:
+//          if < 0 (no cell): hide button, show image.
+//          if >= 0 (a cell to jump to): show button, hide image.
+//      - Colour the image's border (vtable slot 11 GetBorder, slot 10 SetColor)
 //        and each of the button's 4 children.
 //      - The group element's tooltip string is the entry text.
 //   6. For empty slots (entries..slots-1):
-//      - Reset the border and button colour to 0xFFFFFFFF.
+//      - Reset the image's border and colour to 0xFFFFFFFF.
 //      - Clear the group element's tooltip string.
 //      - Show the image element, hide the button element.
 void EventNotifyDialog::OnUpdateLayout() {
@@ -403,7 +374,7 @@ void EventNotifyDialog::OnUpdateLayout() {
     if (!eventArray) return;
 
     UI::Element* ribbonElem = ribbonNotify.Get();
-    if (ribbonElem) ribbonElem->SetFlagsOnOff(0, 1);  // clear flag 1 = show
+    if (ribbonElem) ribbonElem->SetFlagsOnOff(0, UI::kElementFlagHidden);  // clear flag 1 = show
 
     // -------------------------------------------------------
     // Steps 5 & 6: Sync notification slots
@@ -448,19 +419,20 @@ void EventNotifyDialog::OnUpdateLayout() {
         bool noPopup   = (popupField < 0);
 
         if (noPopup) {
-            buttonElem->SetFlagsOnOff(1, 0);  // set flag 1 = hide
-            imageElem->SetFlagsOnOff(0, 1);   // clear flag 1 = show
+            buttonElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // set flag 1 = hide
+            imageElem->SetFlagsOnOff(0, UI::kElementFlagHidden);   // clear flag 1 = show
         } else {
-            buttonElem->SetFlagsOnOff(0, 1);  // clear flag 1 = show
-            imageElem->SetFlagsOnOff(1, 0);   // set flag 1 = hide
+            buttonElem->SetFlagsOnOff(0, UI::kElementFlagHidden);  // clear flag 1 = show
+            imageElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);   // set flag 1 = hide
         }
 
         uint32_t color = activeEntry.color;
 
-        // The button's border (slot 11 GetBorder, RETSLOT per B6-2), then SetColor (slot 10).
+        // The IMAGE's border (slot 11 GetBorder, RETSLOT per B6-2, on the slot's +0x08 at
+        // 0x1400682f9), then SetColor (slot 10).
         {
             Object::InternalPtr<UI::Element> border;
-            UI::Element* borderElem = buttonElem->GetBorder(&border)->Get();
+            UI::Element* borderElem = imageElem->GetBorder(&border)->Get();
             if (borderElem) {
                 borderElem->SetColor(color);
             }
@@ -486,25 +458,26 @@ void EventNotifyDialog::OnUpdateLayout() {
         UI::Element* buttonElem = slotEntry.button.Get();
         if (!buttonElem || !groupElem || !imageElem) continue;
 
-        // Reset the button border's color to 0xFFFFFFFF (white = no tint)
+        // Reset the image border's color to 0xFFFFFFFF (white = no tint): slot 11 on the
+        // slot's +0x08, as in the shown arm.
         {
             Object::InternalPtr<UI::Element> border;
-            UI::Element* borderElem = buttonElem->GetBorder(&border)->Get();
+            UI::Element* borderElem = imageElem->GetBorder(&border)->Get();
             if (borderElem) {
-                borderElem->SetColor(0xFFFFFFFFu);
+                borderElem->SetColor(System::kColorWhite);
             }
         }
 
-        // Also reset color on the button element itself (vtable slot 10)
-        buttonElem->SetColor(0xFFFFFFFFu);
+        // Also reset color on the image element itself (vtable slot 10, the +0x08 again).
+        imageElem->SetColor(System::kColorWhite);
 
         // Clear the group element's tooltip string
         groupElem->SetToolTipString(System::String());
 
         // Show image element (clear flag 1), hide button element (set flag 1).
         // Empty image slots display nothing (no sprite set); button hidden to prevent clicks.
-        imageElem->SetFlagsOnOff(0, 1);
-        buttonElem->SetFlagsOnOff(1, 0);
+        imageElem->SetFlagsOnOff(0, UI::kElementFlagHidden);
+        buttonElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);
     }
 }
 
@@ -557,8 +530,8 @@ void EventNotifyDialog::NavigateToEvent(int32_t index) {
     camTarget->target.z = outPos[2];
 }
 
-void EventNotifyDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (eventType == 0x12) {
+void EventNotifyDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+    if (eventType == UI::EventId::Activated) {
         int activeCount = entries._size;
         if (eventData > 0x5DB && eventData < activeCount + 0x5DC) {
             NavigateToEvent(eventData - 0x5DC);

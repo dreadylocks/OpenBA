@@ -17,9 +17,9 @@
 //   [7] 0x1400e95f0 OnCancel = `ADD RCX,0x50; JMP 0x140025520` (a member forwarder)
 //   [8] 0x1400e99a0 Cleanup   [9] 0x1400e93c0 Validate  [10] 0x1400e9a30 GetTarget
 //   [11] 0x14002a220 GetPriority (`+0x58 > 0`)  [12] = Work (0x140006b10)
-//   The real producer is the 3-argument ctor 0x1400e9bd0, built BY HAND in
-//   firecomponent_ignite.cpp (block CIT), which stamps 0x1401612a0; that
-//   registration serves FireWork::Vtable() (B38 D5). The default ctor here builds
+//   The real producer is the 3-argument ctor 0x1400e9bd0, which FireComponent::Ignite
+//   (firecomponent_ignite.cpp, block CIT) calls; the compiler stamps the class's table
+//   (retail 0x1401612a0). The default ctor here builds
 //   what the tree's factory built (Work_GenericCtor: the Work base init, the leaf
 //   fields zeroed).
 // ============================================================================
@@ -60,16 +60,16 @@ public:
     int   GetPriority() override;                                   // [11] 0x14002a220
 
     // --- FireWork fields (+0x48) ---
-    int32_t  _field48;           // +0x48: the firefighter capacity (Persist 0x1400e9a50 int&;
+    int32_t  _maxFirefighters;           // +0x48: the firefighter capacity (Persist 0x1400e9a50 int&;
                                  //        Execute 0x1400e9620 compares it signed with +0x58)
-    uint32_t _field4C;           // +0x4C: the default ctor zeroes it (a qword store with +0x48);
+    uint32_t _pad4C;           // +0x4C: the default ctor zeroes it (a qword store with +0x48);
                                  //        the 3-argument ctor 0x1400e9bd0 leaves it
     // +0x50: Collection::Set<InternalPtr<CitizenComponent>> (the T = 8 node; Cleanup
     // 0x1400e99a0 reads the element's +0x278): the citizens fighting this fire. A real
     // member: the ctor 0x1400e9bd0 zeroes root (qword) and count (dword) under an EH state
     // and the dtor 0x1400e9ac0 runs its Clear. `_citizens._count` (+0x58) is the assigned
-    // count (0x14002a220 `CMP [RCX+0x58],EAX; SETG`). The Set's own ctor also zeroes its
-    // +0x0c pad (+0x5C), which retail's leaves (known_port_issues row 640).
+    // count (0x14002a220 `CMP [RCX+0x58],EAX; SETG`). The Set's own ctor leaves its
+    // +0x0c pad (+0x5C) as found, as retail does (known_port_issues row 640).
     using CitizenSet     = Collection::Set<CitizenComponent*>;
     using AssignmentNode = CitizenSet::Node;
     CitizenSet _citizens;
@@ -77,7 +77,7 @@ public:
 
 static_assert(sizeof(FireWork) == 0x60, "FireWork is 0x60 (retail create MemAlloc)");
 static_assert(alignof(FireWork) == 8, "FireWork is 8-aligned");
-static_assert(offsetof(FireWork, _field48) == 0x48, "FireWork +0x48");
-static_assert(offsetof(FireWork, _field4C) == 0x4c, "FireWork +0x4c");
+static_assert(offsetof(FireWork, _maxFirefighters) == 0x48, "FireWork +0x48");
+static_assert(offsetof(FireWork, _pad4C) == 0x4c, "FireWork +0x4c");
 static_assert(offsetof(FireWork, _citizens) == 0x50, "FireWork +0x50");
 static_assert(offsetof(FireWork, _citizens) + offsetof(FireWork::CitizenSet, _count) == 0x58, "FireWork +0x58");

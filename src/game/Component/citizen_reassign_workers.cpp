@@ -6,11 +6,11 @@
 //
 // Reached, once per town tick, via the ProcessPaths drain (before AssignCitizens):
 //   CitizenBehavior_Update (0x14008c2b0)
-//     -> CitizenBehavior_ProcessPaths (FUN_1400d6f00, citizenbehavior.cpp:402)
+//     -> PathGraph::ProcessPaths (FUN_1400d6f00, citizenbehavior.cpp)
 //        when pendingIdx < 0:
-//          fn_PathGraph_ReassignWorkers(pg)  <-- 0x1400d62a0 (THIS)
-//          fn_PathGraph_AssignCitizens(pg)   <-- 0x1400d43b0 (citizen_assign_citizens.cpp)
-//          fn_PathPairs_Clear(pg)            <-- 0x140025b30
+//          pg->ReassignWorkers()             <-- 0x1400d62a0 (THIS)
+//          pg->AssignCitizens()              <-- 0x1400d43b0 (citizen_assign_citizens.cpp)
+//          PathPairs_Clear_25b30(pg)         <-- 0x140025b30
 //
 // ============================================================================
 // WHAT IT DOES
@@ -28,11 +28,13 @@
 //   The two retail scratch trees are AVL trees whose node memory nothing outside
 //   this function observes, so — exactly as src/game/Component/citizen_assign_citizens.cpp
 //   does for the AssignCitizens allocator — they are modeled here as clean std::
-//   containers with the SAME visiting order (pointer tie-breaks are non-observable).
+//   containers with the SAME visiting order. The pointer tie-breaks follow heap
+//   addresses, in retail as here; fix.alloc_tiebreak puts the residence's entity id in
+//   front of the pointer (docs/retail_bugs.md §14; 0 with the row off).
 //   Every touch of real game state (residence/occupant/storage fields) and every
 //   leaf helper is called wholesale and byte-faithful.
 //
-//     retail tree local_b8  -> std::set<void*>              (empty residences, by ptr asc)
+//     retail tree local_b8  -> std::set<ResKey>             (empty residences, by ptr asc)
 //     retail tree local_98  -> std::set<CostRes, CostCmp>   (occupied residences; in-order
 //                                                            = cost DESC, ptr ASC on ties)
 //
@@ -57,18 +59,18 @@
 //     +0x28  item-entry array (ptr)   +0x30  item count(int)
 //     item entry (stride 0x10): +0x00 descriptor(ptr) +0x08 avail(int) +0x0c reserved(int)
 //
-// LEAF HELPERS (all reimplemented + registered elsewhere; resolved wholesale):
-//   Entity_impl_6c60          0x1400d6c60  — reimplemented in THIS file (called direct)
-//   CitizenComponent_AssignWorkplace 0x1401163d0  (reg_citizen_assignworkplace.cpp)
-//   StorageComponent_impl_cd80 0x14012cd80  == fn_StorageCanAdd
-//   FUN_14012d000              0x14012d000  == fn_StorageAddItem
-//   FUN_14012d150              0x14012d150  — storage subtract (resolved here)
-//   Entity_FindComponent_Position 0x140002ed0 == fn_Entity_FindComponent_Position
-//   Entity_impl_2e20          0x140122e20  == fn_Entity_GetPosition
-//   Entity_impl_7fb0          0x140087fb0  == fn_Entity_GetGridId
-//   FUN_1400a00f0             0x1400a00f0  == fn_Map_CanPathTo
-//   FUN_140008830             0x140008830  == fn_PathDistance
-//   type-ids DWORD_1401c7cf0 / DWORD_1401c7e78 (reg_economy_typeids.cpp)
+// LEAF HELPERS (called by name):
+//   Entity_ReassignCost_6c60   0x1400d6c60  — reimplemented in THIS file
+//   CitizenComponent::SetHome  0x1401163d0  (citizen_assignworkplace.cpp)
+//   StorageComponent::CanAdd   0x14012cd80
+//   StorageComponent::AddItem  0x14012d000
+//   StorageComponent::SubtractItem 0x14012d150
+//   FindComponent<InteractComponent> 0x140002ed0
+//   InteractComponent::NodePosition 0x140122e20
+//   EntityAnchorCell           0x140087fb0
+//   Map::ValidateCell          0x1400a00f0
+//   Map::CalcDistance          0x140008830
+//   type-ids DWORD_1401c7cf0 / DWORD_1401c7e78 (ResidenceComponent / StorageComponent)
 //
 // The retail AVL insert/rebalance/remove/free leaves (a8c0/e360/a6e0/e320/14c30)
 // only maintained the scratch-tree layout and are therefore intentionally NOT
@@ -94,29 +96,29 @@
 #include "Component/exe_bodies.h"
 #include "Action/exe_bodies.h"
 #include "Work/exe_bodies.h"
-
-// Build-time roster-only guard, shared with citizen_assign_citizens.cpp: while set,
-// the workplace/housing attach-detach helpers skip the Graphics::Scene mesh toggle
-// down to the bare roster mutation (the scene churn that can deadlock the build). We
-// hold it across each relocation's AssignWorkplace churn for the same reason the
-// AssignCitizens pass (which runs immediately after us on the same drain) holds it.
-extern bool g_wpcRosterOnly;
+#include "ext/registry.h"                     // Ext::Fix().alloc_tiebreak
+#include "ext/alloc_tiebreak/alloc_tiebreak.h"   // EntityKey
+#include "ext/alloc_tiebreak/tie_key.h"       // TieKey: the scratch trees' keys
 
 namespace {
 
 
-// The consumer leaves are called by name: CitizenComponent_AssignWorkplace
-// (0x1401163d0) and ActRm_StorageSubtract_d150 (0x14012d150).
+// The consumer leaves are called by name: CitizenComponent::SetHome
+// (0x1401163d0) and StorageComponent::SubtractItem (0x14012d150).
 // Row 330 (B7 RES): the component scans (cells 0x1401c7cf0 / 0x1401c7e78) are
 // ComponentEntity::FindComponent<T>()'s shape -- `[[slot]+0x10]` with no null-slot test,
 // IsDerivedFrom + CMOVNZ on the first match -- so the tree's FindComponentDerived (null
 // entity / zero id / null slot tests) and its type-id cache are gone.
 
+using ResKey = Ext::AllocTiebreak::TieKey<ResidenceComponent>;
+
 // Candidate key: retail tree local_98 visits IN-ORDER as (cost DESC, residence ptr ASC).
-struct CostRes { int cost; ResidenceComponent* res; };
+// `tie` (fix.alloc_tiebreak, 0 with the row off) sits in front of the pointer.
+struct CostRes { int cost; int32_t tie; ResidenceComponent* res; };
 struct CostCmp {
     bool operator()(const CostRes& a, const CostRes& b) const {
         if (a.cost != b.cost) return a.cost > b.cost;   // higher cost visited first
+        if (a.tie != b.tie) return a.tie < b.tie;
         return a.res < b.res;                           // ties: ascending pointer
     }
 };
@@ -126,11 +128,11 @@ struct CostCmp {
 // ===========================================================================
 // Entity_impl_6c60 (0x1400d6c60) — relocation cost for a residence's occupants
 // ===========================================================================
-// param_2 -> residence whose mis-professioned, employed, healthy, idle occupants
+// param_2 -> residence whose adult, employed, non-laborer occupants not at school
 //            are summed; param_3 -> residence supplying the TARGET cell (its owner
 //            entity's position). Returns the summed path distance (0 when none
 //            qualify / unreachable). param_1 is dead (retail keeps it for ABI).
-extern "C" uint64_t Entity_ReassignCost_6c60(const void* /*param_1*/,   // LEFT: param_1 is dead in retail (never read) and its two callers hand different things: a ResidenceComponent::Family* and PathGraph_ReassignWorkers' own void* ctx (exe_bodies.h)
+extern "C" uint64_t Entity_ReassignCost_6c60(const void* /*param_1*/,   // LEFT: param_1 is dead in retail (never read) and its two callers hand different things: a ResidenceComponent::Family* and PathGraph::ReassignWorkers' own `this`
                                              ResidenceComponent* const* param_2,
                                              ResidenceComponent* const* param_3) {
     // Row 330 (B7 RES): 0x1400d6c60 reads [gw+0xf8] / [gw+0xb0] and their fields with no test.
@@ -171,11 +173,11 @@ extern "C" uint64_t Entity_ReassignCost_6c60(const void* /*param_1*/,   // LEFT:
         if (adult &&
             worker->school == nullptr &&                                      // not at school
             worker->workplace != nullptr &&                                   // has a workplace
-            worker->profession != reg->field_0x30) {                          // profession != default
+            worker->profession != reg->laborerProfession) {                          // profession != default
             ComponentEntity* workplaceIBP = worker->workplace.Get();
             uint32_t wpCell = static_cast<uint32_t>(EntityAnchorCell(&workplaceIBP, nullptr));
             // WorkBase_ValidateCell_a00f0 returns its bool in the low byte of a uint64.
-            if (static_cast<uint8_t>(pathData->ValidateCell(0xe1f, targetCell,
+            if (static_cast<uint8_t>(pathData->ValidateCell(PathBits::Walk, targetCell,
                                                                   static_cast<int>(wpCell)))) {
                 total += static_cast<uint32_t>(pathData->CalcDistance(targetCell, wpCell));
             }
@@ -191,10 +193,15 @@ extern "C" uint64_t Entity_ReassignCost_6c60(const void* /*param_1*/,   // LEFT:
 void PathGraph::ReassignWorkers() {
     // Row 330 (B7 RES): 0x1400d62a0 reads [gw+0xf0] and its +0x20 / +0x28 with no test.
     CitizenBehavior* townMgr = GameUpdateLoop::_singleton->m_citizenList;
-    int               resCount = townMgr->field_0x20._size;
-    Object::InternalPtr<ComponentEntity>* resArray = townMgr->field_0x20._data;
+    int               resCount = townMgr->residences._size;
+    Object::InternalPtr<ComponentEntity>* resArray = townMgr->residences._data;
 
-    std::set<ResidenceComponent*> empties;   // retail local_b8: available (occupant==0) residences
+    // FIX alloc_tiebreak (NOT RETAIL, docs/extensions/handins/ALLOCTIEBREAK.md): both trees order
+    // equal keys by the residence's entity id instead of by address. Off: every id is 0 and the
+    // order is the pointer's.
+    const bool stableTies = Ext::Fix().alloc_tiebreak;
+
+    std::set<ResKey>              empties;   // retail local_b8: available (occupant==0) residences
     std::set<CostRes, CostCmp>    occupied;  // retail local_98: keyed by relocation cost
 
     // ---------- Phase 1: bucket every residence with fewer than two households ----------
@@ -207,36 +214,41 @@ void PathGraph::ReassignWorkers() {
 
         ResidenceComponent::Family* occList = resComp->residentSlots._data;
         int occCount = occList->_size;
+        const int32_t tie = stableTies ? Ext::AllocTiebreak::EntityKey(resComp) : 0;
         if (occCount == 0) {
-            empties.insert(resComp);
+            empties.insert(ResKey{ tie, resComp });
         } else {
             ResidenceComponent* rc2 = resComp;
             ResidenceComponent* rc3 = resComp;
             uint32_t cost = static_cast<uint32_t>(
                 Entity_ReassignCost_6c60(occList, &rc2, &rc3));
-            occupied.insert(CostRes{ static_cast<int>(cost), resComp });
+            occupied.insert(CostRes{ static_cast<int>(cost), tie, resComp });
         }
     }
 
     int relocations = 0;
 
     // ---------- Phase 2: greedily consolidate ----------
-    // Hold the roster-only guard across every AssignWorkplace churn below.
+    // No roster-only hold (review F-088): retail holds nothing here, and SetHome only
+    // touches the residence rosters, never WorkPlaceComponent::Attach / Detach.
     if (!empties.empty() && !occupied.empty()) {
-        bool prevRoster = g_wpcRosterOnly;
-        g_wpcRosterOnly = true;
-
         for (auto it = occupied.begin(); it != occupied.end(); ++it) {
             ResidenceComponent* srcRes    = it->res;   // residence to (maybe) vacate (tree local_98 node)
             int                 threshold = it->cost;  // its own current cost (retail uVar13)
             ResidenceComponent* bestDest  = nullptr;   // retail local_res18
+            ResKey              bestKey{ 0, nullptr };
 
             // nearest empty residence whose relocation cost beats `threshold`
-            for (ResidenceComponent* destRes : empties) {   // ascending pointer == retail in-order walk
+            for (const ResKey& destKey : empties) {   // ascending key == retail in-order walk
+                ResidenceComponent* destRes = destKey.ptr;
                 ResidenceComponent* b = srcRes;
                 ResidenceComponent* a = destRes;
                 int c = static_cast<int>(Entity_ReassignCost_6c60(this, &b, &a));
-                if (c < threshold) { threshold = c; bestDest = destRes; }
+                if (c < threshold) {
+                    threshold = c;
+                    bestDest = destRes;
+                    bestKey = destKey;
+                }
             }
             if (!bestDest) continue;
 
@@ -279,11 +291,9 @@ void PathGraph::ReassignWorkers() {
             }
 
             // --- retire the now-occupied destination from the empty set ---
-            empties.erase(bestDest);
+            empties.erase(bestKey);
             ++relocations;
             if (empties.empty()) break;           // retail: local_b0 == 0
         }
-
-        g_wpcRosterOnly = prevRoster;
     }
 }

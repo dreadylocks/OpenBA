@@ -126,7 +126,7 @@ public:
     void OnClosed() override;   // [6] 0x140082a00
     void OnUpdateLayout() override;   // [7] 0x140082150
     void OnUpdate(const System::Time& time) override;   // [8] 0x1400827b0
-    void OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t a, int32_t b,
+    void OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId a, int32_t b,
                         int32_t c, int32_t d, int32_t e, void* userData) override;   // [9] 0x140081f20
     void OnSerializeSettings(IO::Stream& stream) override;   // [10] 0x1400868c0
 
@@ -175,7 +175,7 @@ public:
     UI::TextElement*   _textNotEnough   = nullptr;    // +0x120 "textNotEnough"
     // +0x128: retail's dtor frees it as an Array; no TradeUI body the tree has
     // ported reads it, so its element type is not known (byte guess).
-    Collection::Array<uint8_t> field_0x128;           // +0x128
+    Collection::Array<uint8_t> _unusedArray;           // +0x128
     UI::ComboElement*  _comboPurchase   = nullptr;    // +0x138 "comboPurchase"
     UI::ComboElement*  _sortCombo       = nullptr;    // +0x140 "sortCombo"
 };
@@ -243,13 +243,13 @@ static_assert(offsetof(TradeUI, _numberBuyTotal)  == 0x108, "TradeUI +0x108");
 static_assert(offsetof(TradeUI, _textNoStorage)   == 0x110, "TradeUI +0x110");
 static_assert(offsetof(TradeUI, _textTooMuch)     == 0x118, "TradeUI +0x118");
 static_assert(offsetof(TradeUI, _textNotEnough)   == 0x120, "TradeUI +0x120");
-static_assert(offsetof(TradeUI, field_0x128)      == 0x128, "TradeUI +0x128 (dtor 0x140086a75)");
+static_assert(offsetof(TradeUI, _unusedArray)      == 0x128, "TradeUI +0x128 (dtor 0x140086a75)");
 static_assert(offsetof(TradeUI, _comboPurchase)   == 0x138, "TradeUI +0x138");
 static_assert(offsetof(TradeUI, _sortCombo)       == 0x140, "TradeUI +0x140");
 
 // ---- tradeui_sort.cpp: the _storageItems introsorts (RefreshDisplay 0x1400846b0)
 // ByName: RCX = array, EDX = count. ByComponent: R8 = the address of the
-// caller's TradeComponent* (its stockRoot tree gives the counts).
+// caller's TradeComponent* (its stock tree gives the counts).
 extern "C" void TradeUI_IntroSort_ByName_162d0(TradeUI::StorageItem* array, int count);  // 0x1400162d0
 extern "C" void TradeUI_IntroSort_ByComponent_165d0(TradeUI::StorageItem* array, int count,
                                                     TradeComponent* const* ctx);  // 0x1400165d0

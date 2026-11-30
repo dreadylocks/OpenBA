@@ -17,8 +17,8 @@
 //   0x1400f7c90  CitizenAI_helper_sub_79b0_sub_7c90  (cost-keyed AVL insert, slope-aware cost)
 //   0x1400f8000  CitizenAI_helper_sub_79b0_sub_8000  (cost-keyed AVL insert, simple cost field)
 //   0x14003f010  FUN_14003f010                (memset-0xFF leaf; pure)
-//   0x14000e360  TradeDescription_impl_e360   (AVL rebalance walker; calls registered rotations
-//                                              e450/e580) — UNREGISTERED elsewhere, ported here.
+//   0x14000e360  TradeDescription_impl_e360   (AVL rebalance walker CitizenAI_Reg_helper_e360; calls
+//                                              the rotations e450/e580) — ported here.
 //
 // FindHousing/Idle are "non-pushing": they do NOT build/push an Action onto the citizen action
 // stack themselves. They invoke the helper (which may itself push via the payload-object virtual
@@ -50,7 +50,7 @@
 //     +0x20  void*   right
 //     +0x28  int16   balance         (right.height - left.height)
 //     +0x2a  int16   height          (max(childHeights)+1)
-//   7c90 secondary tiebreak compares (payload+0x20) int field; 8000 uses costKey only.
+//   7c90 and 8000 both tiebreak an equal costKey on the (payload+0x20) int field; equal on both = duplicate.
 //   7b60 reads (payload+0x2c) as a per-pass visit-stamp vs (helperCtx+0x8); dispatches the
 //   payload object's vtable: (+0x48)() [refresh], then (+0x20)(payload, &citizenIBP, ctx+0x130)
 //   returning int {0 skip, 1 mark-visited, 2 success-stop}.
@@ -61,18 +61,16 @@
 //   (7550 walks +0x18 to leftmost; 7830 BST: <key -> +0x20(node[4]), >key -> +0x28(node[5]),
 //    ==key -> value at +0x08(node[1]) then +0x18(node[3]) to leftmost.)
 //
-// REGISTERED exe sub-callees (resolved via ResolveAddr; bodies NOT duplicated):
-//   0x140115be0  CitizenComponent_CanFindHousing   (reg_component_gap_A.cpp)
-//   0x14000e320  WorkBase_TreeNodeFree_e320         (reg_work_base.cpp)  — frees node +0x18/+0x20
-//   0x14009f810  Pf_IsDstReachable_f810/BuildStructure_impl_f810 (reg_pf_roots_route.cpp)
-//   0x140132010  WorkImpl_Sqrtf_132010              (reg_work_impl2.cpp) — sqrtf
-//   0x14000e450  Pf_AvlRotateB_e450                 (reg_pf_avl.cpp)     — called by e360
-//   0x14000e580  Pf_AvlRotateB_e580                 (reg_pf_avl.cpp)     — called by e360
+// Exe sub-callees (called by name; bodies NOT duplicated):
+//   0x140115be0  CitizenComponent::CanFindHousing
+//   0x14000e320  WorkBase_TreeNodeFree              (Work/exe_bodies.h)  — frees node +0x18/+0x20
+//   0x14009f810  Map::PathDistance                  (Action/action_pf_roots_route.cpp)
+//   0x140132010  WorkImpl_Sqrtf_132010              (Work/exe_bodies.h)  — sqrtf
+//   0x14000e450  AvlRotateLeft                      (Action/PathAvl.h)   — called by e360
+//   0x14000e580  AvlRotateRight                     (Action/PathAvl.h)   — called by e360
 //
-// e320 REG VERDICT: REGISTERED (standalone/reg_work_base.cpp:42). Confirmed by grep. Not re-ported.
-//
-// Engine externals (engine_funcs.h): fn_InternalBasePtr_CheckPtr, fn_InternalBasePtr_Ctor,
-//   fn_MemAlloc(+g_pMemAllocSingleton), fn_MemFreeStatic, fn_Random_Rand, g_pGameWorldSingleton.
+// Engine calls: System::MemoryAllocator::MemAlloc / MemFree, System::Random::Rand,
+//   GameUpdateLoop::_singleton.
 //
 
 
@@ -92,7 +90,7 @@
 #include "Action/exe_bodies.h"
 #include "Action/PathAvl.h"   // AvlRotateLeft / AvlRotateRight (0x14000e450 / 0x14000e580)
 #include "Work/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "Game/WorkScheduler.h"        // WorkScheduler (GameUpdateLoop +0x118)
 #include "Game/WorkSchedulerNodes.h"   // WorkSchedulerIdNode / BucketNode, WorkCandidateNode / Tree
 #include "Game/LegacyKeyIntNode.h"     // LegacyKeyIntNode (a tree of the e360 walk)
@@ -102,6 +100,10 @@
 #include "Game/Profession.h"
 #include "Component/ModelComponent.h"
 #include "Entity/CitizenBehavior.h"    // ProfessionResourceEntry
+#include "Component/WorkCandidateList.h"   // NOT RETAIL, faithful perf (WORKCAND.md): the sorted flat candidate list
+#include "stress_harness.h"            // g_verifyOn / StressHarness_Verify (WORKCAND's COMPPROF=4 shadow)
+#include <memory>
+#include <vector>
 
 // 2c-B probe: the last BuildStructure work spawned by State8Enter (buildcomponent_state8.cpp).
 extern "C" void* g_pBuildStructureWork;
@@ -114,15 +116,15 @@ extern "C" void* g_pCropPlantWork;
 
 namespace {
 
-// --- registered exe sub-callees: called by name (Component/Action/Work exe_bodies.h) ---
+// --- exe sub-callees: called by name (Component/Action/Work exe_bodies.h) ---
 
 
 static inline WorkCandidateNode* NodeAlloc() {
     return static_cast<WorkCandidateNode*>(System::MemoryAllocator::MemAlloc(0x30, 8));
 }
 
-// Idle work-search counters, read by standalone/road_probe.cpp. The road wave needs to
-// tell "no builder ever searched" from "a builder searched and its bucket had nothing it
+// Idle work-search counters, bumped by Helper_7830 below; nothing reads them. They tell
+// "no builder ever searched" from "a builder searched and its bucket had nothing it
 // would take" -- those look identical from the map.
 extern "C" {
 long long g_idleSearchCalls = 0;
@@ -141,6 +143,9 @@ uint64_t      Helper_sub_79b0(WorkScheduler* param_1, CitizenComponent* const* p
                               WorkSchedulerIdNode* const* param_3, Profession* param_4,
                               char param_5, char param_6);                                 // 0x1400f79b0
 uint64_t      Helper_7550(WorkScheduler* param_1, CitizenComponent* const* param_2);      // 0x1400f7550
+// NOT RETAIL, faithful perf work (docs/extensions/handins/WORKCAND.md): 79b0's plain-cost walk (below 79b0).
+uint64_t      Helper_sub_79b0_Flat(WorkScheduler* param_1, CitizenComponent* const* param_2,
+                                   WorkSchedulerIdNode* const* param_3, Profession* param_4, char param_6);
 
 // ============================================================
 // 0x14003f010 — memset(dst, byteVal, count). Pure leaf; just call memset.
@@ -174,13 +179,13 @@ void Helper_sub_8000(CitizenComponent* /*param_1: the citizen, unread*/, Compone
             doInsert = true;
         } else {
             Work* payload = cur->work.Get();
-            ComponentEntity* k = payload->field_10.Get();
+            ComponentEntity* k = payload->_entity.Get();
             if (k == *param_2) doInsert = true;
         }
 
         if (doInsert) {
             Work* payload = cur->work.Get();   // local_28
-            int costKey = payload->field_24;   // iVar6 / local_20
+            int costKey = payload->_queueOrder;   // iVar6 / local_20
             bool inserted = true;   // false on duplicate (JG/JGE 0x81fc -> skip INC + rebalance)
             WorkCandidateNode* existing = param_4->root;
             if (existing == nullptr) {
@@ -208,15 +213,15 @@ void Helper_sub_8000(CitizenComponent* /*param_1: the citizen, unread*/, Compone
                         // self.key <= costKey
                         if (costKey <= self->cost) {
                             // equal key: tiebreak on Work +0x20
-                            int iv = payload->field_20;
-                            int sv = self->work->field_20;
+                            int iv = payload->_workId;
+                            int sv = self->work->_workId;
                             if (iv < sv) { descendLeft = true; }
                         }
                         if (!descendLeft) {
                             if (costKey <= self->cost) {
                                 if (costKey < self->cost) { inserted = false; break; }
-                                int sv2 = self->work->field_20;
-                                int iv2 = payload->field_20;
+                                int sv2 = self->work->_workId;
+                                int iv2 = payload->_workId;
                                 if (iv2 <= sv2) { inserted = false; break; }
                             }
                             // go right (+0x20)
@@ -318,12 +323,12 @@ void Helper_sub_7c90(CitizenComponent* /*param_1: the citizen, unread*/, Citizen
         if (*param_3 == nullptr) {
             doInsert = true;
         } else {
-            ComponentEntity* key = cur->work->field_10.Get();
+            ComponentEntity* key = cur->work->_entity.Get();
             if (key == *param_3) doInsert = true;
         }
 
         if (doInsert) {
-            uint32_t toCell = static_cast<uint32_t>(cur->work->field_28);
+            uint32_t toCell = static_cast<uint32_t>(cur->work->_cell);
             int cost = map->PathDistance(fromCell, toCell, '\x01');
             if (cost < 0) {
                 // unreachable via path graph -> euclidean fallback on grid coords
@@ -359,15 +364,15 @@ void Helper_sub_7c90(CitizenComponent* /*param_1: the citizen, unread*/, Citizen
                     local_res8 = self;
                     if (self->cost <= costKey) {
                         if (costKey <= self->cost) {
-                            int iv = payload->field_20;
-                            int sv = self->work->field_20;
+                            int iv = payload->_workId;
+                            int sv = self->work->_workId;
                             if (iv < sv) descendLeft = true;
                         }
                         if (!descendLeft) {
                             if (costKey <= self->cost) {
                                 if (costKey < self->cost) { inserted = false; break; }
-                                int sv2 = self->work->field_20;
-                                int iv2 = payload->field_20;
+                                int sv2 = self->work->_workId;
+                                int iv2 = payload->_workId;
                                 if (iv2 <= sv2) { inserted = false; break; }
                             }
                             WorkCandidateNode* rc = self->right;
@@ -448,14 +453,14 @@ uint8_t Helper_sub_7b60(WorkScheduler* param_1, CitizenComponent* const* param_2
     while (cur->left != nullptr) cur = cur->left;
 
     while (cur != nullptr) {
-        if (cur->work->field_2c != static_cast<int32_t>(param_1->stepCount)) {
+        if (cur->work->_lastRejectStep != static_cast<int32_t>(param_1->stepCount)) {
             // vtable +0x48 refresh
             cur->work->Validate();   // slot 9; 0x1400f7bc3 RCX only
             CitizenComponent* citizen = *param_2;  // local_res18[0] = *param_2 (citizen)
             uint32_t r = static_cast<uint32_t>(cur->work->Execute(&citizen, &param_1->time));   // slot 4; 0x1400f7be9
             if (static_cast<int>(r) == 2) return 1;
             if (static_cast<int>(r) == 1) {
-                cur->work->field_2c = static_cast<int32_t>(param_1->stepCount);
+                cur->work->_lastRejectStep = static_cast<int32_t>(param_1->stepCount);
             }
         }
         // in-order successor: node +0x20 (right) subtree's leftmost, else climb +0x10 parents
@@ -501,6 +506,13 @@ uint8_t Helper_sub_7b60(WorkScheduler* param_1, CitizenComponent* const* param_2
 uint64_t Helper_sub_79b0(WorkScheduler* param_1, CitizenComponent* const* param_2,
                          WorkSchedulerIdNode* const* param_3, Profession* param_4,
                          char param_5, char param_6) {
+    // NOT RETAIL, faithful perf work (docs/extensions/handins/WORKCAND.md, ruled 2026-11-18): the plain-cost
+    // build (0x1400f8000) goes into a sorted flat array instead of this transient AVL, the same jobs walked in
+    // the same order; the COMPPROF=4 shadow builds both. Below, retail's body: the path-distance arm
+    // (param_5 != 0, 0x1400f7c90) runs it, and its plain-cost arm (8000) is the shadow's reference.
+    if (param_5 == '\0') {
+        return Helper_sub_79b0_Flat(param_1, param_2, param_3, param_4, param_6);
+    }
     Profession* local_res20 = param_4;
     CitizenComponent* citizen0 = *param_2;
     ComponentEntity* gate = citizen0->workplace.Get();   // pIVar5 = *(citizen+0x248)
@@ -551,7 +563,7 @@ uint64_t Helper_sub_79b0(WorkScheduler* param_1, CitizenComponent* const* param_
         // B6 row 211: 0x1400f7a89 MOV RAX,[RBP+0x48]; 0x1400f7a8d CMP byte ptr [RAX+0x4c],0 --
         // the key's byte is read with no test (every citizen carries a profession: B6_RULES
         // C5, row 990's fixture re-cut, the root of the old "citizen+0x1f0 == 0" null).
-        if (local_res20->field4C || (param_6 != '\0')) {
+        if (local_res20->transient || (param_6 != '\0')) {
             ::Object::InternalPtr<ComponentEntity> freshIbp(nullptr);   // the IBP ctor 0x1400f7aa6
             uint8_t hit = BuildAndWalk(freshIbp.Get());
             ret = (hit != 0) ? 1 : 0;
@@ -564,6 +576,170 @@ uint64_t Helper_sub_79b0(WorkScheduler* param_1, CitizenComponent* const* param_
     if (r != nullptr) {
         WorkBase_TreeNodeFree(&resultPair.root, r->left);
         WorkBase_TreeNodeFree(&resultPair.root, r->right);
+        System::MemoryAllocator::MemFree(r);
+    }
+    return ret;
+}
+
+// ============================================================
+// NOT RETAIL: faithful perf work (docs/extensions/handins/WORKCAND.md; built as the class B row
+// ext.work_cand 2026-11-09, ruled faithful perf with no row 2026-11-18, section 7.1).
+//   Helper_sub_79b0 above for its plain-cost builder (param_5 == 0, 0x1400f8000): the candidates go into a
+//   sorted flat array (WorkCandidates::CandidateList, Component/WorkCandidateList.h: retail's
+//   (Work +0x24, Work +0x20) order and duplicate rule) instead of the transient AVL, and the walk
+//   (0x1400f7b60) visits that array: no MemAlloc / MemFree per job. The gate test, the two builds into one
+//   set, the visit (Validate, Execute, the reject stamp) and the return are 79b0's and 7b60's.
+//   The arena allocations it skips move later heap addresses, which pointer-keyed sets (EntityList's update
+//   tree) order by (WORKCAND.md section 2, docs/known_port_issues.md row 1280): a town can take another
+//   valid course than retail's, as between two installs; the walk itself is retail's.
+//   Under the COMPPROF=4 shadow (g_verifyOn) retail's AVL is built too, from the same source tree (8000), and
+//   its in-order sequence is compared with the array after each build ("WorkCandidates", once per build).
+//   The walk is the array's either way; the shadow's tree is freed as 79b0 frees its own.
+// ============================================================
+struct WorkIdOf {
+    int32_t operator()(const Work* w) const { return w->_workId; }   // Work +0x20, read at each insert
+};
+using WorkCandidateList = ::WorkCandidates::CandidateList<Work, WorkIdOf>;
+
+// One list per nesting level of the walk (a job's Execute is game code; a nested walk gets its own list).
+// The lists live for the process: no allocation per walk once they have grown.
+std::vector<std::unique_ptr<WorkCandidateList>> g_workCandLists;
+size_t g_workCandDepth = 0;
+
+struct WorkCandidateLease {
+    WorkCandidateList* list;
+    WorkCandidateLease() {
+        if (g_workCandDepth == g_workCandLists.size()) {
+            g_workCandLists.push_back(std::make_unique<WorkCandidateList>());
+        }
+        list = g_workCandLists[g_workCandDepth].get();
+        ++g_workCandDepth;
+        list->Clear();
+    }
+    ~WorkCandidateLease() { --g_workCandDepth; }
+    WorkCandidateLease(const WorkCandidateLease&) = delete;
+    WorkCandidateLease& operator=(const WorkCandidateLease&) = delete;
+};
+
+// 0x1400f8000's source walk and filter into the list: the source tree in order (parent +0x10, left +0x18,
+// right +0x20), each job whose Work +0x10 entity is `skipKey` when it is set (every job when it is null), at
+// cost Work +0x24.
+void BuildFlat(WorkCandidateList& list, ComponentEntity* skipKey, WorkSchedulerIdNode* cur) {
+    while (cur != nullptr) {
+        Work* payload = cur->work.Get();
+        if (skipKey == nullptr || payload->_entity.Get() == skipKey) {
+            list.Stage(payload, payload->_queueOrder);
+        }
+        WorkSchedulerIdNode* rc = cur->right;
+        if (rc != nullptr) {
+            while (rc->left != nullptr) rc = rc->left;
+            cur = rc;
+            continue;
+        }
+        // no right subtree: climb while cur is a right child, then its parent is next (null: the end)
+        WorkSchedulerIdNode* up = cur->parent;
+        while (up != nullptr && up->right == cur) {
+            cur = up;
+            up = up->parent;
+        }
+        cur = up;
+    }
+    list.Commit();
+}
+
+// 0x1400f7b60 over the list: the same visit per job, in the same order.
+uint8_t WalkFlat(WorkScheduler* param_1, CitizenComponent* const* param_2, const WorkCandidateList& list) {
+    for (size_t i = 0; i < list.Size(); ++i) {
+        Work* work = list.At(i).item;
+        if (work->_lastRejectStep != static_cast<int32_t>(param_1->stepCount)) {
+            work->Validate();   // slot 9
+            CitizenComponent* citizen = *param_2;
+            const int r = work->Execute(&citizen, &param_1->time);   // slot 4
+            if (r == 2) return 1;
+            if (r == 1) {
+                work->_lastRejectStep = static_cast<int32_t>(param_1->stepCount);
+            }
+        }
+    }
+    return 0;
+}
+
+// The shadow's compare: retail's tree in order against the list (the job and the stored cost of each entry)
+// and its insert count against the list's size. `detail` = the entries matched << 32 | the tree's count.
+void VerifyCandidates(const WorkCandidateList& list, const WorkCandidateTree& tree) {
+    WorkCandidateNode* cur = tree.root;
+    while (cur != nullptr && cur->left != nullptr) cur = cur->left;
+    size_t matched = 0;
+    bool ok = static_cast<size_t>(tree.count) == list.Size();
+    while (ok && cur != nullptr) {
+        if (matched >= list.Size() || cur->work.Get() != list.At(matched).item ||
+            cur->cost != list.At(matched).cost) {
+            ok = false;
+            break;
+        }
+        ++matched;
+        WorkCandidateNode* rc = cur->right;
+        if (rc != nullptr) {
+            while (rc->left != nullptr) rc = rc->left;
+            cur = rc;
+            continue;
+        }
+        WorkCandidateNode* up = cur->parent;
+        while (up != nullptr && up->right == cur) {
+            cur = up;
+            up = up->parent;
+        }
+        cur = up;
+    }
+    if (ok && matched != list.Size()) ok = false;
+    StressHarness_Verify("WorkCandidates", ok,
+                         (static_cast<long long>(matched) << 32) | static_cast<uint32_t>(tree.count));
+}
+
+uint64_t Helper_sub_79b0_Flat(WorkScheduler* param_1, CitizenComponent* const* param_2,
+                              WorkSchedulerIdNode* const* param_3, Profession* param_4, char param_6) {
+    CitizenComponent* citizen0 = *param_2;
+    ComponentEntity* gate = citizen0->workplace.Get();   // *(citizen+0x248)
+    if (param_6 != '\0') {
+        gate = nullptr;   // 79b0's fresh empty IBP
+    }
+    const bool verify = g_verifyOn != 0;
+    WorkCandidateLease lease;
+    WorkCandidateList& list = *lease.list;
+    WorkCandidateTree shadow = {};   // retail's tree: built under the shadow only
+
+    // 79b0's BuildAndWalk for the plain cost: both builds go into the one list (and the one shadow tree).
+    auto BuildAndWalk = [&](ComponentEntity* skipKey) -> uint8_t {
+        BuildFlat(list, skipKey, *param_3);
+        if (verify) {
+            ComponentEntity* skipHolder = skipKey;
+            WorkSchedulerIdNode* srcRoot = *param_3;
+            Helper_sub_8000(citizen0, &skipHolder, &srcRoot, &shadow);
+            VerifyCandidates(list, shadow);
+        }
+        CitizenComponent* citHolder = *param_2;
+        return WalkFlat(param_1, &citHolder, list);
+    };
+
+    uint64_t ret = 0;
+    bool tryCommon = true;
+    if (gate != nullptr && param_4 == (*param_2)->profession) {
+        // the key matches: the workplace's jobs only
+        if (BuildAndWalk(gate) != 0) {
+            ret = 1;
+            tryCommon = false;
+        }
+    }
+    if (tryCommon && ret == 0 && (param_4->transient || param_6 != '\0')) {
+        // LAB_1400f7a89: the whole bucket
+        ret = BuildAndWalk(nullptr) != 0 ? 1 : 0;
+    }
+
+    // the shadow's tree is freed as 79b0 frees its own
+    WorkCandidateNode* r = shadow.root;
+    if (r != nullptr) {
+        WorkBase_TreeNodeFree(&shadow.root, r->left);
+        WorkBase_TreeNodeFree(&shadow.root, r->right);
         System::MemoryAllocator::MemFree(r);
     }
     return ret;
@@ -593,7 +769,7 @@ uint64_t Helper_7550(WorkScheduler* param_1, CitizenComponent* const* param_2) {
         // the town's per-resource counters: CitizenBehavior (+0xF0) professionResources (+0x170)
         CitizenBehavior* listEnt = GameUpdateLoop::_singleton->m_citizenList;
         bool homeless = ((*param_2)->profession
-                         == GameUpdateLoop::_singleton->m_professionList->field_0x38);
+                         == GameUpdateLoop::_singleton->m_professionList->builderProfession);
         if (homeless) buf[0] = 0x0d;
         uint32_t idx = homeless ? 1u : 0u;
         ProfessionResourceEntry* p = listEnt->professionResources._data;
@@ -660,14 +836,14 @@ void Helper_7830(WorkScheduler* param_1, CitizenComponent* const* param_2) {
     ++g_idleSearchCalls;
 
     ProfessionList* homeRoot = GameUpdateLoop::_singleton->m_professionList;
-    Profession* homeKey = homeRoot->field_0x30;
+    Profession* homeKey = homeRoot->laborerProfession;
 
     Profession* ownerKey = (*param_2)->profession;
 
     // (1) probe the param_1+0x120 tree for ownerKey
-    if (ownerKey == homeRoot->field_0x38) ++g_idleSearchByBuilder;
-    if (ownerKey != homeRoot->field_0x30) {
-        WorkSchedulerBucketNode* node = param_1->field_0x120;
+    if (ownerKey == homeRoot->builderProfession) ++g_idleSearchByBuilder;
+    if (ownerKey != homeRoot->laborerProfession) {
+        WorkSchedulerBucketNode* node = param_1->professionBucketRoot;
         while (node != nullptr) {
             if (ownerKey < node->bucket.key) {
                 node = node->left;          // +0x20 left
@@ -681,7 +857,7 @@ void Helper_7830(WorkScheduler* param_1, CitizenComponent* const* param_2) {
                 WorkSchedulerIdNode* walkedHolder = walked;
                 uint64_t hit = Helper_sub_79b0(param_1, &citHolder, &walkedHolder,
                                                ownerKey, '\0', '\0');
-                if (ownerKey == homeRoot->field_0x38) {
+                if (ownerKey == homeRoot->builderProfession) {
                     ++g_idleBuilderBucketHit;
                     if (static_cast<char>(hit) != '\0') ++g_idleBuilderTookWork;
                 }
@@ -699,7 +875,7 @@ void Helper_7830(WorkScheduler* param_1, CitizenComponent* const* param_2) {
     if (static_cast<char>(hit2) != '\0') return;
 
     // (3) try the home-key subtree once
-    WorkSchedulerBucketNode* node = param_1->field_0x120;
+    WorkSchedulerBucketNode* node = param_1->professionBucketRoot;
     while (node != nullptr) {
         if (homeKey < node->bucket.key) {
             node = node->left;

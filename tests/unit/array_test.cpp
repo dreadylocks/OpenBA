@@ -288,7 +288,7 @@ UNIT_TEST(array_destructor_destroys_the_live_elements_then_frees) {
 // COLLECTION_INVENTORY.md §2: a live game session only ever GROWS the packfile
 // entry directory, so `SetSizeCore`'s shrink-tail branch is the one arm of this
 // row nothing exercises. It is driven here through the same explicit-spec
-// instantiation the registered shim uses.
+// instantiation RtColl_ArraySetSizeFill_1800298f0 (array.cpp) uses.
 //
 // The row's two element operations are the Filename copy ctor (0x1800067d0)
 // and the string-release range helper (0x180026b50), and B3R RT-Core calls
@@ -319,7 +319,7 @@ UNIT_TEST(array_pkgentry_shrink_arm_destroys_the_tail_in_place) {
                                   System::Filename("three"), System::Filename("four") };
 
     {
-        // The instantiation the registered 0x1800298f0 shim uses.
+        // The instantiation RtColl_ArraySetSizeFill_1800298f0 (array.cpp) uses.
         rtcoll::ArrayWithSpec<&rtcoll::kSpec_PkgEntry> a;
         a.SetSize(4);                       // grow: exact fit, capacity 4
         CHECK_EQ(a.GetCapacity(), 4);
@@ -366,7 +366,7 @@ UNIT_TEST(array_pkgentry_shrink_arm_destroys_the_tail_in_place) {
 // ============================================================================
 //
 // `operator=` is now retail's 0x18001cdf0 family, i.e. `rtcoll::ArrayAssignCore`
-// (array_destroy.cpp) with `Array<T>::ClearCallback` as the clear. The shape,
+// (Collection.h) with `Array<T>::ClearCallback` as the clear. The shape,
 // read out of 0x180014c70 and confirmed at 0x180005770 and 0x180033f30:
 //
 //     if (this == &src) return this;
@@ -507,4 +507,73 @@ UNIT_TEST(array_assign_from_empty_leaves_an_empty_array) {
     CHECK_EQ(dst.GetSize(), 0);
     CHECK_EQ(dst.GetCapacity(), 0);
     CHECK(dst.GetData() == nullptr);
+}
+
+// ============================================================================
+// Review finding F-012 — a negative serialized count
+// ============================================================================
+//
+// Every array Serialize reads its count with `SerializeInt(n)` and then calls
+// `SetSize(n)` with no sign check (PackageFile, SoundEffect, GraphicsMesh
+// nodes, AnimationGroup keys). The fuzz input below is the 25-byte SoundEffect
+// .rsc body that reached it; its last four bytes are the array count, -1.
+// Retail's 0x1800298f0 then takes the shrink arm with a negative newSize and
+// destroys `oldSize - newSize` elements starting at `old + newSize*stride`,
+// i.e. BELOW the buffer, and leaves `_size` negative.
+
+namespace {
+
+const uint8_t kSoundEffectNegCount[] = {
+    0x03, 0xaa, 0xaa, 0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+};
+
+int32_t NegCountFromInput() {
+    int32_t n = 0;
+    std::memcpy(&n, kSoundEffectNegCount + sizeof(kSoundEffectNegCount) - 4, 4);
+    return n;
+}
+
+}  // namespace
+
+UNIT_TEST(array_negcount_setsize_on_empty_array_stays_empty) {
+    const int32_t n = NegCountFromInput();
+    CHECK_EQ(n, -1);
+
+    Collection::Array<int32_t> a;
+    a.SetSize(n);
+    CHECK_EQ(a.GetSize(), 0);
+    CHECK_EQ(a.GetCapacity(), 0);
+    CHECK(a.GetData() == nullptr);
+}
+
+UNIT_TEST(array_negcount_setsize_destroys_only_the_live_elements) {
+    std::vector<Event> log;
+    g_log = &log;
+    {
+        Collection::Array<Counted> a;
+        a.SetSize(3);
+        for (int i = 0; i < 3; ++i) {
+            a[i].value = 10 + i;
+        }
+        Counted* buf = a.GetData();
+        log.clear();
+
+        a.SetSize(NegCountFromInput());
+
+        // Exactly the three live elements are destroyed, none below the buffer.
+        CHECK_EQ(CountOf(log, Event::kDtor), 3);
+        bool allLive = true;
+        for (const Event& e : log) {
+            if (e.value < 10 || e.value > 12) {
+                allLive = false;
+            }
+        }
+        CHECK(allLive);
+        CHECK_EQ(a.GetSize(), 0);
+        CHECK(a.GetData() == buf);
+        log.clear();
+    }
+    CHECK_EQ(CountOf(log, Event::kDtor), 0);   // size 0: ~Array destroys nothing more
+    g_log = nullptr;
 }

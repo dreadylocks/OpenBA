@@ -4,20 +4,18 @@
 // The ABI claims block WRK makes about the Work family, measured on the
 // SHIPPED HEADERS (the exe_class_abi_test.cpp model):
 //
-// PART A — LAYOUT. sizeof / alignof of `Work`, `AutoPickupWork` and every
-//   converted leaf against retail's create-function MemAlloc (B38_RULES §1.3),
-//   and the Work base field offsets (retail ctor 0x1400f72e0, Persist 0x1400f7400).
+// LAYOUT (PART E). sizeof / alignof of every converted leaf against retail's
+//   create-function MemAlloc (B38_RULES §1.3). The `Work` and `AutoPickupWork` sizes and
+//   the Work base field offsets (retail ctor 0x1400f72e0, Persist 0x1400f7400) are the
+//   static_asserts in Work/Work.h and Work/AutoPickupWork.h.
 // PART B — SLOT ORDER, read off pointers to VIRTUAL members (Itanium PMF =
 //   1 + vtable byte offset; adjustment must be 0 — there is no multiple
 //   inheritance in the exe). Work's 13 slots in retail order; every leaf
 //   override lands on retail's index.
 // PART C — SHAPE: abstract bases, concrete leaves, a virtual destructor (B3X W1).
-// PART D — the one hidden-pointer member (slot 10 GetTarget, retail RCX = this,
-//   RDX = the return buffer): a raw retail-order call through a compiler
-//   vtable of the same declaration shape delivers (this, retbuf) in that order.
 //
-// NOT PROVEN HERE: the member bodies (they stand on the address registry and
-// cannot link into a host test) — the coordinator's run and resave gate do.
+// NOT PROVEN HERE: the member bodies (src/game/Work/, which the unit build does
+// not compile) — the coordinator's run and resave gate do.
 // ============================================================================
 #include "unit.h"
 #include "slot_check.h"
@@ -54,13 +52,6 @@
 #include <utility>
 
 namespace {
-
-// ===========================================================================
-// PART A — LAYOUT
-// ===========================================================================
-UNIT_TEST(wrk_base_sizes_match_retail) {
-    CHECK_EQ(alignof(Work),           (size_t)8);
-}
 
 // ===========================================================================
 // PART B — SLOT ORDER (retail table 0x140161a80, 13 slots)
@@ -148,9 +139,9 @@ UNIT_TEST(wrk_leaf_clearstorage) {
 
 UNIT_TEST(wrk_leaf_consumeproduce) {
     WRK_LEAF_SHAPE(ConsumeProduce, Work, 0x78);
-    CHECK_EQ(offsetof(ConsumeProduce, field_58) + offsetof(ConsumeProduce::CitizenRefList, _size), (size_t)0x60);
-    CHECK_EQ(offsetof(ConsumeProduce, field_68) + offsetof(Collection::Array<int32_t>, _size), (size_t)0x70);
-    CHECK_EQ(offsetof(ConsumeProduce, field_68) + offsetof(Collection::Array<int32_t>, _capacity), (size_t)0x74);
+    CHECK_EQ(offsetof(ConsumeProduce, _slotCitizens) + offsetof(ConsumeProduce::CitizenRefList, _size), (size_t)0x60);
+    CHECK_EQ(offsetof(ConsumeProduce, _spotStates) + offsetof(Collection::Array<int32_t>, _size), (size_t)0x70);
+    CHECK_EQ(offsetof(ConsumeProduce, _spotStates) + offsetof(Collection::Array<int32_t>, _capacity), (size_t)0x74);
 }
 
 UNIT_TEST(wrk_leaf_firework) {
@@ -181,13 +172,13 @@ UNIT_TEST(wrk_leaf_gatherrawmaterials) {
 UNIT_TEST(wrk_leaf_harvestarea) {
     WRK_LEAF_SHAPE(HarvestArea, AutoPickupWork, 0x68);
     CHECK_EQ(offsetof(HarvestArea, _cells) + offsetof(HarvestArea::CellSet, _count), (size_t)0x50);
-    CHECK_EQ(offsetof(HarvestArea, _field58) + offsetof(HarvestArea::SlotFlags, _size), (size_t)0x60);
+    CHECK_EQ(offsetof(HarvestArea, _slotsAvailable) + offsetof(HarvestArea::SlotFlags, _size), (size_t)0x60);
 }
 
 UNIT_TEST(wrk_leaf_harvestorchard) {
     WRK_LEAF_SHAPE(HarvestOrchard, AutoPickupWork, 0x68);
     CHECK_EQ(offsetof(HarvestOrchard, _cells) + offsetof(HarvestOrchard::CellSet, _count), (size_t)0x50);
-    CHECK_EQ(offsetof(HarvestOrchard, _field58) + offsetof(HarvestOrchard::SlotFlags, _size), (size_t)0x60);
+    CHECK_EQ(offsetof(HarvestOrchard, _slotsAvailable) + offsetof(HarvestOrchard::SlotFlags, _size), (size_t)0x60);
 }
 
 UNIT_TEST(wrk_leaf_herbalistwork) {
@@ -206,7 +197,7 @@ UNIT_TEST(wrk_leaf_locationwork) {
 
 UNIT_TEST(wrk_leaf_marketwork) {
     WRK_LEAF_SHAPE(MarketWork, Work, 0x58);
-    CHECK_EQ(offsetof(MarketWork, _field48.count), (size_t)0x50);
+    CHECK_EQ(offsetof(MarketWork, _claims.count), (size_t)0x50);
 }
 
 UNIT_TEST(wrk_leaf_pasturework) {
@@ -221,14 +212,14 @@ UNIT_TEST(wrk_leaf_pickup) {
 UNIT_TEST(wrk_leaf_plantarea) {
     WRK_LEAF_SHAPE(PlantArea, Work, 0x70);
     CHECK_EQ(offsetof(PlantArea, _cells) + offsetof(PlantArea::CellSet, _count), (size_t)0x50);
-    CHECK_EQ(offsetof(PlantArea, field_58) + offsetof(PlantArea::SlotFlags, _size), (size_t)0x60);
+    CHECK_EQ(offsetof(PlantArea, _unplantedCells) + offsetof(PlantArea::SlotFlags, _size), (size_t)0x60);
 }
 
 UNIT_TEST(wrk_leaf_plantorchard) {
     WRK_LEAF_SHAPE(PlantOrchard, Work, 0x70);
     CHECK_EQ(offsetof(PlantOrchard, _cells) + offsetof(PlantOrchard::CellSet, _count), (size_t)0x50);
-    CHECK_EQ(offsetof(PlantOrchard, field_58) + offsetof(PlantOrchard::SlotFlags, _size), (size_t)0x60);
-    CHECK_EQ(offsetof(PlantOrchard, field_58) + offsetof(PlantOrchard::SlotFlags, _capacity), (size_t)0x64);
+    CHECK_EQ(offsetof(PlantOrchard, _claimedSlots) + offsetof(PlantOrchard::SlotFlags, _size), (size_t)0x60);
+    CHECK_EQ(offsetof(PlantOrchard, _claimedSlots) + offsetof(PlantOrchard::SlotFlags, _capacity), (size_t)0x64);
 }
 
 UNIT_TEST(wrk_leaf_tendarea) {

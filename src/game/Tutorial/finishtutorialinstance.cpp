@@ -1,4 +1,4 @@
-// src/game/Goal/finishtutorialinstance.cpp
+// src/game/Tutorial/finishtutorialinstance.cpp
 // Clean reimplementation of FinishTutorialInstance vtable methods.
 //
 // FinishTutorialInstance (0x28 bytes) — goal instance for tutorial completion.
@@ -21,7 +21,7 @@
 #include "Object/factory_registration.h"
 #include "system/Value.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Tutorial/exe_bodies.h"   // 0x1401001f0 / 0x1400e1db0
+#include "Tutorial/exe_bodies.h"
 #include <cstdint>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch D
@@ -35,8 +35,8 @@
 #include "Component/ComponentDescription.h"
 #include "Entity/ComponentEntity.h"   // B4 S4 RT2: InternalPtr<ComponentEntity>::Get() needs the class complete
 
-// Startup/Update call TutWave_TutorialTreeInsert / TutWave_StepExecute by name.
-// ENDGAME B.3.8 (B6-5): the one-shot diagnostic counters are namespace-scope
+// Startup/Update call PlayerToolManager::TutorialTreeInsert / TutorialInstance::StepExecute by name.
+// ENDGAME B.3.8 (B6-5): the capped diagnostic counters are namespace-scope
 // atomics, not function-local statics — goal instances are built on the loader
 // thread (GameUpdateLoop::Load) and ticked on the main thread.
 namespace {
@@ -76,7 +76,7 @@ void FinishTutorialInstance::Persist(IO::Stream& stream) {
     // 0x1401c6668, TutorialInstance's cell — Table 1), exactly retail's
     // 0x1400d7c3a `MOV EDX,[0x1401c6668]` / 0x1400d7c40 `CALL [0x140152a98]`.
     // InternalPtr<T>::Serialize(ser, typeId) is that sequence.
-    _field20.Serialize(serializer, TutorialInstance::TypeId());
+    _tutorialInstance.Serialize(serializer, TutorialInstance::TypeId());
 }
 
 // ============================================================
@@ -102,7 +102,7 @@ void FinishTutorialInstance::Persist(IO::Stream& stream) {
 //   8. OR gameWorld+0xd0 flags with 0x5f0
 // Retail passes R8 through to 0x1401001f0 untouched (Startup takes no
 // argument; `?Startup@GoalInstance@Achievement@@UEAAXXZ`); the tree's
-// TutWave_TutorialTreeInsert ignores that parameter, so null is passed.
+// PlayerToolManager::TutorialTreeInsert ignores that parameter, so null is passed.
 void FinishTutorialInstance::Startup() {
     FinishTutorialInstance* self = this;
     void* p3 = nullptr;
@@ -120,27 +120,23 @@ void FinishTutorialInstance::Startup() {
     }
 
     // Step 4: store the new instance in self+0x20
-    _field20 = newObj;
+    _tutorialInstance = newObj;
 
     // Step 5: IsDerivedFrom check on self+0x18 (goal pointer) against FinishTutorialGoal
+    // (0x1400d7b2d: CALL IsDerivedFrom; XOR EDI,EDI; CMOVNZ RDI,RBX).
     const Achievement::Goal* goalObj = _goal.Get();
     const FinishTutorialGoal* ftGoal = nullptr;
-    if (goalObj) {
-        bool isDerived = Object::IsDerivedFromNullSafe(goalObj, FinishTutorialGoal::TypeId());
-        if (isDerived) {
-            ftGoal = static_cast<const FinishTutorialGoal*>(goalObj);
-        }
+    bool isDerived = Object::IsDerivedFromNullSafe(goalObj, FinishTutorialGoal::TypeId());
+    if (isDerived) {
+        ftGoal = static_cast<const FinishTutorialGoal*>(goalObj);
     }
 
-    // Step 6: CheckPtr on self+0x20, then copy goal fields to tutInst
-
-    TutorialInstance* tutInst = _field20.Get();
-    if (tutInst && ftGoal) {
-        // Copy the tutorial definition reference
-        tutInst->tutorialDef = ftGoal->_field30;
-        // Reset current step to 0
-        tutInst->currentStep = 0;
-    }
+    // Step 6: CheckPtr on self+0x20, then copy goal fields to tutInst, with no
+    // test of either (0x1400d7b44: MOV RDX,[RSI]; MOV RAX,[RDI+0x30];
+    // MOV [RDX+0x30],RAX; MOV dword ptr [RDX+0x10],0).
+    TutorialInstance* tutInst = _tutorialInstance.Get();
+    tutInst->tutorialDef = ftGoal->_tutorial;
+    tutInst->currentStep = 0;
 
     { if (s_logStartup.fetch_add(1) == 0) {
         std::fprintf(stderr, "[FinTutInst] Slot4 INIT self=%p tutInst=%p goalObj=%p ftGoal=%p "
@@ -155,21 +151,12 @@ void FinishTutorialInstance::Startup() {
     if (GameUpdateLoop::_singleton != nullptr) {
         PlayerToolManager* treeRoot = GameUpdateLoop::_singleton->m_toolManager;
 
-        // The tutorial's setup description (tutDef +0x20)
+        // The tutorial's setup description (tutDef +0x20; 0x1400d7b6b: no test)
         Tutorial* tutDef = tutInst->tutorialDef;
-        ComponentDescription* tutorialId = nullptr;
-        if (tutDef) {
-            tutorialId = tutDef->setup;
-        }
+        ComponentDescription* tutorialId = tutDef->setup;
 
-        // The device's back-buffer width (+0x04) - 0x1d0
-        int widthParam = 0;
-        {
-            Video::Device* singletonObj = ::Video::Device::_singleton;
-            if (singletonObj) {
-                widthParam = singletonObj->backBufferWidth - 0x1d0;
-            }
-        }
+        // The device's back-buffer width (+0x04) - 0x1d0 (0x1400d7b60: no test)
+        int widthParam = ::Video::Device::_singleton->backBufferWidth - 0x1d0;
 
         treeRoot->TutorialTreeInsert(tutorialId, p3, static_cast<uint32_t>(widthParam));   // 0x1401001f0
     }
@@ -197,15 +184,13 @@ void FinishTutorialInstance::Update(const System::Time& time, const Achievement:
     const Achievement::GoalList* p3 = &list;      // R8, forwarded unchanged
 
     // Read the TutorialInstance pointer
-    TutorialInstance* tutInst = _field20.Get();
+    TutorialInstance* tutInst = _tutorialInstance.Get();
     { if (s_logUpdate.fetch_add(1) < 3) {
         std::fprintf(stderr, "[FinTutInst] Slot5 TICK self=%p tutInst=%p\n",
                 static_cast<void*>(self), static_cast<void*>(tutInst)); std::fflush(stderr); } }
 
-    // Delegate to the tutorial step execution helper
-    if (tutInst) {
-        tutInst->StepExecute(p2, p3, 0);   // 0x1400e1db0
-    }
+    // Delegate to the tutorial step execution helper (0x1400d7a50: tail JMP, no test)
+    tutInst->StepExecute(p2, p3, 0);   // 0x1400e1db0
 }
 
 // ============================================================
@@ -218,19 +203,16 @@ void FinishTutorialInstance::Update(const System::Time& time, const Achievement:
 //   vs tutorialInst->+0x10 (current step)
 // Returns: currentStep >= totalSteps
 Achievement::Goal::GoalState FinishTutorialInstance::CheckGoalState() const {
-    // Read the TutorialInstance pointer
-    const TutorialInstance* tutInst = _field20.Get();
-    if (tutInst == nullptr) return static_cast<Achievement::Goal::GoalState>(0);
-
-    // Read the tutorial definition
+    // Read the TutorialInstance pointer and its tutorial definition, with no test
+    // (0x1400d7bb0: MOV RDX,[RBX]; MOV RCX,[RDX+0x30]; MOV ECX,[RCX+0x30]).
+    const TutorialInstance* tutInst = _tutorialInstance.Get();
     const Tutorial* tutDef = tutInst->tutorialDef;
-    if (tutDef == nullptr) return static_cast<Achievement::Goal::GoalState>(0);
 
     // Compare: totalSteps <= currentStep
     int totalSteps = tutDef->steps._size;
     int currentStep = tutInst->currentStep;
 
-    return static_cast<Achievement::Goal::GoalState>((totalSteps <= currentStep) ? 1 : 0);
+    return (totalSteps <= currentStep) ? Achievement::Goal::kMet : Achievement::Goal::kNotMet;
 }
 
 // ============================================================
@@ -238,13 +220,13 @@ Achievement::Goal::GoalState FinishTutorialInstance::CheckGoalState() const {
 // ============================================================
 // create 0x140026070: MemAlloc(0x28, 8), GoalInstance() (import slot
 // 0x140152858), the vptr, +0x20 = 0 (the base ctor zeroes +0x10 and +0x18).
-FinishTutorialInstance::FinishTutorialInstance() : _field20(nullptr) {}
+FinishTutorialInstance::FinishTutorialInstance() : _tutorialInstance(nullptr) {}
 
 // The dtor inside [0] 0x140026200 (and 0x1400d7c70): stamp, DeletePtr on the
 // TutorialInstance handle at +0x20; the compiler then runs ~GoalInstance
 // (re-stamp + ~Internal, the InternalFactory swap-remove).
 FinishTutorialInstance::~FinishTutorialInstance() {
-    _field20.DeletePtr();
+    _tutorialInstance.DeletePtr();
 }
 
 ::Object::Base* FinishTutorialInstance::CreateNewObject() {

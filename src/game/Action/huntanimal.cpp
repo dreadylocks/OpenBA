@@ -21,8 +21,8 @@
 //
 // Field layout (0x40 bytes):
 //   +0x00-0x1F: Action base (vtable, Internal base, entity ptr, status byte)
-//   +0x20: void*    animalEntity   (InternalBasePtr -- the animal being hunted)
-//   +0x28: void*    herdEntity     (InternalBasePtr -- the herd the animal belongs to)
+//   +0x20: void*    _hunt          (InternalBasePtr -- the HuntComponent)
+//   +0x28: void*    _hunter        (InternalBasePtr -- the hunting citizen)
 //   +0x30: void*    corpseEntity   (InternalBasePtr -- unused/zeroed field)
 //   +0x38: uint8_t  huntStarted    (flag: 0=not started, 1=hunt completed)
 //
@@ -31,7 +31,7 @@
 #include "HuntAnimal.h"
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"   // HuntIsReady, QueryNearestCharacter, RemoveAnimalActions, HerdStartMigration
+#include "Action/exe_bodies.h"   // RemoveAnimalActions
 #include "Game/Map.h"
 #include "Component/AnimalComponent.h"
 #include "Component/CharacterComponent.h"
@@ -39,8 +39,8 @@
 #include "Component/ModelComponent.h"
 #include "Component/Description.h"
 #include "Entity/ComponentEntity.h"
-#include "Work/exe_bodies.h"     // WorkGrid_FindCell_9ccf0, WorkBase_ValidateCell_a00f0
-#include "Game/exe_bodies.h"     // Reimpl_MapGetTerrainPos
+#include "Work/exe_bodies.h"
+#include "Game/exe_bodies.h"
 #include "Game/exe_constants.h"  // kRdata_*
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include "math/Math.h"
@@ -58,20 +58,20 @@
 
 // ============================================================
 // Helpers, called by name (B3R)
-//   0x140122a80 ActHunt_IsAnimalReady_2a80 (HuntAnimal_helper_2a80) -- checks if animal has
+//   0x140122a80 HuntComponent::IsReady -- checks if animal has
 //               been held long enough: entity's time at +0x50 >= description's holdTime * 300.0
-//   0x140092260 Pf_SpatialProximityQuery_92260 -- spatial entity query (finds nearby entity
+//   0x140092260 CharacterGrid::QueryNearestCharacter -- spatial entity query (finds nearby entity
 //               matching criteria): gridPtr, outResult, position, radius, typeId, outIBP
-//   0x140005500 ActHunt_FindComponent_5500 -- get model component from entity
-//   0x14009ccf0 WorkGrid_FindCell_9ccf0 -- find path cost between two grid cells
+//   0x140005500 ComponentEntity::FindComponent<AnimalComponent> -- get the AnimalComponent from entity
+//   0x14009ccf0 Map::FindCell -- find path cost between two grid cells
 //               (mapPtr, fromCell, toCell, flags 0xe1f)
-//   0x1400a00f0 WorkBase_ValidateCell_a00f0 -- check path validity (mapPtr, flags 0xe1f, cell,
+//   0x1400a00f0 Map::ValidateCell -- check path validity (mapPtr, flags 0xe1f, cell,
 //               destCell)
-//   0x14009f3e0 Reimpl_MapGetTerrainPos (CharacterComponent_impl_f3e0) -- grid pos to world pos
-//   0x1400bbea0 Pf_RemoveAnimalCtor_bbea0 (RemoveAnimal_Action_Ctor) -- creates the corpse /
-//               removal action: herdIBP, animIndex(-1), worldPos, fromCell, corpseIBP, descPtr, flags
-//   0x1400227e0 ActHunt_FindComponent_27e0 -- finds HerdComponent from entity's component list
-//   0x140122340 Pf_HerdStartMigration_122340 -- triggers herd migration after kill
+//   0x14009f3e0 Map::GetTerrainPos -- grid pos to world pos
+//   0x1400bbea0 RemoveAnimalActions -- creates the corpse /
+//               removal action: citizenIBP, task(-1), worldPos, fromCell, animal, description, gate
+//   0x1400227e0 ComponentEntity::FindComponent<WildAnimalComponent> -- its herd is the HerdComponent
+//   0x140122340 HerdComponent::StartMigration -- triggers herd migration after kill
 //
 // ENDGAME B.3.9 CB: the two "TypeInfo for slots 1/2" reads that sat here are gone.
 // Retail's only readers of HuntAnimal's record are its own slots -- the type-id cell
@@ -85,8 +85,8 @@
 
 // ============================================================
 // Slot 3: Serialize (0x1400c8260)
-// Serializes: status(+0x18), animal entity(+0x20) with type check,
-//             herd entity(+0x28) with type check, huntStarted flag(+0x38).
+// Serializes: status(+0x18), hunt component(+0x20) with type check,
+//             hunting citizen(+0x28) with type check, huntStarted flag(+0x38).
 // ============================================================
 void HuntAnimal::Persist(IO::Stream& stream) {
     Action::Persist(stream);   // inlined in retail: Serializer(stream, 0), status +0x18
@@ -95,23 +95,23 @@ void HuntAnimal::Persist(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
 
     // The HuntComponent (+0x20)
-    _field20.InternalBasePtr::Serialize(ser);
-    if (_field20.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(_field20.Get(), HuntComponent::TypeId())) {
-            _field20 = nullptr;
+    _hunt.InternalBasePtr::Serialize(ser);
+    if (!_hunt.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_hunt, HuntComponent::TypeId())) {
+            _hunt = nullptr;
         }
     }
 
     // The hunting citizen (+0x28)
-    _field28.InternalBasePtr::Serialize(ser);
-    if (_field28.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(_field28.Get(), CitizenComponent::TypeId())) {
-            _field28 = nullptr;
+    _hunter.InternalBasePtr::Serialize(ser);
+    if (!_hunter.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_hunter, CitizenComponent::TypeId())) {
+            _hunter = nullptr;
         }
     }
 
     // Serialize hunt started flag (+0x38)
-    ser.Serialize(_field38, nullptr);
+    ser.Serialize(_huntStarted, nullptr);
 }
 
 // ============================================================
@@ -120,7 +120,7 @@ void HuntAnimal::Persist(IO::Stream& stream) {
 // ============================================================
 int  HuntAnimal::AbstractImpl(ActionStack* actionStack) {
     (void)actionStack;
-    return (!_field38) ? 1 : 0;
+    return (!_huntStarted) ? 1 : 0;
 }
 
 // ============================================================
@@ -130,7 +130,7 @@ int  HuntAnimal::AbstractImpl(ActionStack* actionStack) {
 int  HuntAnimal::Execute(ActionStack* actionStack, const System::Time* time) {
     (void)actionStack;
     (void)time;
-    return (!_field38) ? 1 : 0;
+    return (!_huntStarted) ? 1 : 0;
 }
 
 // ============================================================
@@ -154,12 +154,12 @@ int  HuntAnimal::Execute(ActionStack* actionStack, const System::Time* time) {
 void HuntAnimal::Enter(ActionStack*, const System::Time*) {
 
     // If hunt already started, return early
-    if (_field38) {
+    if (_huntStarted) {
         return;
     }
 
     // Check if the hunt component at +0x20 is ready
-    if (!_field20.Get()->IsReady()) {   // 0x140122a80
+    if (!_hunt.Get()->IsReady()) {   // 0x140122a80
         return;
     }
 
@@ -173,7 +173,7 @@ void HuntAnimal::Enter(ActionStack*, const System::Time*) {
     int searchTypeId = static_cast<int>(WildAnimalComponent::TypeId());
 
     // The hunter's position
-    const Math::Vector3& hunterPos = _field28->character->modelComponent->transform.translation;
+    const Math::Vector3& hunterPos = _hunter->character->modelComponent->transform.translation;
     float searchPos[3];
     searchPos[0] = hunterPos.x;
     searchPos[1] = hunterPos.y;
@@ -212,7 +212,7 @@ void HuntAnimal::Enter(ActionStack*, const System::Time*) {
     float foundPosY = foundPos.y;
 
     // The hunter's position again for its grid cell
-    const Math::Vector3& hunterPos2 = _field28->character->modelComponent->transform.translation;
+    const Math::Vector3& hunterPos2 = _hunter->character->modelComponent->transform.translation;
 
     int mapSize = map->size;
     float herdPosX2 = hunterPos2.x;
@@ -239,18 +239,18 @@ void HuntAnimal::Enter(ActionStack*, const System::Time*) {
     if (foundCellY >= mapSize) foundCellY = mapSize - 1;
     int fromCell = mapSize * foundCellY + foundCellX;
 
-    // LEFT: 0x14009ccf0 / 0x1400a00f0 are declared in Work/exe_bodies.h (WORK) taking int*.
+    // 0x14009ccf0 / 0x1400a00f0 are Map::FindCell / Map::ValidateCell (Game/Map.h).
     Map* mapGrid = map;
 
     // Check path cost between the two cells
-    uint32_t pathCost = (uint32_t)mapGrid->FindCell(fromCell, toCell, 0xe1f);   // 0x14009ccf0
+    uint32_t pathCost = (uint32_t)mapGrid->FindCell(fromCell, toCell, PathBits::Walk);   // 0x14009ccf0
     if ((int)pathCost < 0) {
         // No valid path, bail
         return;
     }
 
     // Check path validity
-    uint64_t pathValid = mapGrid->ValidateCell(0xe1f, pathCost, toCell);   // 0x1400a00f0
+    uint64_t pathValid = mapGrid->ValidateCell(PathBits::Walk, pathCost, toCell);   // 0x1400a00f0
     if ((char)pathValid == 0) {
         // Path not valid, bail
         return;
@@ -279,7 +279,7 @@ void HuntAnimal::Enter(ActionStack*, const System::Time*) {
 
     // Build the removal actions on the hunter: citizen, task -1, worldPos, fromCell, the
     // animal, its description, gate 0
-    CitizenComponent* herdIBP_local = _field28.Get();
+    CitizenComponent* herdIBP_local = _hunter.Get();
 
     RemoveAnimalActions(&herdIBP_local, (uint32_t)-1, worldPos, fromCell,   // 0x1400bbea0
                         &corpseModelIBP, modelDesc, 0);
@@ -290,9 +290,9 @@ void HuntAnimal::Enter(ActionStack*, const System::Time*) {
     wild->herd.Get()->StartMigration();   // 0x140122340
 
     // Clear the hunt component's progress and set hunt started flag
-    _field20->huntProgress._ticks = 0;
+    _hunt->huntProgress._ticks = 0;
 
-    _field38 = true;
+    _huntStarted = true;
 }
 
 // ============================================================
@@ -303,11 +303,11 @@ void HuntAnimal::Enter(ActionStack*, const System::Time*) {
 bool HuntAnimal::GetTarget(ComponentEntity** param) {
     void* target = *param;
 
-    if (_field28->_entity.Get() == target) {
+    if (_hunter->_entity.Get() == target) {
         return true;
     }
 
-    if (_field20->_entity.Get() == target) {
+    if (_hunt->_entity.Get() == target) {
         return true;
     }
 
@@ -325,10 +325,10 @@ bool HuntAnimal::GetTarget(ComponentEntity** param) {
 // create 0x140022700 (inlined ctor). The tree's factory zeroed every field above
 // +0x10; kept (not a behaviour change of this step).
 HuntAnimal::HuntAnimal()
-    : _field20(nullptr),
-      _field28(nullptr),
-      _field30(nullptr),
-      _field38(false),
+    : _hunt(nullptr),
+      _hunter(nullptr),
+      _unreadZeroedPointer(nullptr),
+      _huntStarted(false),
       _pad39{} {}
 
 // [3] 0x1400c8260
@@ -354,9 +354,9 @@ HuntAnimal::HuntAnimal()
 // ============================================================
 // 0x1400c8400: +0x20 = *p3 ; +0x28 = *p2 ; +0x30 = 0 ; +0x38 = 0 (byte).
 HuntAnimal::HuntAnimal(CitizenComponent* const* hunter, HuntComponent* const* hunt)
-    : _field20(*hunt),
-      _field28(*hunter),
-      _field30(nullptr),
-      _field38(false) {}
+    : _hunt(*hunt),
+      _hunter(*hunter),
+      _unreadZeroedPointer(nullptr),
+      _huntStarted(false) {}
 
 DEFINE_EXE_TYPE(HuntAnimal, "Action")

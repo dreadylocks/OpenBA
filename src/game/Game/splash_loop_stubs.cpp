@@ -1,5 +1,5 @@
 // src/game/Game/splash_loop_stubs.cpp
-// Standalone-only stub vtable for the exe's splash DialogLoaderLoopT subclass
+// Member bodies of GameLoadDialogLoopT, the exe's splash DialogLoaderLoopT subclass
 // (vtable @ 0x140158800, used for both Dialog\Loading.rsc and Dialog\ShiningRock.rsc
 // in the original GameMain).
 //
@@ -33,13 +33,13 @@
 #include "Game/game.h"          // g_gameContainer (0x1401c3de8), GameContainer::ApplyKeyMapToUI
 #include "video/Device.h"      // Video::Device::_singleton (the splash UI scale)
 #include "Game/GameLoadDialogLoopT.h"   // ENDGAME B.3.8 LOOP
-#include "Game/GameUpdateLoop.h"        // caller batch CB6: GameUpdateLoop::Vtable()
-#include "Object/exe_type.h"         // DEFINE_EXE_VTABLE
+#include "Game/GameUpdateLoop.h"        // caller batch CB6: the "next loop is a GameUpdateLoop" test
+#include "object/class_vptr.h"          // Object::ClassVptr<GameUpdateLoop>
 #include <cstdio>
 #include <cstdint>
-#include "system/String.h"   // -Iruntime/types
-#include "engine/UpdateLoop.h"   // -Iruntime/types: ENDGAME B.3.7 Engine loop classes
-#include "engine/MainLoop.h"     // -Iruntime/types: ENDGAME B.3.7 Engine::MainLoop
+#include "system/String.h"   // -Isrc/engine
+#include "engine/UpdateLoop.h"   // -Isrc/engine: ENDGAME B.3.7 Engine loop classes
+#include "engine/MainLoop.h"     // -Isrc/engine: ENDGAME B.3.7 Engine::MainLoop
 #include "system/Value.h"    // ENDGAME B.3.4b System callers: System::Random
 #include "object/TypeInfo.h" // B3R: Object::IsDerivedFromNullSafe
 #include "object/External.h"                 // ENDGAME B.3.6 UI callers (K4)
@@ -54,7 +54,10 @@
 #include "platform_time.h"     // Platform::PerfCounter / PerfFrequency
 #include "system/Timer.h"   // ENDGAME B.3.9 SS2: System::Timer::_ticksPerSecond
 #include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
+#include "ext/registry.h"           // Ext::Ext().sharp_ui (the boot prewarm seam)
+#include "ext/sharp_ui/sharp_ui.h"  // Ext::SharpUI::Prewarm
 #include "ext/registry.h"                     // EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md): Ext::Ext().quick_screens
+#include "ext/phone_menu/loading_screen.h"   // EXT SEAM (P9): LoadingUiScale
 #include "ext/quick_screens/quick_screens.h"  // EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md): Ext::QuickScreens::SplashWorkDone
 #include "ext/load_progress/load_progress.h"  // EXT SEAM (NOT RETAIL, docs/extensions/handins/LOADPROGRESS.md): BootEnd
 
@@ -71,7 +74,7 @@ namespace {
 //
 // Retail cycles this every 2.0s (DAT_140172174) off the self+0xB58 timer; the
 // caller drives the timing. This helper just sets one tip. Fully defensive: it
-// silently no-ops if the dialog/element/table or any engine fn is missing (e.g.
+// no-ops if the dialog/element/table is missing (e.g.
 // ShiningRock.rsc has no descText — FindElement then returns the missing-element
 // sentinel, which we normalise to null and skip).
 // Diagnostic: name the gate that stopped us. A silent no-op here is
@@ -86,7 +89,7 @@ void SetRandomLoadingTip(GameLoadDialogLoopT* self) {
     if (!self->_dialogInstance) { TipBail("m_dialogInstance==null", self); return; }
 
     // Find "descText" in the dialog instance (member value-return ABI:
-    // RCX=this, RDX=retbuf, R8=name — the typedef carries all three).
+    // RCX=this, RDX=retbuf, R8=name).
     const System::String nameStr("descText");
     const Object::InternalPtr<UI::Element> found = self->_dialogInstance->FindElement(nameStr);
 
@@ -108,7 +111,8 @@ void SetRandomLoadingTip(GameLoadDialogLoopT* self) {
         return;
     }
 
-    // StringTable at element+0xD8; pick a random 1-based index in [1, count].
+    // StringTable at element+0xD8; retail draws Rand(count - 1) + 1, a 1-based index in
+    // [1, count - 1] (1 when count is 1): the last string is never picked.
     UI::TextElement* textElem = static_cast<UI::TextElement*>(elem);
     UI::StringTable* table = textElem->_text.GetStringTable().Get();
     if (!table) { TipBail("elem+0xD8 StringTable==null", elem); return; }
@@ -167,8 +171,8 @@ GameLoadDialogLoopT::GameLoadDialogLoopT(const System::String& filename,
                                          Engine::UpdateLoop* nextLoop,
                                          const System::Time& delay)
     : Engine::DialogLoaderLoopT(filename, nextLoop, delay),
-      _fadeColor1(0xff000000),
-      _fadeColor2(0xff000000),
+      _fadeColor1(System::kColorBlack),
+      _fadeColor2(System::kColorBlack),
       _fadeDone(0),
       _random() {                       // ??0Random@System@@QEAA@XZ 0x1800c7f20, after the three stores
     _tipTimer   = 0;
@@ -292,7 +296,11 @@ void GameLoadDialogLoopT::Startup() {
     //      CVTTSS2SI, / 100.0f. It overwrites the settings scale step 1 wrote.
     const float heightRatio =
         900.0f / static_cast<float>(::Video::Device::_singleton->backBufferHeight);
-    _ui._uiScale = static_cast<float>(static_cast<int32_t>(heightRatio * 100.0f)) / 100.0f;
+    // EXT SEAM (NOT RETAIL, P9, docs/android/P9_LOADING_SCALE.md §1): with ext.phone_menu on, the
+    // loading group keeps the Options UI scale step 1 wrote (the owner's ruling); retail's otherwise.
+    const float settingsScale = _ui._uiScale;
+    _ui._uiScale = Ext::PhoneMenu::LoadingUiScale(
+        static_cast<float>(static_cast<int32_t>(heightRatio * 100.0f)) / 100.0f, settingsScale);
 }
 
 void GameLoadDialogLoopT::Shutdown() {
@@ -314,6 +322,11 @@ bool GameLoadDialogLoopT::Update(const System::Time& time) {
     // DialogLoaderLoopT::Update @ 0x1800daf20.
 
     _ui.Update(time);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SHARP_SPRITES.md): ext.sharp_ui starts the workers of its
+    // magnified sprite sheets while the splash shows, so the menu's first frame finds them built.
+    if (Ext::Ext().sharp_ui)
+        Ext::SharpUI::Prewarm();
 
     // Run the deferred MenuScene load, once, on the first frame where this
     // splash has actually revealed. RunGameMain only Arm()s it — running
@@ -340,7 +353,22 @@ bool GameLoadDialogLoopT::Update(const System::Time& time) {
     // exclusivity, which retail gets for free by never having the work on two
     // threads in the first place. The chunking still lands behind a drawn
     // splash — just after the loader has finished rather than beside it.
-    if (!EngineLoader::IsBusy()) {
+    //
+    // ...and NOT while a device reset is pending (Video::Device::settingsChanged, set by
+    // ApplyChangedSettings, cleared by DeviceData_Resize only when the whole rebuild succeeded).
+    // The reset releases DeviceData::colorBuffer before it rebuilds the swap chain, and a failed
+    // step (SetFullscreenState answering DXGI_ERROR_NOT_CURRENTLY_AVAILABLE while another window
+    // holds the foreground, seen on a first-run window being clamped to the desktop) leaves it null
+    // until a later BeginCommands retries. LoadSceneA1 loads the menu scene's FrameCopyImageBuffer,
+    // whose constructor aliases that buffer (ImageBufferData::AttachColorBuffer): on our main thread,
+    // between the failed reset and its retry, that was a null AddRef (4/4 on the short-settings
+    // route). Retail runs this load inside the loader's load (above), not from the main thread's
+    // splash update; the split onto the main thread is ours, so its ordering against the main
+    // thread's reset retry is ours to keep. Waiting adds no check to a retail body: the load runs
+    // unchanged, one frame after the reset that BeginCommands is already retrying.
+    const ::Video::Device* const videoDevice = ::Video::Device::_singleton;
+    const bool resetPending = videoDevice != nullptr && videoDevice->settingsChanged != 0;
+    if (!EngineLoader::IsBusy() && !resetPending) {
         if (ChunkedSceneLoader::IsArmed()) {
             UI::UserInterface* ui = &_ui;
             int64_t revealCap = (::System::Timer::_ticksPerSecond > 0)
@@ -427,12 +455,12 @@ bool GameLoadDialogLoopT::Update(const System::Time& time) {
     // For every other loop (boot splashes -> MenuDLT) worldReady stays true and
     // the transition is purely time-based, exactly as before.
     // Caller batch CB6: "is the next loop a GameUpdateLoop" compares the vptr
-    // with the class's compiler table (B8-5 identity; it was the by-address
+    // with the one GameUpdateLoop's ctor recorded (B8-5 identity; it was the by-address
     // g_GameUpdateLoop_Vtable, which 0x14015e2f0's row served with that table).
     // A vptr identity compare (GameUpdateLoop is unreflected: no type id).
     bool worldReady = true;
     if (_nextLoop &&
-        *reinterpret_cast<const void* const*>(_nextLoop) == GameUpdateLoop::Vtable()) {   // vtable probe (a vptr identity compare: GameUpdateLoop is unreflected, no type id)  // CAST-OK: vslot
+        *reinterpret_cast<const void* const*>(_nextLoop) == Object::ClassVptr<GameUpdateLoop>::Get()) {   // vtable probe (a vptr identity compare: GameUpdateLoop is unreflected, no type id)  // CAST-OK: vslot
         worldReady = GameUpdateLoop_IsWorldBuilt(_nextLoop);
     }
 
@@ -552,12 +580,9 @@ Object::InternalPtr<UI::DialogInstance>* GameLoadDialogLoopT::CreateLoopDialog(
            (void*)this, (void*)retPtr, _dialogExternal);
     // Mirrors exe LoaderDialog_Ctor3 @ 0x140099070: builds a real DialogInstance
     // subclass wrapping the loaded .rsc (Dialog/ShiningRock.rsc or
-    // Dialog/Loading.rsc), patches our standalone vtable, returns IBP.
+    // Dialog/Loading.rsc) and returns IBP.
     // The body (loaderdialog.cpp) returns its second argument on every path.
     LoaderDialog_FromSplashDLT(this, retPtr);
     return retPtr;
 }
 
-// B38_RULES D5: `Vtable()` is the COMPILER's table. ENDGAME B.3.9 EXA: the
-// 0x140158800 registration went with the last door-then-stamp builder.
-DEFINE_EXE_VTABLE(GameLoadDialogLoopT, "_ZTV19GameLoadDialogLoopT")

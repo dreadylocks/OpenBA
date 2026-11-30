@@ -4,10 +4,12 @@
 // A page is offered only while its extension's row is active for the game, the host adds its button only
 // when some page is offered, and the gate's command-line faithful profile never offers it. Each page owns a
 // span of element ids and answers only those. The page's controller is UI code (exe only): this file builds
-// the Contribution from the same constants (restricted_foods.h) and stubs the three callbacks.
+// the Contribution from the same constants (<id>.h) and stubs the three callbacks.
 // ============================================================================
 #include "unit.h"
 #include "ext/registry.h"
+#include "ext/item_priority/item_priority.h"
+#include "ext/family_tree/family_tree.h"
 #include "ext/restricted_foods/restricted_foods.h"
 #include "ext/toolbar/toolbar.h"
 #include "io/settings_file.h"
@@ -32,7 +34,14 @@ bool EntriesLookup(void* ctx, const char* key, std::string& value) {
 
 Ext::State ResolveText(const char* text) {
     Entries entries = IO::SettingsFile::Parse(std::string(text));
-    return Ext::Resolve(&EntriesLookup, &entries, nullptr, nullptr);
+    Ext::State s = Ext::Resolve(&EntriesLookup, &entries, nullptr, nullptr);
+    // A B / C row the text does not turn on is off: some ship ON (DESIGN.md section 2, 1.0.3).
+    for (int i = 0; i < Ext::EntryCount(); ++i) {
+        const Ext::Entry& e = Ext::EntryAt(i);
+        if (Ext::IsLockedClass(e.cls) && std::string(text).find(std::string("ext.") + e.id + "=1") == std::string::npos)
+            e.slot(s) = false;
+    }
+    return s;
 }
 
 void StubOpen(UI::Element*, int32_t) {}
@@ -41,10 +50,55 @@ void StubClose() {}
 
 }  // namespace
 
-// The page the exe defines in src/ext/restricted_foods/toolbar_page.cpp, from the same constants.
+// The pages the exe defines in src/ext/<id>/toolbar_page.cpp, from the same constants.
 const Ext::Toolbar::Contribution& Ext::Toolbar::RestrictedFoodsPage() {
     static const Contribution c = { Ext::RestrictedFoods::kId, Ext::RestrictedFoods::kPageCaption,
                                     Ext::RestrictedFoods::kPageRsc, StubOpen, StubChanged, StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::ItemPriorityPage() {
+    static const Contribution c = { Ext::ItemPriority::kId, Ext::ItemPriority::kPageCaption,
+                                    Ext::ItemPriority::kPageRsc, StubOpen, StubChanged, StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::TerrainEditPage() {
+    static const Contribution c = { "terrain_edit", "TerrainEditTab",
+        "Dialog/TerrainEditPage.rsc:pageTerrainEdit",
+                                    StubOpen, StubChanged, StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::FamilyTreePage() {
+    static const Contribution c = { Ext::FamilyTree::kId, Ext::FamilyTree::kPageCaption,
+                                   Ext::FamilyTree::kPageRsc,
+                                    StubOpen, StubChanged, StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::TownScreenshotPage() {
+    static const Contribution c = { "town_screenshot", "TownScreenshotTab", "Dialog/TownScreenshotPage.rsc:pageTownScreenshot",
+                                    StubOpen, StubChanged, StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::BuildingFinderPage() {
+    static const Contribution c = { "building_finder", "FinderTab",
+                                    "Dialog/BuildingFinderPage.rsc:pageBuildingFinder", StubOpen, StubChanged,
+                                    StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::ShowGridPage() {
+    static const Contribution c = { "show_grid", "ShowGridTab", "Dialog/ShowGridPage.rsc:pageShowGrid",
+                                    StubOpen, StubChanged, StubClose };
+    return c;
+}
+
+const Ext::Toolbar::Contribution& Ext::Toolbar::FpsCounterPage() {
+    static const Contribution c = { "fps_counter", "FpsCounterTab", "Dialog/FpsCounterPage.rsc:pageFpsCounter",
+                                    StubOpen, StubChanged, StubClose };
     return c;
 }
 
@@ -69,7 +123,7 @@ UNIT_TEST(ext_toolbar_a_page_is_offered_while_its_row_is_active) {
     CHECK_EQ(Ext::Toolbar::ActivePages(none, 0), 1);
     CHECK(none[0] == nullptr);
     int n = 0;
-    CHECK(Ext::Toolbar::All(&n) != nullptr && n == 1);
+    CHECK(Ext::Toolbar::All(&n) != nullptr && n == 8);
     Ext::Install(ResolveText(""), Ext::Profile::PerEntry, false);
 }
 
@@ -81,7 +135,7 @@ UNIT_TEST(ext_toolbar_the_faithful_gate_never_offers_the_button) {
     Ext::Install(ResolveText(""), Ext::Profile::PerEntry, false);
 }
 
-UNIT_TEST(ext_toolbar_every_page_names_a_registered_class_b_or_c_extension) {
+UNIT_TEST(ext_toolbar_every_page_names_a_registered_extension) {
     int n = 0;
     const Ext::Toolbar::Contribution* const* list = Ext::Toolbar::All(&n);
     CHECK(n > 0);
@@ -89,9 +143,9 @@ UNIT_TEST(ext_toolbar_every_page_names_a_registered_class_b_or_c_extension) {
         const Ext::Entry* e = Ext::FindEntry(list[i]->id);
         CHECK(e != nullptr);
         if (e != nullptr) {
-            // a page is offered only under the lock, so its row is a locked class
+            // a page belongs to an extension row of any class: the UI surface is not the class axis
+            // (docs/extensions/DESIGN.md, surfaces, ruled 2026-10-20); a class A row's page is live
             CHECK(e->tier == Ext::Tier::Extension);
-            CHECK(e->cls == Ext::Class::B || e->cls == Ext::Class::C);
         }
         CHECK(list[i]->caption != nullptr && list[i]->caption[0] != 0);
         CHECK(list[i]->page != nullptr && std::strstr(list[i]->page, ".rsc:") != nullptr);
@@ -122,4 +176,16 @@ UNIT_TEST(ext_toolbar_each_page_owns_its_own_span_of_element_ids) {
     }
     CHECK(!OwnsId(first, 0));
     CHECK(!OwnsId(first, 1));
+}
+
+UNIT_TEST(ext_toolbar_each_active_row_adds_its_page_in_list_order) {
+    Ext::Install(ResolveText("ext.restricted_foods=1\next.item_priority=1\n"), Ext::Profile::PerEntry, false);
+    const Ext::Toolbar::Contribution* pages[4] = {};
+    CHECK_EQ(Ext::Toolbar::ActivePages(pages, 4), 2);
+    CHECK(pages[0] != nullptr && std::strcmp(pages[0]->id, "restricted_foods") == 0);
+    CHECK(pages[1] != nullptr && std::strcmp(pages[1]->id, "item_priority") == 0);
+    Ext::Install(ResolveText("ext.item_priority=1\n"), Ext::Profile::PerEntry, false);
+    CHECK_EQ(Ext::Toolbar::ActivePages(pages, 4), 1);       // one active row: one tab
+    CHECK(pages[0] != nullptr && std::strcmp(pages[0]->id, "item_priority") == 0);
+    Ext::Install(ResolveText(""), Ext::Profile::PerEntry, false);
 }

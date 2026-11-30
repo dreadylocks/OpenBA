@@ -4,7 +4,7 @@
 //
 // `??_7ScrollElement@UI@@6B@` (retail 0x180156400):
 //
-//   0  vector deleting dtor  0x18003adc0  -> deleting_dtor.cpp row (this batch)
+//   0  vector deleting dtor  0x18003adc0  the compiler's (virtual ~ScrollElement)
 //   1  TypeName              0x18003a850  here
 //   2  Type                  0x18003a830  here
 //   4  ComputeSize           0x18011ad80  here
@@ -15,21 +15,22 @@
 // plus ??0ScrollElement (0x18011a7f0) and ??1ScrollElement (0x18011a900).
 //
 // NOT HERE: `?GetBarLayout@ScrollElement@UI@@AEBAXAEAH000@Z` (0x18011a2d0) —
-// on the UI non-slot callee list, reached by address by both Draw and Update.
+// its body is in element_bodies_b5.cpp; Draw and Update call the member.
 // Nor the three one-line setters 0x18003a9d0/0x18003a9f0/0x18003aa10.
 //
 // ---------------------------------------------------------------------------
 // LAYOUT. sizeof == 0x178 (deleting dtor `MOV EDX,0x178`). NINE UI::Sprites in
-// three 3-slice sets, then six scalars — every one written by the ctor at
-// 0x18011a7f0:
+// three 3-slice sets, then nine scalars — every one but +0x15C written by the
+// ctor at 0x18011a7f0:
 //
 //   +0xC0 / +0xD0 / +0xE0    _track{Start,Middle,End}   the groove
 //   +0xF0 / +0x100 / +0x110  _thumb{Start,Middle,End}   the thumb, idle
 //   +0x120 / +0x130 / +0x140 _hot{Start,Middle,End}     the thumb, live
 //   +0x150  _vertical        bool,   ctor 1
 //   +0x154  _barColor        uint32, ctor 0xFFFFFFFF   } one qword store
-//   +0x158  (unnamed)        uint32, ctor 0xFFFFFFFF   } of 0xFFFFFFFFFFFFFFFF
-//   +0x160  _current         float,  ctor 0
+//   +0x158  _highlightColor  uint32, ctor 0xFFFFFFFF   } of 0xFFFFFFFFFFFFFFFF
+//   +0x15C  _inset           int32,  not written by the ctor
+//   +0x160  _currentValue    float,  ctor 0
 //   +0x164  _displayPercent  float,  ctor 0.33333334f  ?SetDisplayPercent@
 //   +0x168  _maxValue        float,  ctor 4.0f         ?SetMaxValue@
 //   +0x16C  _dragAnchor      float,  ctor 0 (the qword store at +0x168)
@@ -43,10 +44,8 @@
 // assumed from the shape of the expression.
 //
 // ENDGAME B.3.6 block C4: the layout above moved to src/engine/ui/
-// ScrollElement.h (the real class). Every slot body below is a MEMBER; each
-// registered door is a one-line QUALIFIED delegation; ctor/dtor stay DOORS.
-// RULE B6-5: the vtable and type-info record are cached in namespace-scope
-// std::atomic slots.
+// ScrollElement.h (the real class). Every slot body below is a MEMBER; the ctor
+// is inline in ScrollElement.h and the dtor is below.
 // ============================================================================
 #include <new>
 
@@ -60,14 +59,14 @@ using namespace rtui;
 namespace {
 
 // UpdateState fields these bodies read (UI::Element::UpdateState names):
-//   buttonPressed +0x01, b04 (released) +0x04, dragDx +0x0c, dragDy +0x10,
+//   buttonPressed +0x01, leftReleased +0x04, dragDx +0x0c, dragDy +0x10,
 //   mouseX +0x18, mouseY +0x1c.
 
 // 0x18016169c — `00 00 80 3f`, read from the shipped .rdata.
 constexpr float kOne = 1.0f;
 
 // `?GetBarLayout@ScrollElement@UI@@AEBAXAEAH000@Z` (0x18011a2d0) — declared on
-// the class, body still element_bodies_b5.cpp's door (fragment pass).
+// the class, body in element_bodies_b5.cpp.
 
 }  // namespace
 
@@ -81,14 +80,14 @@ namespace UI {
 // ---------------------------------------------------------------------------
 void ScrollElement::ComputeSize() {
     const uint32_t flags = _flags;
-    if ((flags & kFlagNeedsSizeCalc) == 0) return;
+    if ((flags & UI::kElementFlagNeedsSizeCalc) == 0) return;
 
     if (_vertical != 0) {
         _layoutWidth = _trackStart.Width();
         const int32_t h = _trackStart.Height()
                         + _trackMiddle.Height()
                         + _trackEnd.Height();
-        _flags = flags & ~kFlagNeedsSizeCalc;
+        _flags = flags & ~UI::kElementFlagNeedsSizeCalc;
         _layoutHeight = h;
         return;
     }
@@ -97,7 +96,7 @@ void ScrollElement::ComputeSize() {
                  + _trackMiddle.Width()
                  + _trackEnd.Width();
     _layoutHeight = _trackStart.Height();
-    _flags = flags & ~kFlagNeedsSizeCalc;
+    _flags = flags & ~UI::kElementFlagNeedsSizeCalc;
 }
 
 // ---------------------------------------------------------------------------
@@ -116,8 +115,8 @@ void ScrollElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t b
     int32_t w = _layoutWidth;
     int32_t h = _layoutHeight;
 
-    const bool stretchY = !(vertical == 0 && (_flags & kFlagStretchY) == 0);
-    const bool stretchX =  (vertical == 0 || (_flags & kFlagStretchX) != 0);
+    const bool stretchY = !(vertical == 0 && (_flags & UI::kElementFlagAlignArg2) == 0);
+    const bool stretchX =  (vertical == 0 || (_flags & UI::kElementFlagAlignArg1) != 0);
 
     const int32_t align = _alignment;
     if (right  < w + x) x = right  - w;
@@ -132,13 +131,23 @@ void ScrollElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t b
     if (stretchY) h = ah;
 
     switch (align) {
-        case 1: case 4: case 7: px = ((aw >> 1) - (w >> 1)) + px; break;
-        case 2: case 5: case 8: px = (right - _rightPad) - w; break;
+        case ElementDescription::TopCenter:
+        case ElementDescription::MidCenter:
+        case ElementDescription::BottomCenter:
+            px = ((aw >> 1) - (w >> 1)) + px;
+            break;
+        case ElementDescription::TopRight:
+        case ElementDescription::MidRight:
+        case ElementDescription::BottomRight:
+            px = (right - _rightPad) - w;
+            break;
         default: break;
     }
-    if (align > 2) {
-        if (align < 6)      py = ((ah >> 1) - (h >> 1)) + py;
-        else if (align < 9) py = (bottom - _bottomPad) - h;
+    if (align > ElementDescription::TopRight) {
+        if (align < ElementDescription::BottomLeft)
+            py = ((ah >> 1) - (h >> 1)) + py;
+        else if (align <= ElementDescription::BottomRight)
+            py = (bottom - _bottomPad) - h;
     }
 
     _layoutRight  = px + w;
@@ -158,7 +167,7 @@ void ScrollElement::Draw(SpriteContext& context, uint8_t alpha) const {
         border->Draw(context, alpha);
 
     uint32_t raw = _color;
-    if ((_flags & kFlagDimColor) != 0) alpha >>= 1;
+    if ((_flags & UI::kElementFlagDimColor) != 0) alpha >>= 1;
     const uint32_t trackColor = ModulateColor(raw, alpha);
 
     const int32_t left   = _layoutLeft;
@@ -191,7 +200,7 @@ void ScrollElement::Draw(SpriteContext& context, uint8_t alpha) const {
     context.AddSprite(_trackEnd, ex0, ey0, ex1, ey1, trackColor);
 
     raw = _barColor;
-    if ((_flags & kFlagDimColor) != 0) alpha >>= 1;
+    if ((_flags & UI::kElementFlagDimColor) != 0) alpha >>= 1;
     const uint32_t barColor = ModulateColor(raw, alpha);
 
     int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
@@ -199,7 +208,7 @@ void ScrollElement::Draw(SpriteContext& context, uint8_t alpha) const {
 
     // The thumb uses the HOT set while the element is interactive and the
     // scroll actually has range.
-    const bool hot = (_flags & kFlagInteractive) != 0 && _maxValue > 0.0f;
+    const bool hot = (_flags & UI::kElementFlagHovered) != 0 && _maxValue > 0.0f;
     // Each thumb slice is a 0x10-byte UI::Sprite copied to the stack (two
     // qword loads), exactly as Draw does.
     const UI::Sprite s0 = hot ? _hotStart  : _thumbStart;
@@ -233,13 +242,13 @@ void ScrollElement::Update(const System::Time& time, UserInterface* ui,
     Object::InternalPtr<DialogInstance> dialogCopy = *dialog;
     UI::Element::Update(time, ui, &dialogCopy, state);         // qualified: 0x180116270
 
-    // Nothing to scroll and the default display fraction: park at zero.
+    // Nothing to scroll and the whole range visible (display fraction 1): park at zero.
     if (_maxValue == 0.0f && _displayPercent == kOne) {
         _currentValue = 0.0f;
         return;
     }
 
-    if (state.buttonPressed != 0 && (_flags & kFlagInteractive) != 0) {
+    if (state.buttonPressed != 0 && (_flags & UI::kElementFlagHovered) != 0) {
         int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
         GetBarLayout(bx0, by0, bx1, by1);                 // 0x18011a2d0
 
@@ -260,7 +269,7 @@ void ScrollElement::Update(const System::Time& time, UserInterface* ui,
             }
         } else {
             _dragAnchor = _currentValue;
-            SetFlags(this, _flags | kFlagDragging);
+            SetFlags(this, _flags | UI::kElementFlagPressed);
             played = true;
         }
 
@@ -272,19 +281,25 @@ void ScrollElement::Update(const System::Time& time, UserInterface* ui,
 
     const int32_t mx = state.mouseX;
     const int32_t my = state.mouseY;
-    const bool isNear = !(mx < _layoutLeft   - 0x20 ||
-                          _layoutRight + 0x20 < mx  ||
-                          my < _layoutTop    - 0x20 ||
-                          _layoutBottom + 0x20 < my);
+    bool isNear = !(mx < _layoutLeft   - 0x20 ||
+                    _layoutRight + 0x20 < mx  ||
+                    my < _layoutTop    - 0x20 ||
+                    _layoutBottom + 0x20 < my);
 
     const uint32_t flags = _flags;
-    if ((flags & kFlagDragging) == 0 || isNear) {
-        if ((flags & kFlagDragging) != 0 && state.b04 != 0) {
-            SetFlags(this, flags & ~kFlagDragging);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SLIDERCLAMP.md): fix.slider_drag_clamp -- a drag
+    // off the band is treated as on it: the thumb keeps following the pointer (clamped in the drag
+    // arm) and a release there keeps the value. Off / null = retail's snap back to the anchor below.
+    if ((flags & UI::kElementFlagPressed) != 0 && !isNear && _extFixDragClamp != nullptr && *_extFixDragClamp) {
+        isNear = true;
+    }
+    if ((flags & UI::kElementFlagPressed) == 0 || isNear) {
+        if ((flags & UI::kElementFlagPressed) != 0 && state.leftReleased != 0) {
+            SetFlags(this, flags & ~UI::kElementFlagPressed);
             if (!isNear) return;
             static_cast<UI::UserInterface*>(ui)->Play(5);
         }
-        if (isNear && (_flags & kFlagDragging) != 0) {
+        if (isNear && (_flags & UI::kElementFlagPressed) != 0) {
             _currentValue = _dragValue;
             const bool vertical = _vertical != 0;
             const int32_t span = vertical ? (_layoutBottom - _layoutTop)
@@ -304,6 +319,10 @@ void ScrollElement::Update(const System::Time& time, UserInterface* ui,
         _currentValue = _dragAnchor;
     }
 }
+
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/SLIDERCLAMP.md): fix.slider_drag_clamp, null by default
+// (ScrollElement.h); set by Ext::InitFromSettings.
+const bool* ScrollElement::_extFixDragClamp = nullptr;
 
 // ??1ScrollElement@UI@@UEAA@XZ   0x18011a900 — retail's body is the restamp
 // and the tail into ~Element: the compiler's chain is all of it.

@@ -4,10 +4,7 @@
 // ============================================================================
 //
 // Wave 7 lane A wrote the layout contract below; ENDGAME B.3 step 6 block A
-// turned `UI::Element` into the REAL C++ class (bottom half of this file) and
-// moved the field-identical POD to `RtUI::Element`, which is what the seven
-// leaf headers that embed an Element BY VALUE now spell (an abstract class
-// cannot be a member — see the B.3.6 banner below).
+// turned `UI::Element` into the REAL C++ class (bottom half of this file).
 //
 // ---------------------------------------------------------------------------
 // SIZE IS PROVEN, NOT INFERRED:  sizeof(UI::Element) == 0xC0 (192), align 8.
@@ -77,27 +74,9 @@ namespace UI {
 class Element;
 class Dialog;              // block B
 class DialogInstance;      // block B
-struct SpriteContext;      // block D (a struct in the tree today)
-struct UserInterface;      // block E (a struct in the tree today)
+struct SpriteContext;      // block D
+struct UserInterface;      // block E
 }  // namespace UI
-
-// ############################################################################
-// RtUI::Element — the Wave 7 POD, MOVED here from `UI::Element` by B.3.6
-// block A (B4b-1). Field-for-field identical to the class below and
-// cross-asserted against it at the bottom of this file.
-//
-// WHY A POD SURVIVES, contrary to "prefer one definition and an alias": when
-// block A ran, seven leaf headers held `Element base;` BY VALUE, and
-// `UI::Element` is ABSTRACT (slot 4 `ComputeSize` is `_purecall` in retail),
-// which a data member cannot be. The C blocks turned those leaves into real
-// classes deriving from `UI::Element`; as of the B.3.6 closing pass the
-// `RtUI::` PODs that still embed `RtUI::Element base;` are FOUR:
-// `EditElement.h`, `NumberElement.h`, `ProgressElement.h`, `SpinnerElement.h`
-// (`ComboElement.h`, `RadioElement.h` and `SliderElement.h` no longer do). The
-// pointer members name the REAL class, so `pod->_parent` and
-// `pod->_children[i]` are `UI::Element*` and no caller needs a bridge to walk
-// the tree from a POD. The POD dies with the last of those four.
-// ############################################################################
 
 
 
@@ -135,6 +114,8 @@ enum ElementFlag : uint32_t {
     // dialog's UI scale.
     kElementFlagSizeToScreenH = 0x00000010,
     kElementFlagSizeToScreenW = 0x00000020,
+    // the mask GetPaddedSize tests first: either SizeToScreen bit
+    kElementFlagSizeToScreen  = 0x00000030,
 
     // bit 18, tested by `?ComputeColor@` (0x180035490): halves the incoming
     // alpha before modulating.
@@ -142,9 +123,26 @@ enum ElementFlag : uint32_t {
 
     // bits 16 and 19, set together (0x90000) by `?SetToolTip@` (0x180035740)
     // when the new tooltip is valid; bit 19 alone is cleared (BTR 0x13) when it
-    // is not.
-    kElementFlagToolTip16     = 0x00010000,
+    // is not. Bit 16 gates ALL of Element::Update's event steps (tooltip, hover
+    // enter / leave, every press / release / drag / drop event:
+    // element_vtable.cpp `BT 0x10 / JNC exit`), so it means the element raises
+    // events (it was once named kElementFlagToolTip16).
+    kElementFlagRaisesEvents  = 0x00010000,
     kElementFlagToolTipValid  = 0x00080000,
+
+    // bit 17. Element::Update sets it (BTS 0x11) while the mouse is inside the
+    // element's (or its border's) rect and the clip region, clears it (BTR
+    // 0x11) when it leaves; the widgets test it before reacting to the mouse.
+    kElementFlagHovered       = 0x00020000,
+
+    // bit 20. Element::Update sets it (BTS 0x14) when it raises the tooltip
+    // BEGIN event; while set the next frames raise MOVE, leaving clears it
+    // (BTR 0x14).
+    kElementFlagToolTipShown  = 0x00100000,
+
+    // bit 21. A left press started while hovered: the button / check / combo
+    // click arming, the slider / scroll thumb drag.
+    kElementFlagPressed       = 0x00200000,
 
     // bit 22. `?WasActivated@` (0x1800354f0).
     kElementFlagWasActivated  = 0x00400000,
@@ -158,6 +156,8 @@ enum ElementFlag : uint32_t {
     // `?IsEnabled@` (0x180035500) is `TEST [RCX+0x34],0x1800000; SETZ` — i.e.
     // enabled means NEITHER bit 23 nor bit 24.
     kElementFlagSystemDisabled = 0x01000000,
+    // `?IsEnabled@`'s mask: Disabled | SystemDisabled.
+    kElementFlagAnyDisabled   = 0x01800000,
 
     // bit 27. `?NeedsSizeCalc@` (0x180035460) is `SHR EAX,0x1b; AND AL,1`.
     // Element::Element sets it, and `?SetNeedsSizeCalc@` (0x180035470) ORs it
@@ -172,9 +172,9 @@ enum ElementFlag : uint32_t {
 // PARENT `Object::Internal` — READ, not inferred:
 //     ?_ParentTypeName@Element@UI@@CAPEBDXZ  @0x180035410 -> "Object::Internal"
 //
-// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, COPIED FROM B36_SLOTS.md SECTION 3
-// AND RECORDED, NOT USED. No `DEFINE_TYPE` is introduced in step 6 (B36_RULES
-// section 7); slots 1/2 keep reading `?_typeInfo@Element@UI@@…` (0x1801fab30).
+// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, COPIED FROM B36_SLOTS.md SECTION 3;
+// DEFINE_TYPE(UI::Element, …) in element_vtable.cpp produces both, and slots 1/2
+// read the class's own `_typeInfo`.
 //     ?_TypeName@Element@UI@@CAPEBDXZ        @0x180035400 -> "Element"
 //     ?_ParentTypeName@Element@UI@@CAPEBDXZ  @0x180035410 -> "Object::Internal"
 //
@@ -206,9 +206,7 @@ enum ElementFlag : uint32_t {
 //     contents. (B36_RULES section 2.2 and the block prompt spell it by value;
 //     that is the MSVC source signature, not the ABI.)
 //
-// B6-5: nothing here is a static initialiser or a lazy cache. The door-
-// resolving caches the member bodies need are namespace-scope std::atomic
-// slots in element.cpp / element_vtable.cpp (rtuielem::AtomicExport).
+// B6-5: nothing here is a static initialiser or a lazy cache.
 // ############################################################################
 class Element : public Object::Internal {
 public:
@@ -226,14 +224,14 @@ public:
     struct UpdateState {
         uint8_t  dragActive;      // +0x00  = (_dragDropDialog != 0)
         uint8_t  buttonPressed;   // +0x01  -> event 2
-        uint8_t  b02;             // +0x02  -> event 4
-        uint8_t  b03;             // +0x03  -> event 3
-        uint8_t  b04;             // +0x04  -> event 5 / the drop
-        uint8_t  b05;             // +0x05  -> event 7
-        uint8_t  b06;             // +0x06  -> event 6
+        uint8_t  middlePressed;             // +0x02  -> event 4
+        uint8_t  rightPressed;             // +0x03  -> event 3
+        uint8_t  leftReleased;             // +0x04  -> event 5 / the drop
+        uint8_t  middleReleased;             // +0x05  -> event 7
+        uint8_t  rightReleased;             // +0x06  -> event 6
         uint8_t  leftDown;        // +0x07
-        uint8_t  b08;             // +0x08  ctor 0 (word store with +0x09)
-        uint8_t  b09;             // +0x09
+        uint8_t  rightDown;             // +0x08  ctor 0 (word store with +0x09)
+        uint8_t  middleDown;             // +0x09
         uint8_t  pad0a[2];        // +0x0a  written by nothing
         int32_t  dragDx;          // +0x0c  ctor 0 (qword store with +0x10)
         int32_t  dragDy;          // +0x10
@@ -247,8 +245,8 @@ public:
         // 0x180115600, transcribed store for store; the bytes it does not
         // write stay unwritten (no member initialisers).
         UpdateState() {
-            dragActive = buttonPressed = b02 = b03 = b04 = b05 = b06 = leftDown = 0;
-            b08 = b09 = 0;
+            dragActive = buttonPressed = middlePressed = rightPressed = leftReleased = middleReleased = rightReleased = leftDown = 0;
+            rightDown = middleDown = 0;
             dragDx = dragDy = 0;
             mouseCaptured = 0;
             mouseX = mouseY = -1;
@@ -287,9 +285,8 @@ public:
         Object::InternalPtr<Element>* ret) const;                 // [11] 0x180035630 RETSLOT
 
     // ---- PORTED non-virtual members (bodies in element.cpp) ----------------
-    // Each keeps its registered door, now a QUALIFIED delegation. The retslot
-    // ones return by value here (both ends of a C++ call are this GCC); the
-    // door keeps retail's `(this, ret, …)` shape and placement-news the result.
+    // The retslot ones return by value here (both ends of a C++ call are this
+    // GCC).
     // `V?$InternalPtr` BY VALUE arrives by HIDDEN POINTER (RULE B6-11): retail
     // 0x180115df0 opens `MOV RAX,[RDX]` and hands that same RDX to SetSizeFill
     // as the fill (`MOV R8,RDX`), so the member takes the pointer.
@@ -304,8 +301,8 @@ public:
                             int32_t& outX, int32_t& outY,
                             int32_t& outW, int32_t& outH,
                             bool stretchX, bool stretchY);        // 0x180115ff0
-    // THE STATIC 17-ARGUMENT OVERLOAD — the door decides which one a caller
-    // meant (`…QEAAXHHHHHHAEAH000_N1@Z` vs `…SAXW4Alignment@…`).
+    // THE STATIC 17-ARGUMENT OVERLOAD (`…SAXW4Alignment@…`; the member above is
+    // `…QEAAXHHHHHHAEAH000_N1@Z`).
     static void GetAlignedPosition(ElementDescription::Alignment alignment,
                                    int32_t x, int32_t y,
                                    int32_t containerW, int32_t containerH,
@@ -329,12 +326,11 @@ public:
     void SetUserData(Object::Base* userData);                     // 0x180115560
 
     // ---- PORTED; DEFINED in another block's file (moved there by the
-    // fragment pass), whose registered door delegates to the member.
+    // fragment pass).
     void RemoveChildren();                                        // 0x180115570  widgets_layout.cpp
     System::String GetToolTipString() const;                      // 0x1800356a0  tooltipdialog.cpp (RETSLOT)
 
-    // ---- one-instruction accessors, from the disassembly quoted on each
-    // field of RtUI::Element above. Exported, registered nowhere; inline
+    // ---- one-instruction accessors. Exported, registered nowhere; inline
     // because each is the whole body.
     int32_t  GetLeftPad() const      { return _leftPad; }         // 0x1800355e0
     int32_t  GetRightPad() const     { return _rightPad; }        // 0x180035600
@@ -373,8 +369,8 @@ public:
     Element(const Element& src);                                  // 0x1800358c0  not ported
     Element& operator=(const Element& src);                       // 0x180035a50  not ported
 
-    // Reflection statics (retail's DECLARE_TYPE block). `_typeInfo` is still the
-    // MINTED record TypeId reads by name.
+    // Reflection statics: DECLARE_TYPE_INHERITED_INPLACE above; `_typeInfo` is the
+    // class's own record (DEFINE_TYPE in element_vtable.cpp).
     // Abstract: retail's factory is `xor eax,eax; ret` (element.cpp).
 
 protected:
@@ -391,9 +387,7 @@ private:
 public:
     // ---- the 0xB0 bytes Element adds after Object::Internal -----------------
     // PUBLIC for the reason `Object::Internal`'s are: unconverted bodies reach
-    // them at these offsets. Names and TYPES are RtUI::Element's, unchanged, so
-    // every includer of this header compiles untouched; the per-field evidence
-    // is on the POD above.
+    // them at these offsets.
     char*    _name;              // +0x10  System::String body (H5: raw char* storage)
     int32_t  _leftPad;           // +0x18
     int32_t  _rightPad;          // +0x1c
@@ -414,7 +408,7 @@ public:
     int32_t  _layoutTop;         // +0x6c
     int32_t  _layoutRight;       // +0x70
     int32_t  _layoutBottom;      // +0x74
-    int32_t  _unknown78;         // +0x78  ctor -1
+    int32_t  _unreadIndex;         // +0x78  ctor -1
     uint32_t _pad7c;             // +0x7c  never written
     Object::Base* _userData;     // +0x80  ?GetUserData@ 0x180115550 (B4 H4: typed)
     int32_t  _elementId;         // +0x88  ctor -1
@@ -436,19 +430,19 @@ static_assert(sizeof(Element::UpdateState) == 0x30,
               "UpdateState is 0x30 (operator= 0x180035880 copies six qwords)");
 static_assert(offsetof(Element::UpdateState, dragActive) == 0x0, "UpdateState::dragActive");
 static_assert(offsetof(Element::UpdateState, buttonPressed) == 0x1, "UpdateState::buttonPressed");
-static_assert(offsetof(Element::UpdateState, b02) == 0x2, "UpdateState::b02");
-static_assert(offsetof(Element::UpdateState, b03) == 0x3, "UpdateState::b03");
-static_assert(offsetof(Element::UpdateState, b04) == 0x4, "UpdateState::b04");
-static_assert(offsetof(Element::UpdateState, b05) == 0x5, "UpdateState::b05");
-static_assert(offsetof(Element::UpdateState, b06) == 0x6, "UpdateState::b06");
-static_assert(offsetof(Element::UpdateState, b09) == 0x9, "UpdateState::b09");
+static_assert(offsetof(Element::UpdateState, middlePressed) == 0x2, "UpdateState::middlePressed");
+static_assert(offsetof(Element::UpdateState, rightPressed) == 0x3, "UpdateState::rightPressed");
+static_assert(offsetof(Element::UpdateState, leftReleased) == 0x4, "UpdateState::leftReleased");
+static_assert(offsetof(Element::UpdateState, middleReleased) == 0x5, "UpdateState::middleReleased");
+static_assert(offsetof(Element::UpdateState, rightReleased) == 0x6, "UpdateState::rightReleased");
+static_assert(offsetof(Element::UpdateState, middleDown) == 0x9, "UpdateState::middleDown");
 static_assert(offsetof(Element::UpdateState, pad0a) == 0xA, "UpdateState::pad0a");
 static_assert(offsetof(Element::UpdateState, pad21) == 0x21, "UpdateState::pad21");
 static_assert(alignof(Element::UpdateState) == 8, "UpdateState aligns to 8");
 static_assert(std::is_trivially_copyable<Element::UpdateState>::value,
               "operator= 0x180035880 is a plain six-qword copy");
 static_assert(offsetof(Element::UpdateState, leftDown)      == 0x07, "");
-static_assert(offsetof(Element::UpdateState, b08)           == 0x08, "");
+static_assert(offsetof(Element::UpdateState, rightDown)           == 0x08, "");
 static_assert(offsetof(Element::UpdateState, dragDx)        == 0x0c, "");
 static_assert(offsetof(Element::UpdateState, dragDy)        == 0x10, "");
 static_assert(offsetof(Element::UpdateState, wheel)         == 0x14, "");
@@ -480,7 +474,7 @@ static_assert(offsetof(Element, _layoutLeft)       == 0x68, "");
 static_assert(offsetof(Element, _layoutTop)        == 0x6c, "");
 static_assert(offsetof(Element, _layoutRight)      == 0x70, "");
 static_assert(offsetof(Element, _layoutBottom)     == 0x74, "");
-static_assert(offsetof(Element, _unknown78)        == 0x78, "");
+static_assert(offsetof(Element, _unreadIndex)        == 0x78, "");
 static_assert(offsetof(Element, _userData)         == 0x80, "");
 static_assert(offsetof(Element, _elementId)        == 0x88, "");
 static_assert(offsetof(Element, _dialogParent)     == 0x90, "");
@@ -490,7 +484,5 @@ static_assert(offsetof(Element, _border)           == 0xb0, "");
 static_assert(offsetof(Element, _description)      == 0xb8, "");
 static_assert(offsetof(Element, _name) == sizeof(Object::Internal),
               "Element's own fields begin at the end of the Object::Internal base");
-
-// The class and the POD describe the same bytes.
 
 } // namespace UI

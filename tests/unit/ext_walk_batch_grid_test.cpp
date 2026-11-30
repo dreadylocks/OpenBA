@@ -1,7 +1,7 @@
 // ============================================================================
 // tests/unit/ext_walk_batch_grid_test.cpp -- ext.walk_batch_grid (class B): the registry row
 // ============================================================================
-// Class B, formatVersion 1, default off, locked for the game, the pseudo-mod
+// Class B, formatVersion 1, default on, locked for the game, the pseudo-mod
 // ext:walk_batch_grid, a manifest naming it accepted, refused on load when the player has it
 // off. The batched walk itself (both rows, one body) is tests/unit/ext_walk_batch_test.cpp.
 // docs/extensions/handins/WALKGRID.md
@@ -28,7 +28,7 @@ UNIT_TEST(ext_walk_batch_grid_registry_row) {
     const Ext::Entry& e = E("walk_batch_grid");
     CHECK(e.tier == Ext::Tier::Extension);
     CHECK(e.cls == Ext::Class::B);          // the grid lags inside the frame (WALKGRID.md)
-    CHECK(!e.defaultOn);
+    CHECK(e.defaultOn);   // ruled 2026-11-08 for 1.0.3, DESIGN.md section 2
     CHECK(e.formatVersion == 1);            // pseudo-mod ModInfo +0x18, the save manifest
     CHECK(e.displayName != nullptr && e.description != nullptr);
     CHECK(std::strstr(e.description, "iverges from the original") != nullptr);
@@ -49,7 +49,7 @@ UNIT_TEST(ext_walk_batch_grid_registry_row) {
     CHECK(!Ext::SetRequested(e, false));     // locked: the game keeps it
     CHECK(Ext::Ext().walk_batch_grid);
     CHECK(!Ext::Requested(e));
-    // The save carries it as the pseudo-mod ext:walk_batch_grid (formatVersion 1, +0x14),
+    // The save carries it as the pseudo-mod ext:walk_batch_grid (formatVersion 1, +0x18),
     // never the class A row.
     std::vector<Ext::PseudoMod> mods((size_t)Ext::EntryCount());
     const int n = Ext::PseudoModsForSave(mods.data(), (int)mods.size());
@@ -58,8 +58,8 @@ UNIT_TEST(ext_walk_batch_grid_registry_row) {
         if (mods[(size_t)k].path == "ext:walk_batch_grid") {
             ++sawGrid;
             CHECK(mods[(size_t)k].formatVersion == 1);
-            CHECK(mods[(size_t)k].field14 == Ext::kPseudoModField14);
-            CHECK(mods[(size_t)k].field10 == 0);
+            CHECK(mods[(size_t)k].gameVersion == Ext::kPseudoModField14);
+            CHECK(mods[(size_t)k].versionMajor == 0);
             CHECK(mods[(size_t)k].name == e.displayName);
         }
         if (mods[(size_t)k].path == "ext:walk_batch") ++sawA;

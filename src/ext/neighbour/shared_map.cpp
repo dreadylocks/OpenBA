@@ -240,7 +240,7 @@ void MarkSolid(uint32_t cell, bool on) {
     } else {
         if (ref == 0) return;
         // Count down first: PathTerrain lets the map's real type through once nothing holds the tile.
-        if (--ref == 0) pf->SetCellTerrain(static_cast<int>(cell), map->cells.GetData()[cell].terrainType);
+        if (--ref == 0) pf->SetCellTerrain(static_cast<int>(cell), static_cast<int>(map->cells.GetData()[cell].terrainType));
     }
 }
 
@@ -266,7 +266,7 @@ bool MarkWalk(uint32_t cell, int type, bool on) {
     if (on) {
         if (ref == 255) return false;
         if (ref++ == 0) {
-            s_walkOwn[cell] = map->cells.GetData()[cell].terrainType;
+            s_walkOwn[cell] = static_cast<uint8_t>(map->cells.GetData()[cell].terrainType);
             map->SetTerrainType(static_cast<int>(cell), static_cast<uint32_t>(type));
         }
         return true;
@@ -741,9 +741,9 @@ void SetRoadLook(Message& r, uint8_t type) {
 Message OwnRoadMessage(size_t i, const MapCell& c) {
     Message r("road");
     r.SetInt("cell", static_cast<int64_t>(i))
-     .SetInt("type", c.field_0x2A)
-     .SetInt("tt", static_cast<int64_t>(c.terrainType & 0x1f));
-    SetRoadLook(r, c.field_0x2A);
+     .SetInt("type", c.roadType)
+     .SetInt("tt", static_cast<int64_t>(static_cast<uint8_t>(c.terrainType) & 0x1f));
+    SetRoadLook(r, c.roadType);
     return r;
 }
 
@@ -759,12 +759,12 @@ void ScanRoads() {
         int runStart = -1;
         for (int x = 0; x <= s_dim; ++x) {
             const size_t i = static_cast<size_t>(y) * s_dim + static_cast<size_t>(x);
-            const bool road = x < s_dim && cells[i].field_0x2A != 0xFF && s_peer[i] == 0;
+            const bool road = x < s_dim && cells[i].roadType != 0xFF && s_peer[i] == 0;
             if (road) {
                 if (runStart < 0) runStart = x;
                 ++claimed;
                 const MapCell& c = cells[i];
-                if (c.field_0x2B != 0x80) {
+                if (c.roadAlpha != 0x80) {
                     Queue(OwnRoadMessage(i, c));
                     ++sent;
                 }
@@ -802,10 +802,10 @@ void SendInventory(Link* link) {
     const MapCell* cells = map->cells.GetData();
     std::vector<uint8_t> roadLand(n, 0);
     for (size_t i = 0; i < n; ++i) {
-        if (cells[i].field_0x2A == 0xFF || s_peer[i] != 0) continue;
+        if (cells[i].roadType == 0xFF || s_peer[i] != 0) continue;
         roadLand[i] = 1;
-        if (cells[i].field_0x2B != 0x80)
-            roads.push_back(std::to_string(i) + ":" + std::to_string(cells[i].field_0x2A));
+        if (cells[i].roadAlpha != 0x80)
+            roads.push_back(std::to_string(i) + ":" + std::to_string(cells[i].roadType));
     }
     const size_t structures = land.size();
     for (std::string& run : Restate::RowRuns(roadLand, s_dim)) land.push_back(std::move(run));
@@ -858,7 +858,7 @@ void OnWant(const Message& m) {
     const MapCell* cells = map->cells.GetData();
     for (int cell : Restate::WantedCells(m.GetOr("r", ""), s_dim * s_dim)) {
         const MapCell& c = cells[cell];
-        if (c.field_0x2A == 0xFF || c.field_0x2B == 0x80 || s_peer[static_cast<size_t>(cell)] != 0) continue;
+        if (c.roadType == 0xFF || c.roadAlpha == 0x80 || s_peer[static_cast<size_t>(cell)] != 0) continue;
         Queue(OwnRoadMessage(static_cast<size_t>(cell), c));
         ++roads;
     }
@@ -885,7 +885,7 @@ void TakeUpStaleRoads(int64_t count) {
     const size_t n = static_cast<size_t>(s_dim) * s_dim;
     const MapCell* cells = map->cells.GetData();
     std::vector<uint8_t> road(n, 0);
-    for (size_t i = 0; i < n; ++i) road[i] = (cells[i].field_0x2A != 0xFF && cells[i].field_0x2B != 0x80) ? 1 : 0;
+    for (size_t i = 0; i < n; ++i) road[i] = (cells[i].roadType != 0xFF && cells[i].roadAlpha != 0x80) ? 1 : 0;
     const std::vector<int> stale =
         Restate::StaleRoads(s_peer, road, s_roadSeen, static_cast<uint32_t>(s_joinCount));
     if (stale.empty()) return;
@@ -926,7 +926,7 @@ void ApplyRoad(const Message& m) {
         s_roadSeen[static_cast<size_t>(cell)] = static_cast<uint32_t>(s_joinCount);
     s_applying = true;
     if (off) {
-        if (c.field_0x2A != 0xFF && c.field_0x2B != 0x80) {
+        if (c.roadType != 0xFF && c.roadAlpha != 0x80) {
             map->FinishRoadCell(static_cast<int>(cell), 0, 2);
             ++s_applied.unroads;
         }
@@ -945,17 +945,17 @@ void ApplyRoad(const Message& m) {
             if (const MapDescription* md = desc->FindDescription<MapDescription>()) tt = md->_cellType;
     }
     // The same road already here (a replay after a load, or a re-send after a reconnect): nothing to do.
-    if (type >= 0 && type <= 254 && c.field_0x2A == static_cast<uint8_t>(type) && c.field_0x2B != 0x80) {
+    if (type >= 0 && type <= 254 && c.roadType == static_cast<uint8_t>(type) && c.roadAlpha != 0x80) {
         s_applying = false;
         return;
     }
     ComponentEntity* standing = c.blocker.Get();
     const bool ours = standing != nullptr && standing->FindComponent<NaturalResourceComponent>() == nullptr;
     // Not where something of ours stands, not over a road as good, not over one being built.
-    if (type < 0 || type > 254 || tt < 0 || tt > 31 || ours || !(static_cast<uint8_t>(type) < c.field_0x2A) ||
-        c.field_0x2B == 0x80) {
+    if (type < 0 || type > 254 || tt < 0 || tt > 31 || ours || !(static_cast<uint8_t>(type) < c.roadType) ||
+        c.roadAlpha == 0x80) {
         ++s_applied.refused;
-        s_lastRefusal = ours ? "a road on a tile this town built on" : (c.field_0x2B == 0x80 ? "a road where this town is building one"
+        s_lastRefusal = ours ? "a road on a tile this town built on" : (c.roadAlpha == 0x80 ? "a road where this town is building one"
                                                                                           : "a road over as good a road");
         s_applying = false;
         return;
@@ -984,9 +984,9 @@ void ApplyRoad(const Message& m) {
     const int x = static_cast<int>(cell % map->size), y = static_cast<int>(cell / map->size);
     ClearNatureUnder(TileRect{x, y, 1, 1});
     // As Map::PlaceRoadCell stamps it (plain, roadless ground counts the road), then finished.
-    const uint32_t flag = 1u << (c.terrainType & 0x1f);
-    if ((flag & 3) == 0 && c.field_0x2A == 0xFF) c.footprintCount = static_cast<uint8_t>(c.footprintCount + 1);
-    c.field_0x2A = static_cast<uint8_t>(type);
+    const uint32_t flag = 1u << (static_cast<uint32_t>(c.terrainType) & 0x1f);
+    if ((flag & 3) == 0 && c.roadType == 0xFF) c.footprintCount = static_cast<uint8_t>(c.footprintCount + 1);
+    c.roadType = static_cast<uint8_t>(type);
     map->FinishRoadCell(static_cast<int>(cell), 0xff, static_cast<uint32_t>(tt));
     ++s_applied.roads;
     s_applying = false;
@@ -1017,7 +1017,7 @@ Planted PlantAt(int cell, const std::string& tmpl, int64_t grp, int64_t var, flo
         return Planted::kNoTemplate;
     const MapCell& c = map->cells.GetData()[cell];
     if (c.occupant.Get() != nullptr || c.blocker.Get() != nullptr || c.footprintCount != 0 ||
-        c.field_0x2A != 0xFF) {
+        c.roadType != 0xFF) {
         // Held by natural resources and nothing else: one may be on its way out.
         ComponentEntity* occupant = c.occupant.Get();
         ComponentEntity* blocker = c.blocker.Get();
@@ -1025,7 +1025,7 @@ Planted PlantAt(int cell, const std::string& tmpl, int64_t grp, int64_t var, flo
             occupant == nullptr || occupant->FindComponent<NaturalResourceComponent>() != nullptr;
         const bool blockerNature =
             blocker == nullptr || blocker->FindComponent<NaturalResourceComponent>() != nullptr;
-        const bool nature = occupantNature && blockerNature && c.footprintCount == 0 && c.field_0x2A == 0xFF;
+        const bool nature = occupantNature && blockerNature && c.footprintCount == 0 && c.roadType == 0xFF;
         return nature ? Planted::kTakenByNature : Planted::kTaken;
     }
     ::Object::ExternalFactory* f = ::Object::ExternalFactory::_singleton;
@@ -1341,8 +1341,8 @@ void BeforeMapSave(Map* map) {
     if (s_walkRef.size() == cells && s_walkOwn.size() == cells) {
         for (size_t i = 0; i < cells; ++i) {
             if (s_walkRef[i] == 0) continue;
-            s_savedType.emplace_back(static_cast<uint32_t>(i), c[i].terrainType);
-            c[i].terrainType = s_walkOwn[i];
+            s_savedType.emplace_back(static_cast<uint32_t>(i), static_cast<uint8_t>(c[i].terrainType));
+            c[i].terrainType = static_cast<PathType>(s_walkOwn[i]);
         }
     }
     if (s_floorRef.size() == cells) {
@@ -1358,7 +1358,7 @@ void AfterMapSave(Map* map) {
     }
     const size_t cells = static_cast<size_t>(map->size) * map->size;
     MapCell* c = map->cells.GetData();
-    for (const auto& t : s_savedType) c[t.first].terrainType = t.second;
+    for (const auto& t : s_savedType) c[t.first].terrainType = static_cast<PathType>(t.second);
     s_savedType.clear();
     if (s_floorRef.size() == cells) {
         for (size_t i = 0; i < cells; ++i)
@@ -1390,7 +1390,7 @@ std::string WalkStamp(const TileRect& r) {
             int type = -1;
             if (x >= 0 && y >= 0 && x < map->size && y < map->size) {
                 const int c = y * map->size + x;
-                const int here = map->cells.GetData()[c].terrainType;
+                const int here = static_cast<int>(map->cells.GetData()[c].terrainType);
                 const bool ownGroundWalks = MirrorLook::IsWalkType(map->ClassifyTerrain(c));
                 if (MirrorLook::IsWalkType(here) && !ownGroundWalks) type = here;
             }
@@ -1564,9 +1564,9 @@ void NoteRoadFinished(int cellIdx, uint32_t terrainType) {
         if (PeerHoldsCell(static_cast<uint32_t>(cellIdx))) return;   // the neighbour's road: not ours to take up
         r.SetBool("off", true);
     } else {
-        if (c.field_0x2A == 0xFF) return;   // no road here after all
-        r.SetInt("type", c.field_0x2A).SetInt("tt", static_cast<int64_t>(terrainType & 0x1f));
-        SetRoadLook(r, c.field_0x2A);
+        if (c.roadType == 0xFF) return;   // no road here after all
+        r.SetInt("type", c.roadType).SetInt("tt", static_cast<int64_t>(terrainType & 0x1f));
+        SetRoadLook(r, c.roadType);
     }
     Queue(r);
 }
@@ -1681,8 +1681,8 @@ void LogFingerprint() {
     const MapCell* cells = map->cells.GetData();
     const int n = map->size * map->size;
     for (int i = 0; i < n; ++i) {
-        if (cells[i].field_0x2A == 0xFF || cells[i].field_0x2B == 0x80) continue;
-        roadSum += Mix((static_cast<uint64_t>(i) << 8) | cells[i].field_0x2A);
+        if (cells[i].roadType == 0xFF || cells[i].roadAlpha == 0x80) continue;
+        roadSum += Mix((static_cast<uint64_t>(i) << 8) | cells[i].roadType);
         ++roads;
     }
     char line[240];

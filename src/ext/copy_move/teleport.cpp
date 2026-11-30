@@ -248,7 +248,7 @@ void SetDownBuilding(Moving* mv, const Rect& to, int turns) {
 }
 
 bool PendingIndexed(const Map* map, int cell) {
-    const AvlNode28* node = map->field_0xE8.root;
+    const AvlNode28* node = map->pendingRoadCells.root;
     while (node != nullptr) {
         if (cell < node->key) {
             node = node->left;
@@ -267,31 +267,31 @@ bool PendingIndexed(const Map* map, int cell) {
 void LiftRoad(MovingRoad* r) {
     Map* map = TheMap();
     MapCell& c = map->cells.GetData()[r->from];
-    r->type = c.field_0x2A;
-    r->pending = c.field_0x2B == 0x80;
-    r->orientation = c.field_0x2B;
-    r->terrain = c.terrainType & 0x1f;
+    r->type = c.roadType;
+    r->pending = c.roadAlpha == 0x80;
+    r->orientation = c.roadAlpha;
+    r->terrain = static_cast<uint8_t>(static_cast<uint8_t>(c.terrainType) & 0x1f);
     if (r->pending) {
         // Map::RemovePendingRoad finds the planned cell in the map's pending-road set (+0xE8) before it
         // cancels its BuildRoad job and restores the cell. A game loaded from a save comes back without that
-        // set (the BuildRoad jobs are loaded, the set is not rebuilt: docs/known_port_issues.md row 1334),
+        // set (the BuildRoad jobs are loaded, the set is not rebuilt: docs/known_port_issues.md row 1434),
         // and the removal then does nothing. The cell goes back into the set the way Map::PlaceRoadCell puts
         // it there, so the removal is retail's.
         if (!PendingIndexed(map, r->from)) {
             AvlNode28* inserted = nullptr;
             const int32_t key = r->from;
-            AvlInsert28(&map->field_0xE8, &inserted, &key);
+            AvlInsert28(&map->pendingRoadCells, &inserted, &key);
         }
         map->RemovePendingRoad(r->from);
     } else {
         map->FinishRoadCell(r->from, 0, 2);
     }
-    if (c.field_0x2A != 0xFF) {
+    if (c.roadType != 0xFF) {
         std::fprintf(stderr,
                      "[CopyMove] road cell %d (type %u, %s) still has a road (type %u, state 0x%02x) after "
                      "it was lifted\n",
                      r->from, static_cast<unsigned>(r->type), r->pending ? "planned" : "finished",
-                     static_cast<unsigned>(c.field_0x2A), static_cast<unsigned>(c.field_0x2B));
+                     static_cast<unsigned>(c.roadType), static_cast<unsigned>(c.roadAlpha));
     }
 }
 
@@ -319,17 +319,17 @@ void SetDownRoadCell(const MovingRoad& r, int cell);
 void SetDownRoad(const MovingRoad& r, int cell) {
     SetDownRoadCell(r, cell);
     const MapCell& c = TheMap()->cells.GetData()[cell];
-    if (c.field_0x2A == 0xFF || c.field_0x2A > r.type) {
+    if (c.roadType == 0xFF || c.roadType > r.type) {
         std::fprintf(stderr, "[CopyMove] road cell %d -> %d (type %u, %s): the cell holds type %u, state 0x%02x\n",
                      r.from, cell, static_cast<unsigned>(r.type), r.pending ? "planned" : "finished",
-                     static_cast<unsigned>(c.field_0x2A), static_cast<unsigned>(c.field_0x2B));
+                     static_cast<unsigned>(c.roadType), static_cast<unsigned>(c.roadAlpha));
     }
 }
 
 void SetDownRoadCell(const MovingRoad& r, int cell) {
     Map* map = TheMap();
     MapCell& c = map->cells.GetData()[cell];
-    if (c.field_0x2A != 0xFF && c.field_0x2A <= r.type && (c.field_0x2B != 0x80 || r.pending)) {
+    if (c.roadType != 0xFF && c.roadType <= r.type && (c.roadAlpha != 0x80 || r.pending)) {
         return;   // a road as good is there already (Map::PlaceRoadCell's own test)
     }
     if (r.pending) {
@@ -346,17 +346,17 @@ void SetDownRoadCell(const MovingRoad& r, int cell) {
     // A finished road, laid finished: the neighbour's ApplyRoad steps (shared_map.cpp), which are
     // Map::PlaceRoadCell's count and the CompleteRoad action's Map::FinishRoadCell. A road planned there is
     // cancelled first, as LiftRoad cancels one.
-    if (c.field_0x2A != 0xFF && c.field_0x2B == 0x80) {
+    if (c.roadType != 0xFF && c.roadAlpha == 0x80) {
         MovingRoad planned;
         planned.from = cell;
         LiftRoad(&planned);
     }
     ClearNature(cell);
-    const uint32_t flag = 1u << (c.terrainType & 0x1f);
-    if ((flag & 3) == 0 && c.field_0x2A == 0xFF) {
+    const uint32_t flag = 1u << (static_cast<uint32_t>(c.terrainType) & 0x1f);
+    if ((flag & 3) == 0 && c.roadType == 0xFF) {
         c.footprintCount = static_cast<uint8_t>(c.footprintCount + 1);
     }
-    c.field_0x2A = r.type;
+    c.roadType = r.type;
     map->FinishRoadCell(cell, r.orientation, r.terrain);   // tells ext.neighbour itself (its EXT SEAM)
 }
 

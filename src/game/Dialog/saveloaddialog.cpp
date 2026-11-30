@@ -6,16 +6,16 @@
 //
 // Layout:
 //   +0xB8  mode (byte): 0 = save mode, nonzero = load mode
-//   +0xB9  saveFlag (byte): set to 1 when save completes
-//   +0xBA  loadFlag (byte): set to 1 when load completes
+//   +0xB9  saveFlag (byte): set to 1 when a save is started
+//   +0xBA  loadFlag (byte): set to 1 when a load is started
 //   +0xBB  refreshFlag (byte): set to 1 to trigger file list refresh
-//   +0xBC  deleteFlag (byte): set to 1 when delete completes
+//   +0xBC  deleteFlag (byte): set to 1 when a delete is started
 //   +0xC0  selectedIndex (int32): currently selected save slot (-1 = none)
 //   +0xC4  saveCount (int32): number of save files
 //   +0xC8  rotation (float): loading spinner angle
 //   +0xD0  sprite (16 bytes): UI::Sprite sub-object
-//   +0xE0  loaderLoop1 (ptr): used for save/load transition
-//   +0xE8  loaderLoop2 (ptr): used for save/load transition
+//   +0xE0  menuLoop (ptr): the owning front-end menu loop (0 in game)
+//   +0xE8  game (ptr): the running game (0 at the front end)
 //   +0xF0  mainPage (InternalBasePtr): PageElement for page switching
 //   +0xF8  labelLoad (InternalBasePtr)
 //   +0x100 labelSave (InternalBasePtr)
@@ -55,7 +55,7 @@
 #include "Dialog/ui_dialogs.h"
 // ENDGAME B.3.5 batch K1: the runtime type headers come FIRST — they reach
 // src/engine/volume/Volume.h, whose global-scope `struct Rectangle` is hidden by
-// <wingdi.h>'s `Rectangle()` once <windows.h> has been seen through resolve.h.
+// <wingdi.h>'s `Rectangle()` once <windows.h> has been seen.
 #include "video/ImageBuffer.h"
 #include "graphics/Material.h"
 #include "options.h"
@@ -80,7 +80,7 @@
 #include "Dialog/exe_bodies.h"
 #include "Game/exe_constants.h"   // B3R: kRdata_*
 #include "system/Configuration.h"   // B3R: System::Configuration::GetVersionString
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 
 #include "Game/MenuDialogLoopT.h"
@@ -88,6 +88,7 @@
 #include "ext/load_notice.h"  // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTNOTICE.md): their notices, Dialog/Extensions.rsc:extension*
 #include "ext/resources/text_provider.h"  // EXT SEAM (NOT RETAIL, docs/extensions/KITFREE.md): InitText, the notices' provider
 #include "ext/quick_screens/quick_screens.h"  // EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md): ext.quick_screens' minimum operation time
+#include "ext/quick_screens/list_pump.h"      // EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md): ext.quick_screens' save-list stepping
 #include <vector>
 #include "ui/ButtonElement.h"
 
@@ -165,13 +166,9 @@ void SaveLoadDialog::PopulateFileList() {
     int saveCountNow = saveCount;
     int minSlots = (saveCountNow < 6) ? 6 : saveCountNow;
     int totalSlots = minSlots + 2;
-    // Round up to nearest multiple of 3
-    totalSlots = ((totalSlots / 3) + ((totalSlots % 3) != 0 ? 1 : 0)) * 3;
-    // Actually match the original: (n/3 + rounding) * 3
-    // Original: (iVar10 / 3 + (iVar10 >> 0x1f) + (int)(((longlong)iVar10 / 3 + ...) >> 0x1f)) * 3
-    // For positive values this is just: ((n + 2) / 3) * 3 = round up to multiple of 3
-    // But actually looking more carefully: the original does integer division rounding
-    // which for positive ints is just n / 3 * 3 (round DOWN to multiple of 3)
+    // Round DOWN to a multiple of 3: 0x1400b6d9c `IMUL 0x55555556; SHR 0x1f; ADD` is a
+    // signed truncating /3, then `LEA R14D,[RDX+RDX*2]` multiplies back. R14D is kept
+    // ([RBP+0x120]) as the filler loop's bound below.
     totalSlots = (totalSlots / 3) * 3;
 
     // Set table size: (totalSlots/3 + 1) rows, 3 columns
@@ -208,8 +205,8 @@ void SaveLoadDialog::PopulateFileList() {
         entry.imageCorrupt  = FindChildElem<UI::ImageElement>(clonedElem, "imageCorrupt");
         entry.selectSave    = FindChildElem<UI::Element>(clonedElem, "selectSave");
 
-        // Set imageSaveIcon flags: disable mouse-over highlight (0x10000)
-        entry.imageSaveIcon->SetFlagsOnOff(0x10000, 0);
+        // imageSaveIcon raises element events (hover, press, tooltip; flag 0x10000)
+        entry.imageSaveIcon->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
 
         // Set imageSaveIcon element ID for selection tracking (ID = i + 4)
         entry.imageSaveIcon->SetElementId(i + 4);
@@ -225,7 +222,7 @@ void SaveLoadDialog::PopulateFileList() {
             entry.imageSaveIcon->SetSprite(&thumb);
 
             // Hide imageCorrupt overlay
-            entry.imageCorrupt->SetFlagsOnOff(1, 0);
+            entry.imageCorrupt->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         } else {
             // --- Build sprite from raw image data ---
             // Allocate MaterialInstance (0x60 bytes)
@@ -243,15 +240,16 @@ void SaveLoadDialog::PopulateFileList() {
 
             const ::Object::External* matResource = nullptr;
             if (matExternal) {
-                // IsDerivedFrom check for Material type
+                // A type test whose result nothing reads (the note below)
                 if (::Object::IsDerivedFromNullSafe(matExternal, UI::TextElement::TypeId())) {
                     matResource = matExternal;
                 }
             }
-            // Note: the IsDerivedFrom check in the original uses the same _typeInfo_exref
-            // for all checks, but here we need the Material type. Since the original code
-            // works correctly, the ExternalFactory::FindOrLoad result is passed directly.
-            // The IsDerivedFrom is checking MaterialExternal type.
+            // NOT RETAIL (docs/known_port_issues.md row 1431): retail tests the result
+            // against Graphics::Material's type info (0x1400b7273..0x1400b727f) and hands
+            // SetMaterial the pointer only when the test passes. The test above is
+            // against UI::TextElement and its result is unused, so SetMaterial gets the
+            // FindOrLoad result as it is.
             matInstFinal->SetMaterial(
                 Object::ExternalPtr<Graphics::Material>(
                     static_cast<Graphics::Material*>(matExternal)));
@@ -272,7 +270,7 @@ void SaveLoadDialog::PopulateFileList() {
             }
 
             // Set material on spritesheet
-            sheetFinal->m_field30 = matInstFinal;
+            sheetFinal->m_materialInstance = matInstFinal;
 
             // Get image dimensions
             Video::ImageBuffer* imageBuffer = saveInfo.imageBuffer;
@@ -283,9 +281,9 @@ void SaveLoadDialog::PopulateFileList() {
             System::String emptyStr1(""), emptyStr2("");
             sheetFinal->m_groupName = emptyStr1;
             sheetFinal->m_textureName = emptyStr2;
-            sheetFinal->m_field48 = imgWidth;
-            sheetFinal->m_field4C = imgHeight;
-            sheetFinal->m_field50 = false;   // the tree's qword zero at +0x50 (the flag and its pad)
+            sheetFinal->m_imageWidth = imgWidth;
+            sheetFinal->m_imageHeight = imgHeight;
+            sheetFinal->m_padForFiltering = false;   // the tree's qword zero at +0x50 (the flag and its pad)
 
             // Add sprite info (full image as single sprite)
             System::String nameStr1(""), nameStr2("");
@@ -308,19 +306,19 @@ void SaveLoadDialog::PopulateFileList() {
 
             entry.spriteSheet = sheetFinal;
 
-            // Check save validity: SaveInfo::field44 (+0x44, the format version)
-            if (saveInfo.field44 == 2) {
+            // Check save validity: SaveInfo::formatVersion (+0x44, the format version)
+            if (saveInfo.formatVersion == 2) {
                 // Valid save: hide imageCorrupt overlay
-                entry.imageCorrupt->SetFlagsOnOff(1, 0);
+                entry.imageCorrupt->SetFlagsOnOff(UI::kElementFlagHidden, 0);
             } else {
                 // Invalid/corrupt: dim the icon
-                entry.imageSaveIcon->SetColor(0xff808080);
+                entry.imageSaveIcon->SetColor(System::kColorGrey);
             }
         }
 
         // --- Set text parameters if save has valid data ---
         if (saveInfo.saveIndex >= 0) {
-            if (saveInfo.field44 == 2) {
+            if (saveInfo.formatVersion == 2) {
                 // Valid save: show formatted date string
                 // ?AsString@DateTime@System@@ returns by value.
                 System::String dateStr = saveInfo.sortKey.AsString();
@@ -369,8 +367,8 @@ void SaveLoadDialog::PopulateFileList() {
         entry.selectSave    = FindChildElem<UI::Element>(clonedElem, "selectSave");
 
         // Hide imageCorrupt and selectSave overlays for empty slots
-        entry.imageCorrupt->SetFlagsOnOff(1, 0);
-        entry.selectSave->SetFlagsOnOff(1, 0);
+        entry.imageCorrupt->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        entry.selectSave->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 
         // Dim border (SetColor via vtable[10] = 0x80ffffff)
         {
@@ -394,7 +392,11 @@ void SaveLoadDialog::PopulateFileList() {
 // Sets cancel button's shortcut key (ButtonElement::_keyIndex = 8).
 // Sets refresh flag (+0xBB = 1) to trigger file list population.
 // Copies the container's SaveLoadEmpty sprite (+0xB8) to the SaveLoad singleton.
-// Calls SetMinOperationTime(0.75f) and SetOperation(1, mode).
+// Calls SetMinOperationTime(0.75f) and SetOperation(kOpList, mode).
+
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md): ext.quick_screens, latched by OnOpened
+// for the dialog's list operations (the first one and the one after a delete).
+static bool g_quickList = false;
 
 void SaveLoadDialog::OnOpened() {
     // --- Find all named elements ---
@@ -433,23 +435,24 @@ void SaveLoadDialog::OnOpened() {
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md): ext.quick_screens ends the list's
     // floor once the scan is done (SaveLoad::Update runs it only with the
     // persistence worker idle). docs/extensions/handins/SPLASH.md.
-    if (Ext::Ext().quick_screens) timeVal._ticks = Ext::QuickScreens::kNoMinOperationTime;
+    g_quickList = Ext::Ext().quick_screens;   // read once per dialog; OnUpdate's list stepping follows it
+    if (g_quickList) timeVal._ticks = Ext::QuickScreens::kNoMinOperationTime;
     ::Save::SaveLoad::_singleton->SetMinOperationTime(timeVal);
 
-    // --- Start operation: 1 (list/scan), param = -2 or -3 based on mode ---
+    // --- Start operation: kOpList (list/scan), param = -2 or -3 based on mode ---
     int opParam = -2 - (int)(mode != 0);
-    ::Save::SaveLoad::_singleton->SetOperation(static_cast<Save::SaveLoad::Operation>(1), opParam);
+    ::Save::SaveLoad::_singleton->SetOperation(Save::SaveLoad::kOpList, opParam);
 }
 
 // ============================================================
-// Update (vtable +0x30): Refresh file list, update preview
+// OnUpdateLayout (vtable +0x30): pages, buttons, selection marks and status text
 // ============================================================
 // Original: 0x1400b6880
 //
 // Two main states:
-// 1. Operation active (op != 0) OR any flag set: Show loading page (page 0),
+// 1. Operation active (op != kOpNone) OR any flag set: Show loading page (page 0),
 //    rotate loading spinner, show/hide text based on operation type.
-// 2. Idle (op == 0, no flags): Show main page (page 1), enable/disable buttons,
+// 2. Idle (op == kOpNone, no flags): Show main page (page 1), enable/disable buttons,
 //    iterate save entries to show/hide selection highlights.
 
 void SaveLoadDialog::OnUpdateLayout() {
@@ -469,7 +472,7 @@ void SaveLoadDialog::OnUpdateLayout() {
     // buttonLoad (+0x148): visible in load mode
     if (buttonLoad) buttonLoad->SetFlagsOnOff(isLoadMode, 0);
 
-    int operation = saveLoad->GetOperation();
+    Save::SaveLoad::Operation operation = saveLoad->GetOperation();
 
     // Check if any operation is in progress or any deferred flag is set
     bool anyFlagsSet = (refreshFlag != 0) ||
@@ -477,7 +480,7 @@ void SaveLoadDialog::OnUpdateLayout() {
                        (loadFlag != 0) ||
                        (deleteFlag != 0);
 
-    if (operation == 0 && !anyFlagsSet) {
+    if (operation == Save::SaveLoad::kOpNone && !anyFlagsSet) {
         // --- IDLE STATE: show main page, update buttons and entry list ---
         if (mainPage) mainPage->SetActivePage(1);
 
@@ -487,8 +490,8 @@ void SaveLoadDialog::OnUpdateLayout() {
         bool loadEnabled = false;
         if (saveCountNow >= 1 && selectedIdx >= 0) {
             const Save::SaveLoad::SaveInfo& saveInfo = saveLoad->GetSaveInfo(selectedIdx);
-            // SaveInfo::field44 == 2 means valid save
-            if (saveInfo.field44 == 2) {
+            // SaveInfo::formatVersion == 2 means valid save
+            if (saveInfo.formatVersion == 2) {
                 loadEnabled = true;
             }
         }
@@ -508,14 +511,14 @@ void SaveLoadDialog::OnUpdateLayout() {
             buttonCancel->Enable(1);
         }
 
-        // Check selected save for delete eligibility
-        if (selectedIdx >= 0) {
-            saveLoad->GetSaveInfo(selectedIdx);
-        }
+        // Delete needs a selected row that is a real save: retail 0x1400b6a17..0x1400b6a59
+        // tests selectedIndex >= 0 (JS), then GetSaveInfo(sel).saveIndex (+0x40) >= 0 (JL);
+        // the blank "new save" row has saveIndex -1.
+        bool deleteEnabled = selectedIdx >= 0 && saveLoad->GetSaveInfo(selectedIdx).saveIndex >= 0;
 
         // buttonDelete: SetEnabled via vtable[8]
         if (buttonDelete) {
-            buttonDelete->Enable((uint64_t)(selectedIdx >= 0));
+            buttonDelete->Enable(deleteEnabled);
         }
 
         // --- Iterate save entries: show/hide selection highlighting ---
@@ -558,27 +561,27 @@ void SaveLoadDialog::OnUpdateLayout() {
     }
 
     // --- Show/hide status text based on operation type ---
-    // Operation types: 1 = listing, 2 = saving, 4 = deleting
-    if (operation == 1) {
+    // Operation types: kOpList = listing, kOpLoad = loading, kOpSave = saving
+    if (operation == Save::SaveLoad::kOpList) {
         // Listing: show textPleaseWait, hide textLoading, hide textSaving
-        if (textPleaseWait) textPleaseWait->SetFlagsOnOff(0, 1);
-        if (textLoading) textLoading->SetFlagsOnOff(1, 0);
-        if (textSaving) textSaving->SetFlagsOnOff(1, 0);
-    } else if (operation == 2) {
-        // Saving: hide textPleaseWait, show textLoading, hide textSaving
-        if (textPleaseWait) textPleaseWait->SetFlagsOnOff(1, 0);
-        if (textLoading) textLoading->SetFlagsOnOff(0, 1);
-        if (textSaving) textSaving->SetFlagsOnOff(1, 0);
-    } else if (operation == 4) {
-        // Deleting: hide textPleaseWait, hide textLoading, show textSaving
-        if (textPleaseWait) textPleaseWait->SetFlagsOnOff(1, 0);
-        if (textLoading) textLoading->SetFlagsOnOff(1, 0);
-        if (textSaving) textSaving->SetFlagsOnOff(0, 1);
+        if (textPleaseWait) textPleaseWait->SetFlagsOnOff(0, UI::kElementFlagHidden);
+        if (textLoading) textLoading->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textSaving) textSaving->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+    } else if (operation == Save::SaveLoad::kOpLoad) {
+        // Loading: hide textPleaseWait, show textLoading, hide textSaving
+        if (textPleaseWait) textPleaseWait->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textLoading) textLoading->SetFlagsOnOff(0, UI::kElementFlagHidden);
+        if (textSaving) textSaving->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+    } else if (operation == Save::SaveLoad::kOpSave) {
+        // Saving: hide textPleaseWait, hide textLoading, show textSaving
+        if (textPleaseWait) textPleaseWait->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textLoading) textLoading->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textSaving) textSaving->SetFlagsOnOff(0, UI::kElementFlagHidden);
     }
 }
 
 // ============================================================
-// Load (vtable +0x38): Process timed operations, trigger state transitions
+// OnUpdate (vtable +0x38): Process timed operations, trigger state transitions
 // ============================================================
 // Original: 0x1400b79b0
 //
@@ -587,7 +590,7 @@ void SaveLoadDialog::OnUpdateLayout() {
 // Phase 1 — While Save::SaveLoad operation is non-zero (file I/O in progress):
 //   Accumulate rotation angle at +0xC8 (180 deg/sec from time param).
 //
-// Phase 2 — When operation reaches 0 (I/O complete), process one deferred flag:
+// Phase 2 — When operation reaches kOpNone (I/O complete), process one deferred flag:
 //
 //   deleteFlag (+0xBC): delete completed.
 //     Set refreshFlag, clear deleteFlag (one word store in retail), start re-list operation.
@@ -612,15 +615,21 @@ void SaveLoadDialog::OnUpdate(const System::Time& time) {
     Save::SaveLoad* saveLoad = ::Save::SaveLoad::_singleton;
 
     // Phase 1: accumulate spinner rotation while I/O is in progress
-    int operation = saveLoad->GetOperation();
-    if (operation != 0) {
+    Save::SaveLoad::Operation operation = saveLoad->GetOperation();
+    if (operation != Save::SaveLoad::kOpNone) {
         float elapsed = time.AsSeconds();
         rotation += elapsed * 180.0f;
     }
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SPLASH.md §2.3): ext.quick_screens takes the
+    // list's further steps inside this frame instead of one per frame (three frames per save).
+    if (g_quickList && operation == Save::SaveLoad::kOpList) {
+        Ext::QuickScreens::PumpSaveList(saveLoad);
+    }
+
     // Re-check — may have just completed this frame
     operation = saveLoad->GetOperation();
-    if (operation != 0) return;
+    if (operation != Save::SaveLoad::kOpNone) return;
 
     // Phase 2: I/O complete, process one deferred flag (priority order matches original)
 
@@ -628,7 +637,7 @@ void SaveLoadDialog::OnUpdate(const System::Time& time) {
     if (deleteFlag != 0) {
         refreshFlag = 1;   // retail: one word store at +0xBB (refresh 1, delete 0)
         deleteFlag = 0;
-        saveLoad->SetOperation(static_cast<Save::SaveLoad::Operation>(1), -2 - (int)(mode != 0));
+        saveLoad->SetOperation(Save::SaveLoad::kOpList, -2 - (int)(mode != 0));
         return;
     }
 
@@ -792,7 +801,7 @@ static int SaveLoad_ShowConfirmDialog(SaveLoadDialog* self, const char* rscPath)
 // DoDelete (0x1400b5e50): Show confirmDelete dialog, then trigger delete operation.
 // ============================================================
 // Shows "Dialog/SaveLoad.rsc:confirmDelete" dialog.
-// If user confirms (result == 2): sets deleteFlag (+0xBC = 1), starts operation 5.
+// If user confirms (result == 2): sets deleteFlag (+0xBC = 1), starts operation kOpDelete.
 // Original: 0x1400b5e50.
 
 void SaveLoadDialog::DoDelete() {
@@ -800,7 +809,7 @@ void SaveLoadDialog::DoDelete() {
     if (result == 2) {
         deleteFlag = 1;
         Save::SaveLoad* saveLoad = ::Save::SaveLoad::_singleton;
-        saveLoad->SetOperation(static_cast<Save::SaveLoad::Operation>(5), selectedIndex);
+        saveLoad->SetOperation(Save::SaveLoad::kOpDelete, selectedIndex);
     }
 }
 
@@ -812,7 +821,7 @@ void SaveLoadDialog::DoDelete() {
 //   shows "Dialog/SaveLoad.rsc:confirmSave" dialog; if not confirmed, returns.
 // Sets saveFlag (+0xB9 = 1), copies the running game's save name
 //   (GameUpdateLoop::m_saveName, +0x28), calls SetSaveName, then
-//   SetOperation(4, selectedIndex).
+//   SetOperation(kOpSave, selectedIndex).
 // Original: 0x1400b5fd0.
 
 void SaveLoadDialog::DoSave() {
@@ -844,8 +853,8 @@ void SaveLoadDialog::DoSave() {
     System::String saveName(game->m_saveName);
     saveLoad->SetSaveName(saveName, 2);
 
-    // Start save operation (4 = save, with selected slot index)
-    saveLoad->SetOperation(static_cast<Save::SaveLoad::Operation>(4), selectedIdx);
+    // Start save operation (kOpSave, with selected slot index)
+    saveLoad->SetOperation(Save::SaveLoad::kOpSave, selectedIdx);
 }
 
 // ============================================================
@@ -859,7 +868,7 @@ void SaveLoadDialog::DoSave() {
 //   ("modsOutOfDate", "modsVersion", "modsChanged", or "modsMissing") with
 //   mod name/version info set as TextElement parameters.
 //   If user declines any warning, returns without loading.
-// Sets loadFlag (+0xBA = 1), starts operation 2 (load) with selected index.
+// Sets loadFlag (+0xBA = 1), starts operation kOpLoad with selected index.
 // Original: 0x1400b61e0.
 
 void SaveLoadDialog::DoLoad() {
@@ -910,7 +919,8 @@ void SaveLoadDialog::DoLoad() {
     // own: 0 when this build has the extension and the player has it requested,
     // else 1 -> our own notice in modsMissing's shape that says EXTENSION and
     // why (block EXTNOTICE, src/ext/load_notice.h: not in this build / saved by
-    // a newer version / turned off); Yes loads, No aborts. On Yes the game's
+    // a newer version / turned off); Yes loads, No aborts. An entry a retired
+    // row left (registry.h RETIRED ROWS) is status 0: no notice. On Yes the game's
     // B / C set is still the save's: the block-1 manifest locks it
     // (GameUpdateLoop::SaveRestore), or fails the load if it is unknown.
     std::vector<int> modOrder;
@@ -947,7 +957,7 @@ void SaveLoadDialog::DoLoad() {
             }
             printf("[ExtSave] DoLoad: save pseudo-mod \"%s\" v%u -> %s\n",
                    em.path._data ? em.path._data : "(null)", (unsigned)em.versionMinor,
-                   modStatus == 0 ? "present and requested"
+                   modStatus == 0 ? "present and requested, or a retired row's"
                                   : Ext::PseudoModNoticeDialog(extNotice));
         }
         {
@@ -1084,11 +1094,11 @@ void SaveLoadDialog::DoLoad() {
     // All checks passed — trigger load operation
     LoadTime::Stamp("load.click");   // NOT RETAIL: print-only
     loadFlag = 1;
-    saveLoad->SetOperation(static_cast<Save::SaveLoad::Operation>(2), selectedIdx);
+    saveLoad->SetOperation(Save::SaveLoad::kOpLoad, selectedIdx);
 }
 
 // ============================================================
-// SaveLoadDialog::OnEvent (0x1400b67e0) — Slot8
+// SaveLoadDialog::OnElementEvent (0x1400b67e0) — Slot8
 // ============================================================
 // Handles button clicks and list selection changes.
 // eventType 2 = list selection change:
@@ -1111,8 +1121,8 @@ void SaveLoadDialog::SelectEntry(int index) {
     selectedIndex = index;
 }
 
-void SaveLoadDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (eventType == 2) {
+void SaveLoadDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+    if (eventType == UI::EventId::LeftPress) {
         // List row selection change
         int saveCountNow = saveCount;
         if (eventData > 3 && eventData < saveCountNow + 4) {
@@ -1121,7 +1131,7 @@ void SaveLoadDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, i
         return;
     }
 
-    if (eventType == 0x12) {
+    if (eventType == UI::EventId::Activated) {
         if (eventData == 0) {
             // buttonCancel: close dialog
             Object::InternalPtr<UI::DialogInstance> self(this);
@@ -1162,8 +1172,7 @@ void SaveLoadDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, i
 #include "Object/factory_registration.h"
 
 // ENDGAME B.3.8 block DLG: SaveLoadDialog is a real class (Dialog/SaveLoadDialog.h);
-// the hand-built table is gone. engine_funcs.cpp does not read 0x14015f900 back,
-// so its registration went with the table; the ctor door stays.
+// the compiler emits its table.
 
 // The ctor body of exe 0x1400b8270 after the DialogInstance base ctor: mode
 // byte at +0xB8, flags/selection/rotation zeroed, Sprite default-ctor at +0xD0,

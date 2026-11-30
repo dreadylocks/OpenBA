@@ -1,4 +1,4 @@
-// src/game/Goal/tutorialgoalcount.cpp
+// src/game/Tutorial/tutorialgoalcount.cpp
 // Clean reimplementation of TutorialGoalCount vtable methods.
 //
 // TutorialGoalCount (0x50 bytes) — tutorial goal counting items/buildings/citizens.
@@ -40,10 +40,11 @@
 #include "Component/TradeComponent.h"
 #include "Component/WorkPlaceComponent.h"
 #include "Game/Map.h"
+#include "Component/BuildingState.h"
 
 // ============================================================
 // Exe-internal helpers, called by name:
-//   0x1400265b0 NamedExternalRef::Resolve (Goal/goal_exe_helpers.h) -- resolve the
+//   0x1400265b0 NamedExternalRef::Resolve (Object/NamedExternalRef.h) -- resolve the
 //               External reference named by a String (lazy load)
 //   0x140092010 CitizenBehavior::CountByTemplate   -- the +0x160 tree's bucket count
 //   0x1400910a0 CitizenBehavior::CountByProfession -- the +0x100 tree's
@@ -59,7 +60,7 @@
 // ============================================================
 // BST lookup helpers — search a binary search tree keyed by pointer
 // ============================================================
-// The CitizenBehavior entity-bucket trees (Goal/goal_exe_helpers.h): key +0x00,
+// The CitizenBehavior entity-bucket trees (Entity/CitizenBehavior.h): key +0x00,
 // left +0x20, right +0x28.
 template <class Node, class Key>
 static Node* BSTFind(Node* node, const Key* key) {
@@ -139,7 +140,7 @@ TutorialGoalCount::~TutorialGoalCount() {}
 // ============================================================
 // TutorialGoalCount::Serialize (vtable +0x28, 0x1400df900)
 // ============================================================
-// Serializes all fields. After loading (version == 0) resolves the external
+// Serializes all fields. On a read (stream direction 0) resolves the external
 // ref at +0x30.
 bool TutorialGoalCount::Serialize(IO::Stream& stream) {
     TutorialGoal::Serialize(stream);   // QUALIFIED: the base body (an empty Serializer scope)
@@ -156,9 +157,9 @@ bool TutorialGoalCount::Serialize(IO::Stream& stream) {
     // the type's name (+0x30) as String
     typeRef.name.Serialize(ser);
 
-    // If loading (serializer version == 0), resolve the external ref
-    int version = ser.GetVersion();
-    if (version == 0) {
+    // On a read, resolve the external ref: retail tests the STREAM DIRECTION, not the
+    // record version (0x1400df988: MOV RAX,[RSP+0x28]; CMP dword ptr [RAX+0x8],0; JNZ).
+    if (static_cast<int>(ser.GetDirection()) == 0) {
         typeRef.Resolve();
     }
 
@@ -182,7 +183,7 @@ void TutorialGoalCount::Destruct() { this->~TutorialGoalCount(); }
 
 
 // ============================================================
-// TutorialGoalCount::Check (vtable +0x40, 0x1400df290)
+// TutorialGoalCount::IsComplete (vtable +0x40, 0x1400df290)
 // ============================================================
 // 11-case switch on countMode (+0x20). Counts a game metric and
 // compares against targetCount (+0x24). If greaterOrEqual (+0x28),
@@ -267,7 +268,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     // --------------------------------------------------------
     case 2: {
         CitizenBehavior* worldData = GameUpdateLoop::_singleton->m_citizenList;
-        count = worldData->field_0x20._size;
+        count = worldData->residences._size;
         break;
     }
 
@@ -298,7 +299,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     // stepCutter7 (step 60): count=4 target=3 ge=0, forever.
     case 4: {
         CitizenBehavior* worldData = GameUpdateLoop::_singleton->m_citizenList;
-        count = worldData->field_0x00._size;
+        count = worldData->storageLocations._size;
         break;
     }
 
@@ -307,7 +308,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     // --------------------------------------------------------
     case 5: {
         Map* worldData2 = GameUpdateLoop::_singleton->m_game;
-        count = (worldData2->field_0xE8.count > 0) ? 1 : 0;
+        count = (worldData2->pendingRoadCells.count > 0) ? 1 : 0;
         break;
     }
 
@@ -332,7 +333,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
             // Re-read worldData each iteration (matches original)
             worldData = GameUpdateLoop::_singleton->m_citizenList;
             // Retail reads the miss's null node's +0x8 (no test after the find).
-            ProfessionBucket* node = BSTFind(worldData->field_0x100._root, curProfType);
+            ProfessionBucket* node = BSTFind(worldData->workplacesByProfession._root, curProfType);
 
             ComponentEntity* entity = node->element.entities._data[i].Get();
 
@@ -356,14 +357,14 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     // TradeComponent, and sums the stock tree's (+0x60) quantity for the type.
     case 7: {
         CitizenBehavior* worldData = GameUpdateLoop::_singleton->m_citizenList;
-        int entityCount = worldData->field_0x30._size;
-        Object::InternalPtr<ComponentEntity>* entityArray = worldData->field_0x30._data;
+        int entityCount = worldData->tradePosts._size;
+        Object::InternalPtr<ComponentEntity>* entityArray = worldData->tradePosts._data;
         int total = 0;
 
         for (int i = 0; i < entityCount; i++) {
             ComponentEntity* entity = entityArray[i].Get();
 
-            // Find TradeComponent (FUN_140015140, the tree's fn_FindComponent_Building)
+            // Find TradeComponent (FUN_140015140, FindComponent<TradeComponent>)
             TradeComponent* building = entity->FindComponent<TradeComponent>();
 
             // Resolve the resource description type
@@ -392,8 +393,8 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     // item counts of its slots.
     case 8: {
         CitizenBehavior* worldData = GameUpdateLoop::_singleton->m_citizenList;
-        int entityCount = worldData->field_0x30._size;
-        Object::InternalPtr<ComponentEntity>* entityArray = worldData->field_0x30._data;
+        int entityCount = worldData->tradePosts._size;
+        Object::InternalPtr<ComponentEntity>* entityArray = worldData->tradePosts._data;
         int total = 0;
 
         for (int i = 0; i < entityCount; i++) {
@@ -445,7 +446,8 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     // Case 10: Built building count by type
     // --------------------------------------------------------
     // Gets the template's bucket count, then for each of its entities finds the
-    // StateMachineComponent and counts a reported state != 0.
+    // StateMachineComponent and counts a reported state other than
+    // BuildingState::ClearSite (0).
     case 10: {
         const ComponentDescription* typePtr = ResolveTypePtr<ComponentDescription>(typeRef);
         CitizenBehavior* worldData = GameUpdateLoop::_singleton->m_citizenList;
@@ -457,7 +459,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
             // Re-resolve the type each iteration (original code does this)
             const ComponentDescription* curTypePtr = ResolveTypePtr<ComponentDescription>(typeRef);
             worldData = GameUpdateLoop::_singleton->m_citizenList;
-            TemplateBucket* node = BSTFind(worldData->field_0x160._root, curTypePtr);
+            TemplateBucket* node = BSTFind(worldData->entitiesByTemplate._root, curTypePtr);
 
             // Retail's miss builds InternalBasePtr(null) and finds on it (0x1400df4dc).
             ComponentEntity* entity = nullptr;
@@ -472,7 +474,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
             if (checkFlag < 0) {
                 checkFlag = buildState->stateMachine.currentInput;
             }
-            if (checkFlag != 0) {
+            if (checkFlag != StateByte(BuildingState::ClearSite)) {
                 occupied++;
             }
         }
@@ -481,7 +483,7 @@ bool TutorialGoalCount::IsComplete(const System::Time* param2, void* param3) {
     }
 
     default:
-        // Unknown mode — count stays 0, skip comparison
+        // Unknown mode — count stays 0 and is compared
         goto compare;
     }
 

@@ -55,8 +55,9 @@
 # directory (bin/x64/cmd.txt sets `/bin ..\`); /pathres and /pathdat are taken RELATIVE TO the kit's
 # bin/ (an absolute path is appended to it), so this script passes relative paths. One /build per
 # top-level object: the dialog, its button (nothing references it, so the dialog's build does not
-# reach it), the string table, the sprite sheet, each font variant (a variant whose four outputs are
-# newer than its source is skipped: 54 launches cost ~1 min). The tool exits 0 even when it failed and shows a
+# reach it), the string table, the sprite sheet, the Enhanced tab's button and page, the kit's
+# Font/Font.rsc (the typeface witness), each font variant (a variant whose source is not newer than
+# its four outputs is skipped: 54 launches cost ~1 min). The tool exits 0 even when it failed and shows a
 # modal "Assert" box for a missing resource, so every call runs under a timeout and its log is
 # checked for Warning / Error / Failed lines.
 set -u
@@ -154,16 +155,22 @@ for SRC in "$ROOT"/src/ext/ui/Font/SharpFont*.rsc; do
   done
   if [ "$FRESH" = 1 ]; then FONTS_SKIPPED=$((FONTS_SKIPPED + 1)); else TARGETS+=("Font/$N.rsc"); fi
 done
+# The compiler's problem lines. Its progress lines ("Compiling '<file>:<name>'" and
+# "  --> Compiled <type> '<file>:<name>'") quote resource names, which may contain these words
+# (Dialog/Extensions.rsc:saveFailed), so they are dropped before the search.
+problems() {
+  grep -v -E "^(Compiling '|  --> Compiled )" "$1" | grep -E 'Warning|Error|Failed|Unable|Assert'
+}
 FAIL=0
 for T in "${TARGETS[@]}"; do
   LOG="$LOGS/$(echo "$T" | tr '/:' '__').log"
   ( cd "$KIT" && MSYS2_ARG_CONV_EXCL='*' timeout 900 ./bin/x64/Tools-x64.exe /build "$T" /pathres "$RRES" /pathdat "$RDAT" /pathpkg "$RDAT" ) > "$LOG" 2>&1
   RC=$?
-  BAD="$(grep -c -E 'Warning|Error|Failed|Unable|Assert' "$LOG")"
+  BAD="$(problems "$LOG" | wc -l)"
   echo "ext_resources: /build $T -> exit $RC, $(grep -c -- '--> Compiled' "$LOG") compiled, $BAD problem line(s)  ($LOG)"
   if [ "$RC" != 0 ] || [ "$BAD" != 0 ]; then
     FAIL=1
-    grep -E 'Warning|Error|Failed|Unable|Assert' "$LOG" | sort -u | head -10
+    problems "$LOG" | sort -u | head -10
   fi
 done
 [ "$FAIL" = 0 ] || { echo "ext_resources: FAILED (see $LOGS)"; exit 1; }

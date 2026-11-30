@@ -6,19 +6,16 @@
 //   ?AdjustDisplay@Device@Video@@QEAAXXZ    retail 0x1800f7e20
 // ============================================================================
 //
-// The ninth of lane GFXIF's nine rows, and the only one that is pure Win32.
-// PLAN §4.1 decision 1 keeps src/engine/ free of <windows.h> outside a `_win`
-// twin, so it lives here and device_enum_types.cpp stays portable.
+// The ninth of lane GFXIF's nine rows. It reaches the window only through
+// Platform::Window and includes no <windows.h>.
 //
-// B.4 (R-VIDEO): this TU includes src/engine/video/Device.h AFTER
-// <windows.h> (as buffers_win.cpp does) and the body is the member
-// `Video::Device::AdjustDisplay` on named fields; the literal offsets and the
-// `RtVideo_Device_AdjustDisplay(void*)` C body are gone.
+// B.4 (R-VIDEO): the body is the member `Video::Device::AdjustDisplay` on named
+// fields, not literal offsets.
 //
 // WHAT IT DOES. Re-lays the window out for the current Video::Configuration,
 // then reads back the client area and publishes it as the new backbuffer size:
 //
-//   device->field9D = 1                      (a re-entrancy flag; cleared at the end)
+//   device->adjustingDisplay = 1                   (a re-entrancy flag; cleared at the end)
 //   style = GetWindowLongW(hwnd, GWL_STYLE)
 //   MONITORINFO mi = {}; mi.cbSize = 0x28
 //   if (device+0xA0) GetMonitorInfoW(device+0xA0, &mi)
@@ -31,7 +28,7 @@
 //   } else {
 //       ... the windowed branch, below ...
 //   }
-//   device->field9D = 0
+//   device->adjustingDisplay = 0
 //
 // EVERY IMPORT SLOT WAS RESOLVED BY NAME, NOT GUESSED FROM THE CALL SHAPE.
 // pefile against the shipped DLL's import table:
@@ -43,18 +40,13 @@
 // Note GetWindowLong**W**, not GetWindowLongPtrW: the style travels as a 32-bit
 // LONG throughout, which is why every mask below is 32-bit.
 //
-// TWO CORRECTIONS TO src/engine/video/Device.h, BOTH FROM THIS BODY
+// TWO FIELDS OF src/engine/video/Device.h
 // -------------------------------------------------------------------
-//  * Device+0xA0 is an HMONITOR. Device.h currently covers it with
-//    `gap9E[0x12]` and records only "the ctor zeroes +0xa0 and +0xa8". This
-//    body loads it and passes it straight to GetMonitorInfoW (0x1800f7e68),
-//    which pins it.
-//  * Adapter+0x2C and +0x30 are NOT unrecovered. Device.h says "meaning not
-//    recovered" for both; src/render/dx11/devicedata.cpp:485-486 already names them
-//    dxgiAdapterIndex and dxgiOutputIndex, written by the shipped DX11
-//    EnumerateInterfaces. Recorded here because this lane read both files.
-// Neither correction changes a byte of layout, so nothing is edited in the
-// header by this lane; see docs/history/runtime_port/WAVE18_LANE_GFXIF.md.
+//  * Device+0xA0 is an HMONITOR (`monitor`). This body loads it and passes it
+//    straight to GetMonitorInfoW (0x1800f7e68), which pins it.
+//  * Adapter+0x2C and +0x30 are `dxgiAdapterIndex` and `dxgiOutputIndex`,
+//    written by the adapter enumeration in src/render/dx11/devicedata.cpp.
+// See docs/history/runtime_port/WAVE18_LANE_GFXIF.md.
 //
 // A RETAIL DEFECT, REPRODUCED DELIBERATELY
 // ----------------------------------------
@@ -96,13 +88,13 @@
 
 // ?AdjustDisplay@Device@Video@@ — B.4 (R-VIDEO): the member itself, on named
 // fields (Device +0x04/+0x08 backBufferWidth/Height, +0x90 windowHandle, +0x9D
-// field9D, +0xA0 monitor; Configuration +0x14..+0x20 window rect, +0x40
+// adjustingDisplay, +0xA0 monitor; Configuration +0x14..+0x20 window rect, +0x40
 // fullscreen).
 void Video::Device::AdjustDisplay() {
     // The re-entrancy flag. SizeWindow/MoveWindow read it to tell an
     // application-driven resize from this one; set before the first Win32 call
     // and cleared on BOTH exits (0x1800f7e37 and 0x1800f8088).
-    field9D = 1;
+    adjustingDisplay = 1;
 
     void* const hwnd = windowHandle;
     // GetWindowLongW(hwnd, GWL_STYLE) at 0x18014b510: the style is read here and modified
@@ -128,7 +120,7 @@ void Video::Device::AdjustDisplay() {
                      monitorRect.left, monitorRect.top,
                      backBufferWidth, backBufferHeight,
                      Platform::Window::kPosFrameChangedNoActivate);
-        field9D = 0;
+        adjustingDisplay = 0;
         return;
     }
 
@@ -151,8 +143,10 @@ void Video::Device::AdjustDisplay() {
     // constants; all four are kept because only the DLL knows why the large
     // ones are there, and dropping a disjunct changes which branch runs.
     const uint32_t showCmd = Platform::Window::GetShowCmd(hwnd);
-    const bool maximized = (showCmd == 0x1000000u || showCmd == 3u);   // SW_MAXIMIZE
-    const bool minimized = (showCmd == 0x20000000u || showCmd == 2u);  // SW_MINIMIZE
+    const bool maximized = (showCmd == Platform::Window::kStyleMaximize ||
+                            showCmd == Platform::Window::kShowCmdMaximized);   // SW_MAXIMIZE
+    const bool minimized = (showCmd == Platform::Window::kStyleMinimize ||
+                            showCmd == Platform::Window::kShowCmdMinimized);   // SW_MINIMIZE
 
     // Grow the client rect into a window rect for this style:
     //     AdjustWindowRect(&rect, style, FALSE)
@@ -213,5 +207,5 @@ void Video::Device::AdjustDisplay() {
     cfg->windowWidth  = cw;
     cfg->windowHeight = ch;
 
-    field9D = 0;
+    adjustingDisplay = 0;
 }

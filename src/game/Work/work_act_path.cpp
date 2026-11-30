@@ -41,18 +41,18 @@
 // ============================================================
 // Sub-callees, called by name (B3R)
 // ============================================================
-// Every exe sub-callee is one of our own bodies (Action/, Work/ exe_bodies.h):
-//   0x1400c5400 TaskListCleanup                     WorkBase_TaskListCleanup_c5400 (0xbf7f3)
-//   0x1400c54e0 TaskListAppend                      Pf_ActStackPush_54e0 (0xbf9f5 etc.)
-//   0x1400c29a0 Entity_impl_29a0 (heading, XMM0)    ActChild_Entity29a0_c29a0
-//   0x1400012d0 Entity_FindComponent_Family         ActMv_FindComponentFamily_12d0
-//   0x1400cb1d0 SendComponentMessage copy-ctor      Pf_SendComponentMessageCopyCtor_b1d0
-//   0x1400c5da0 CompleteTask copy-ctor              Pf_CompleteTaskCopyCtor_5da0
-//   0x140042890 ShowTool ctor (R8D=toolType)        ActChild_ShowToolCtor_42890
-//   0x1400c7cd0 DropOffRawMaterial copy-ctor        ActChild_DropOffRawCopyCtor_c7cd0
-//   0x1400ca520 PickupStoredRawMaterial copy-ctor   ActChild_PickupStoredCopyCtor_ca520
-//   0x1400c9720 PerformWork_Action_Ctor7            Pf_PerformWorkCtor7_9720
-//   0x1400c9170 MoveTo ctor                         Pf_MoveToCtor_9170
+// Every exe sub-callee is one of our own bodies (Action/, Entity/ headers):
+//   0x1400c5400 TaskListCleanup                     ActionStack::Clear (0xbf7f3)
+//   0x1400c54e0 TaskListAppend                      ActionStackPush (0xbf9f5 etc.)
+//   0x1400c29a0 Entity_impl_29a0 (heading, XMM0)    HeadingToward
+//   0x1400012d0 Entity_FindComponent_Family         ComponentEntity::FindComponent<CharacterComponent>
+//   0x1400cb1d0 SendComponentMessage copy-ctor      SendComponentMessage::SendComponentMessage
+//   0x1400c5da0 CompleteTask copy-ctor              CompleteTask::CompleteTask
+//   0x140042890 ShowTool ctor (R8D=toolType)        ShowTool::ShowTool
+//   0x1400c7cd0 DropOffRawMaterial copy-ctor        DropOffRawMaterial::DropOffRawMaterial
+//   0x1400ca520 PickupStoredRawMaterial copy-ctor   PickupStoredRawMaterial::PickupStoredRawMaterial
+//   0x1400c9720 PerformWork_Action_Ctor7            PerformWork::PerformWork
+//   0x1400c9170 MoveTo ctor                         MoveTo::MoveTo
 // Dispatch slots:
 //   0x140152b60 MemAlloc             -> System::MemoryAllocator::MemAlloc
 //   0x140152a90 InternalBasePtr ctor -> placement-new Object::InternalBasePtr
@@ -129,9 +129,9 @@ extern "C" ::Object::InternalPtr<Action>* WorkAct_GatherRawMatCtor_bf790(
     ibpA = sm;                                            // (0xbf86a)
     // SendComponentMessage handle slot = R14+0x10, where R14 = list = character+0x48,
     // i.e. character+0x58. DeletePtr the prior handle, then store. (0xbf870-0xbf885)
-    if (character->actionStack.field_0x10 != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
-        character->actionStack.field_0x10.DeletePtr();   // (0xbf877-0xbf87b)
-    character->actionStack.field_0x10 = ibpA;                                       // (0xbf885)
+    if (character->actionStack.completionAction != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
+        character->actionStack.completionAction.DeletePtr();   // (0xbf877-0xbf87b)
+    character->actionStack.completionAction = ibpA;                                       // (0xbf885)
 
     // ============================================================
     // optional SendComponentMessage #2 when (char)flags != 0  (0xbf889-0xbf914)
@@ -249,7 +249,7 @@ extern "C" ::Object::InternalPtr<Action>* WorkAct_GatherRawMatCtor_bf790(
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();             // *((*entity)+0x10) (0xbfbcc-0xbfbd7)
         int pathT = 4 + (param_14 != 0 ? 1 : 0);                       // LEA R8D,[RBX+4], RBX=SETNZ (0xbfbe7-0xbfc1b)
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>(); // 0x1400012d0 (0xbfbf5)
-        mv1 = new (obj) MoveTo(&family, pathT, 0, srcPos, 0xe1f, 0, kSpeed); // (0xbfc22)
+        mv1 = new (obj) MoveTo(&family, pathT, 0, srcPos, PathBits::Walk, 0, kSpeed); // (0xbfc22)
     }
     ibpB = mv1;
     WAP2_Append(list, &ibpB);                                          // (0xbfc40)
@@ -338,7 +338,7 @@ extern "C" ::Object::InternalPtr<Action>* WorkAct_GatherRawMatCtor_bf790(
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();             // *((*entity)+0x10) (0xbfecb-0xbfed6)
         int pathT = (param_14 != 0) ? 5 : 1;                           // MOV EBX,1; MOV EAX,5; CMOVNZ (0xbfee4-0xbfef1)
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>(); // 0x1400012d0 (0xbfefc)
-        mv2 = new (obj) MoveTo(&family, pathT, 0, dstPos, 0xe1f, 0, kSpeed); // (0xbff28)
+        mv2 = new (obj) MoveTo(&family, pathT, 0, dstPos, PathBits::Walk, 0, kSpeed); // (0xbff28)
     }
     ibpB = mv2;
     WAP2_Append(list, &ibpB);                                          // (0xbff46)

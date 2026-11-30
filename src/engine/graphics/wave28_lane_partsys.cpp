@@ -34,8 +34,8 @@
 // hidden return slot plus TWO Vector3s. Retail loads all three
 // (`LEA RCX,[RSP+0x60] / LEA RDX,[RSP+0x50] / LEA R8,[RSP+0x20]` at
 // 0x1800a5fe5) and the third is a ZEROED Vector3 built two instructions
-// earlier. Ghidra dropped it — exactly
-// reference_ghidra_c_output_vs_disassembly.md.
+// earlier. Ghidra dropped it: its decompiled C can drop live register arguments,
+// so the disassembly decides.
 //
 // ---------------------------------------------------------------------------
 // EXTENT — .pdata is a LOWER bound, and this body proves it
@@ -48,7 +48,7 @@
 //   0x1800a62f1..0x1800a6867  0x576   UNW_FLAG_CHAININFO
 //   0x1800a6867..0x1800a6a7a  0x213   UNW_FLAG_CHAININFO
 //
-// Reading only the first entry would have sized this body at 0x9d bytes — 0.7%
+// Reading only the first entry would have sized this body at 0x9d bytes — 3%
 // of the truth. The real extent is 0x1800a5600..0x1800a6a79 = 0x147a bytes
 // (the brief's 0x1479 counts the last byte inclusive), independently
 // re-derived here rather than trusted.
@@ -90,8 +90,7 @@
 // retail forms the two multiplies SEPARATELY (`MULSS xmm7` then `MULSS xmm8`)
 // rather than folding them into a single 2^-31, and subtracts from a register
 // holding 1.0f. Folding them is algebraically identical and numerically
-// different (reference_moved_term_hides_where_terms_cancel.md), so the two
-// multiplies are reproduced.
+// different, so the two multiplies are reproduced.
 //
 // ---------------------------------------------------------------------------
 // A NAMING CORRECTION TO WAVE 27's RECORD MAP — and the licence, not just the
@@ -115,11 +114,10 @@
 //       record. +0x48/+0x4c IS the rotation, and Draw's degrees reading stands.
 //
 // THE LICENCE, not the sentence: naming a field from a reader that can only see
-// its SHAPE is the defect (reference_a_writer_beats_readers_agreeing_on_a_sign.md
-// is the same shape one level down). Wave 27's kRec_* constants are NOT renamed
-// here — that file's names are load-bearing for its own bodies and renaming
-// them is a merge hazard for no behaviour change. The correction is recorded
-// here and in the lane doc, on the surface the next particle lane will reach.
+// its SHAPE is the defect (readers testing a sign cannot name a field either; its
+// writer can). Both files read the record through
+// `RtGraphics::ParticleRecord`'s named fields (ParticleInstance.h): `_color` at
+// +0x28 and `_alpha` at +0x40.
 //
 // ---------------------------------------------------------------------------
 // OWNERSHIP (kickoff warning 6) — `RemoveState` frees CONDITIONALLY
@@ -135,6 +133,8 @@
 // by reading the WRITER (SetParticle), not by the element type.
 // ============================================================================
 
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -146,6 +146,11 @@
 #include "graphics/ParticleInstance.h"
 // ENDGAME B.3.5 block E: the real `Graphics::SunLight` (and `Light`).
 #include "graphics/SunLight.h"
+#include "graphics/pass_split.h"   // issue #253: the stress harness's per-group CPU split
+#include "graphics/stagger_hold.h"   // ext.staggered_passes: the shadow hold (NOT RETAIL)
+#include "graphics/shadow_zoom.h"    // ext.max_shadow_zoom: the drawn share of the map (NOT RETAIL)
+#include "volume/Volume.h"           // ext.max_shadow_zoom: the view frustum's near corners
+#include "video/ImageBuffer.h"       // ext.staggered_passes: the map's Width() in the hold key
 #include "math/Math.h"
 #include "graphics/Camera.h"    // ENDGAME B.3.5 caller batch: Renderer, Camera
 #include "graphics/Scene.h"     // ENDGAME B.3.5 caller batch: Graphics::Scene
@@ -161,8 +166,8 @@ namespace {
 
 // ---------------------------------------------------------------------------
 // Attendance. A run that entered none of these says so rather than staying
-// silent, and `calls=` is read separately from any comparison
-// (reference_uncalled_port_is_not_verified.md).
+// silent, and `calls=` is read separately from any comparison: a port with zero
+// calls is unverified, not clean.
 // ---------------------------------------------------------------------------
 uint64_t g_psiUpdate        = 0;   // entries
 uint64_t g_psiUpdateEarly   = 0;   // took the "same frame already" SetBounds tail
@@ -179,8 +184,7 @@ uint64_t g_sunAddDrawEmit   = 0;
 // ---------------------------------------------------------------------------
 // The shipped float constants, as bit patterns read out of Runtime-x64.dll with
 // pefile. `3.14159f/180.0f` and `1.0f/4294967296.0f` are DIFFERENT floats from
-// what the DLL ships; these are the DLL's
-// (reference_crt_coefficients_must_be_lifted_not_retyped.md).
+// what the DLL ships; these are the DLL's.
 // ---------------------------------------------------------------------------
 inline float FromBits(uint32_t bits) {
     float f;
@@ -269,7 +273,6 @@ inline int64_t SecondsToTicks(float s) {
 // (?_frameIndex@ParticleInstance@Graphics@@1HA, retail 0x1801fe77c) — the
 // protected static int every ParticleInstance stamps into its pool record's
 // frame tag so a system shared by several instances updates ONCE per frame.
-// Also tagged RT_UNPROMOTABLE on the DLL-PRESENT route.
 // ---------------------------------------------------------------------------
 // ENDGAME B.3.9 GFX (D7 row A37): the class static, not a lazy ResolveExport
 // cache.
@@ -279,8 +282,7 @@ int32_t* FrameIndexPtr() {
 
 // `?_typeInfo@ParticleSystem@Graphics@@0VBaseTypeInfo@Object@@A` (0x1801f9a58),
 // read for its FIRST DWORD only -- the typeId. That is the whole of what the
-// DLL's consumers of a BaseTypeInfo read
-// (reference_basetypeinfo_name_is_content_only.md).
+// DLL's consumers of a BaseTypeInfo read.
 // ENDGAME B.3.9 TI-REST: the class's own `DEFINE_TYPE` record, read fresh
 // (the function-local cache over the minted record is gone, B9-10).
 uint32_t ParticleSystemTypeId() { return Graphics::ParticleSystem::TypeId(); }
@@ -359,7 +361,7 @@ Vec3f QuatRotate(float qx, float qy, float qz, float qw, const Vec3f& v) {
 //     regardless (CMOVNE leaves EDI zero). Every retail caller hands a
 //     ParticleSystem; if our standalone ever reaches that arm, the fault IS the
 //     diagnosis.
-//   * `this->_f_d8` is dereferenced with no test.
+//   * `this->_emitter` is dereferenced with no test.
 // ============================================================================
 // ENDGAME B.3.5 block E: BODY MOVED onto
 // `Graphics::ParticleSystemInstance::Update` (slot 1 — the class that finally
@@ -419,7 +421,7 @@ void ParticleSystemInstance::Update(const System::Time& timeRef) {
     //
     // *** THE NULL CASE IS UNCHANGED AND STILL FAITHFUL. *** Retail's CMOVNE leaves
     // the register null when the test fails and then reads `sys + 0x4c` two
-    // instructions later anyway; `ps->_rateAccelA` on a null `ps` is the SAME
+    // instructions later anyway; `ps->_emissionAcceleration` on a null `ps` is the SAME
     // unguarded deref, not a new one, and CLAUDE.md's rule is that a guard here
     // would skip retail's behaviour rather than restore it. Every retail caller
     // hands a ParticleSystem.
@@ -431,13 +433,13 @@ void ParticleSystemInstance::Update(const System::Time& timeRef) {
     pool->_spawnAccum += deltaTicks;
     pool->_totalTicks += deltaTicks;
 
-    RtGraphics::ParticleEmitter* const emitter = _f_d8;     // +0xd8, unguarded
+    RtGraphics::ParticleEmitter* const emitter = _emitter;     // +0xd8, unguarded
     {
-        // rate += dt² * _rateAccelA * _rateAccelB, in retail's order:
+        // rate += dt² * _emissionAcceleration * _emissionDrag, in retail's order:
         // the dt² register is multiplied by both fields, THEN added.
         float r = dt2;
-        r *= ps->_rateAccelA;
-        r *= ps->_rateAccelB;
+        r *= ps->_emissionAcceleration;
+        r *= ps->_emissionDrag;
         r += emitter->_rate;
         emitter->_rate = r;
     }
@@ -537,8 +539,8 @@ void ParticleSystemInstance::Update(const System::Time& timeRef) {
 
         // Retail calls the DLL's own sinf/cosf (0x180127d90 / 0x180126d10) in
         // this exact order: sin(B), sin(A), cos(B), cos(A). RtLibm is the
-        // project's seam for exactly these two (src/engine/rt_libm.h) and
-        // RT_LIBM=dll routes it back to the DLL's CRT for an A/B.
+        // project's seam for these two (src/engine/rt_libm.h), backed by the
+        // ported MSVC CRT bodies in src/engine/crt/msvc_libm.cpp.
         const float sinB = RtLibm::Sin(angleB);
         const float sinA = RtLibm::Sin(angleA);
         const float cosB = RtLibm::Cos(angleB);
@@ -847,13 +849,10 @@ void SunLight::Draw(Video::Context& context, const Camera& camera,
 //   Renderer::EndDrawGroup(renderer, g);                    // 0x180104f50
 //
 // ALL SIX CALLEES ARE NAMED EXPORTS — checked with pefile by VA before the body
-// was written, not assumed (a name the DLL lacks makes ResolveExport return
-// NULL in silence and the ResolveAddr fallback hides it:
-// reference_resolveexport_phantom_names.md). So this body opens SIX NAME doors
-// and ZERO address doors.
+// was written, not assumed.
 //
 // The `renderer->+0x3c` / `+0x48` gate is INDEPENDENTLY CORROBORATED: this
-// lane read it out of the bytes, and `src/game/Game/gameupdateloop.cpp:2171`
+// lane read it out of the bytes, and `src/game/Game/gameupdateloop.cpp:1602`
 // already records `renderer+0x3c != 0` as SunLight's shadow gate from the
 // caller's side. Two unrelated readings, one conclusion.
 //
@@ -868,6 +867,87 @@ namespace Graphics {
 
 // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md §9): ext.eye_camera's shadow-fit view (SunLight.h has the contract).
 const Camera* SunLight::_extShadowFitView = nullptr;
+
+// NOT RETAIL (ext.camera_angle): null = retail's 256-deep sun box.
+const bool* SunLight::_extDeepSunBox = nullptr;
+
+// NOT RETAIL (fix.shadow_zoom_pulse): null = retail's box, sized to the view on every frame.
+const bool* SunLight::_extSteadySunBox = nullptr;
+
+// NOT RETAIL (ext.staggered_passes, graphics/stagger_hold.h): null = retail.
+const int32_t* SunLight::_extStaggerEvery = nullptr;
+
+namespace {
+
+// NOT RETAIL (ext.staggered_passes): the shadow map's last real render (main thread), the sun
+// camera it was rendered with, and whether the current Draw held it.
+StaggerHold::State g_shadowHold;
+alignas(Camera) unsigned char g_heldSunCameraBytes[sizeof(Camera)];
+bool g_shadowHeldThisDraw = false;
+// The view may move by this fraction of the shadow box's width before the map renders again
+// (0.5 %: the box is fitted to the view frustum, so the uncovered strip at its leading edge
+// stays a fraction of a percent of the box).
+constexpr float kShadowMoveFraction = 0.005f;
+
+const Camera& HeldSunCamera() { return *reinterpret_cast<const Camera*>(g_heldSunCameraBytes); }
+
+// NOT RETAIL (ext.max_shadow_zoom, graphics/shadow_zoom.h): the shift the next pass 1 draws the map
+// with. Written by the group that draws the map, after its sun camera is made (main thread).
+std::atomic<int32_t> g_shadowZoomShift{ 0 };
+// The switch lines on stderr: the first few only (a zoom near the line may cross it often).
+int32_t g_shadowZoomLines = 0;
+constexpr int32_t kShadowZoomMaxLines = 16;
+
+// The texels per bottom-centre pixel the full map gives for `view` and the sun box made from it,
+// then the next shift. Unknown (a ray misses the ground) = the full map.
+void ExtUpdateShadowZoom(const Camera& view, const Camera& sunCamera, int32_t fullSize) {
+    ::Frustum frustum = view._frustum;
+    Math::Vector3 corner[8];
+    RtVolume_Frustum_GetCorners(&frustum, corner);
+    float near4[4][3];
+    for (int i = 0; i < 4; ++i) {
+        near4[i][0] = corner[i].x;
+        near4[i][1] = corner[i].y;
+        near4[i][2] = corner[i].z;
+    }
+    const Math::Transform3& t = view._cameraToWorld;
+    const float xf[12] = { t.axisX.x, t.axisX.y, t.axisX.z, t.axisY.x, t.axisY.y, t.axisY.z,
+                           t.axisZ.x, t.axisZ.y, t.axisZ.z, t.translation.x, t.translation.y, t.translation.z };
+    const ::Video::Device* const device = ::Video::Device::_singleton;
+    const int32_t current = g_shadowZoomShift.load(std::memory_order_relaxed);
+    float pixel = 0.0f;
+    float texelsPerPixel = 0.0f;
+    const float side = 2.0f * std::fabs(sunCamera._frustum.planes[2].w);   // GetSunCamera's 2 * radius * skew
+    if (device != nullptr && side > 0.0f && fullSize > 0 &&
+        ShadowZoom::BottomPixelWorld(near4, xf, device->backBufferWidth, device->backBufferHeight, pixel))
+        texelsPerPixel = pixel / (side / static_cast<float>(fullSize));
+    const int32_t next = ShadowZoom::SelectShift(current, texelsPerPixel, fullSize);
+    if (next == current)
+        return;
+    g_shadowZoomShift.store(next, std::memory_order_relaxed);
+    if (g_shadowZoomLines < kShadowZoomMaxLines) {
+        ++g_shadowZoomLines;
+        std::fprintf(stderr, "[ShadowZoom] %d -> %d of %d (%.2f texels per bottom pixel at full size)\n",
+                     fullSize >> current, fullSize >> next, fullSize, static_cast<double>(texelsPerPixel));
+    }
+}
+
+}  // namespace
+
+// NOT RETAIL (ext.max_shadow_zoom): null = retail (the whole map).
+const int32_t* SunLight::_extShadowZoom = nullptr;
+
+int32_t SunLight::ExtShadowZoomShift() {
+    if (_extMaxShadowRes == nullptr || !*_extMaxShadowRes || _extShadowZoom == nullptr || *_extShadowZoom == 0)
+        return 0;
+    return g_shadowZoomShift.load(std::memory_order_relaxed);
+}
+
+bool SunLight::ExtTakeShadowHeld() {
+    const bool held = g_shadowHeldThisDraw;
+    g_shadowHeldThisDraw = false;
+    return held;
+}
 
 namespace {
 
@@ -899,6 +979,9 @@ void SunLight::AddDrawItems(const Scene& sceneRef, Renderer& rendererRef) const 
     // the retail combo (a rebuild is requested when it differs).
     if (_extMaxShadowRes != nullptr) ExtSyncMaxShadowRes(false);   // record + log; never a raise here
 
+    // NOT RETAIL (issue #253, counters only): the shadow group's share of pass 1.
+    const int64_t splitT0 = PassSplit::Begin();
+
     // ENDGAME B.3.5 caller batch: all six by-name doors here are DEFINED members
     // today and every receiver is a real class in this body's own signature, so
     // all six are member calls and the six `using` typedefs above them are gone.
@@ -907,6 +990,46 @@ void SunLight::AddDrawItems(const Scene& sceneRef, Renderer& rendererRef) const 
     //   GetSunCamera                              -> Graphics::SunLight, RETSLOT
     rendererRef.Graphics::Renderer::AddLight(this);
 
+    // EXT SEAM (NOT RETAIL, issue #253): ext.staggered_passes' shadow hold (SunLight.h). Only
+    // the group that draws the map (shaderDetail != 0: the main scene; the reflection's sun
+    // gathers no casters) and never for ext.eye_camera's view. A held frame opens the shadow
+    // group with the sun camera the map was rendered with, so DrawLight samples it with the
+    // matching matrix, and gathers nothing: DrawShadowMap keeps the map (ExtShadowHoldEmit).
+    StaggerHold::View now;
+    StaggerHold::Key key;
+    bool latch = false;
+    if (_extStaggerEvery != nullptr && rendererRef._shaderDetail != 0) {
+        const ::Graphics::Camera& view = rendererRef._drawGroups._data[0]._camera;
+        StaggerHold::FillView(now, &view._cameraToWorld, &view._projection);
+        key.a     = &sceneRef;
+        key.b     = _depthTarget;
+        key.c     = rendererRef._shaderDetail;
+        key.d     = (_depthTarget->Width() << 4) | (rendererRef._detailId & 0xf);
+        key.epoch = StaggerHold::Epoch();
+        // The box half-width is the sun frustum's side plane distance (GetSunCamera's `w`).
+        float halfWidth = HeldSunCamera()._frustum.planes[2].w;
+        if (halfWidth < 0.0f) halfWidth = -halfWidth;
+        const bool eyeDraw = _extShadowFitView != nullptr;
+        if (!eyeDraw && StaggerHold::ShouldHold(g_shadowHold, *_extStaggerEvery, StaggerHold::kShadowPhase,
+                                                rendererRef._frameIndex, key, now,
+                                                2.0f * halfWidth * kShadowMoveFraction)) {
+            g_shadowHeldThisDraw = true;
+            ++StaggerHold::g_counters.shadowHeld;
+            const int heldGroup = rendererRef.Graphics::Renderer::BeginDrawGroup(
+                _renderBuffer, view, HeldSunCamera(), static_cast<int32_t>(::Graphics::MaterialPass::Depth),
+                Bits(::Graphics::MaterialTypeMask::Opaque));
+            rendererRef.Graphics::Renderer::EndDrawGroup(heldGroup);
+            PassSplit::EndSun(splitT0);   // issue #253: a held frame's (small) shadow share
+            return;
+        }
+        g_shadowHeldThisDraw = false;
+        ++StaggerHold::g_counters.shadowRendered;
+        if (eyeDraw)
+            g_shadowHold.valid = false;
+        else
+            latch = true;   // after the sun camera below is made
+    }
+
     // `GetSunCamera` is a HIDDEN-RETSLOT member (B5-12): the one 0xd8
     // `Graphics::Camera` retail reserves at RSP+0x30 is this local, built from
     // the member's prvalue (C++17 guaranteed elision: one construction).
@@ -914,15 +1037,37 @@ void SunLight::AddDrawItems(const Scene& sceneRef, Renderer& rendererRef) const 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md §9): null unless
     // ext.eye_camera is drawing (selected at GameUpdateLoop::Draw step 7);
     // then the shadow fit uses its view. Otherwise retail's line, unchanged.
-    const ::Graphics::Camera sunCamera =
+    // EXT SEAM (NOT RETAIL, ext.max_shadow_zoom): the shift GetSunCamera snaps with; 0 = retail.
+    const int32_t zoomShift = ExtShadowZoomShift();
+    ::Graphics::Camera sunCamera =
         (_extShadowFitView != nullptr)
             ? ExtShadowFitSunCamera(*this, rendererRef, *_extShadowFitView)
             : this->::Graphics::SunLight::GetSunCamera(rendererRef);
 
+    // EXT SEAM (NOT RETAIL, ext.max_shadow_zoom, graphics/shadow_zoom.h): the box lands in the map's
+    // first 1 / 2^shift along x and y; the casters (DrawItemList) and DrawLight's sampling matrix both
+    // read this projection, so the map and its matrix match on every backend. The group that draws the
+    // map then picks the shift of the next frame from this view.
+    if (zoomShift != 0)
+        ShadowZoom::ScaleProjection(sunCamera._projection.m, zoomShift);
+    if (_extShadowZoom != nullptr && *_extShadowZoom != 0 && _extMaxShadowRes != nullptr && *_extMaxShadowRes &&
+        rendererRef._shaderDetail != 0)
+        ExtUpdateShadowZoom(_extShadowFitView != nullptr ? *_extShadowFitView
+                                                         : rendererRef._drawGroups._data[0]._camera,
+                            sunCamera, _depthTarget->Width());
+
+    // EXT SEAM (NOT RETAIL, issue #253): ext.staggered_passes keeps the camera this map is
+    // rendered with, for the frames that hold it.
+    if (latch) {
+        new (g_heldSunCameraBytes) ::Graphics::Camera(sunCamera);
+        StaggerHold::Latch(g_shadowHold, rendererRef._frameIndex, key, now);
+    }
+
     // Draw group ZERO's camera (`renderer+0x10` data, +0x08).
     const ::Graphics::Camera& sceneCam = rendererRef._drawGroups._data[0]._camera;
     const int group = rendererRef.Graphics::Renderer::BeginDrawGroup(
-        _renderBuffer, sceneCam, sunCamera, 1, 1u);
+        _renderBuffer, sceneCam, sunCamera, static_cast<int32_t>(::Graphics::MaterialPass::Depth),
+        Bits(::Graphics::MaterialTypeMask::Opaque));
 
     if (rendererRef._shaderDetail != 0) {                 // +0x3c
         sceneRef.Graphics::Scene::AddGlobalDrawItems(rendererRef);
@@ -931,6 +1076,7 @@ void SunLight::AddDrawItems(const Scene& sceneRef, Renderer& rendererRef) const 
     }
 
     rendererRef.Graphics::Renderer::EndDrawGroup(group);
+    PassSplit::EndSun(splitT0);   // issue #253
 }
 
 }  // namespace Graphics

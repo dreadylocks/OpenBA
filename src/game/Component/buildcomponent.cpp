@@ -41,29 +41,6 @@
 extern "C" void* g_pConstructionDemoSite;
 
 
-// ============================================================
-// Type ID globals needed by BuildComponent
-// ============================================================
-
-
-// ============================================================
-// BuildComponent::Shutdown (vtable slot [3], 0x140108D80)
-// ============================================================
-// Serializes BuildComponent fields via IO::Serializer.
-// Calls Component_Serialize for base class, then two versioned blocks:
-//   - Version 0: empty (just ctor/dtor)
-//   - Version 1: buildState, buildProgress, buildFlag,
-//     entityArray1 (IBP array with IsDerivedFrom check),
-//     entityArray2 (IBP array with IsDerivedFrom check)
-
-// ============================================================
-// BuildComponent::OnCreate (vtable slot [7], 0x140108CB0)
-// ============================================================
-// Removes component from the removal queue. Creates InternalBasePtr
-// from self, searches the removal queue at GameState+0xF0+0xD0.
-
-// 0x140017550 is Collection::Array<InternalPtr<T>>::Find (Collection.h; B9 RT).
-
 
 
 
@@ -72,7 +49,7 @@ extern "C" void* g_pConstructionDemoSite;
 //   (rebuild the worker/storage child lists and refresh build progress)
 // ============================================================
 // SLOT: vtable INDEX 6 (+0x30) — the one-shot OnAdded broadcast dispatched by
-// ComponentEntity_OnAddedPass (componententity.cpp:701) at EntityList_RegisterEntity
+// ComponentEntity::OnAddedPass (componententity.cpp) at EntityList::RegisterEntity
 // time, for components whose +0x20 bit 0 is set (BuildComponent's flags are 0x83, so
 // it qualifies). It is NOT a per-frame draw-tick: verified 2026-07-27, the function's
 // only xref is 0x140162290 == vtable_BuildComponent(0x140162260) + 0x30, and +0x40
@@ -85,10 +62,9 @@ extern "C" void* g_pConstructionDemoSite;
 // PickingComponent_RegisterMesh.
 // 0x140003110 was Collection::Array<void*>::SetSize(n, fill) monomorphised
 // into the exe (ENDGAME B.3.2 step 2) — converted at its call sites below.
-// Type-id VALUES. The .rdata globals are never seeded (ResolveAddr(Exe,.rdata)==NULL)
-// so we fall back to
-// the runtime type registry by name — otherwise block 1's IsDerivedFrom is guarded out
-// and the site's ModelComponent never gets appended to +0x58 (empty mesh list).
+// Type-id VALUES, latched from each class's TypeId() (LatchDrawTypeIds below) — a zero id
+// guards block 1's IsDerivedFrom out and the site's ModelComponent never gets appended
+// to +0x58 (empty mesh list).
 //   0x1401c7a88 = ModelDescription (checked on the found ModelComponent's +0x18 desc)
 //   0x1401c7a50 = ModelComponent   (block 2 collects these into +0x58)
 //   0x1401c7c10 = PickingComponent (block 2 collects these into +0x68) — CORRECTED
@@ -147,7 +123,8 @@ void BuildComponent::FillModelLists() {
     // set — and that caller is the whole insta-build completion path.
 
     // --- Stage 1: append the site's own ModelComponent (whose +0x18 ModelDescription
-    //     has a non-empty frame group) to the +0x58 mesh list / +0x68 storage list.
+    //     has a non-empty frame group) to the +0x58 mesh list and its PickingComponent
+    //     to the +0x68 picking list.
     if (_entity->FindComponent<ModelComponent>() != nullptr) {
         Description* objBase = _entity->FindComponent<ModelComponent>()->_description;
         ModelDescription* multi = (s_tid_ModelDesc &&
@@ -166,7 +143,7 @@ void BuildComponent::FillModelLists() {
     //     ModelComponent and PickingComponent of each into the two lists.
     if (_entity->FindComponent<MultiObjectComponent>() != nullptr) {
         MultiObjectComponent* multiObj = _entity->FindComponent<MultiObjectComponent>();
-        // LEFT: the child count is the low dword of the untyped +0x50 (MultiObjectComponent.h, COMP-d)
+        // the child count is children._size (+0x50, MultiObjectComponent.h)
         int jobCount = multiObj->children._size;
         for (int j = 0; j < jobCount; j++) {
             ComponentEntity* host = multiObj->children[j].Get();
@@ -226,21 +203,11 @@ void BuildComponent::FillModelLists() {
     if (wp != nullptr) {
         MultiObjectComponent* wp2 = static_cast<MultiObjectComponent*>(
             BC_FindComponentByType(_entity.Get(), s_tid_MultiObj));
-        // Retail: bc+0x4c = MultiObjectComponent+0x58 (the build-effort multiplier). In the
-        // standalone exe the lifecycle is inert, so +0x58 can stay 0 — which
-        // would clobber the default 1 set above and collapse the build target
-        // (matComp[0x30] * bc[0x4c]) to 0. Two downstream failures follow: (1) BC8_Target has
-        // to clamp it back to 1 for the mesh ramp, and (2) BuildComplete_Impl (the EntityUI
-        // page-routing predicate, retail 0x140109390) reads `totalRequired * bc[0x4c] <=
-        // bc[0x48]` == `0 <= 0` and reports the build COMPLETE the instant materials arrive
-        // (1->8) — flipping the dialog from the build page to the operational page while the
-        // building is still under construction (labor not yet done). Only adopt the
-        // value when it's a valid positive multiplier (same clamp State1Enter applies); keep
-        // the default 1 otherwise, so the target stays matComp[0x30] and routing stays "under
-        // construction" until the labor accumulator (bc+0x48) actually reaches it.
-        int wpMult = (int)wp2->multiCount;
-        if (wpMult > 0)
-            costMultiplier = wpMult;
+        // Retail: bc+0x4c = MultiObjectComponent+0x58 (the build-effort multiplier), copied
+        // with no test (the decompile's `*(int*)(param_1+0x4c) = (int)local_res8[0xb]`).
+        // The component's ctor sets 1 and the placement tools set the piece count (review
+        // F-175: the old clamp dated from when the component was an inert stub).
+        costMultiplier = static_cast<int>(wp2->multiCount);
     }
 
 }
@@ -291,20 +258,20 @@ static void BuildComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = BuildCtrlDispatch::table;
     if (t.count != 0) return;  // idempotent
-    // state 1: enter=State1Enter (spawner); per-frame=State1Update (materials -> req 8).
-    TableRegisterState(t, 1, &BuildState1Enter,
+    // state 1 GatherMaterials: enter=State1Enter (spawner); per-frame=State1Update (materials -> req 8).
+    TableRegisterState(t, BuildingState::GatherMaterials, &BuildState1Enter,
                        nullptr, &BuildState1Update, nullptr);
-    TableAddTransition(t, 8, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    // state 8: enter=State8Enter (mesh reset); per-frame=State8Update (progress -> frames,
+    TableAddTransition(t, BuildingState::Construct, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    // state 8 Construct: enter=State8Enter (mesh reset); per-frame=State8Update (progress -> frames,
     //          complete -> req 2); exit-transition=State8OneShot; 8->2 action=Finalize.
-    TableRegisterState(t, 8, &BuildState8Enter,
+    TableRegisterState(t, BuildingState::Construct, &BuildState8Enter,
                        nullptr, &BuildState8Update,
                        &BuildState8OneShot);
-    TableAddTransition(t, 2, &BuildState8To2Action);
-    TableAddTransition(t, 3, nullptr);
-    TableRegisterState(t, 2, nullptr, nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
+    TableAddTransition(t, BuildingState::Built, &BuildState8To2Action);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableRegisterState(t, BuildingState::Built, nullptr, nullptr, nullptr, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
 }
 static const bool s_buildStateTableBuilt = (BuildComponent_PopulateStateTable(), true);
 

@@ -15,15 +15,15 @@
 //   0x1400f8ff0  Tutorial::~Tutorial
 //
 // Everything here is teardown: array frees, BST frees, and one entity-removal
-// drain. The container-free leaves are shared with other subsystems, so they are
-// registered at their own retail addresses too rather than kept file-local.
+// drain. The container-free leaves are shared with other subsystems, so they have
+// external linkage rather than being kept file-local.
 //
 // Already ported elsewhere, called by name (B3R):
-//   0x1400c2ea0  MarkEntityForRemoval              (Action/exe_bodies.h)
+//   0x1400c2ea0  ComponentEntity::MarkForRemoval   (Entity/ComponentEntity.h)
 //   0x1400c38e0  EntityList::RemoveEntity          (Entity/EntityList.h)
-//   0x14000e320  WorkBase_TreeNodeFree_e320, kids +0x18/+0x20   (Work/exe_bodies.h)
-//   0x140014c30  WorkBase_TreeNodeFree_14c30, kids +0x10/+0x18  (Work/exe_bodies.h)
-//   0x140014b00  TradeWork_helper_14b00, kids +0x20/+0x28       (Player/exe_bodies.h)
+//   0x14000e320  WorkBase_TreeNodeFree, kids +0x18/+0x20        (Work/exe_bodies.h)
+//   0x140014c30  WorkBase_TreeNodeFree, kids +0x10/+0x18        (Work/exe_bodies.h)
+//   0x140014b00  Avl38FreeSubtree, kids +0x20/+0x28             (Player/exe_bodies.h)
 
 // ENDGAME B.3.2 step 2 (COLL-GAME sweep): every `MemFree(data); data = 0; one
 // qword over size+capacity = 0` triple below was a hand-inlined
@@ -36,9 +36,9 @@
 // the outer block. Trees ({root,count} pairs, 4-byte count store),
 // node chains and IBP payloads are NOT arrays and are untouched.
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
-#include "Action/exe_bodies.h"          // MarkEntityForRemoval
-#include "Player/exe_bodies.h"          // TradeWork_helper_14b00
-#include "Work/exe_bodies.h"            // WorkBase_TreeNodeFree_e320 / _14c30
+#include "Action/exe_bodies.h"
+#include "Player/exe_bodies.h"          // Avl38FreeSubtree
+#include "Work/exe_bodies.h"            // WorkBase_TreeNodeFree
 #include "options.h"         // Opt().teardownHeapCheck
 #include "redzone_alloc.h"   // RedzoneAlloc_FindCorruptBlockNative
 #include "collection/Collection.h"
@@ -215,7 +215,7 @@ void EntityList::Shutdown() {
     for (int32_t i = 0; i < masterArray._size; ++i) {
         Object::InternalPtr<ComponentEntity>* slot = &masterArray._data[i];
         ComponentEntity* entity = slot->Get();
-        if ((entity->_entityFlags >> 10 & 1) == 0) {
+        if ((entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
             slot->Get()->MarkForRemoval();   // 0x1400c2ea0
         }
         if (bracket && !bracketFired) {
@@ -284,8 +284,8 @@ void PlayerToolManager::Teardown() {
         set.root = nullptr;
         set.count = 0;
     };
-    freeSet(field_0x60);
-    freeSet(field_0x50);
+    freeSet(trackedEntities);
+    freeSet(pinnedToolDialogs);
 
     // Tool registry tree (+0x10): nodes carry an IBP payload at +0x10.
     IbpTree_Clear_2de90(&toolRegistry);
@@ -322,15 +322,15 @@ void WorkScheduler::Teardown() {
 
     // Tree at +0x120 whose nodes each own a sub-tree (kids +0x20/+0x28).
     {
-        WorkSchedulerBucketNode* root = field_0x120;
+        WorkSchedulerBucketNode* root = professionBucketRoot;
         if (root) {
-            TreeNodeFree_2ce60(&field_0x120, root->left);
-            TreeNodeFree_2ce60(&field_0x120, root->right);
+            TreeNodeFree_2ce60(&professionBucketRoot, root->left);
+            TreeNodeFree_2ce60(&professionBucketRoot, root->right);
             NodeSubTree_Clear_2cf30(root);
             MemFree(root);
         }
-        field_0x120 = nullptr;
-        field_0x128 = 0;
+        professionBucketRoot = nullptr;
+        professionBucketCount = 0;
     }
 
     // 15 tree headers of 0x10 bytes at +0x30, cleared back to front.
@@ -338,25 +338,25 @@ void WorkScheduler::Teardown() {
 
     // Tree at +0x20 (kids +0x18/+0x20).
     {
-        WorkSchedulerNode20* root = field_0x20;
+        WorkSchedulerNode20* root = unusedTreeRoot;
         if (root) {
-            WorkBase_TreeNodeFree(&field_0x20, root->left);
-            WorkBase_TreeNodeFree(&field_0x20, root->right);
+            WorkBase_TreeNodeFree(&unusedTreeRoot, root->left);
+            WorkBase_TreeNodeFree(&unusedTreeRoot, root->right);
             MemFree(root);
         }
-        field_0x20 = nullptr;
-        field_0x28 = 0;
+        unusedTreeRoot = nullptr;
+        unusedTreeCount = 0;
     }
 
     // Tree at +0x10 (kids +0x10/+0x18).
     {
-        WorkSchedulerCountNode* root = field_0x10.root;
+        WorkSchedulerCountNode* root = queueOrderTree.root;
         if (root) {
-            WorkBase_TreeNodeFree(&field_0x10.root, root->left);
-            WorkBase_TreeNodeFree(&field_0x10.root, root->right);
+            WorkBase_TreeNodeFree(&queueOrderTree.root, root->left);
+            WorkBase_TreeNodeFree(&queueOrderTree.root, root->right);
             MemFree(root);
         }
-        field_0x10.count = 0;
-        field_0x10.root = nullptr;
+        queueOrderTree.count = 0;
+        queueOrderTree.root = nullptr;
     }
 }

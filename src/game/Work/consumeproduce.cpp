@@ -53,38 +53,43 @@
 #include "Component/Description.h"
 #include "Action/CompleteTask.h"
 #include "Action/PathSearch.h"   // RawArray (PickBestDropTarget)
+#include "ext/registry.h"         // Ext::Fix().input_fetch_room
+#include "ext/input_fetch_room/input_fetch_room_rule.h"   // fix.input_fetch_room: the fetch count
+#include "ext/recipe_skip/recipe_skip.h"   // EXT SEAM (NOT RETAIL, RECIPESKIP.md): ext.recipe_skip
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the item limit test
+#include "ext/item_limits/item_limits.h"
 
 // ============================================================
 // Sub-functions, called by name (B3R; Work/Action/Component exe_bodies.h)
 // ============================================================
 //   slot 0x1401516b0 Object::Type::Serialize     RtObject_Type_Serialize (object/Type.h)
 //   0x1400f7100 Work::ValidateTask                 Work::ValidateTask (member)
-//   0x1400c5400 task list cleanup                  WorkBase_TaskListCleanup_c5400
-//   0x140002e10 FindComponent (DWORD_1401c80e0)    AttendanceComponent_GetJobHostComponent
+//   0x1400c5400 task list cleanup                  ActionStack::Clear (member)
+//   0x140002e10 FindComponent (DWORD_1401c80e0)    FindComponent<WorkPlaceComponent>
 //   0x14012c3f0 StatusIconComponent::SetFlag       (member)
 //   0x140119470 the weighted recipe pick           PickConsumeRecipe
-//   0x140122e20 InteractComponent node position    InteractNodePosition
+//   0x140122e20 InteractComponent node position    InteractComponent::NodePosition (member)
 //   0x14008d590 / 0x14012d5d0                      PickBestDropTarget / FindBestAdjacentCell
 //   0x140115e60 CitizenComponent::LongTermPlan     (member)
 //   0x14012cf10 StorageComponent::QueryCount       (member)
-//   0x1401193a0 ConsumeProduceAction_helper_93a0   WorkLeaf_ConsumeProduce_93a0
+//   0x1401193a0 ConsumeProduceAction_helper_93a0   ConsumeProduceComponent::CanProduce (member)
 //               (the caller reads the low byte, as retail's AL)
-//   0x14012b310 ConsumeProduceAction_helper_b310   WorkLeaf_ConsumeProduce_b310
+//   0x14012b310 ConsumeProduceAction_helper_b310   ResourceProduceComponent::RequestProduce (member)
 //   0x14009c480 Map::FillZones                     (member)
 //   0x1400bef70 SetupConsumeProduceWorkChain       WorkAct_ConsumeProduceCtor_bef70
 // Object::Internal ctor/dtor (IAT 0x140152768 / 0x140152770) and Work::Serialize
 // (0x1400f7400) are the real base classes. 0x1400032e0 / 0x1400021d0 are
-// the field_58 / field_68 members' SetSize.
+// the _slotCitizens / _spotStates members' SetSize.
 
 // ============================================================
 // Constructor (0x1400e9340)
 // Object::Internal::Internal() -> Work fields -> ConsumeProduce vtable + fields
 // ============================================================
-// The Work base init and the two stamps are the compiler's. field_48 (bool) and
-// field_4c/field_54 (ints) are NOT initialized by retail's ctor.
+// The Work base init and the two stamps are the compiler's. _outputBlocked (bool) and
+// _completedCycles/_notifyMessage (ints) are NOT initialized by retail's ctor.
 ConsumeProduce::ConsumeProduce()
     : Work(),
-      field_50(0) {        // Type; +0x58 / +0x68 are the two arrays' ctors
+      _notifyComponentType(0) {        // Type; +0x58 / +0x68 are the two arrays' ctors
 }
 
 // BaseDtor 0x1400e9190. The stamps (ConsumeProduce, then Work) and the `~Internal`
@@ -111,46 +116,34 @@ void ConsumeProduce::Persist(IO::Stream& stream) {
     // --- Serialize IBP array count (+0x60) ---
     // Use a local copy like the original does (original serializes into a stack local,
     // not directly into self->field_60). This avoids issues if ResizeIBPArray
-    // modifies field_58._size as a side-effect.
-    int ibpCount = field_58._size;
+    // modifies _slotCitizens._size as a side-effect.
+    int ibpCount = _slotCitizens._size;
     serializer.Serialize(ibpCount, nullptr);
 
     // If loading, resize the IBP array to match deserialized count.
     // 0x1400032e0 == Collection::Array<InternalPtr>::SetSize (kSpec_PtrZero).
     if (isLoading) {
-        field_58.SetSize(ibpCount);
+        _slotCitizens.SetSize(ibpCount);
     }
 
     // Serialize each InternalBasePtr in the array
-    Object::InternalPtr<CitizenComponent>* ibpArray = field_58._data;
+    Object::InternalPtr<CitizenComponent>* ibpArray = _slotCitizens._data;
 #ifdef _DEBUG
     if (ibpCount > 0 && ibpArray == nullptr) {
         printf("[ConsumeProduce::Serialize] BUG: ibpCount=%d but ibpArray=NULL! this=%p isLoading=%d field_58=%p field_58._size=%d\n",
-               ibpCount, (void*)this, (int)isLoading, (void*)field_58._data, field_58._size);
+               ibpCount, (void*)this, (int)isLoading, (void*)_slotCitizens._data, _slotCitizens._size);
     }
 #endif
     for (int i = 0; i < ibpCount; i++) {
         ibpArray[i].InternalBasePtr::Serialize(serializer);
 
-        // After deserialize, validate the entity type.
-        //
-        // GUARDED because standalone GENUINELY DIFFERS from retail here, not to paper
-        // over a faithful crash: in retail DAT_1401c7158 is always a live CitizenComponent
-        // type id, but in our build that .rdata slot is registered only when
-        // BANISHED_LIVE_CITIZENAI_CITID is set. That flag GRADUATED 2026-08-26 and is now
-        // default-on (kill-switch =0), so the common case is a live id — but the guard
-        // stays, because the kill-switch still produces a NULL slot and this is
-        // Serialize-side, which autostart never reaches, so a regression here would only
-        // ever surface as a save/load crash. See standalone/reg_citizenai_typeids.cpp.
-        //
-        // When the id is unavailable we KEEP the ref rather than clearing it. Retail's
-        // intent is "drop refs that are not citizen entities"; with no id we cannot tell,
-        // and these refs are citizens in the overwhelming majority, so clearing them would
-        // destroy live state — strictly worse than skipping a check we cannot perform.
-        // Same both-pointer-and-value shape as completetask.cpp's reader.
-        CitizenComponent* ptr = ibpArray[i].Get();
-        if (ptr != nullptr) {
-            bool valid = Object::IsDerivedFromNullSafe(ptr, CitizenComponent::TypeId());  // DAT_1401c7158
+        // After deserialize, validate the entity type (CitizenComponent::TypeId()); a ref
+        // that is not a citizen is cleared. Same both-pointer-and-value shape as
+        // completetask.cpp's reader.
+        // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+        // downcast to CitizenComponent*; the answer is the same.
+        if (!ibpArray[i].IsNull()) {
+            bool valid = Object::IsDerivedFromNullSafe(ibpArray[i], CitizenComponent::TypeId());  // DAT_1401c7158
             if (!valid) {
                 ibpArray[i] = nullptr;  // null out invalid refs
             }
@@ -158,7 +151,7 @@ void ConsumeProduce::Persist(IO::Stream& stream) {
     }
 
     // --- Serialize int array count (+0x70) ---
-    int intCount = field_68._size;
+    int intCount = _spotStates._size;
     serializer.Serialize(intCount, nullptr);
 
     // If loading, resize the int array.
@@ -167,26 +160,24 @@ void ConsumeProduce::Persist(IO::Stream& stream) {
     // left as the allocation found it, like retail. Safe: the resize runs only when
     // loading and the bulk int read below writes all intCount elements from the stream.
     if (isLoading) {
-        field_68.SetSize(intCount);
+        _spotStates.SetSize(intCount);
     }
 
     // Bulk-serialize the int array
     // Original: IO::Serializer::Serialize(serializer, count, intArrayPtr, name)
-    serializer.Serialize(intCount, field_68._data, nullptr);
+    serializer.Serialize(intCount, _spotStates._data, nullptr);
 
     // --- Serialize ConsumeProduce fields ---
-    serializer.Serialize(*reinterpret_cast<bool*>(&field_48), nullptr);   // LEFT: WORK:H8, byte_io candidate: retail 0x1400e911a / 0x1400e9126 hands &this+0x48 to slot 0x140152a58 = Serialize(bool&), the byte as retail's bool, which Execute compares raw; typed bool (tried, B11 -O2), Execute's `field_48 == 0` (cmpb $0x0 / jne) becomes cmpb $0x1 / je, which reads a loaded byte > 1 differently; the field stays uint8_t  // CAST-OK: byte_io (S4 ruling)
-    serializer.Serialize(field_4c, nullptr);    // int at +0x4C
-    RtObject::RtObject_Type_Serialize(&field_50, &serializer);            // Type at +0x50
-    serializer.Serialize(field_54, nullptr);    // int at +0x54
+    serializer.Serialize(*reinterpret_cast<bool*>(&_outputBlocked), nullptr);   // LEFT: WORK:H8, byte_io candidate: retail 0x1400e911a / 0x1400e9126 hands &this+0x48 to slot 0x140152a58 = Serialize(bool&), the byte as retail's bool, which Execute compares raw; typed bool (tried, B11 -O2), Execute's `_outputBlocked == 0` (cmpb $0x0 / jne) becomes cmpb $0x1 / je, which reads a loaded byte > 1 differently; the field stays uint8_t  // CAST-OK: byte_io (S4 ruling)
+    serializer.Serialize(_completedCycles, nullptr);    // int at +0x4C
+    RtObject::RtObject_Type_Serialize(&_notifyComponentType, &serializer);            // Type at +0x50
+    serializer.Serialize(_notifyMessage, nullptr);    // int at +0x54
 }
 
 // ============================================================
 // Helpers for Execute
 // ============================================================
 
-// Find a component by type ID on an entity (iterates component list at +0x30/+0x38).
-// Returns the component pointer, or nullptr if not found.
 // Find a DESCRIPTION by type id in an object's child list at +0x28 (count +0x30).
 //
 // This is NOT the same walk as ComponentEntity::FindComponent, and the difference is
@@ -227,16 +218,16 @@ static int FinalizeAction(ConsumeProduce* self, CitizenComponent** citizenIBP, i
     Profession* targetBuf;
     Profession* actionPtr = *self->GetTarget(&targetBuf);
 
-    citizen->statusFlags |= 4;
-    citizen->field_0x30 = priority;
-    citizen->field_0xB0 = 0;
+    citizen->statusFlags |= Bits(CitizenStatus::TaskDone);
+    citizen->lastWorkId = priority;
+    citizen->lastErrand = CitizenErrand::None;
 
     if (actionPtr == citizen->profession && priority >= 0) {
-        citizen->happinessFlags |= 0x20000;
+        citizen->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
     }
 
-    // Store citizen entity ref at self->field_58[slotIndex]
-    self->field_58[slotIndex] = *citizenIBP;
+    // Store citizen entity ref at self->_slotCitizens[slotIndex]
+    self->_slotCitizens[slotIndex] = *citizenIBP;
     return 2;
 }
 
@@ -253,10 +244,10 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
     CitizenBehavior* worldEntityList = gameWorld->m_citizenList;
 
     // --- Find InteractComponent on work entity ---
-    InteractComponent* posComp = field_10->FindComponent<InteractComponent>();
+    InteractComponent* posComp = _entity->FindComponent<InteractComponent>();
 
     // --- Find ConsumeProduceComponent (type 0x1401c7350) on work entity ---
-    ConsumeProduceComponent* smComp = field_10.Get()->FindComponent<ConsumeProduceComponent>();
+    ConsumeProduceComponent* smComp = _entity.Get()->FindComponent<ConsumeProduceComponent>();
 
     // --- Get ConsumeProduceDescription from the component's description (+0x18) ---
     Description* descBase = smComp->_description;
@@ -264,7 +255,7 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
     ConsumeProduceDescription* cpDesc = isDerived ? static_cast<ConsumeProduceDescription*>(descBase) : nullptr;
 
     // --- Find StorageLocationComponent (for storage slot lookup) ---
-    StorageLocationComponent* storageLoc = field_10.Get()->FindComponent<StorageLocationComponent>();
+    StorageLocationComponent* storageLoc = _entity.Get()->FindComponent<StorageLocationComponent>();
 
     // --- Check resource depletion (bVar6) ---
     // Get active product index from ConsumeProduce component
@@ -274,7 +265,14 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
     // The recipe array (+0x28, 0x28 stride)
     ConsumeProduceRecipe* recipes = cpDesc->_recipes;
 
-    if (smComp->consumeResourceId < 0) {
+    bool recipeSkipTested = false;   // EXT SEAM (NOT RETAIL): ext.recipe_skip answered, item limits included
+    if (smComp->consumeResourceId == -1 && ::Ext::Ext().recipe_skip &&
+        ::Ext::RecipeSkip::AllAtLimit(smComp, resourcesDepleted)) {
+        recipeSkipTested = true;
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/RECIPESKIP.md): the building only counts as depleted
+        // when EVERY recipe's material is at its limit; PickConsumeRecipe above left the others in the draw.
+        // (When the recipes cannot be read, the branch below is retail's own test.)
+    } else if (smComp->consumeResourceId < 0) {
         // Multi-product mode: check ALL products for depletion
         int productCount = cpDesc->_recipeCount;
         if (productCount > 0) {
@@ -300,14 +298,23 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
         resourcesDepleted = (demand <= supply);
     }
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): with ext.item_limits active for this town,
+    // a product at its own item limit counts as depleted too, in retail's shape (every recipe in the random
+    // mode, else the active one); retail's test above is untouched. With ext.recipe_skip's answer above, the
+    // item limits are already in it (a limited recipe is skipped, not a reason to stop).
+    if (!resourcesDepleted && !recipeSkipTested && Ext::ItemLimits::g_on) {
+        resourcesDepleted =
+            Ext::ItemLimits::RecipeAtLimitSlow(cpDesc, smComp->consumeResourceId < 0, activeProductIdx);
+    }
+
     // --- Find StatusIconComponent (type 0x1401c7e08) on work entity ---
-    StatusIconComponent* statusIcon = field_10->FindComponent<StatusIconComponent>();
+    StatusIconComponent* statusIcon = _entity->FindComponent<StatusIconComponent>();
 
     // Set active state = 2, enabled = resourcesDepleted
     statusIcon->SetFlag(2, resourcesDepleted ? '\x01' : '\0');   // 0x14012c3f0
 
     // --- Find ConsumeProduceComponent (type 0x1401c7350) for produce check ---
-    ConsumeProduceComponent* smComp2 = field_10->FindComponent<ConsumeProduceComponent>();
+    ConsumeProduceComponent* smComp2 = _entity->FindComponent<ConsumeProduceComponent>();
 
     // Check produce threshold
     uint64_t canProduce = smComp2->CanProduce();
@@ -334,16 +341,16 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
         }
 
         // --- Pick random empty output slot ---
-        uint32_t startSlot = gameWorld->m_random->Rand((uint32_t)field_58._size);
-        int totalSlots = field_58._size;
+        uint32_t startSlot = gameWorld->m_random->Rand((uint32_t)_slotCitizens._size);
+        int totalSlots = _slotCitizens._size;
         uint32_t slot = startSlot;
 
         if (totalSlots < 1) {
             return 1;
         }
 
-        // Find an empty slot (field_58[slot] == 0)
-        Object::InternalPtr<CitizenComponent>* slotCitizens = field_58._data;
+        // Find an empty slot (_slotCitizens[slot] == 0)
+        Object::InternalPtr<CitizenComponent>* slotCitizens = _slotCitizens._data;
         int attempts = 0;
         while (slotCitizens[slot] != nullptr) {
             slot++;
@@ -361,7 +368,7 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
         }
 
         // --- Find StorageComponent on work entity ---
-        StorageComponent* storage = field_10->FindComponent<StorageComponent>();
+        StorageComponent* storage = _entity->FindComponent<StorageComponent>();
 
         // --- Setup loop vars for product iteration ---
         ConsumeProduceRecipe* recipe = &recipes[activeProductIdx];   // the active recipe (0x28 stride)
@@ -468,19 +475,19 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
                 float searchPos[3] = { 0.0f, 0.0f, 0.0f };
 
                 // Get entity ref for pathfinding
-                ComponentEntity* entityRef = field_10.Get();
+                ComponentEntity* entityRef = _entity.Get();
 
                 // 0x1400e7eec: the drop target into [RBP-0x60]; 0x1400e7ef1 MOV RDI,[RBP-0x60]
                 // keeps it in RDI for the setup at 0x1400e837c.
                 ComponentEntity* foundEntity = nullptr;
                 worldEntityList->PickBestDropTarget(&foundEntity,
-                    (uint32_t)field_28, matEntity,
-                    available, '\x01', searchPos, &field_10);   // 0x14008d590
+                    (uint32_t)_cell, matEntity,
+                    available, '\x01', searchPos, &_entity);   // 0x14008d590
 
                 if (foundEntity != nullptr) {
                     // Check passability
-                    uint64_t passable = map->ValidateCell(0xe1f, (uint32_t)citizenCell,
-                                                             (uint32_t)field_28);
+                    uint64_t passable = map->ValidateCell(PathBits::Walk, (uint32_t)citizenCell,
+                                                             (uint32_t)_cell);
                     if ((char)passable == '\0') {
                         return 1;
                     }
@@ -527,11 +534,11 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
                         ::Object::InternalPtr<Action> pickup;
                         WorkAct_GatherRawMatCtor_bf790(
                             &pickup, &destEntityRef,
-                            field_20, &destEntity,
+                            _workId, &destEntity,
                             searchPos, &entityRef, terrainPos,
                             matEntity, available, slot, 0, '\x01', 0, 0);
 
-                        int priority = field_20;
+                        int priority = _workId;
                         return FinalizeAction(this, citizenIBP, priority, slot);
                     }
                 }
@@ -578,10 +585,15 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
                 if (by < 0) by = 0;
                 if (by >= mapSize) by = mapSize - 1;
 
+                // 0x1400e81f8-0x1400e823b: the input's RawMaterialDescription (RSI), read by
+                // the carry-room test below (its weight, +0x48).
+                RawMaterialDescription* rawMat2 = static_cast<RawMaterialDescription*>(
+                    FindDescriptionOnObject(matEntity2, RawMaterialDescription::TypeId()));
+
                 ComponentEntity* foundStorage = nullptr;
                 worldEntityList->PickBestDropTarget(&foundStorage,
                     mapSize * by + bx, matEntity2, 1, '\0', searchPos2,
-                    &field_10);   // 0x14008d590
+                    &_entity);   // 0x14008d590
 
                 if (foundStorage != nullptr) {
                     // Found storage -- check if it has the material available
@@ -594,18 +606,43 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
                         for (int fi = 0; fi < fSlotCount; fi++) {
                             if (fSlots[fi]._resource == matEntity2) {
                                 if (fi >= 0 && fSlots[fi]._count != fSlots[fi]._reserve) {
-                                    // Material available -- find storage on the citizen's entity
+                                    // Material available -- the citizen's own storage.
+                                    // 0x1400e85b6-0x1400e85ee: no room for one unit
+                                    // (capacity +0x38 - QueryCount < weight) -> replan.
+                                    StorageComponent* carry =
+                                        (*citizenIBP)->_entity->FindComponent<StorageComponent>();
+                                    if (carry->capacity - carry->QueryCount() < rawMat2->_weight) {
+                                        (*citizenIBP)->LongTermPlan();   // 0x1400e8686 -> 0x140115e60
+                                        return 2;
+                                    }
+
                                     StorageComponent* homeStorage2 =
                                         (*citizenIBP)->_entity->FindComponent<StorageComponent>();
 
                                     int hs2Count = homeStorage2->QueryCount();   // 0x14012cf10
-                                    if (hs2Count < 1) {
+                                    if (hs2Count >= 1) {
+                                        // 0x1400e867b JLE 0x1400e8717 not taken: already
+                                        // carrying something -> replan (0x1400e8683).
+                                        (*citizenIBP)->LongTermPlan();   // 0x140115e60
+                                        return 2;
+                                    }
+                                    // FIX input_fetch_room (NOT RETAIL, docs/retail_bugs.md §25): ask
+                                    // for what the workplace can take, not retail's -1 (a full carry
+                                    // the drop-off delivers whole or not at all); none fits -> this
+                                    // input is passed over like a store with nothing unreserved.
+                                    const int fetchCount = Ext::InputFetchRoom::FetchCount(
+                                        Ext::Fix().input_fetch_room, storage->capacity, storage->QueryCount(),
+                                        homeStorage2->capacity, hs2Count, rawMat2->_weight);
+                                    if (fetchCount == 0) {
+                                        break;
+                                    }
+                                    {
                                         // Storage empty -- set up path to fetch material
                                         ComponentEntity* fetchDest = foundStorage;
                                         Vector3Slot fetchPos;
                                         posComp->NodePosition(&fetchPos.v, 0, slot, nullptr);   // 0x140122e20
 
-                                        ComponentEntity* pathSrc = field_10.Get();
+                                        ComponentEntity* pathSrc = _entity.Get();
 
                                         // arg2 is the CITIZEN entity IBP, not the world entity
                                         // list. FindPath immediately does *(*arg2 + 0x278) to
@@ -622,11 +659,11 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
                                         ::Object::InternalPtr<Action> pickup;
                                         WorkAct_GatherRawMatCtor_bf790(
                                             &pickup, &pathCitizen,
-                                            field_20, &pathSrc,
+                                            _workId, &pathSrc,
                                             &fetchPos.v.x, &fetchDest, searchPos2,
-                                            matEntity2, -1, slot, 1, '\0', 0, 0);
+                                            matEntity2, fetchCount, slot, 1, '\0', 0, 0);   // retail -1 (0x1400e8785)
 
-                                        int priority2 = field_20;
+                                        int priority2 = _workId;
                                         return FinalizeAction(this, citizenIBP, priority2, slot);
                                     }
                                 }
@@ -641,12 +678,12 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
         // --- Third pass: check assigned positions for validity ---
         // Retail 0x1400e7840 bounds BOTH position loops below by *(int*)(self+0x70) — the
         // status INT ARRAY's own count (param_1[0xe]) — not by the citizen-slot count at
-        // +0x60 (param_1[0xc]). The port used field_58._size: a workplace with more worker slots
+        // +0x60 (param_1[0xc]). The port used _slotCitizens._size: a workplace with more worker slots
         // than produce positions (e.g. 20 vs 18) then read and WROTE statusArray[18..19],
         // which is the next heap block's boundary tag (+1 then +2 in its high dword, the
         // "free-list link with wrong high bits" teardown crash in the 800x10 stress run,
         // caught 2026-09-04 by a hardware watchpoint: Execute wrote 1, OnComplete wrote 2).
-        int totalPositions = (int)field_68._size;  // number of output positions (= int array count)
+        int totalPositions = (int)_spotStates._size;  // number of output positions (= int array count)
         uint32_t firstFreePos = 0xffffffff;
         int firstFreeIndex = -1;
         uint32_t freeCount = 0;
@@ -665,15 +702,15 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
             if (py >= mapSize) py = mapSize - 1;
             int posCell = py * mapSize + px;
 
-            // Check if position has status 2 but no structure (the cell's occupant, +0x08)
-            int* statusArray = field_68._data;
+            // Check if position is NeedsReset but has no structure (the cell's occupant, +0x08)
+            int* statusArray = _spotStates._data;
             MapCell* structBase = map->cells.GetData();
-            if (statusArray[posIdx] == 2 &&
+            if (static_cast<WorkSpotState>(statusArray[posIdx]) == WorkSpotState::NeedsReset &&
                 structBase[posCell].occupant == nullptr) {
-                statusArray[posIdx] = 0;
+                statusArray[posIdx] = static_cast<int32_t>(WorkSpotState::Available);
             }
 
-            if (statusArray[posIdx] == 0) {
+            if (static_cast<WorkSpotState>(statusArray[posIdx]) == WorkSpotState::Available) {
                 freeCount++;
                 if ((int)firstFreePos < 0) {
                     firstFreePos = (uint32_t)posIdx;
@@ -684,13 +721,13 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
 
         // If all positions are free, mark as not producing
         if (freeCount == (uint32_t)totalPositions) {
-            field_48 = 0;
+            _outputBlocked = 0;
         }
 
         // If no free position found, mark as producing
         if ((int)firstFreePos < 0) {
-            field_48 = 1;
-        } else if (field_48 == 0 && allInputsAvailable) {
+            _outputBlocked = 1;
+        } else if (_outputBlocked == 0 && allInputsAvailable) {
             goto setup_produce_action;
         }
 
@@ -713,7 +750,7 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
             ComponentEntity* structEntity = structBase2[checkCell].occupant.Get();   // +0x08
 
             if (structEntity != nullptr) {
-                if (structEntity != field_10.Get()) {
+                if (structEntity != _entity.Get()) {
                     // Found a different entity at this position -- its WorkComponent
                     WorkComponent* locComp = structEntity->FindComponent<WorkComponent>();
 
@@ -735,7 +772,7 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
     setup_produce_action:
         // --- Set up produce action ---
         // Find StatusIconComponent again and toggle state 3
-        StatusIconComponent* statusIcon2 = field_10->FindComponent<StatusIconComponent>();
+        StatusIconComponent* statusIcon2 = _entity->FindComponent<StatusIconComponent>();
         statusIcon2->SetFlag(3, !allInputsAvailable ? '\x01' : '\0');   // 0x14012c3f0
 
         if (allInputsAvailable) {
@@ -761,55 +798,55 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
             MapCell* srcCellStruct = &structBase3[citizenCell];
             MapCell* dstCellStruct = &structBase3[prodCellX * mapSize + prodCellY];
 
-            uint32_t srcMask = 1 << (dstCellStruct->terrainType & 0x1f);   // +0x29
-            uint32_t dstMask = 1 << (srcCellStruct->terrainType & 0x1f);
+            uint32_t srcMask = 1 << (static_cast<uint8_t>(dstCellStruct->terrainType) & 0x1f);   // +0x29
+            uint32_t dstMask = 1 << (static_cast<uint8_t>(srcCellStruct->terrainType) & 0x1f);
             uint32_t combined = srcMask | dstMask;
-            uint32_t passFlags = combined | 0xe1f;
+            uint32_t passFlags = combined | Bits(PathBits::Walk);
 
             if ((passFlags & dstMask) != 0 && (passFlags & srcMask) != 0 &&
-                ((combined & 0x1e0) != 0 ||
+                ((combined & Bits(PathBits::Zoneless)) != 0 ||
                  (srcCellStruct->zone != 0 &&   // +0x26
                   dstCellStruct->zone != 0 &&
                   srcCellStruct->zone == dstCellStruct->zone))) {
 
                 // Check if enough consume cycles have passed
                 char canFinish = '\0';
-                if (cpDesc->_i40 <= field_4c) {
+                if (cpDesc->_workRequired <= _completedCycles) {
                     canFinish = '\x01';
-                    field_4c -= cpDesc->_i40;
+                    _completedCycles -= cpDesc->_workRequired;
 
                     // Increment produce counter on ConsumeProduceComponent
-                    ConsumeProduceComponent* smComp3 = field_10->FindComponent<ConsumeProduceComponent>();
+                    ConsumeProduceComponent* smComp3 = _entity->FindComponent<ConsumeProduceComponent>();
                     smComp3->consumeState += 1;
                 }
 
                 // Create work action chain
                 CitizenComponent* citizenRef4 = *citizenIBP;
-                ComponentEntity* workEntityRef = field_10.Get();
-                // The tree's read of the qword at +0x50, truncated to int: field_50
-                int actionPriority = field_50;
+                ComponentEntity* workEntityRef = _entity.Get();
+                // The tree's read of the qword at +0x50, truncated to int: _notifyComponentType
+                int actionPriority = _notifyComponentType;
 
                 WorkAct_ConsumeProduceCtor_bef70(
                     &citizenRef4,
-                    field_20,
+                    _workId,
                     &workEntityRef,
                     &producePos.v.x,
                     produceHeading[0],
-                    field_10->_description,
+                    _entity->_description,
                     recipe->product,   // +0x10
                     (uint32_t)canFinish,
                     &actionPriority,
-                    (uint32_t)field_54,
+                    (uint32_t)_notifyMessage,
                     firstFreeIndex,
-                    cpDesc->_f44,
+                    cpDesc->_workTime,
                     (canFinish ? 0x8000 : 0) | ((firstFreePos | 0x100) << 8) | slot);
 
                 // Update status array for the position
                 if (canFinish != '\0') {
-                    field_68[(int)firstFreePos] = 1;
+                    _spotStates[(int)firstFreePos] = static_cast<int32_t>(WorkSpotState::InUse);
                 }
 
-                int priority3 = field_20;
+                int priority3 = _workId;
                 return FinalizeAction(this, citizenIBP, priority3, slot);
             }
         }
@@ -825,7 +862,7 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
         (void)0;
     }
 
-    // ResetProductionState IS 0x14012b310, and b310 is not a passive "reset": it drives
+    // RequestProduce IS 0x14012b310, and b310 is not a passive "reset": it drives
     // the ResourceProduce state machine 13 -> 14 (PAUSED). State 14's enter calls
     // SetAccepting(wpc, false), which raises the "work is disabled at this location"
     // sign AND evicts the entire worker roster — permanently, because state 14 has no
@@ -860,37 +897,37 @@ int ConsumeProduce::Execute(CitizenComponent** citizenIBP, System::Time* /*conte
 // OnComplete (0x1400e77c0) -- vtable slot 6
 // Stores null IBP into the assigned citizen slot, updates state tracking.
 // param4 encodes: bits [6:0] = slot index, bit 15 = update int array,
-//   bits [14:8] = int array index, bit 16 = increment field_4c
+//   bits [14:8] = int array index, bit 16 = increment _completedCycles
 // ============================================================
 int ConsumeProduce::OnComplete(CitizenComponent** /*param2*/, ComponentEntity** /*param3*/, int arg3) {
     const uint32_t param4 = static_cast<uint32_t>(arg3);
     // Clear the citizen assignment: store null IBP into slot
     uint32_t slotIdx = param4 & 0x7F;
-    field_58[slotIdx] = nullptr;   // the InternalBasePtr ctor with null
+    _slotCitizens[slotIdx] = nullptr;   // the InternalBasePtr ctor with null
 
-    // If bit 15 set, mark the int array slot as state 2 (completed)
+    // If bit 15 set, mark the int array slot as state 2 (NeedsReset, completed)
     if ((param4 >> 15) & 1) {
-        int* intArray = field_68._data;
+        int* intArray = _spotStates._data;
         uint32_t intIdx = (param4 >> 8) & 0x7F;
         // TEARDOWN_WILD_WRITE.md: retail (0x1400e77c0) stores this 2 unbounded, and a
         // 4-mod-8 store of a 2 past a small int array is exactly the teardown damage.
         // Report an index past the array's own count BEFORE the faithful store below,
         // with everything needed to say how the index and the array came apart.
-        if ((int)intIdx >= field_68._size || slotIdx >= (uint32_t)field_58._size) {
+        if ((int)intIdx >= _spotStates._size || slotIdx >= (uint32_t)_slotCitizens._size) {
             std::fprintf(stderr,
                 "[WILDWRITE] ConsumeProduce::OnComplete OUT OF RANGE: work=%p entity=%p "
                 "workId=%d param4=0x%x -> posIdx=%u (count %d, cap %d, array %p) "
                 "slotIdx=%u (count %d)\n",
-                (void*)this, field_10.Get(), field_20, param4, intIdx,
-                field_68._size, field_68._capacity, (void*)intArray, slotIdx, field_58._size);
+                (void*)this, _entity.Get(), _workId, param4, intIdx,
+                _spotStates._size, _spotStates._capacity, (void*)intArray, slotIdx, _slotCitizens._size);
             RedzoneAlloc_PrintBacktrace("ConsumeProduce::OnComplete");
         }
-        intArray[intIdx] = 2;
+        intArray[intIdx] = static_cast<int32_t>(WorkSpotState::NeedsReset);
     }
 
     // If bit 16 set, increment the produce counter
     if (param4 & 0x10000) {
-        field_4c += 1;
+        _completedCycles += 1;
     }
 
     return 0;
@@ -916,10 +953,10 @@ int ConsumeProduce::OnCancel(CitizenComponent** param2, ComponentEntity** param3
 // Iterates assigned citizens in the IBP array, clears their task state.
 // ============================================================
 int ConsumeProduce::Cleanup() {
-    int count = field_58._size;
+    int count = _slotCitizens._size;
     if (count <= 0) return 0;
 
-    Object::InternalPtr<CitizenComponent>* ibpArray = field_58._data;
+    Object::InternalPtr<CitizenComponent>* ibpArray = _slotCitizens._data;
 
     for (int i = 0; i < count; i++) {
         if (ibpArray[i] == nullptr) continue;
@@ -939,13 +976,13 @@ int ConsumeProduce::Cleanup() {
 // Returns: 1 = all valid, 0 = some invalid (with cleanup).
 // ============================================================
 int ConsumeProduce::Validate() {
-    int count = field_58._size;
+    int count = _slotCitizens._size;
     if (count <= 0) {
         // No assigned citizens -- return valid
         return 1;
     }
 
-    Object::InternalPtr<CitizenComponent>* ibpArray = field_58._data;
+    Object::InternalPtr<CitizenComponent>* ibpArray = _slotCitizens._data;
     bool allValid = true;
     int validCount = 0;
     int* tempTypes = nullptr;  // dynamic array of type IDs per valid citizen
@@ -1004,8 +1041,8 @@ int ConsumeProduce::Validate() {
 
     // If some citizens were invalidated, update the int array state
     if (!allValid) {
-        int* intArray = field_68._data;
-        int intCount = field_68._size;
+        int* intArray = _spotStates._data;
+        int intCount = _spotStates._size;
         for (int k = 0; k < intCount; k++) {
             // Check if this slot's type is still present in valid citizens
             bool found = false;
@@ -1016,9 +1053,9 @@ int ConsumeProduce::Validate() {
                 }
             }
             if (!found) {
-                // No valid citizen handles this slot -- mark as needs-redo
-                if (intArray[k] == 1) {
-                    intArray[k] = 2;
+                // No valid citizen handles this slot -- mark it NeedsReset
+                if (static_cast<WorkSpotState>(intArray[k]) == WorkSpotState::InUse) {
+                    intArray[k] = static_cast<int32_t>(WorkSpotState::NeedsReset);
                 }
             }
         }
@@ -1030,14 +1067,14 @@ int ConsumeProduce::Validate() {
 
 // ============================================================
 // GetTarget (0x1400e8fb0) -- vtable slot 10
-// Returns the target position from the entity's position component.
+// Returns the workplace's profession (WorkPlaceComponent +0x48).
 // Hidden return ptr ABI: RCX=self, RDX=retbuf
 // ============================================================
 Profession** ConsumeProduce::GetTarget(Profession** retbuf) {
     // CheckPtr on the entity IBP at +0x10
 
     // Find the WorkPlaceComponent (type 0x1401c80e0) on the entity
-    WorkPlaceComponent* workPlace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workPlace = _entity->FindComponent<WorkPlaceComponent>();
 
     // CheckPtr on the found component
 
@@ -1048,14 +1085,15 @@ Profession** ConsumeProduce::GetTarget(Profession** retbuf) {
 }
 
 // Slot11 (+0x58) — retail 0x14002a0f0 is `return 0 < *(int*)(self + 0x60)` (the shared
-// body ClearStorage also uses: tree count at +0x60, not the +0x50 the generic
-// Work_Slot11_HasActiveTasks reads). Was pinned to 0 by Work_SlotRet0 (2026-09-05).
+// body ClearStorage also uses: tree count at +0x60, not the +0x50 the shared GetPriority
+// 0x140029860 reads). Was pinned to 0 by Work_SlotRet0 (2026-09-05).
 int ConsumeProduce::GetPriority() {
-    return field_58._size > 0 ? 1 : 0;
+    return _slotCitizens._size > 0 ? 1 : 0;
 }
 
-// Slot12 (+0x60) — retail 0x1400e9010, this class's own `RET 0` (every other Work
-// table shares 0x140006b10). The same behaviour; declared so the table matches.
+// Slot12 (+0x60) — retail 0x1400e9010, this class's own `RET 0` (LocationWork and Pickup
+// have their own [12] too; the other Work tables share 0x140006b10). The same behaviour;
+// declared so the table matches.
 void ConsumeProduce::Slot12(int /*version*/) {}
 
 // ============================================================

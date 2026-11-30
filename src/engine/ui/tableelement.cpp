@@ -4,7 +4,7 @@
 //
 // `??_7TableElement@UI@@6B@` (retail 0x180159260):
 //
-//   0  vector deleting dtor  0x180079600  -> deleting_dtor.cpp row (this batch)
+//   0  vector deleting dtor  0x180079600  -> the compiler's
 //   1  TypeName              0x1800792d0  here
 //   2  Type                  0x1800792b0  here
 //   4  ComputeSize           0x18011df60  here
@@ -14,34 +14,31 @@
 // plus ??0TableElement (0x18011e2f0) and ??1TableElement (0x18011e2a0).
 //
 // NOT HERE: `?GetRowHeight@` (0x18011e090) and `?GetColumnWidth@`
-// (0x18011e1a0) — both on the UI non-slot callee list; ComputeSize reaches
-// them by address. `?SetChild@` / `?SetSize@` are lane E's, in
-// widgets_layout.cpp.
+// (0x18011e1a0) — members in element_bodies_b5.cpp; ComputeSize calls
+// them by name. `?SetChild@` / `?SetSize@` are in widgets_layout.cpp.
 //
 // ---------------------------------------------------------------------------
 // LAYOUT (src/engine/ui/TableElement.h, every offset already pinned there
 // by the three exported mutators; the ctor at 0x18011e2f0 confirms them and
 // adds the one it did not have):
 //
-//   +0xC0  _rowCount  int32   ?GetRowCount@    0x180079450
-//   +0xC4  _colCount  int32   ?GetColumnCount@ 0x180079460
-//   +0xC8  _spacing   int32   the gap inserted between two NON-EMPTY rows or
-//                             columns — ctor 0, and the field TableElement.h
-//                             did not name
-//   +0xD0  _rowSizes  Collection::Array<int32>
-//   +0xE0  _colSizes  Collection::Array<int32>
+//   +0xC0  _rowCount     int32   ?GetRowCount@    0x180079450
+//   +0xC4  _columnCount  int32   ?GetColumnCount@ 0x180079460
+//   +0xC8  _spacing      int32   the gap inserted between two NON-EMPTY rows or
+//                                columns — ctor 0, and the field TableElement.h
+//                                did not name
+//   +0xD0  _rowSizes     Collection::Array<int32>
+//   +0xE0  _columnSizes  Collection::Array<int32>
 //
 // sizeof == 0xF0 (deleting dtor `MOV EDX,0xf0`). ~TableElement destroys
-// _colSizes FIRST and then _rowSizes — reverse declaration order, as C++
+// _columnSizes FIRST and then _rowSizes — reverse declaration order, as C++
 // requires — through the shared `~Array` copy at 0x18001c750.
 //
 // The CELLS are UI::Element::_children itself (+0xA0), indexed
-// `_colCount * row + col`; there is no second array.
+// `_columnCount * row + col`; there is no second array.
 //
 // ENDGAME B.3.6 block C4: the layout is the real class in src/engine/ui/
-// TableElement.h. Every slot body below is a MEMBER; each registered door is a
-// one-line QUALIFIED delegation; ctor/dtor stay DOORS. RULE B6-5: the vtable
-// and type-info record are cached in namespace-scope std::atomic slots.
+// TableElement.h. Every slot body below is a MEMBER.
 // ============================================================================
 
 #include <new>
@@ -54,7 +51,7 @@ using namespace rtui;
 namespace {
 
 // `?GetRowHeight@` (0x18011e090) / `?GetColumnWidth@` (0x18011e1a0) — declared
-// on the class, bodies still element_bodies_b5.cpp's doors (fragment pass).
+// on the class, bodies in element_bodies_b5.cpp.
 
 }  // namespace
 
@@ -71,7 +68,7 @@ namespace UI {
 // contributing a gap.
 // ---------------------------------------------------------------------------
 void TableElement::ComputeSize() {
-    if ((_flags & kFlagNeedsSizeCalc) == 0) return;
+    if ((_flags & UI::kElementFlagNeedsSizeCalc) == 0) return;
 
     _layoutWidth  = 0;     // one qword store
     _layoutHeight = 0;
@@ -100,7 +97,7 @@ void TableElement::ComputeSize() {
         }
     }
 
-    _flags &= ~kFlagNeedsSizeCalc;
+    _flags &= ~UI::kElementFlagNeedsSizeCalc;
 }
 
 // ---------------------------------------------------------------------------
@@ -124,17 +121,27 @@ void TableElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t bo
     const int32_t aw = (right  - _rightPad)  - px;
     const int32_t ah = (bottom - _bottomPad) - py;
 
-    if ((_flags & kFlagStretchX) != 0) w = aw;
-    if ((_flags & kFlagStretchY) != 0) h = ah;
+    if ((_flags & UI::kElementFlagAlignArg1) != 0) w = aw;
+    if ((_flags & UI::kElementFlagAlignArg2) != 0) h = ah;
 
     switch (align) {
-        case 1: case 4: case 7: px = ((aw >> 1) - (w >> 1)) + px; break;
-        case 2: case 5: case 8: px = (right - _rightPad) - w; break;
+        case ElementDescription::TopCenter:
+        case ElementDescription::MidCenter:
+        case ElementDescription::BottomCenter:
+            px = ((aw >> 1) - (w >> 1)) + px;
+            break;
+        case ElementDescription::TopRight:
+        case ElementDescription::MidRight:
+        case ElementDescription::BottomRight:
+            px = (right - _rightPad) - w;
+            break;
         default: break;
     }
-    if (align > 2) {
-        if (align < 6)      py = ((ah >> 1) - (h >> 1)) + py;
-        else if (align < 9) py = (bottom - _bottomPad) - h;
+    if (align > ElementDescription::TopRight) {
+        if (align < ElementDescription::BottomLeft)
+            py = ((ah >> 1) - (h >> 1)) + py;
+        else if (align <= ElementDescription::BottomRight)
+            py = (bottom - _bottomPad) - h;
     }
 
     _layoutRight  = px + w;
@@ -149,7 +156,7 @@ void TableElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t bo
         for (int32_t c = 0; c < _columnCount; ++c) {
             const int32_t colW = _columnSizes._data[c];
             Element* cell = _children[_columnCount * r + c];
-            if (cell != nullptr && (cell->_flags & kFlagHidden) == 0)
+            if (cell != nullptr && (cell->_flags & UI::kElementFlagHidden) == 0)
                 cell->ComputeLayout(cellLeft, cellTop, colW + cellLeft, cellTop + rowH);
             cellLeft += colW;
             if (colW > 0) cellLeft += _spacing;
@@ -166,13 +173,13 @@ void TableElement::Draw(SpriteContext& context, uint8_t alpha) const {
     if (Element* border = _border)
         border->Draw(context, alpha);
 
-    if ((_flags & kFlagDimColor) != 0) alpha >>= 1;
+    if ((_flags & UI::kElementFlagDimColor) != 0) alpha >>= 1;
 
     for (int32_t r = 0; r < _rowCount; ++r) {
         int32_t cols = _columnCount;
         for (int32_t c = 0; c < cols; ++c) {
             Element* cell = _children[cols * r + c];
-            if (cell != nullptr && (cell->_flags & kFlagHidden) == 0)
+            if (cell != nullptr && (cell->_flags & UI::kElementFlagHidden) == 0)
                 cell->Draw(context, alpha);
             cols = _columnCount;
         }

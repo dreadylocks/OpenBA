@@ -32,9 +32,7 @@
 #include "Dialog/introsort24.h"   // FUN_14001e7c0's introsort core
 
 // FUN_140018020(ExternalPtr<Profession>*, Serializer*) -- typed ExternalPtr
-// serialize. The address is registered to this body (address_registry.cpp); it
-// is called directly (the old lazily-resolved pointer, a non-atomic first-call
-// cache on the loader thread, B6-5, resolved to it).
+// serialize: the ::Object::SerializeExternal<Profession> calls in Serialize below.
 
 // ============================================================
 // ProfessionList::ProfessionList
@@ -43,8 +41,8 @@
 // External() and the 0x14015ef50 stamp are the compiler's; then zero all fields.
 ProfessionList::ProfessionList() {
     // +0x20 professions: Collection::Array() is the three zero stores.
-    field_0x30 = nullptr;
-    field_0x38 = nullptr;
+    laborerProfession = nullptr;
+    builderProfession = nullptr;
     childProfession = nullptr;
     studentProfession = nullptr;
 }
@@ -96,8 +94,8 @@ bool ProfessionList::Serialize(IO::Stream& stream) {
     IO::Serializer serializer(stream, 0);
 
     // Serialize four ExternalPtr<Profession> references
-    ::Object::SerializeExternal<Profession>(serializer, field_0x30);         // +0x30
-    ::Object::SerializeExternal<Profession>(serializer, field_0x38);         // +0x38
+    ::Object::SerializeExternal<Profession>(serializer, laborerProfession);         // +0x30
+    ::Object::SerializeExternal<Profession>(serializer, builderProfession);         // +0x38
     ::Object::SerializeExternal<Profession>(serializer, childProfession);    // +0x40
     ::Object::SerializeExternal<Profession>(serializer, studentProfession);  // +0x48
     return true;
@@ -109,11 +107,10 @@ bool ProfessionList::Serialize(IO::Stream& stream) {
 // Iterates every Profession external in the ExternalFactory (TypeInfo_Profession
 // @ 0x1401c5a98), pushes each with the player-selectable flag (+0x4e) set into
 // the dynamic array at +0x20/+0x28/+0x2c (grow ×3), then sorts ascending by the
-// profession's sort priority (+0x48) — FUN_14001e7c0 is an introsort on that key;
-// an insertion sort gives the same ordering (N ≈ a dozen professions).
+// profession's sort priority (+0x48) — FUN_14001e7c0, an introsort on that key
+// (IntroSort24::Sort, Dialog/introsort24.h).
 //
-// Called from GameUpdateLoop::Startup (gameupdateloop.cpp resolves exe 0x1400a90a0
-// via fn_ProfessionList_Startup — registered for standalone below). Without it the
+// Called from GameUpdateLoop::Startup (gameupdateloop.cpp, by name). Without it the
 // array stays empty (count 0) and every profession-array consumer (TownHallUI
 // General/Professions tabs, ProfessionUI) sees zero professions and shows blank.
 //
@@ -154,7 +151,7 @@ void ProfessionList::Startup() {
     if (professions.GetSize() >= 2)
         IntroSort24::Sort(professions.GetData(), professions.GetSize(),
                       [](Profession* const* a, Profession* const* b) {
-                          return (*a)->field48 < (*b)->field48;   // +0x48
+                          return (*a)->sortPriority < (*b)->sortPriority;   // +0x48
                       });
 
 #ifdef _DEBUG

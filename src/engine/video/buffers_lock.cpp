@@ -70,14 +70,29 @@
 // `deviceSingleton` is the ADDRESS OF the exported `?_singleton@Device@Video@@`
 // slot, not the Device itself — the re-read above is the whole reason it is
 // passed as a slot pointer and not as an already-loaded `Device*`.
-void RtVideoDeviceLock(Video::Device** deviceSingleton) {
+// The four bodies are the lock's primitives: Device.h declares what each acquires / releases, and
+// clang's thread-safety analysis takes them on trust (it cannot equate the re-read `d` with the slot).
+// EXT SEAM (NOT RETAIL, Device.h _extLockWaiters): the acquire, counted as a waiter while it
+// blocks when the extension asked for the count. Null (the faithful profile): retail's one call.
+static inline void AcquireCounted(Video::Device* d) NO_THREAD_SAFETY_ANALYSIS {
+    std::atomic<int32_t>* const waiters = Video::Device::_extLockWaiters;
+    if (waiters == nullptr) {
+        Platform::MutexLock(&d->lock);                // EnterCriticalSection
+        return;
+    }
+    waiters->fetch_add(1, std::memory_order_relaxed);
+    Platform::MutexLock(&d->lock);
+    waiters->fetch_sub(1, std::memory_order_relaxed);
+}
+
+void RtVideoDeviceLock(Video::Device** deviceSingleton) NO_THREAD_SAFETY_ANALYSIS {
     Video::Device* d = *deviceSingleton;
-    Platform::MutexLock(&d->lock);                    // EnterCriticalSection
+    AcquireCounted(d);                                // EnterCriticalSection
     d->lockOwnerThreadId = Platform::CurrentThreadId();   // GetCurrentThreadId
     d->lockRecursionCount += 1;
 }
 
-void RtVideoDeviceUnlock(Video::Device** deviceSingleton) {
+void RtVideoDeviceUnlock(Video::Device** deviceSingleton) NO_THREAD_SAFETY_ANALYSIS {
     Video::Device* d = *deviceSingleton;   // retail re-reads
     d->lockRecursionCount -= 1;
     if (d->lockRecursionCount == 0)
@@ -120,14 +135,14 @@ void RtVideoDeviceUnlock(Video::Device** deviceSingleton) {
 // Note the predicate: retail tests the ZF from the DEC (depth != 0), which is
 // the same as comparing the decremented value with zero. Reproduced as such.
 // ============================================================================
-void RtVideoDeviceLockThis(Video::Device* d) {
-    Platform::MutexLock(&d->lock);                    // EnterCriticalSection
+void RtVideoDeviceLockThis(Video::Device* d) NO_THREAD_SAFETY_ANALYSIS {
+    AcquireCounted(d);                                // EnterCriticalSection
     uint32_t tid = Platform::CurrentThreadId();       // GetCurrentThreadId
     d->lockRecursionCount += 1;
     d->lockOwnerThreadId = tid;
 }
 
-void RtVideoDeviceUnlockThis(Video::Device* d) {
+void RtVideoDeviceUnlockThis(Video::Device* d) NO_THREAD_SAFETY_ANALYSIS {
     d->lockRecursionCount -= 1;
     if (d->lockRecursionCount == 0)
         d->lockOwnerThreadId = 0xFFFFFFFFu;

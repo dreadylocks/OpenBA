@@ -28,7 +28,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "system/Value.h"   // ENDGAME B.3.4b System caller batch
 #include "Component/exe_bodies.h"
-#include "Work/exe_bodies.h"   // WorkBase_TreeNodeFree_e320
+#include "Work/exe_bodies.h"   // WorkBase_TreeNodeFree (0x14000e320)
 #include "system/MemoryAllocator.h"
 #include "Component/CitizenComponent.h"   // B4 S4 RT2: InternalPtr<CitizenComponent>::Get() needs the class complete
 
@@ -362,8 +362,8 @@ void TradeComponent::OnAdded() {
     CitizenBehavior* worldMgr = GameUpdateLoop::_singleton->m_citizenList;
 
     // Add to the trading-post list at +0x30
-    int currentCount = worldMgr->field_0x30._size;
-    worldMgr->field_0x30
+    int currentCount = worldMgr->tradePosts._size;
+    worldMgr->tradePosts
         .SetSizeFill(currentCount + 1, &entityPtr);
 
     Setup();   // 0x14005c220
@@ -392,7 +392,7 @@ void TradeComponent::OnRemove() {
     CitizenBehavior* worldMgr = GameUpdateLoop::_singleton->m_citizenList;
 
     // Unregister the entity from the trading-post list at +0x30
-    worldMgr->field_0x30.Remove(entityPtr);   // 0x140002cc0
+    worldMgr->tradePosts.Remove(entityPtr);   // 0x140002cc0
 }
 // [13] 0x14005c140 / [14] 0x14005c000 — the work-enable pair; they go together (a
 // live query over a stub toggle reports a state nothing can change). Neither
@@ -427,9 +427,8 @@ void TradeComponent::Command(int /*command*/) {
         TradeWork* work = nullptr;
         // MemAlloc(0x58, 8) + the from-entity TradeWork ctor 0x1400f6ea0, as retail.
         // ENDGAME B.3.8 MI-B: the REAL TradeWork (Work/TradeWork.h) — its default ctor
-        // runs TradeWork_ResolveFuncs (the reason the hand build had to call it) and
         // zeroes +0x48/+0x50, the compiler stamps its table, and Work::InitFromEntity is
-        // Work_Ctor25's body (0x1400f72e0). No more read-back of 0x140161a10.
+        // Work_Ctor25's body (0x1400f72e0).
         void* mem = System::MemoryAllocator::MemAlloc(0x58, 8);
         if (mem) {
             ComponentEntity* entityIBP = _entity.Get();

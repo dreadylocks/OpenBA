@@ -7,7 +7,7 @@
 // (Build/Sharp<Kit>_<px>Sheet.rsc). This provider builds the same four when
 // the factory's disk lookup misses on any of their paths:
 //   1. the base font (Font/<Kit>.rsc) is FindOrLoaded, as sharp_ui.cpp does;
-//      it must be the game's face (UI::Font::_string20 == FrancophilSans) --
+//      it must be the game's face (UI::Font::_fontName == FrancophilSans) --
 //      a translation mod's font keeps sharp_ui's retail draw;
 //   2. the codepoints are the base sheet's sprite names ("c65"), in sprite
 //      order, so the variant's glyph i IS the base's glyph i and the base's
@@ -97,13 +97,25 @@ bool FaceOk() {
     return c.faceOk;
 }
 
-// The rasterised glyphs for (kit, px), from the cache or GDI. `cps` is the
-// base sheet's codepoint list; null on failure (logged).
+// The rasterised glyphs for (kit, px), from the cache or RasterizeFont (font_raster.h).
+// `cps` is the base sheet's codepoint list; null on failure (logged).
 const RasterFont* Rasterised(int32_t kit, int32_t px, const std::vector<int32_t>& cps, bool& fromCache) {
     Cache& c = G();
     const auto key = std::make_pair(kit, px);
     auto it = c.fonts.find(key);
-    if (it != c.fonts.end()) { fromCache = true; return &it->second; }
+    if (it != c.fonts.end()) {
+        // A hit only for the same codepoint list (review F-231 / F-235): a mod reload can bring a
+        // base font with another glyph set, and BuildVariant indexes glyphs by the base's sprite
+        // count.
+        bool same = it->second.glyphs.size() == cps.size();
+        for (size_t i = 0; same && i < cps.size(); ++i)
+            same = it->second.glyphs[i].codepoint == cps[i];
+        if (same) {
+            fromCache = true;
+            return &it->second;
+        }
+        c.fonts.erase(it);
+    }
     fromCache = false;
     RasterFont rf;
     std::string why;
@@ -117,7 +129,7 @@ const RasterFont* Rasterised(int32_t kit, int32_t px, const std::vector<int32_t>
     return &c.fonts.emplace(key, std::move(rf)).first->second;
 }
 
-// Builds the four objects of one variant; returns the one `want` names
+// Builds the four objects of one variant; returns the one `vp.part` names
 // ("resource" / "material" / "texture" / "sheet"), every other one
 // registered. Null when anything is missing (logged).
 Object::External* BuildVariant(const VariantPath& vp) {
@@ -126,9 +138,9 @@ Object::External* BuildVariant(const VariantPath& vp) {
 
     UI::Font* const base = LoadAs<UI::Font>(names.baseFontPath.c_str());
     if (base == nullptr) { std::fprintf(stderr, "[ExtRes] font %s: base %s not loaded\n", names.file.c_str(), names.baseFontPath.c_str()); return nullptr; }
-    if (base->_string20._data == nullptr || std::strcmp(base->_string20._data, kGameFace) != 0) {
+    if (base->_fontName._data == nullptr || std::strcmp(base->_fontName._data, kGameFace) != 0) {
         std::fprintf(stderr, "[ExtRes] font %s: base face '%s' is not %s, not provided\n", names.file.c_str(),
-                     base->_string20._data != nullptr ? base->_string20._data : "", kGameFace);
+                     base->_fontName._data != nullptr ? base->_fontName._data : "", kGameFace);
         return nullptr;
     }
     UI::SpriteSheet* const baseSheet = base->_spriteSheet.Get();
@@ -181,14 +193,14 @@ Object::External* BuildVariant(const VariantPath& vp) {
     void* mem = Object::detail::InternalMemAlloc(sizeof(UI::Font), 8);
     if (mem == nullptr) return nullptr;
     UI::Font* const font = ::new (mem) UI::Font();
-    font->_string20   = System::String(kGameFace);              // the face
+    font->_fontName   = System::String(kGameFace);              // the face
     font->_lineHeight = rf->height;                             // _fontHeight
-    font->_string80   = System::String(names.sheetName.c_str());    // _sheetName
-    font->_field70    = sheet.sheetWidth;                       // _sheetWidth
-    font->_field74    = sheet.sheetHeight;                      // _sheetHeight
-    font->_string88   = System::String(names.materialName.c_str()); // _materialName
-    font->_string78   = System::String(names.imageName.c_str());    // _imageName
-    font->_field28    = base->_field28;                         // the CharacterSet, shared
+    font->_sheetName   = System::String(names.sheetName.c_str());    // _sheetName
+    font->_sheetWidth    = sheet.sheetWidth;                       // _sheetWidth
+    font->_sheetHeight    = sheet.sheetHeight;                      // _sheetHeight
+    font->_materialName   = System::String(names.materialName.c_str()); // _materialName
+    font->_imageName   = System::String(names.imageName.c_str());    // _imageName
+    font->_characterSet    = base->_characterSet;                         // the CharacterSet, shared
     font->_spriteSheet = sheet.sheet;
     font->_material    = sheet.material;
     font->_charToGlyph.SetSize(base->_charToGlyph._size);
@@ -248,7 +260,7 @@ Object::External* ProvideFont(const char* path, void*) {
 
 void InitFonts() {
     if (!Register("Font/SharpFont", &ProvideFont, nullptr) || !Register("Build/SharpFont", &ProvideFont, nullptr))
-        std::fprintf(stderr, "[ExtRes] font provider: the provider table is full\n");
+        std::fprintf(stderr, "[ExtRes] font provider: not registered (null prefix or function)\n");
 }
 
 }  // namespace Resources

@@ -2,8 +2,8 @@
 // src/diag/darwin/crash_handler_darwin.cpp -- the exe's crash handler (Darwin)
 // ============================================================================
 // The Darwin twin of src/diag/posix/crash_handler_posix.cpp (arm64 register dump from the
-// Mach ucontext; copy of the POSIX file otherwise). The POSIX twin of src/diag/win/crash_handler_win.cpp (Phase D.4 LINUX-1; D4_RULES
-// C10: the crash / hang handlers get a POSIX twin once a Linux exe exists). Same
+// Mach ucontext; copy of the POSIX file otherwise), itself the POSIX twin of
+// src/diag/win/crash_handler_win.cpp. Same
 // entry points (src/diag/crash_handler.h), same artifact, same exit codes:
 //
 //   standalone_crash.log   opened (truncated) at boot beside the other logs, written
@@ -16,20 +16,19 @@
 //   exit 5                 std::terminate
 //
 // The dump keeps the Windows log's shape (=== STANDALONE CRASH ===, the registers,
-// Module: <name> + 0x<off>, Fault:, the VCALL-of-0 block, the MemoryAllocator cell,
-// Stack trace:, === END CRASH ===) so triage reads both alike. What differs:
-//   * "Exception:" carries the signal number and name (there is no NTSTATUS), and
-//     "Fault:" READ / WRITE comes from the page-fault error code (REG_ERR bit 1);
-//     EXEC is RIP == fault address.
-//   * The stack is glibc's backtrace() from inside the handler (libgcc unwinds
-//     through the kernel's signal frame), each frame resolved with dladdr to
-//     module + offset and, when the dynamic symbol table has it, the symbol name.
-//     The exe links with -rdynamic, so its own functions are named.
+// Module: <name> + 0x<off>, the MemoryAllocator cell, Stack trace:, === END CRASH ===)
+// so triage reads both alike. What differs:
+//   * "Exception:" carries the signal number and name (there is no NTSTATUS); the
+//     registers are arm64's (PC / SP / LR / FP, X0-X28), and there is no "Fault:" line
+//     and no VCALL-of-0 block.
+//   * The stack is backtrace() (execinfo.h) from inside the handler, each frame resolved
+//     with dladdr to module + offset and, when the dynamic symbol table has it, the
+//     symbol name. The exe links with -Wl,-export_dynamic, so its own functions are named.
 //   * The redzone heap dump is RedzoneAlloc_HeapDump's POSIX twin, which says it is
 //     unavailable (src/diag/posix/redzone_alloc_posix.cpp).
 //   * There is no first-chance fail-fast VEH and no hardware-watchpoint single step:
 //     a stack-protector failure on glibc is __stack_chk_fail -> abort -> SIGABRT,
-//     which lands here; hw_watch has no POSIX body.
+//     which lands here; hw_watch's POSIX twin arms nothing (src/diag/posix/hw_watch_posix.cpp).
 //
 // _purecall: the MSVC CRT's pure-virtual handler, named by CompanionData.h. This file
 // defines it for the POSIX build.
@@ -42,10 +41,13 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -175,11 +177,33 @@ const char* SignalName(int sig) {
     }
 }
 
+// The thread writing the crash dump (pthread_threadid_np), 0 while none is. Lock-free, so the
+// handler may use it.
+std::atomic<uint64_t> g_dumpOwner{0};
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "the crash handler's owner must be lock-free");
+
+// A thread that faults while another writes the dump parks here: the dump ends in the owner's
+// _exit(3). The wait is bounded (10 s), in case the dump itself waits on this thread (a lock it
+// holds); then the process ends as before.
+void ParkWhileAnotherThreadDumps() {
+    for (int i = 0; i < 100; ++i) {
+        timespec ts{0, 100 * 1000 * 1000};
+        nanosleep(&ts, nullptr);
+    }
+    _exit(3);
+}
+
 void CrashHandler(int sig, siginfo_t* si, void* ucv) {
-    // Re-entry (a fault inside the dump) ends the process at once.
-    static volatile sig_atomic_t inHandler = 0;
-    if (inHandler) _exit(3);
-    inHandler = 1;
+    // Re-entry on the dumping thread (a fault inside the dump) ends the process at once. A fault
+    // on another thread meanwhile waits for the dump instead: a process-wide flag sent it to
+    // _exit(3) too, which cut the dump short (review F-306).
+    uint64_t self = 0;
+    pthread_threadid_np(nullptr, &self);
+    uint64_t owner = 0;
+    if (!g_dumpOwner.compare_exchange_strong(owner, self)) {
+        if (owner == self) _exit(3);
+        ParkWhileAnotherThreadDumps();
+    }
 
     const ucontext_t* uc = static_cast<const ucontext_t*>(ucv);  // CAST-OK: posix (sigaction's void* is the ucontext_t)
     const auto& regs = uc->uc_mcontext->__ss;
@@ -249,7 +273,9 @@ void CrashHandler_Install() {
     void* warm[1];
     backtrace(warm, 1);
 
-    // An alternate stack, so a stack overflow's SIGSEGV still has room to log.
+    // An alternate stack, so a stack overflow's SIGSEGV still has room to log. This one is
+    // the main thread's; each Platform:: thread installs its own (src/platform/posix/
+    // thread_posix.cpp), since a new pthread starts without one.
     static char altStack[64 * 1024];
     stack_t ss{};
     ss.ss_sp = altStack;

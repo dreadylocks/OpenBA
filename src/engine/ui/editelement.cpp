@@ -7,8 +7,8 @@
 //   slot  method                retail       where
 //   ----  --------------------  -----------  ---------------------------------
 //    0    vector deleting dtor  0x18003fed0  EditElement.h (the class's own)
-//    1    TypeName              0x18003fae0  here
-//    2    Type                  0x18003fac0  here
+//    1    TypeName              0x18003fae0  EditElement.h (DECLARE_TYPE)
+//    2    Type                  0x18003fac0  EditElement.h (DECLARE_TYPE)
 //    4    ComputeSize           0x1800d0c10  here
 //    5    ComputeLayout         0x1800d0ab0  here
 //    6    Draw                  0x1800d0820  here
@@ -19,7 +19,7 @@
 // B.3.9 UI-A: the class is concrete; its real ctor ??0 0x1800d0f10 is in the
 // header, and the copy-ctor door, which had no caller, is retired).
 //
-// Slots 4/5/6/7 are ALSO NumberEditElement's (it inherits them); registered
+// Slots 4/5/6/7 are ALSO NumberEditElement's (it inherits them); defined
 // once, here.
 //
 // *** THE VTABLE IS THIRTEEN SLOTS, NOT TWELVE. *** `?FinalizeText@` is slot 12
@@ -29,13 +29,12 @@
 // ENDGAME B.3.6 block C3: every slot body is a `UI::EditElement` member
 // (src/engine/ui/EditElement.h — the 0xf8 layout, pinned from the ctor
 // 0x1800d0f10; the old header's "size not asserted" and NumberEditElement.h's
-// 0xE8 are gone). The registered doors delegate with a QUALIFIED call. The
-// base `Element::Update` call is the qualified member; slot 12 is a C++
-// virtual call (it reads the MINTED table, exactly as retail's
-// `CALL [RAX+0x60]`); Font / SpriteContext calls are direct member calls.
+// 0xE8 are gone). The base `Element::Update` call is the qualified member;
+// slot 12 is a C++ virtual call (retail's `CALL [RAX+0x60]`); Font /
+// SpriteContext calls are direct member calls.
 //
-// NOT HERE: `?SetText@EditElement@UI@@` (widgets_input.cpp's door) and
-// `?SelectCharacter@` (element_bodies_b5.cpp's door, reached by address); the
+// NOT HERE: `?SetText@EditElement@UI@@` (widgets_input.cpp) and
+// `?SelectCharacter@` (element_bodies_b5.cpp, a member called by name); the
 // constructor 0x1800d0f10 (EditElement.h since B.3.9).
 // ============================================================================
 #include <cstring>
@@ -74,8 +73,6 @@ constexpr int kKeyEnd    = 81;
 constexpr int kKeyBack   = 52;
 constexpr int kKeyDelete = 80;
 
-constexpr int32_t kEventEditFinished = 0x15;
-
 // ENDGAME B.3.9 SS1 (B39_RULES D7): both class statics, read at each use.
 // The text-input latch is `Configuration::_singleton->_keyMap->_suspendCount`.
 double SecondsPerTick() {
@@ -89,7 +86,7 @@ void MemFree(void* p) { System::MemoryAllocator::MemFree(p); }
 struct Event {
     void*    dialog;
     void*    element;
-    int32_t  kind;
+    UI::EventId kind;   // UI::EventId::ValueChanged: the edit was committed
     int32_t  elementId;
     int32_t  x;
     int32_t  y;
@@ -169,7 +166,7 @@ EditElement::~EditElement() {
 // In password mode the mask is built FIRST and measured instead, so a password
 // box is as wide as its asterisks, not as its secret.
 void EditElement::ComputeSize() {
-    if (((_flags >> 27) & 1u) == 0) return;
+    if ((_flags & kElementFlagNeedsSizeCalc) == 0) return;
 
     Font* font = _font;
 
@@ -215,7 +212,7 @@ void EditElement::Draw(SpriteContext& ctx, uint8_t alpha) const {
         border->Draw(ctx, alpha);                            // virtual, slot 6
 
     const uint32_t flags = _flags;
-    if ((flags & kFlagDisabledMask) != 0 && ((flags >> 24) & 1u) == 0) return;
+    if ((flags & UI::kElementFlagAnyDisabled) != 0 && (flags & kElementFlagSystemDisabled) == 0) return;
 
     const uint32_t baseColor = _color;
     if ((flags & kElementFlagDimColor) != 0) alpha = static_cast<uint8_t>(alpha >> 1);
@@ -285,10 +282,10 @@ void EditElement::Update(const System::Time& time, UserInterface* ui,
         return dev->_keyboard[key].pressed != 0 || dev->_keyboard[key].repeat != 0;
     };
 
-    if ((_flags & kFlagDisabledMask) != 0) return;
+    if ((_flags & UI::kElementFlagAnyDisabled) != 0) return;
 
     // ---- take focus -------------------------------------------------------
-    if (st.buttonPressed != 0 && ((_flags >> 17) & 1u) != 0) {
+    if (st.buttonPressed != 0 && (_flags & kElementFlagHovered) != 0) {
         if (_active == 0) {
             ++::Input::Configuration::_singleton->_keyMap->_suspendCount;
         }
@@ -307,7 +304,7 @@ void EditElement::Update(const System::Time& time, UserInterface* ui,
     if (_active == 0) return;
 
     // ---- drop focus -------------------------------------------------------
-    const bool clickedAway = st.buttonPressed != 0 && (_flags & 0x20000u) == 0;
+    const bool clickedAway = st.buttonPressed != 0 && (_flags & kElementFlagHovered) == 0;
     if (clickedAway || dev->_keyboard[kKeyEscapeIndex].pressed != 0 ||
         dev->_keyboard[kKeyReturn].pressed != 0 || dev->_keyboard[kKeyPadEnter].pressed != 0) {
         _active = 0;
@@ -319,7 +316,7 @@ void EditElement::Update(const System::Time& time, UserInterface* ui,
         ::Event ev;
         ev.dialog    = dlg->Get();
         ev.element   = this;
-        ev.kind      = kEventEditFinished;
+        ev.kind      = EventId::ValueChanged;
         ev.elementId = _elementId;
         ev.x         = st.mouseX;
         ev.y         = st.mouseY;
@@ -441,7 +438,7 @@ void EditElement::Update(const System::Time& time, UserInterface* ui,
 // ============================================================================
 // A bare `RET`. It exists so `UI::NumberEditElement` can override it
 // (0x1800d4a60) and clamp its value when the box loses focus. Ported as the
-// empty body it is — see reference_retail_ships_empty_bodies.md.
+// empty body it is.
 void EditElement::FinalizeText() {}
 
 }  // namespace UI

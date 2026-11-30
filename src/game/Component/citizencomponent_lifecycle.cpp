@@ -2,40 +2,38 @@
 // Citizen-lifecycle quartet (openfuncs step 2.5a) — sibling of the (huge)
 // citizencomponent.cpp. Faithful ports, Ghidra-verified against Application-x64.exe:
 //
-//   0x140112040  CitizenComp_LeaveRoster_2040     — unlink from the workplace worker
-//                roster (doubly-linked ring at node +0x268/+0x270, head cache self
-//                +0x260), then clear the workplace slot (AssignWorkplace(null,-1)) and
-//                the current-workplace link (+0x258).
-//   0x1401168a0  CitizenComp_JoinRoster_68a0      — inverse: splice a citizen into the
-//                roster before the head (or seed a singleton ring), then read the
-//                workplace descriptor (self +0x238 IBP / +0x240 slot) and AssignWorkplace.
+//   0x140112040  CitizenComponent::RemoveChild    — unlink a child from this parent's
+//                children ring (links at child +0x268/+0x270, head cache self
+//                +0x260), then take it out of its home (SetHome(null,-1)) and clear
+//                its parent link (+0x258).
+//   0x1401168a0  CitizenComponent::AddChild       — inverse: splice a child into the
+//                ring before the head (or seed a singleton ring), then move it into the
+//                parent's home (self +0x238 IBP / +0x240 slot) with SetHome.
 //   0x1400302a0  CitizenComp_SortByProfession_02a0 — sort an entity-handle array by
-//                profession priority (see note on the introsort below).
-//   0x140117080  CitizenComp_DeferredInit_117080  — per-citizen deferred init:
+//                profession priority (see note on the sort below).
+//   0x140117080  CitizenComponent::Initialize      — per-citizen deferred init:
 //                name/age/gender/appearance-variant/lifespan/housing/employment.
 //
-// Registered by standalone/reg_citizen_25.cpp; the callers already ResolveAddr these
-// four addresses in citizencomponent.cpp (s_fn_sub_2040 / s_fn_helper_68a0 /
-// s_fn_helper_02a0 / s_fn_FUN_140117080), so registering wires them live.
 //
-// The 0x1400302a0 sort is MSVC's inlined std::sort over 8-byte entity handles:
-// median-of-3 introsort with an explicit range stack, comparator 0x140110330 and an
-// insertion-sort fallback 0x140030b90 for ranges <= 8. Both comparator and fallback
-// reduce a handle to a profession priority (resolve the entity's WorkComponent, read
-// its profession key at comp+0x28, look that key up in the world priority RB-tree at
-// GameWorld+0x118 and read priority at record+0x24). Both the introsort and the
-// fallback are unstable, so a std::sort over the same strict-weak priority ordering
-// reproduces the result exactly — only equal-priority tie order may differ, which no
-// caller observes (same rationale/precedent as Pickup_SortByDistance in pickup.cpp).
-// 0x140110330 / 0x140030b90 are therefore reimplemented (their shared priority
-// predicate is ProfessionPriorityOf below), not registered.
+// The 0x1400302a0 sort is the shipped MSVC sort skeleton (rtsort::Introsort,
+// collection/introsort_msvc.h) over 8-byte entity handles, comparator 0x140110330
+// (`prio(a) < prio(b)`) and, for ranges of 8 or fewer, the max-to-high selection sort
+// 0x140030b90 (Ghidra's "InsertionSortByProfession" is a misnomer). Comparator and
+// fallback both reduce a handle to a profession priority (resolve the entity's
+// WorkComponent, read its posted work id at comp+0x28, look that id up in the work
+// scheduler's id tree at GameWorld+0x118 and read priority at record+0x24). The sort is
+// unstable and workplaces of equal priority are common, so the swap sequence decides
+// their order: it is retail's (rtsort::SelectionSortMaxToHigh for the fallback), not
+// std::sort's. The shared priority predicate is ProfessionPriorityOf below.
 
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C)
+#include "ext/family_tree/family_tree.h"
 #include <new>
 #include "Game/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Game/exe_constants.h"   // kRdata_* (B3R Leftovers: the .rdata constants)
 #include "system/String.h"
-#include <algorithm>
+#include "collection/introsort_msvc.h"   // rtsort::Introsort (0x1400302a0) / SelectionSortMaxToHigh (0x140030b90)
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,7 +50,7 @@
 #include "Component/WorkComponent.h"   // B4 P2 CIT-4: WorkComponent::workId
 #include "Game/WorkScheduler.h"        // B4 P2 CIT-4: GameUpdateLoop::m_tutorial trees
 #include "Game/WorkSchedulerNodes.h"   // B4 P2 CIT-4: WorkSchedulerIdNode
-#include "Work/Work.h"                 // B4 P2 CIT-4: Work::field_24
+#include "Work/Work.h"                 // B4 P2 CIT-4: Work::_queueOrder
 #include "Component/CharacterComponent.h"   // B4 S4 RT2: InternalPtr<CharacterComponent>::Get() needs the class complete
 
 // Clean C++ name generator (src/game/Game/citizen_names.cpp) — replaces the retail
@@ -134,33 +132,32 @@ void CitizenComponent::AddChild(CitizenComponent* child) {
 }
 
 // ============================================================
-// Profession-priority predicate (shared by comparator 0x140110330 and insertion-sort
-// fallback 0x140030b90). Resolve the entity's WorkComponent, read its profession key
-// (comp+0x28), then look that key up in the world priority RB-tree (GameWorld+0x118).
+// Profession-priority predicate (shared by comparator 0x140110330 and selection-sort
+// fallback 0x140030b90). Resolve the entity's WorkComponent, read its posted work id
+// (comp+0x28), then look that id up in the work scheduler's id tree (GameWorld+0x118).
 // ============================================================
+// As retail (0x140110330): the WorkComponent, the world, the scheduler (+0x118) and the
+// found Work are used with no test; every workplace candidate carries a WorkComponent
+// whose id the scheduler registered (citizenai_work_scheduler.cpp).
 static int ProfessionKeyOfEntity(ComponentEntity* handle) {
     WorkComponent* comp = handle->FindComponent<WorkComponent>();   // 0x140003050
-    return comp ? comp->workId : 0;
+    return comp->workId;
 }
 
 // GameWorld+0x118 is the work scheduler; its trees[0] (+0x30) is keyed on the work id
 // (WorkSchedulerIdNode: key at +0, left +0x18, right +0x20, the Work at +0x8), the
 // priority at Work +0x24.
 static int LookupProfessionPriority(int key) {
-    if (GameUpdateLoop::_singleton == nullptr) return 0;
-    GameUpdateLoop* world = GameUpdateLoop::_singleton;
-    WorkScheduler* tree = world->m_tutorial;
-    if (!tree) return 0;
+    WorkScheduler* tree = GameUpdateLoop::_singleton->m_tutorial;
     WorkSchedulerIdNode* node = tree->trees[0].root;   // root
     while (node) {
         if (key < node->key)      node = node->left;    // left  (node+0x18)
         else if (key > node->key) node = node->right;   // right (node+0x20)
-        else {
-            Work* value = node->work.Get();              // node+0x8
-            return value ? value->field_24 : 0;
-        }
+        else break;
     }
-    return 0;   // absent: retail builds an empty IBP and derefs; guarded to 0 here
+    // An absent key leaves a null IBP (0x140110420), and retail reads its +0x24 anyway.
+    Work* value = node ? node->work.Get() : nullptr;   // node+0x8
+    return value->_queueOrder;
 }
 
 static inline int ProfessionPriorityOf(ComponentEntity* handle) {
@@ -172,9 +169,18 @@ static inline int ProfessionPriorityOf(ComponentEntity* handle) {
 // ============================================================
 void CitizenComp_SortByProfession_02a0(ComponentEntity** array, int n, void* /*tmpV*/) {
     if (!array || n < 2) return;
-    std::sort(array, array + n, [](ComponentEntity* a, ComponentEntity* b) {
+    auto less = [](ComponentEntity* a, ComponentEntity* b) {   // 0x140110330
         return ProfessionPriorityOf(a) < ProfessionPriorityOf(b);
-    });
+    };
+    auto swp = [](ComponentEntity** a, ComponentEntity** b) {
+        ComponentEntity* const t = *a;
+        *a = *b;
+        *b = t;
+    };
+    rtsort::Introsort(array, n, less, swp,
+                      [&](ComponentEntity** lo, ComponentEntity** hi) {   // 0x140030b90
+                          rtsort::SelectionSortMaxToHigh(lo, hi, less, swp);
+                      });
 }
 
 // ============================================================
@@ -200,7 +206,7 @@ void CitizenComponent::Initialize(const Math::Vector3* pos, uint32_t gender, cha
     this->gender = static_cast<int32_t>(gender);
 
     // 5. random name -> +0x28 (faithful: temp String, operator=, ~String); `name` is
-    // H5 raw storage for a System::String (CitizenComponent.h).
+    // a System::String member (CitizenComponent.h).
     char nameBuf[0x100] = {0};
     if (rng) GenerateCitizenName(rng, gender == 0, nameBuf, static_cast<int>(sizeof(nameBuf)));
     {
@@ -210,16 +216,16 @@ void CitizenComponent::Initialize(const Math::Vector3* pos, uint32_t gender, cha
 
     // 6. appearance variant 0..7 — faithful (Rand()+Rand())&7 (two draws; (a%8+b%8)&7==(a+b)&7)
     if (rng)
-        field_0x34 = static_cast<int32_t>((rng->Rand(8u) + rng->Rand(8u)) & 7);
+        appearanceVariant = static_cast<int32_t>((rng->Rand(8u) + rng->Rand(8u)) & 7);
 
-    // 7. employment: unemployed unless forced or the world "start-employed" flag (bit 9) is set
+    // 7. schooling: unschooled unless forced or the world flag bit 9 is set (then maxEducation)
     CitizenDescription* desc = description;
     uint32_t worldFlags = world ? world->m_gameFlags : 0;
     if (forceEmploy == 0 && ((worldFlags >> 9) & 1) == 0) {
-        field_0x220 = false;
+        hasBeenSchooled = false;
         education = 0;
     } else {
-        field_0x220 = true;
+        hasBeenSchooled = true;
         education = desc ? desc->maxEducation : 0;
     }
 
@@ -227,7 +233,7 @@ void CitizenComponent::Initialize(const Math::Vector3* pos, uint32_t gender, cha
     // against desc+0x44). This argument was long declared `int`, which only worked
     // because every caller passed literal 0 (same bit pattern as 0.0f); the founding
     // spawn port (open H) passes real ages, so the typedef trap is now fixed at every
-    // declaration (see NEXT_SESSION_BRIEF.md section 4).
+    // declaration (see docs/history/notes/NEXT_SESSION_BRIEF.md section 4).
     this->age = age;
 
     // 9. link into family (the parent IBP is dereffed once by the caller, as retail does)
@@ -250,13 +256,17 @@ void CitizenComponent::Initialize(const Math::Vector3* pos, uint32_t gender, cha
 
     // 12. lifespan = RandFloatTol(rng) * desc+0x3c (age span) + desc+0x38 (base age)
     float rf    = rng ? rng->RandFloatTol() : 0.0f;
-    float baseA = desc ? desc->_f38 : 0.0f;
-    float spanA = desc ? desc->_f3c : 0.0f;
+    float baseA = desc ? desc->maxAge : 0.0f;
+    float spanA = desc ? desc->maxAgeTolerance : 0.0f;
     maxAge = rf * spanA + baseA;
 
     // 13. sprite/anim init on the CharacterComponent (+0x278)
     character.Get()->SetAnimation(0,
               kRdata_14017214c, 0.0f);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), a birth or an
+    // arrival
+    Ext::FamilyTree::OnCreated(this, parent);
 }
 
 // [11] 0x1401140f0 — the LOAD-TIME visual re-apply (clothing colour, age scale,
@@ -285,7 +295,10 @@ void CitizenComponent::Initialize(const Math::Vector3* pos, uint32_t gender, cha
 // few idle-on-that-tick citizens self-heal and the busy majority keep the
 // MeshInstance ctor default, drifting back one at a time as they go idle.
 //
-// Byte-faithful to retail, including the unguarded +0x288 description deref.
+// As retail 0x1401140f0 except for three things: the null test of the +0x288 description
+// below (NOT RETAIL: 0x1401140f6 / 0x140114105 read it unguarded), the arm a NaN age
+// takes (both in docs/known_port_issues.md row 1426), and the tool re-show left out at
+// the end (the KNOWN DEVIATION note below).
 void CitizenComponent::Slot11() {
     CitizenDescription* desc = description;
     const float   thresh = desc ? desc->adultAge : 0.0f;

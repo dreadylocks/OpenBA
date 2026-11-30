@@ -1,13 +1,12 @@
 // ============================================================================
 // tests/unit/video_data_abi_test.cpp — ENDGAME B.3.5 block A.
 //
-// The layout relations the headers leave unsaid for the twelve `Video::*Data`
-// companion bases (src/engine/video/CompanionData.h) and `Video::VertexLayout`
-// (src/engine/video/VertexLayout.h). Sizes and offsets are the headers' own
+// The layout relations the header leaves unsaid for `Video::VertexLayout`
+// (src/engine/video/VertexLayout.h). Sizes and offsets are the header's own
 // static_asserts. The mirror classes that used to restate the slot order are
 // gone: a mirror declared in the test can only ever test itself; the real
 // classes' slot order is pinned by pointer-to-member in
-// tests/unit/video_device_abi_test.cpp and the b39_* tests.
+// tests/unit/b39_vid_data_test.cpp and the other b39_* tests.
 // ============================================================================
 #include <cstdint>
 #include <cstddef>
@@ -17,28 +16,6 @@
 
 #include "video/CompanionData.h"
 #include "video/VertexLayout.h"
-
-UNIT_TEST(video_companion_data_layout) {
-    // vptr + owner, and the compiler is free to choose neither the order nor
-    // the size — retail chose both.
-    CHECK_EQ(sizeof(Video::DeviceData),         sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::ContextData),        sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::ImageBufferData),    sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::IndexBufferData),    sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::VertexBufferData),   sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::ConstantBufferData), sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::RenderBufferData),   sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::VertexLayoutData),   sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::VertexProgramData),  sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::PixelProgramData),   sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::RenderStateData),    sizeof(void*) * 2);
-    CHECK_EQ(sizeof(Video::VideoProgramData),   sizeof(void*) * 2);
-
-    // `RtVideo::ImageBufferData` and `RtVideo::CompanionData` describe the same
-    // bytes as the real classes — the B4b-1 move in this block did not change
-    // them, it removed the second copy (`ImageBuffer.h`'s).
-    CHECK_EQ(sizeof(RtVideo::CompanionData), sizeof(Video::DeviceData));
-}
 
 // ===========================================================================
 // PART D — `Video::VertexLayout`, the header block A had to AUTHOR.

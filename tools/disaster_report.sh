@@ -21,9 +21,8 @@
 #   2  crash detected (standalone_crash.log non-empty) -- nothing else is trustworthy
 #   3  log missing or empty
 #
-# TAG FIDELITY NOTE. [Plague] / [GUL::DiseaseList], [CropDisease] and [Tornado] are parsed
-# EXACTLY, on the event word, from formats their lanes supplied. [Fire] is STILL parsed
-# from behaviour keywords -- that lane had not finalised its format -- so for Fire the
+# TAG FIDELITY NOTE. [Plague] / [GUL::DiseaseList], [Fire], [CropDisease] and [Tornado] are
+# parsed EXACTLY, from formats their lanes supplied. For Fire, CropDisease and Tornado the
 # script prints the distinct line shapes it could not match, making a format mismatch
 # visible unmatched output rather than a silent zero.
 #
@@ -254,7 +253,7 @@ function hex2dec(h,   i, c, v, d) {
 
 # ==========================================================================
 # FIRE / CROPDISEASE / TORNADO
-# Keyword-bucketed: exact formats unknown to this lane. Unmatched lines are
+# Exact formats, one block per tag below. Unmatched lines are
 # retained and printed so a format mismatch is visible, never silent.
 # ==========================================================================
 /\[Fire\]/ {
@@ -519,7 +518,7 @@ END {
     }
     if (!seen["plague"]) {
         print "   [Plague] tag never appeared -- UpdateHealth never ran, or the trace is off"
-        print "   (BANISHED_PLAGUE_TRACE=0). This is NOT the same as a zero count."
+        print "   (it is off unless BANISHED_PLAGUE_TRACE=1). This is NOT the same as a zero count."
     } else {
         if (boot_tuning != "") print "   " boot_tuning
         if (care_mult_zero) print "   !! careMult is ZERO -- every treated citizen dies instantly."
@@ -635,7 +634,8 @@ END {
     # ---- TORNADO detail --------------------------------------------------
     print "-- TORNADO -------------------------------------------------------------------"
     if (!seen["tornado"]) {
-        print "   [Tornado] tag never appeared -- nothing to measure (not a zero result)."
+        print "   [Tornado] tag never appeared -- nothing to measure, or the trace is off"
+        print "   (it is off unless BANISHED_TORNADO_TRACE=1). Not a zero result."
     } else {
         if (torn_init != "") print "   " torn_init
         printf "   spawns=%d waypoints=%s damageRadius=%s | path: FRACTAL=%d STRAIGHT=%d | exhausted=%d\n", \

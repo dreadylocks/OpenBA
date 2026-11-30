@@ -4,9 +4,9 @@
 // PickingComponent (0x38 bytes) — manages 3D picking (mouse -> entity selection).
 // Fields: +0x28=pickingId (int32, -1=unregistered), +0x30=entity ref (IBP)
 //
-// Vtable at 0x140164040. Two hookable overrides:
-//   Shutdown (0x140128bb0) — Serialize IBP + IsDerivedFrom validation
-//   OnCreate (0x140128b50) — Remove picking mesh via Scene dispatch
+// Vtable at 0x140164040. Two of its overrides:
+//   Persist  (0x140128bb0) — Serialize IBP + IsDerivedFrom validation
+//   OnRemove (0x140128b50) — Remove picking mesh via Scene dispatch
 //
 
 #include "Component/pickingcomponent_funcs.h"
@@ -27,6 +27,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.4 caller batch G
 #include "Entity/ComponentEntity.h"   // ENDGAME B.3.9 CB: ComponentEntity::TypeId()
 #include "picking/Scene.h"     // ENDGAME B.3.7 callers (K2)
+#include "ext/render_culling/render_culling.h"   // EXT SEAM: ForgetPick (OnRemove)
 
 
 
@@ -103,7 +104,7 @@ void PickingComponent::Persist(IO::Stream& stream) {
     // TypeName slot 0x140031c60 -- which is unregistered, so the check never ran.
     if (userData != nullptr) {
         // ?IsDerivedFrom@Base@Object@@ (import slot 0x140152a98)
-        if (!Object::IsDerivedFromNullSafe(userData.Get(), ComponentEntity::TypeId())) {
+        if (!Object::IsDerivedFromNullSafe(userData, ComponentEntity::TypeId())) {
             userData = nullptr;
         }
     }
@@ -139,6 +140,8 @@ void PickingComponent::OnRemove() {
     if ((int)pickingId >= 0) {
         if (GameUpdateLoop::_singleton != nullptr) {
             Picking::Scene* pickingScene = GameUpdateLoop::_singleton->m_pickingScene;
+            // EXT SEAM (NOT RETAIL): ext.render_culling drops a deferred push to this id.
+            Ext::RenderCulling::ForgetPick(pickingScene, (uint32_t)pickingId);
             // Picking::Scene::RemoveMesh (import slot 0x140152438, Runtime 0x180125290).
             pickingScene->RemoveMesh((uint32_t)pickingId);
         }

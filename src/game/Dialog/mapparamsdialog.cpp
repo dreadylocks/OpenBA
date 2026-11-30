@@ -41,10 +41,11 @@ static T* FindElementAs(MapParamsDialog* dialog, const char* name) {
     return static_cast<T*>(dialog->FindElement(nameStr).Get());
 }
 
-// The UI::String of a generator's name: its StringTable (+0x20) and name key (+0x28).
-template <class Generator>
-static UI::String GeneratorNameString(const Generator* desc) {
-    UI::String uiStr(Object::ExternalPtr<UI::StringTable>(desc->_field20), desc->_field28);
+// The UI::String of a generator's name: its StringTable (+0x20) and name key (+0x28). The
+// generator classes spell those members as their .rsc files do, so the caller names them.
+template <class Generator, class Table, class Name>
+static UI::String GeneratorNameString(const Generator* desc, Table Generator::*table, Name Generator::*name) {
+    UI::String uiStr(Object::ExternalPtr<UI::StringTable>(desc->*table), desc->*name);
     uiStr.pad0C = 0;   // built in a zeroed 16-byte slot before
     return uiStr;
 }
@@ -121,7 +122,7 @@ void MapParamsDialog::OnOpened() {
     {
         const MapGenerator* desc = gameWorld->m_mapConfig;
         if (desc && textCondition) {
-            UI::String uiStr = GeneratorNameString(desc);
+            UI::String uiStr = GeneratorNameString(desc, &MapGenerator::stringTable, &MapGenerator::name);
             textCondition->SetText(&uiStr);
         }
     }
@@ -130,7 +131,7 @@ void MapParamsDialog::OnOpened() {
     {
         const TerrainGenerator* desc = gameWorld->m_terrainConfig;
         if (desc && textTerrain) {
-            UI::String uiStr = GeneratorNameString(desc);
+            UI::String uiStr = GeneratorNameString(desc, &TerrainGenerator::stringTable, &TerrainGenerator::text);
             textTerrain->SetText(&uiStr);
         }
     }
@@ -150,7 +151,7 @@ void MapParamsDialog::OnOpened() {
     {
         const ClimateGenerator* desc = gameWorld->m_climateConfig;
         if (desc && textClimate) {
-            UI::String uiStr = GeneratorNameString(desc);
+            UI::String uiStr = GeneratorNameString(desc, &ClimateGenerator::_stringTable, &ClimateGenerator::_text);
             textClimate->SetText(&uiStr);
         }
     }
@@ -168,20 +169,6 @@ void MapParamsDialog::OnOpened() {
         }
     }
 }
-
-// [6] MapParamsDialog::OnUpdateLayout (0x14006b790) — Update
-// Checks if editName field has text; enables/disables OK button accordingly
-// (Element slot 8, Enable).
-// ============================================================
-// [8] MapParamsDialog::OnElementEvent (0x14006b5f0) — OnEvent
-// ============================================================
-// Handles button clicks in the Map Parameters dialog.
-// eventType 0x12 = button click:
-//   eventData 0 = buttonNewName → generate random map name (0x14006b700)
-//   eventData 1 = buttonOk     → save name to game world, close (0x14006b690)
-//   eventData 2 = buttonCancel → close dialog
-//
-// Original: 0x14006b5f0.
 
 // 0x14006b690: the game's save name = the edit box's text, then close.
 void MapParamsDialog::ApplyName() {
@@ -230,9 +217,8 @@ void MapParamsDialog::GenerateName() {
                 ::Object::ExternalFactory::_singleton->FindOrLoad(fnBuf));
             // The IsDerivedFrom type-check retail runs here is skipped, as in
             // NewGameDialog's GenerateTownName and citizen_names.cpp: the
-            // standalone factory tree is incomplete so the walk NULL-faults,
-            // and *TypeId_NameDatabase is itself NULL until something
-            // lazy-resolves it. FindOrLoad by exact filename is authoritative.
+            // standalone factory tree is incomplete so the walk NULL-faults.
+            // FindOrLoad by exact filename is authoritative.
 
             NameDB_GenerateName(&nameSlot.str, nameDB, random, 5, nameLen);   // 0x1400a4b30
 
@@ -253,8 +239,18 @@ void MapParamsDialog::GenerateName() {
     }
 }
 
-void MapParamsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (eventType != 0x12) return;
+// ============================================================
+// [8] MapParamsDialog::OnElementEvent (0x14006b5f0) — OnEvent
+// ============================================================
+// Handles button clicks in the Map Parameters dialog.
+// eventType 0x12 = button click:
+//   eventData 0 = buttonNewName → generate random map name (0x14006b700)
+//   eventData 1 = buttonOk     → save name to game world, close (0x14006b690)
+//   eventData 2 = buttonCancel → close dialog
+//
+// Original: 0x14006b5f0.
+void MapParamsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+    if (eventType != UI::EventId::Activated) return;
 
     if (eventData == 1) {
         // buttonOk: save map name to game world and close
@@ -275,6 +271,9 @@ void MapParamsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element
     }
 }
 
+// [6] MapParamsDialog::OnUpdateLayout (0x14006b790) — Update
+// Checks if editName field has text; enables/disables OK button accordingly
+// (Element slot 8, Enable).
 void MapParamsDialog::OnUpdateLayout() {
     // The name edit box's text length (0 when empty).
     int textLen = editName->GetText().GetLength();

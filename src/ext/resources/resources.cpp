@@ -6,8 +6,9 @@
 // seam: ExternalFactory::FindOrLoad's miss branch (src/engine/object/
 // external_compiled.cpp) calls `RtObject::g_extProvideSeam`, a null-by-default
 // function pointer, after External::Load found neither a loose .crs nor a
-// package entry. The first Register() points it at Provide(); the faithful
-// profile registers nothing, so the pointer stays null there and the engine
+// package entry. The first Register() points it at Provide(); a command-line
+// faithful profile registers nothing at boot, so the pointer stays null there
+// until a save with an `ext:` entry is opened (text_provider.h), and the engine
 // pays one null test per load miss. A provided object is registered by
 // FindOrLoad exactly as a loaded one (`_path = expanded`, ExternalFactory::Add).
 //
@@ -43,26 +44,32 @@ struct Entry {
     ProviderFn  fn;
     void*       user;
 };
-constexpr int kMaxProviders = 8;
-Entry g_table[kMaxProviders];
-int   g_count = 0;
+// The registered providers, in registration order. A vector: it was a fixed table of 8 that the providers were
+// about to outgrow (docs/extensions/handins/PROVIDERTABLE.md). Never destroyed: the seam points at Provide()
+// and a loader thread can still call it after main returns, where the old array had no destructor to run.
+std::vector<Entry>& g_table = *new std::vector<Entry>;
 int   g_provided = 0;
 
 }  // namespace
 
 bool Register(const char* prefix, ProviderFn fn, void* user) {
-    if (prefix == nullptr || fn == nullptr || g_count >= kMaxProviders) return false;
-    if (g_count == 0) RtObject::g_extProvideSeam = &Provide;   // the engine seam, armed once
-    g_table[g_count++] = Entry{prefix, fn, user};
+    if (prefix == nullptr || fn == nullptr) return false;
+    // The same (prefix, fn, user) again is already registered: a second Init call changes nothing.
+    for (const Entry& e : g_table) {
+        if (e.fn == fn && e.user == user && std::strcmp(e.prefix, prefix) == 0) return true;
+    }
+    if (g_table.empty()) RtObject::g_extProvideSeam = &Provide;   // the engine seam, armed once
+    g_table.push_back(Entry{prefix, fn, user});
     return true;
 }
 
 bool HasProvider(const char* path) {
-    if (g_count == 0 || path == nullptr || path[0] == '\0') return false;
+    if (g_table.empty() || path == nullptr || path[0] == '\0') return false;
     std::string norm(path);
     for (char& c : norm) if (c == '\\') c = '/';
-    for (int i = 0; i < g_count; ++i)
-        if (std::strncmp(norm.c_str(), g_table[i].prefix, std::strlen(g_table[i].prefix)) == 0) return true;
+    for (const Entry& e : g_table) {
+        if (std::strncmp(norm.c_str(), e.prefix, std::strlen(e.prefix)) == 0) return true;
+    }
     return false;
 }
 
@@ -103,9 +110,20 @@ void Pin(Object::External* obj, const char* expandedPath) {
     // The factory's own insert first (the key is the expanded path, as
     // FindOrLoad sets it), then the pin as a second touch so the reference
     // visit runs; FindOrLoad's own Add after this is a hit that changes nothing.
+    // The insert must not carry the pin bit: Add visits a row only on the first
+    // touch of a bit, so when the published index IS the pin bit (the bit was
+    // reserved right after a Clean released it, and no loop has published since)
+    // the second touch would skip the visit, and what the object points at
+    // (Dialog/Extensions.rsc:buttonExtensions -> Dialog/MainMenu.rsc:border) would
+    // keep only the loop's bit and be freed under it (known_port_issues row 1333).
+    // The insert then takes the next bit instead, on this object's row only.
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): a `_path` write.
+    Object::NotifyResourceEvent(Object::ResourceEvent::PathWrite, nullptr, obj, expandedPath);
     obj->_path = System::Filename(expandedPath);
-    f->Add(obj);
     const int32_t savedBit = f->_cleanBitIndex;
+    if (savedBit == g_pinBit)
+        f->_cleanBitIndex = (g_pinBit + 1) & 31;
+    f->Add(obj);
     const bool savedLoad = f->_loadEnabled;
     f->_cleanBitIndex = g_pinBit;
     f->_loadEnabled = true;
@@ -117,11 +135,13 @@ void Pin(Object::External* obj, const char* expandedPath) {
 }  // namespace
 
 Object::External* Provide(const char* path) {
-    if (g_count == 0 || path == nullptr || path[0] == '\0') return nullptr;
+    if (g_table.empty() || path == nullptr || path[0] == '\0') return nullptr;
     std::string norm(path);
     for (char& c : norm) if (c == '\\') c = '/';
-    for (int i = 0; i < g_count; ++i) {
-        const Entry& e = g_table[i];
+    // The entries there are now: one a provider registers during this walk waits for the next miss.
+    const size_t n = g_table.size();
+    for (size_t i = 0; i < n; ++i) {
+        const Entry e = g_table[i];   // a copy: a provider that registers another would reallocate the vector
         if (std::strncmp(norm.c_str(), e.prefix, std::strlen(e.prefix)) != 0) continue;
         Object::External* obj = e.fn(norm.c_str(), e.user);
         if (obj != nullptr) {
@@ -136,6 +156,8 @@ Object::External* Provide(const char* path) {
 
 void SetPath(Object::External* obj, const char* path) {
     if (obj == nullptr || path == nullptr) return;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): a `_path` write.
+    Object::NotifyResourceEvent(Object::ResourceEvent::PathWrite, nullptr, obj, path);
     obj->_path = System::Filename(path);
 }
 
@@ -150,7 +172,7 @@ Object::External* Publish(Object::External* obj) {
 int ProvidedCount() { return g_provided; }
 
 // ---------------------------------------------------------------------------
-// The text provider: the three embedded files, parsed once at boot.
+// The text provider: the embedded files, parsed once per run.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -192,7 +214,7 @@ Object::External* ProvideText(const char* path, void* /*user*/) {
 }  // namespace
 
 void InitText() {
-    // Once per run: the ext boot calls it under every profile but the faithful
+    // Once per run: the ext boot calls it under every profile but a command-line faithful
     // one, and SaveLoadDialog::DoLoad's notice seam calls it again (under ANY
     // profile) before it shows an `ext:` entry's notice (text_provider.h).
     static bool s_done = false;
@@ -226,6 +248,28 @@ void InitText() {
     Register("Dialog/EnhancedOptions", &ProvideText, nullptr);
     Register("Dialog/ExtensionsWindow", &ProvideText, nullptr);
     Register("Dialog/RestrictedFoodsPage", &ProvideText, nullptr);
+    Register("Dialog/ItemPriorityPage", &ProvideText, nullptr);
+    Register("Dialog/ItemLimitsPanel", &ProvideText, nullptr);
+    Register("Dialog/TraderRequestPanel", &ProvideText, nullptr);
+    Register("Dialog/StorageFilterTab", &ProvideText, nullptr);
+    Register("Dialog/TerrainEditPage", &ProvideText, nullptr);
+    Register("Dialog/TouchControls", &ProvideText, nullptr);
+    Register("Dialog/TouchPointer", &ProvideText, nullptr);
+    Register("Dialog/PhoneScroll", &ProvideText, nullptr);
+    Register("Dialog/TownScreenshotPage", &ProvideText, nullptr);
+    Register("Dialog/FamilyTreePage", &ProvideText, nullptr);
+    Register("Dialog/FamilyTreeWindow", &ProvideText, nullptr);
+    Register("Dialog/FamilyTreeSummary", &ProvideText, nullptr);
+    Register("Dialog/ShowGridPage", &ProvideText, nullptr);
+    Register("Dialog/FpsCounterPage", &ProvideText, nullptr);
+    Register("Dialog/StorageMetricsTab", &ProvideText, nullptr);
+    Register("Dialog/BuildingFinderPage", &ProvideText, nullptr);
+    Register("Dialog/FavoritesWindow", &ProvideText, nullptr);
+    Register("Dialog/ProfessionsWindow", &ProvideText, nullptr);
+    Register("Dialog/FullscreenMode", &ProvideText, nullptr);
+    Register("Dialog/MapOverlays", &ProvideText, nullptr);
+    Register("Dialog/NewGameMap", &ProvideText, nullptr);
+    Register("Dialog/CustomMapLoad", &ProvideText, nullptr);
 }
 
 int TextObjectCount() {
