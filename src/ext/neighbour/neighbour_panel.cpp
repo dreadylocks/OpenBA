@@ -99,7 +99,8 @@ constexpr int32_t kMsgRelease      = 5;
 constexpr int32_t kMsgFocusFirst   = 8;      // 8..10: bring the window to the front
 constexpr int32_t kMsgFocusLast    = 10;
 constexpr int32_t kMsgClick        = 0x12;
-constexpr int32_t kMsgChanged      = 0x15;   // an edit box's typing ended (editelement.cpp), a spinner stepped
+// An edit box's typing ended (editelement.cpp), or a spinner stepped.
+constexpr int32_t kMsgChanged      = 0x15;
 
 // The People tab's family cell holds about this many characters of the small font.
 constexpr size_t kFamilyChars = 28;
@@ -216,6 +217,7 @@ public:
     }
 
     void OnOpened() override {
+        _sendOnFinish = false;
         s_open = this;
         // The title bar, wired the way ToolUI::OnCreated wires a building window's: the close button (id
         // 1) and the drag handle (borderTitle: id 0, flag 0x10000). The title shows our text.
@@ -336,6 +338,7 @@ private:
         s_heldLatch = true;
         UI::EditElement* edit = Edit();
         if (enter && edit != nullptr && edit->IsActive()) _sendOnFinish = true;
+        if (esc) _sendOnFinish = false;
     }
 
     // The first time a game shows the window it opens centred near the top of the screen, as a
@@ -397,7 +400,8 @@ private:
         if (st.waiting > 0) line += " " + std::to_string(st.waiting) + " waiting for room in storage.";
         Paint(Find("textStatus"), line, colour);
         _peer = st.peer.empty() ? std::string("your neighbor") : st.peer;
-        SetParam(Find("labelTitle"), st.peer.empty() ? std::string("Neighbor towns") : "Neighbor: " + st.peer);
+        const std::string title = st.peer.empty() ? std::string("Neighbor towns") : "Neighbor: " + st.peer;
+        SetParam(Find("labelTitle"), title);
     }
 
     // ---- goods --------------------------------------------------------------------------------
@@ -567,9 +571,16 @@ private:
     }
 
     // ---- people -------------------------------------------------------------------------------
+    // Picked: the row's key, and still the person picked there. A citizen who died and whose memory a
+    // newborn took between two refreshes is not the person the player picked.
+    bool Picked(const Town::Citizen& c) const {
+        auto it = _picked.find(c.key);
+        return it != _picked.end() && it->second == c.person.name;
+    }
+
     std::vector<bool> Selection() const {
         std::vector<bool> out;
-        for (const Town::Citizen& c : _people) out.push_back(_picked.count(c.key) != 0);
+        for (const Town::Citizen& c : _people) out.push_back(Picked(c));
         return out;
     }
 
@@ -586,7 +597,7 @@ private:
         if (People::Toggle(Persons(), selected, static_cast<int>(slot), &why)) {
             _picked.clear();
             for (size_t i = 0; i < _people.size(); ++i) {
-                if (selected[i]) _picked.insert(_people[i].key);
+                if (selected[i]) _picked[_people[i].key] = _people[i].person.name;
             }
             _peopleWhy.clear();
         } else {
@@ -603,16 +614,18 @@ private:
             const int years = static_cast<int>(people[i].person.age * 5.0f);
             const int shown = static_cast<int>(_people[i].person.age * 5.0f);
             same = people[i].key == _people[i].key && people[i].work == _people[i].work &&
-                   people[i].person.spouse == _people[i].person.spouse && years == shown;
+                   people[i].person.spouse == _people[i].person.spouse && years == shown &&
+                   people[i].housed == _people[i].housed && people[i].person.name == _people[i].person.name &&
+                   people[i].person.parent == _people[i].person.parent;
         }
         if (same) return;
         _people = std::move(people);
         // Someone picked who has left the town since (moved, died) is no longer picked.
-        std::set<const void*> still;
+        std::map<const void*, std::string> still;
         for (const Town::Citizen& c : _people) {
-            if (_picked.count(c.key) != 0) still.insert(c.key);
+            if (Picked(c)) still[c.key] = c.person.name;
         }
-        _picked = still;
+        _picked.swap(still);
         PaintPeople();
     }
 
@@ -682,10 +695,13 @@ private:
     }
 
     void SendSelectedPeople() {
-        std::vector<const void*> keys(_picked.begin(), _picked.end());
+        RefreshPeople(true);   // the town as it is this frame: who was picked and is still here
+        std::vector<const void*> keys;
         std::vector<std::string> names;
         for (const Town::Citizen& c : _people) {
-            if (_picked.count(c.key) != 0) names.push_back(c.person.name);
+            if (!Picked(c)) continue;
+            keys.push_back(c.key);
+            names.push_back(c.person.name);
         }
         const std::string why = SendPeople(keys);
         if (why.empty()) {
@@ -769,7 +785,7 @@ private:
     int                        _goodsResultFrames = 0;
 
     std::vector<Town::Citizen> _people;
-    std::set<const void*>      _picked;
+    std::map<const void*, std::string> _picked;   // key -> the name of the person picked there
     std::string                _peopleWhy;      // why the last click was refused
     std::string                _peopleResult;   // what the last send did
     uint32_t                   _peopleResultColour = kColourMuted;

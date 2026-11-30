@@ -79,9 +79,10 @@ join, so it never builds other land.
 `id` (string `[0-9a-z_-]{1,40}`, unique per sender), `kind` (`goods` | `family`), `body` (string, at most
 8 KB): goods `Template\Path.rsc:resource:count,...` (up to 16 kinds); a family `age/gender/child;...`,
 adults first: one household, its first two adults a married couple, each child theirs (a game sends one
-family parcel per household, NEIGHBOUR_TOWNS.md §16). Optional on a family: `names` (string, at most
+family parcel per household, NEIGHBOUR_TOWNS.md §17). Optional on a family: `names` (string, at most
 300 chars), one name per member in the body's order, `;` between them (`"Oskar;Greta;Lina"`, each at most
-24 chars; an empty one leaves that member to the receiver's naming). A game that does not know the field
+24 chars; an empty one leaves that member to the receiver's naming). Names are printable ASCII: a game
+sends any other character as `?` (the game's own names are ASCII; a mod's may not be). A game that does not know the field
 names the newcomers itself; the relay passes the field on, cleaned, and drops names that are not one per
 member's worth (more than 12, or too long) without refusing the parcel. The sender resends a parcel on
 every join until it gets `stored`.

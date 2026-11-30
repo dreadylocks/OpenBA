@@ -189,8 +189,9 @@ Plan MakePlan(const std::vector<Person>& town, const std::vector<bool>& selected
     for (size_t c = 0; c < town.size(); ++c) {
         if (!selected[c] || !town[c].child) continue;
         for (int p : ParentsOf(town, static_cast<int>(c))) {
-            if (Picked(selected, p) && groupOf[static_cast<size_t>(p)] >= 0) {
-                plan.groups[static_cast<size_t>(groupOf[static_cast<size_t>(p)])].members.push_back(static_cast<int>(c));
+            const int group = Picked(selected, p) ? groupOf[static_cast<size_t>(p)] : -1;
+            if (group >= 0) {
+                plan.groups[static_cast<size_t>(group)].members.push_back(static_cast<int>(c));
                 break;
             }
         }
@@ -207,8 +208,9 @@ Plan MakePlan(const std::vector<Person>& town, const std::vector<bool>& selected
         const int s = town[a].spouse;
         if (!Valid(town, s) || Picked(selected, s)) continue;
         const Person& spouse = town[static_cast<size_t>(s)];
-        plan.notes.push_back(Called(town, static_cast<int>(a)) + "'s " + (spouse.gender != 0 ? "husband " : "wife ") +
-                             Called(town, s) + " stays: they part.");
+        const std::string partner = spouse.gender != 0 ? "husband " : "wife ";
+        plan.notes.push_back(Called(town, static_cast<int>(a)) + "'s " + partner + Called(town, s) +
+                             " stays: they part.");
     }
     for (size_t c = 0; c < town.size(); ++c) {
         if (!town[c].child) continue;
@@ -223,11 +225,12 @@ Plan MakePlan(const std::vector<Person>& town, const std::vector<bool>& selected
             }
         }
         if (going < 0 || staying < 0) continue;
+        const std::string child = Called(town, static_cast<int>(c));
         if (selected[c]) {
-            plan.notes.push_back(Called(town, static_cast<int>(c)) + " goes with " + Called(town, going) + "; " +
-                                 Called(town, staying) + " stays.");
+            plan.notes.push_back(child + " goes with " + Called(town, going) + "; " + Called(town, staying) +
+                                 " stays.");
         } else {
-            plan.notes.push_back(Called(town, static_cast<int>(c)) + " stays with " + Called(town, staying) + ".");
+            plan.notes.push_back(child + " stays with " + Called(town, staying) + ".");
         }
     }
     return plan;
