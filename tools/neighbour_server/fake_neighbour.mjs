@@ -8,6 +8,7 @@
 //                           [--pass secret] [--name "Fake Town"]
 //                           [--say "hello"]... [--every 30 "a line repeated every 30 s"]
 //                           [--quit-after 10] [--send-goods "path:count"] [--send-family "3.5/1/0;3.2/0/0;0.8/1/1"]
+//                           [--names "Oskar;Greta;Lina"]   (the next --send-family's names, one per member)
 //                           [--token <seat token>] [--data-hash <16 hex>] [--mods "name|size|;..."]
 //                           [--echo-walkers <metres>] [--fell-around <map size>]
 //
@@ -47,7 +48,8 @@ function parseArgs(argv) {
     else if (k === "--quit-after") o.quitAfter = Number(next());
     else if (k === "--last-seq") o.lastSeq = Number(next());
     else if (k === "--send-goods") o.parcels.push({ kind: "goods", body: next() });
-    else if (k === "--send-family") o.parcels.push({ kind: "family", body: next() });
+    else if (k === "--send-family") { o.parcels.push({ kind: "family", body: next(), names: o.pendingNames || "" }); o.pendingNames = ""; }
+    else if (k === "--names") o.pendingNames = next();
     else if (k === "--token") o.token = next();
     else if (k === "--data-hash") o.dataHash = next();
     else if (k === "--mods") o.mods = next();
@@ -75,10 +77,12 @@ const send = (msg) => ws.send(JSON.stringify(msg));
 let joined = false;
 let felled = 0;   // --fell-around removals sent
 let parcelCounter = 0;
-const sendParcel = (kind, body) => {
+const sendParcel = (kind, body, names = "") => {
   const id = `fake-${Date.now().toString(36)}-${(++parcelCounter).toString(36)}`;
-  send({ t: "parcel", id, kind, body });
-  log(`me: parcel ${id} (${kind}) ${body}`);
+  const m = { t: "parcel", id, kind, body };
+  if (names) m.names = names;   // a family's names (the Neighbour window's People tab)
+  send(m);
+  log(`me: parcel ${id} (${kind}) ${body}${names ? ` names ${names}` : ""}`);
 };
 
 ws.addEventListener("open", () => {
@@ -98,7 +102,7 @@ ws.addEventListener("message", (ev) => {
       log(`joined room "${opt.room}" in seat ${m.seat}; neighbour: ${m.peer ? `${m.peer} (${m.online ? "here" : "away"})` : "nobody yet"}`);
       if (m.token) log(`seat token: ${m.token}  (come back to this seat with --token ${m.token})`);
       for (const text of opt.say) { send({ t: "chat", text }); log(`me: ${text}`); }
-      for (const p of opt.parcels) sendParcel(p.kind, p.body);
+      for (const p of opt.parcels) sendParcel(p.kind, p.body, p.names);
       if (opt.every && opt.every.seconds > 0) {
         setInterval(() => { send({ t: "chat", text: opt.every.text }); log(`me: ${opt.every.text}`); }, opt.every.seconds * 1000);
       }
@@ -108,7 +112,7 @@ ws.addEventListener("message", (ev) => {
     case "error": log(`relay error: ${m.why}${m.fatal ? " (refused)" : ""}`); break;
     case "compat": log(`warning: ${m.warn}`); break;
     case "parcel":
-      log(`${m.from} sent a parcel ${m.id} (${m.kind}): ${m.body}`);
+      log(`${m.from} sent a parcel ${m.id} (${m.kind}): ${m.body}${m.names ? ` names ${m.names}` : ""}`);
       send({ t: "ack", id: m.id });
       break;
     case "stored": log(`the relay holds parcel ${m.id}`); break;

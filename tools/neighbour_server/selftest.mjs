@@ -147,6 +147,28 @@ check(!b4.inbox.some((m) => m.t === "parcel"), "an acknowledged parcel is not de
 a.ws.send(JSON.stringify({ t: "parcel", id: "p-2", kind: "family", body: "30.0/1/0;28.5/0/0;6.2/0/1" }));
 const p2 = await tryWait(b4.wait((m) => m.t === "parcel" && m.id === "p-2"));
 check(p2 && p2.kind === "family", "a parcel to a town that is online is passed on at once");
+check(p2 && !("names" in p2), "a family sent without names arrives without a names field");
+// A family's names (the Neighbour window's People tab): kept with the parcel, passed on live and on a
+// later join, cleaned; names that do not read as names are dropped and the family still travels.
+a.ws.send(JSON.stringify({ t: "parcel", id: "p-3", kind: "family", body: "30.0/1/0;28.5/0/0;6.2/0/1",
+                           names: "Tom;An\u0001na;Mia" }));
+const p3 = await tryWait(b4.wait((m) => m.t === "parcel" && m.id === "p-3"));
+check(p3 && p3.names === "Tom;An na;Mia", "a family's names are passed on, cleaned");
+a.ws.send(JSON.stringify({ t: "parcel", id: "p-4", kind: "family", body: "30.0/1/0", names: "x;".repeat(20) }));
+const p4 = await tryWait(b4.wait((m) => m.t === "parcel" && m.id === "p-4"));
+check(p4 && p4.body === "30.0/1/0" && !("names" in p4), "names that cannot be a family's are dropped, the family kept");
+a.ws.send(JSON.stringify({ t: "parcel", id: "p-5", kind: "goods", body: "Template/Fish.rsc:1", names: "Tom" }));
+const p5 = await tryWait(b4.wait((m) => m.t === "parcel" && m.id === "p-5"));
+check(p5 && !("names" in p5), "goods carry no names");
+await b4.leave();
+const b5 = town("Brookvale", "pw", 2);
+const p3again = await tryWait(b5.wait((m) => m.t === "parcel" && m.id === "p-3"));
+check(p3again && p3again.names === "Tom;An na;Mia", "a family's names wait with it for a town that was away");
+for (const id of ["p-2", "p-3", "p-4", "p-5"]) b5.ws.send(JSON.stringify({ t: "ack", id }));
+await new Promise((r) => setTimeout(r, 300));
+await b5.leave();
+const b4b = town("Brookvale", "pw", 2);
+await tryWait(b4b.wait((m) => m.t === "welcome"));
 a.ws.send(JSON.stringify({ t: "parcel", id: "BAD ID", kind: "goods", body: "x:1" }));
 const e3 = await tryWait(a.wait((m) => m.t === "error" && /parcel id/.test(m.why)));
 check(!!e3, "a malformed parcel is refused");
@@ -322,7 +344,7 @@ rejoin2.ws.close();
 creator.ws.close(); joiner.ws.close(); dup.ws.close(); missing.ws.close();
 
 // Protocol 2: seats by token, the handshake's refusals and warnings, another land refused.
-const name2 = town("Brookvale", "pw", 2);   // b4 holds Brookvale's seat with its token; this one has it too
+const name2 = town("Brookvale", "pw", 2);   // b4b holds Brookvale's seat with its token; this one has it too
 await tryWait(name2.wait((m) => m.t === "welcome"));
 const tokenless = opener(room, { t: "hello", pass: "pw", name: "Brookvale", token: "" });   // the name, no token
 const tl = await tryWait(tokenless.wait((m) => m.t === "error"));
@@ -596,6 +618,6 @@ bad.send('{"t":"chat","text":"no hello"}');
 const badClose = await new Promise((r) => bad.addEventListener("close", (ev) => r(ev)));
 check(badClose.code === 4000, "chat before hello closes the line");
 
-a.ws.close(); b4.ws.close();
+a.ws.close(); b4b.ws.close();
 console.log(failures === 0 ? "\nrelay selftest: all good" : `\nrelay selftest: ${failures} failure(s)`);
 process.exit(failures === 0 ? 0 : 1);

@@ -52,6 +52,10 @@ const kReplayChats = 20;
 const kMaxParcels = 64;          // waiting for one town
 const kMaxParcelBody = 8 * 1024;
 const kParcelId = /^[0-9a-z_-]{1,40}$/;
+// A family parcel's optional names (the game's protocol.h EncodeNames): one per member, ';' between them.
+const kMaxFamily = 12;
+const kMaxCitizenNameChars = 24;
+const kMaxNamesChars = kMaxFamily * (kMaxCitizenNameChars + 1);
 const kSeats = 2;
 const kRoomIdleDays = 60;
 const kMaxListedRooms = 500;
@@ -131,6 +135,22 @@ function isWebSocketUpgrade(request) {
 function clean(text, max) {
   if (typeof text !== "string") return "";
   return text.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+// A family parcel's names, cleaned, or "" when there are none or they do not read as names (then only the
+// names are dropped: the family still travels, and the receiving game names its people itself).
+function cleanNames(text) {
+  if (typeof text !== "string" || text.length === 0 || text.length > kMaxNamesChars) return "";
+  const parts = text.split(";");
+  if (parts.length > kMaxFamily) return "";
+  return parts.map((n) => clean(n, kMaxCitizenNameChars)).join(";");
+}
+
+// A stored parcel as it goes to its town: the names only when it has some (older games ignore the field).
+function parcelOut(p) {
+  const m = { t: "parcel", id: p.id, kind: p.kind, body: p.body, from: p.from };
+  if (p.names) m.names = p.names;
+  return m;
 }
 
 // Tiles (y * kMaxMapDim + x) as rectangles, a row's run of them in one, at most kMaxClaimRects a string
@@ -1357,7 +1377,7 @@ export class Room {
 
     // Parcels that waited for this town.
     for (const p of await this.parcels()) {
-      if (p.to === seat) this.send(ws, { t: "parcel", id: p.id, kind: p.kind, body: p.body, from: p.from });
+      if (p.to === seat) this.send(ws, parcelOut(p));
     }
     // The neighbour's land and buildings (a shared-map room).
     if (meta.created) {
@@ -1398,9 +1418,11 @@ export class Room {
         return this.fail(ws, "too many parcels are waiting for your neighbor", false);
       }
       const entry = { id, kind: msg.kind, body: msg.body, from: a.name, fromSeat: a.seat, to };
+      const names = msg.kind === "family" ? cleanNames(msg.names) : "";
+      if (names) entry.names = names;
       list.push(entry);
       await this.store.put("parcels", list);
-      for (const peer of this.socketsFor(to)) this.send(peer, { t: "parcel", id, kind: entry.kind, body: entry.body, from: a.name });
+      for (const peer of this.socketsFor(to)) this.send(peer, parcelOut(entry));
     }
     this.send(ws, { t: "stored", id });
   }
