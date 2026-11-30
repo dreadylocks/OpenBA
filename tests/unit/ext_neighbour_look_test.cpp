@@ -2,7 +2,8 @@
 // tests/unit/ext_neighbour_look_test.cpp -- ext.neighbour: how a mirror looks (NOT RETAIL)
 // ============================================================================
 // src/ext/neighbour/mirror_look.cpp: a structure's stage as a percent and back (a site waiting for its
-// materials draws no mesh), and a stockpile's piles as `piles` carries them.
+// materials draws no mesh), a stockpile's piles as `piles` carries them, and the tiles a bridge or
+// walkway makes walkable (`wk`).
 // ============================================================================
 #include "unit.h"
 
@@ -89,4 +90,32 @@ UNIT_TEST(ext_neighbour_look_goods_round_trip) {
     CHECK(!ML::ParseGoodList("a||b", 8, 160, &back));     // an empty template
     CHECK(!ML::ParseGoodList("a|b|c", 2, 160, &back));    // too many
     CHECK(!ML::ParseGoodList("abcdef", 8, 5, &back));     // too long
+}
+
+UNIT_TEST(ext_neighbour_look_walkable_tiles_round_trip) {
+    // A walkway two tiles wide over water: its deck stamps type 2, its posts nothing.
+    const std::vector<int> types = {2, 2, -1, 2, 2, -1, 0, 11, 10};
+    const std::string list = ML::WalkList(types);
+    CHECK(list == "22.22.0ba");
+    std::vector<int> back;
+    CHECK(ML::ParseWalkList(list, types.size(), &back));
+    CHECK(back == types);
+    // Water (7, 8) and the other types no walk mask has are not walkable, and are never sent.
+    CHECK(!ML::IsWalkType(5));
+    CHECK(!ML::IsWalkType(7));
+    CHECK(!ML::IsWalkType(8));
+    CHECK(!ML::IsWalkType(31));
+    CHECK(ML::IsWalkType(9));
+    CHECK(ML::WalkList({7, 8, 31, 2}) == "...2");
+}
+
+UNIT_TEST(ext_neighbour_look_a_bad_walk_list_is_refused) {
+    std::vector<int> out;
+    CHECK(!ML::ParseWalkList("22", 3, &out));     // not the footprint's size
+    CHECK(out.empty());
+    CHECK(!ML::ParseWalkList("2x2", 3, &out));    // not a type
+    CHECK(!ML::ParseWalkList("272", 3, &out));    // water is not walkable
+    CHECK(!ML::ParseWalkList("2c2", 3, &out));    // past the walkable types
+    CHECK(ML::ParseWalkList("...", 3, &out));
+    CHECK(out.size() == 3 && out[0] == -1 && out[2] == -1);
 }

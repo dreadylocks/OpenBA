@@ -104,5 +104,38 @@ bool ParseGoodList(const std::string& list, size_t maxGoods, size_t maxChars, st
     return true;
 }
 
+bool IsWalkType(int type) {
+    return type >= 0 && type < 32 && ((kWalkTypes >> type) & 1u) != 0;
+}
+
+std::string WalkList(const std::vector<int>& types) {
+    static const char kHex[] = "0123456789ab";
+    std::string out;
+    out.reserve(types.size());
+    for (int t : types) out.push_back(IsWalkType(t) ? kHex[t] : '.');
+    return out;
+}
+
+bool ParseWalkList(const std::string& list, size_t tiles, std::vector<int>* out) {
+    out->clear();
+    if (list.size() != tiles) return false;
+    std::vector<int> types;
+    types.reserve(tiles);
+    for (char c : list) {
+        int t = -1;
+        if (c >= '0' && c <= '9') {
+            t = c - '0';
+        } else if (c == 'a' || c == 'b') {
+            t = 10 + (c - 'a');
+        } else if (c != '.') {
+            return false;
+        }
+        if (t >= 0 && !IsWalkType(t)) return false;
+        types.push_back(t);
+    }
+    out->swap(types);
+    return true;
+}
+
 }  // namespace MirrorLook
 }  // namespace Neighbour
