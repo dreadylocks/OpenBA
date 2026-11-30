@@ -9,6 +9,8 @@
 //                           [--say "hello"]... [--every 30 "a line repeated every 30 s"]
 //                           [--quit-after 10] [--send-goods "path:count"] [--send-family "3.5/1/0;3.2/0/0;0.8/1/1"]
 //                           [--names "Oskar;Greta;Lina"]   (the next --send-family's names, one per member)
+//                           [--send-livestock "Template\\Sheep.rsc:4"] [--send-seeds "path,path"]
+//                           [--agri "path,path"]   (the seed kinds this town says it has; "" for none)
 //                           [--token <seat token>] [--data-hash <16 hex>] [--mods "name|size|;..."]
 //                           [--echo-walkers <metres>] [--fell-around <map size>]
 //
@@ -18,9 +20,12 @@
 // retail data; give the game's (its log prints it) to test that refusal.
 //
 // --say lines are sent right after joining. --quit-after leaves after that many seconds
-// (handy in scripts). Ctrl+C leaves. Parcels it receives (goods, families) are printed and
-// acknowledged, as the game does. Typed lines starting with "/goods <path> <count>" or
-// "/family <members>" send a parcel; anything else is chat.
+// (handy in scripts). Ctrl+C leaves. Parcels it receives (goods, families, livestock, seeds) are printed
+// and acknowledged, as the game does (it keeps nothing: a livestock parcel is not sent back). Typed lines
+// starting with "/goods <path> <count>", "/family <members>", "/livestock <path> <count>" or
+// "/seeds <path,path>" send a parcel; anything else is chat. --agri sends this town's seed list
+// (NEIGHBOUR_TOWNS.md §18) on joining and whenever the neighbour arrives, so the game's window offers only
+// the seeds it lacks; the neighbour's own list is printed when it comes.
 //
 // --echo-walkers N sends the game's own villagers back to it as the neighbour's, N metres east of
 // where they are (new ids), so a screenshot of the game shows each villager with its see-through
@@ -35,7 +40,7 @@ import readline from "node:readline";
 
 function parseArgs(argv) {
   const o = { server: "ws://127.0.0.1:8787", room: "neighbours", pass: "", name: "Fake Town", say: [], every: null, quitAfter: 0, lastSeq: 0, parcels: [],
-              token: "", dataHash: "", mods: "", echoWalkers: null, fellAround: 0 };
+              token: "", dataHash: "", mods: "", echoWalkers: null, fellAround: 0, agri: null };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const next = () => { if (i + 1 >= argv.length) throw new Error(`${k} needs a value`); return argv[++i]; };
@@ -50,6 +55,9 @@ function parseArgs(argv) {
     else if (k === "--send-goods") o.parcels.push({ kind: "goods", body: next() });
     else if (k === "--send-family") { o.parcels.push({ kind: "family", body: next(), names: o.pendingNames || "" }); o.pendingNames = ""; }
     else if (k === "--names") o.pendingNames = next();
+    else if (k === "--send-livestock") o.parcels.push({ kind: "livestock", body: next() });
+    else if (k === "--send-seeds") o.parcels.push({ kind: "seeds", body: next() });
+    else if (k === "--agri") o.agri = next();
     else if (k === "--token") o.token = next();
     else if (k === "--data-hash") o.dataHash = next();
     else if (k === "--mods") o.mods = next();
@@ -103,12 +111,17 @@ ws.addEventListener("message", (ev) => {
       if (m.token) log(`seat token: ${m.token}  (come back to this seat with --token ${m.token})`);
       for (const text of opt.say) { send({ t: "chat", text }); log(`me: ${text}`); }
       for (const p of opt.parcels) sendParcel(p.kind, p.body, p.names);
+      if (opt.agri !== null && m.online) { send({ t: "agri", seeds: opt.agri }); log(`me: agri ${opt.agri || "(none)"}`); }
       if (opt.every && opt.every.seconds > 0) {
         setInterval(() => { send({ t: "chat", text: opt.every.text }); log(`me: ${opt.every.text}`); }, opt.every.seconds * 1000);
       }
       break;
     case "chat": log(`${m.from} (#${m.seq}): ${m.text}`); break;
-    case "peer": log(`${m.name} has ${m.online ? "arrived" : "left"}`); break;
+    case "peer":
+      log(`${m.name} has ${m.online ? "arrived" : "left"}`);
+      if (opt.agri !== null && m.online) { send({ t: "agri", seeds: opt.agri }); log(`me: agri ${opt.agri || "(none)"}`); }
+      break;
+    case "agri": log(`the neighbour's seeds: ${m.seeds || "(none)"}`); break;
     case "error": log(`relay error: ${m.why}${m.fatal ? " (refused)" : ""}`); break;
     case "compat": log(`warning: ${m.warn}`); break;
     case "parcel":
@@ -164,8 +177,12 @@ if (process.stdin.isTTY) {
     if (!joined) { log("not joined yet"); return; }
     const g = text.match(/^\/goods\s+(\S+)\s+(\d+)$/);
     const f = text.match(/^\/family\s+(\S+)$/);
+    const l = text.match(/^\/livestock\s+(\S+)\s+(\d+)$/);
+    const sd = text.match(/^\/seeds\s+(\S+)$/);
     if (g) sendParcel("goods", `${g[1]}:${g[2]}`);
     else if (f) sendParcel("family", f[1]);
+    else if (l) sendParcel("livestock", `${l[1]}:${l[2]}`);
+    else if (sd) sendParcel("seeds", sd[1]);
     else send({ t: "chat", text });
   });
 }
