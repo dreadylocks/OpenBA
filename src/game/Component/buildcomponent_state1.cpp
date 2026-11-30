@@ -1,14 +1,13 @@
 // src/game/Component/buildcomponent_state1.cpp
 // Clean C++ port of BuildDescription_helper_8290 @ 0x140108290 — the BuildComponent
 // state-1 ("gather materials") ENTER handler. This is the construction spawner: it
-//   1. reads the build cost multiplier off the workplace component (+0x4c),
-//   2. resets the site ModelComponent build variant,
+//   1. reads the build cost multiplier (+0x4c) off the MultiObjectComponent (+0x58),
+//   2. resets the site ClearAreaComponent build variant (ClearAreaComponent::FinishClear),
 //   3. registers the site into the construction registry (townMgr+0xd0),
 //   4. if not all materials are delivered (sub_8630) and not instant-build:
 //        - constructs a GatherRawMaterials work (GatherRawMaterials_Ctor),
 //        - POSTS it to the work-reservation ledger via CitizenAI_impl_ec60 (0x14012ec60)
-//          [GUARDED/deferred in standalone — the shared-AVL ledger insert belongs to the
-//           later citizen-consumer brick; here we only trace the intent],
+//          (WorkComponent::PostWork),
 //        - configures the site StorageComponent to ACCEPT the required raw materials
 //          (accept-mask +0x3c = OR of each material's accept bits; capacity +0x38 =
 //           Σ costQty·carryWeight·multiplier),
@@ -20,8 +19,7 @@
 // machine node (preserved through the tail-JMP — bug-class #6 implicit forwarding). The
 // controller_state_table.h Dispatcher<Tag>::Enter forwards `sm` as the 2nd arg.
 //
-// Faithful offset-by-offset port of the Ghidra decompilation of 0x140108290. All
-// exe-internal helpers are resolved guarded; if one is unavailable the step is skipped.
+// Faithful offset-by-offset port of the Ghidra decompilation of 0x140108290.
 
 #include <new>
 #include "object/TypeInfo.h"
@@ -54,9 +52,6 @@
 #include "Entity/ComponentEntity.h"
 #include "Entity/CitizenBehavior.h"
 #include "Game/ProfessionList.h"
-
-// town_workplace_registry.cpp — register a workplace into townMgr+0x100 (profession map).
-extern "C" void  TownRegistry_RegisterWorkplace(CitizenBehavior* townMgr, const WorkPlaceComponent* workplaceComp);
 
 // ---- Exe helpers, called directly --------------------------------------------------
 // FUN_140004740 InteractComponent_FindWorkplaceComponent(entity, retIBP) -> retIBP
@@ -91,150 +86,31 @@ static RawMaterialDescription* BCS1_FindRawMatDesc(ComponentDescription* matEnti
     return nullptr;
 }
 
-// Natural builder-flow: construction sites are registered into the townMgr+0x100
-// profession BST under the Builder key at construction start (faithful to retail's WPC
-// OnCreate FUN_14012f520), so the tick-driven Builder pool (BuilderPool_Tick) finds them
-// via FindAvailableBuilding and seats idle laborers as Builders.
-
-// ---- Construction-demo gating (standalone) ---------------------------------------
-// StartTown force-completes every start-town building (advances its ModelComponent to
-// the final construction sub-mesh). Driving State1Enter on such a building would RESET
-// its storage (f090 resize + accept-mask), blanking finished houses. To keep the build
-// pipeline testable without that damage we (a) seed ONE genuine foundation as the demo
-// site and (b) skip everything else. `g_pConstructionDemoSite` (set by StartTown) is the
-// BuildComponent of that one foundation; when non-null, ONLY it is driven. When it is
-// null (no demo seeded) we still skip buildings whose model is already complete.
+// ---- Construction-demo site (harness) -------------------------------------------
+// `g_pConstructionDemoSite` is the BuildComponent of the one foundation StartTown leaves
+// unbuilt when BANISHED_BUILD_DEMO_INDEX / BANISHED_BUILD_DEMO_HOUSE ask for it; the
+// construction force harness (BANISHED_BUILD_DEMO_FORCE) drives only that site. It is not
+// a gate: every BuildComponent runs the construction states as retail does.
 extern "C" { void* g_pConstructionDemoSite = nullptr; }
 // The demo foundation's OWNER entity (set by StartTown alongside g_pConstructionDemoSite).
 // The construction force harness uses it as the GatherRawMaterials/BuildStructure work-area.
 extern "C" { ComponentEntity* g_pConstructionDemoEntity = nullptr; }
 
-// Best-effort completion check: a force-completed building has its ModelComponent build
-// variant (+0x166) at the final sub-mesh of a multi-stage group; a genuine foundation
-// sits at variant 0. Foundation / single-mesh buildings -> false (i.e. "build me").
-static bool BCS1_IsModelComplete(BuildComponent* buildComp) {
-    ComponentEntity* entity = buildComp->_entity.Get();
-    if (!entity) return false;
-    uint32_t tidModel = ModelComponent::TypeId();
-    if (!tidModel) return false;
-    int count = entity->_components._size;
-    if (!entity->_components._data) return false;
-    ModelComponent* model = nullptr;
-    for (int i = 0; i < count; ++i) {
-        Component* comp = entity->_components[i].Get();
-        if (!comp) continue;
-        uint32_t t = comp->Type();
-        if (t == tidModel) { model = static_cast<ModelComponent*>(comp); break; }
-    }
-    if (!model) return false;
-    int16_t modelVariant = model->meshIndex;
-    if (modelVariant <= 0) return false;                      // foundation / not advanced
-    int16_t variantIdx = model->meshGroup;
-    // (read as the ModelDescription it is when the model was found by type; the tree
-    // never checked the description's type here)
-    Description* modelDescription = model->_description;
-    ModelDescription* modelDesc = static_cast<ModelDescription*>(modelDescription);
-    if (!modelDesc) return true;                              // advanced but no desc -> treat complete
-    ModelMeshGroup* groupArray = modelDesc->_meshGroups;
-    uint32_t groupCount = static_cast<uint32_t>(modelDesc->_meshGroupCount);
-    if (!groupArray || variantIdx < 0 || (uint32_t)variantIdx >= groupCount) return true;
-    int subCount = groupArray[variantIdx].meshCount;
-    return (subCount > 1 && modelVariant >= subCount - 1);
-}
-
-// Shared construction-demo gate. Returns true if this BuildComponent must NOT be driven
-// through the construction state machine (State1Enter / State1Update / state-8 handlers):
-//   * the seeded demo foundation -> drive it (false);
-//   * any completed building (model at final sub-mesh) -> skip;
-//   * any other genuine foundation -> drive it.
-// This must gate the PER-FRAME handlers too (State1Update), not just State1Enter — else a
-// completed building's node self-advances 1->8->2 and its finalize clobbers finished storage.
-//
-// The completed-building test used to be bypassed whenever a demo site was registered — the
-// gate then returned "skip" for EVERY other building, as belt-and-braces against resetting a
-// finished building's storage. That also blocked buildings that genuinely need constructing,
-// including the UPGRADE REPLACEMENT (DestroyComponent state-5 spawns a fresh stone-house
-// foundation, which is never the demo site, so it sat inert forever). BCS1_IsModelComplete is
-// the real protection and is known-good on its own: with no demo site registered all seven
-// force-completed start-town BuildComponents skip, while a player-placed foundation builds.
-// ---- Live-site table (standalone) ------------------------------------------------
-// BCS1_IsModelComplete is a HEURISTIC for "was force-completed by StartTown, never
-// constructed". It misreads one case: State8Update snaps the model to its final
-// sub-mesh and THEN requests 8->2, so a genuinely-built building is "model complete"
-// by the time the 8->2 transition action runs. DemoGateSkip then suppressed
-// State8Finalize — the workplace hand-off (WorkPlaceComponent_EnterBuiltState, which
-// drops the Builder key so WorkPlaceUI stops showing the worker up/down spinner) and
-// the OUTPUT storage reconfigure. Only the demo site escaped, via the short-circuit
-// above it; every upgrade replacement and every player-placed building lost both
-// (observed live 2026-07-25: upgraded house kept the builder spinner, and its
-// [Residence] state-2 enter had no State8Finalize before it).
-//
-// So record the exact fact the gate wants instead of inferring it: a BuildComponent
-// that actually ran State1Enter is a live site until its completion clears it. Small
-// fixed table — concurrent construction sites are a handful, and a linear scan keeps
-// this allocation-free on a path that runs per-frame per-site.
-namespace {
-constexpr int kMaxLiveSites = 64;
-BuildComponent* s_liveSites[kMaxLiveSites];
-}
-static bool BuildComponent_IsLiveSite(BuildComponent* bc) {
-    if (!bc) return false;
-    for (int i = 0; i < kMaxLiveSites; ++i)
-        if (s_liveSites[i] == bc) return true;
-    return false;
-}
-static void BuildComponent_MarkLiveSite(BuildComponent* bc) {
-    if (!bc || BuildComponent_IsLiveSite(bc)) return;
-    for (int i = 0; i < kMaxLiveSites; ++i) {
-        if (s_liveSites[i] == nullptr) { s_liveSites[i] = bc; return; }
-    }
-    // Table full: fall back to the heuristic for this site rather than evicting a
-    // live one (worst case = the pre-fix behaviour, never a wrong "is complete").
-}
-void BuildComponent_ClearLiveSite(BuildComponent* bc) {
-    if (!bc) return;
-    for (int i = 0; i < kMaxLiveSites; ++i)
-        if (s_liveSites[i] == bc) { s_liveSites[i] = nullptr; return; }
-}
-
-bool BuildComponent_DemoGateSkip(BuildComponent* buildComp) {
-    if (!buildComp) return false;
-    if (g_pConstructionDemoSite && buildComp == g_pConstructionDemoSite) return false;
-    if (BuildComponent_IsLiveSite(buildComp)) return false;   // genuinely under construction
-    return BCS1_IsModelComplete(buildComp);
-}
-
 // 0x140108290, the state-1 ENTER handler (sm = the state machine).
 int BuildComponent::State1Enter(StateMachine* smNode) {
     // 0x14000a170 (FindComponent<ClearAreaComponent>) and 0x140118270
-    // (ModelComponent_impl_8270): ClearArea_Finalize8270 is the clean C++ port
+    // (ModelComponent_impl_8270): ClearAreaComponent::FinishClear is the clean C++ port
     // of the second, called below.
-
-    // ---- Construction-demo gate (see g_pConstructionDemoSite header note) ----------
-    // Must run BEFORE any mutation (multiplier write / model reset / storage reset).
-    if (BuildComponent_DemoGateSkip(this)) {
-        return 1;
-    }
-
-    // Past the gate: this is a real construction site. Record it so the state-8
-    // handlers keep running once the mesh progression reaches the final sub-mesh
-    // (see the live-site table note above). Cleared by the 8->2 completion.
-    BuildComponent_MarkLiveSite(this);
 
     // +0x4c = 1 (default multiplier)
     costMultiplier = 1;
 
-    // multiplier from the MultiObjectComponent (+0x58), 0x140004740
+    // multiplier from the MultiObjectComponent (+0x58), 0x140004740: copied as is
+    // (0x140108307 MOV ECX,[RAX+0x58] / 0x14010830a MOV [R14+0x4c],ECX, no test; the
+    // component's ctor sets 1, the placement tools set the piece count).
     MultiObjectComponent* multi = _entity->FindComponent<MultiObjectComponent>();
     if (multi != nullptr) {
-        // Retail: bc+0x4c = MultiObjectComponent+0x58 (the build-effort multiplier). In the
-        // standalone exe that component's lifecycle is inert so +0x58 can stay 0, which
-        // would clobber the default 1 set just above and make the state-8 build target
-        // (matComp[0x30] * mult) collapse to 0 (instant completion, no visible labor). Only
-        // adopt the value when it is a valid positive multiplier.
-        uint32_t wpMult = multi->multiCount;
-        if ((int32_t)wpMult > 0)
-            costMultiplier = static_cast<int32_t>(wpMult);
+        costMultiplier = static_cast<int32_t>(multi->multiCount);
     }
 
     // reset the site ClearAreaComponent build variant (a170 -> 8270)
@@ -332,8 +208,8 @@ int BuildComponent::State1Enter(StateMachine* smNode) {
         //     if ((int8_t)sm[9] < 0) { Time t(0.0f); StateMachine_Tick(sm,t,0,0); }
         //     i = node->slot08(node, sm[9], &req);
         //     if (i >= 0) { sm[0xb] = i; sm[0xa] = req; }
-        // == ControllerLive::RequestStateTransition, which is the same idiom minus the
-        // nested pre-tick (it bails when sm[9] < 0 instead). That pre-tick cannot fire on
+        // == ControllerLive::RequestStateTransition, which is the same idiom, the nested
+        // pre-tick when sm[9] < 0 included. That pre-tick cannot fire on
         // the path this branch actually takes: StateMachine::Tick writes sm+9 from the
         // node Step BEFORE dispatching the Enter slot, so sm+9 is >= 0 whenever a state's
         // enter handler is running. The one caller that could reach it with sm+9 < 0 is a
@@ -347,105 +223,14 @@ int BuildComponent::State1Enter(StateMachine* smNode) {
         // spawner clears the bit. State8Enter's instant branch is what snaps the meshes to
         // their final frame and stamps +0x48 = target. See StartTown_SpawnStructures and
         // docs/history/notes/BRIDGE_HIGHLIGHT_DIALOG_BRIEF.md.
-        ::ControllerLive::RequestStateTransition(smNode, 8);
+        ::ControllerLive::RequestStateTransition(smNode, BuildingState::Construct);
     }
 
-    // ===========================================================================
-    // WORKPLACE HAND-OFF — runs on BOTH legs of the branch above (moved out of the
-    // spawn leg 2026-08-15).
-    //
-    // This block used to live inside `if (!haveAll && instant == 0)`, i.e. only when
-    // the site had to gather materials. That is not where retail puts it: retail's
-    // WorkPlaceComponent controller runs FUN_14012f520 ("enter Builder profession")
-    // at construction START, unconditionally — it has nothing to do with materials.
-    //
-    // The consequence of the misplacement was total, not partial. An instant-built or
-    // fully-stocked site never got WPC+0x48 = Builder, so at completion
-    // WorkPlaceComponent_LeaveBuilderProfession bailed on its `key == 0` guard and
-    // never assigned the building's NATURAL profession from the description (+0x20)
-    // either. +0x48 stayed 0 for the entity's whole life, and WorkplaceUI_Startup
-    // hides the entire workplace panel when +0x48 == 0 (faithful to retail
-    // 0x140087080) — so no worker up/down spinner and no work-stopped icon on ANY
-    // workplace: orchard, crop field, fishing dock, hunter lodge, gatherer hut.
-    // Measured 2026-08-15: 23642 `[WorkPlaceUI] HIDDEN` lines, 0 shown, across 6
-    // distinct entities; `[BuildTrace] ... profession 0x0 -> 0x0` on every site.
-    // ===========================================================================
-    // *** TWO CONVENTIONS SET WPC+0x50 IN THIS CODEBASE. READ BOTH BEFORE GREPPING. ***
-    //   (a) WorkPlaceComponent_SetAccepting()  — workplacecomponent.cpp:503, the
-    //       faithful Entity_impl_fc00 (0x14012fc00) port. Sets +0x50 AND drives the
-    //       status-icon side effects (clears closed/disabled bits; raises the
-    //       "no workers" warning when the roster is empty).
-    //   (b) the `isAccepting = 1` FIELD WRITE just below — sets +0x50 only, no icon.
-    // A `grep SetAccepting` CANNOT SEE (b). That blind spot cost a wrong root-cause
-    // call on 2026-07-30 ("the only true-setter is starttown.cpp:394"). If you are
-    // auditing who makes a workplace accepting, grep for `isAccepting` / `0x50` too.
-    //
-    // Retail does NOT hand-roll this: FUN_14012f520 ("enter Builder profession",
-    // ported at destroycomponent_workerrelease.cpp:222 and registered) ends with
-    // WorkPlaceUI_helper_fb00(...) then Entity_impl_fc00(wpc, 1) — i.e. the full
-    // SetAccepting, icon included. So converting (b) to a real SetAccepting call is
-    // justifiable on faithfulness grounds; but the *properly* faithful change is to
-    // call the already-ported f520 here instead of hand-rolling a subset of it, which
-    // also brings ee60's worker release, the profession re-key, the BST register and
-    // SetMaxWorkers. That is a real behaviour change and wants its own gated task —
-    // do not do it as a drive-by while touching this comment.
-    // ---------------------------------------------------------------------------
-    // Enable the site's WorkPlaceComponent so citizens actually gather for it.
-    // GatherRawMaterials::Execute (0x1400ebe40) gates the whole haul on the site's
-    // WorkPlaceComponent (0x1401c80e0) "accepting" flag (+0x50): when 0 it returns
-    // immediately ("workplace disabled") and never searches for source storage. In
-    // retail that flag is set by the WorkPlaceComponent's own live lifecycle; in the
-    // standalone exe that component is inert, so +0x50 stays 0 and no construction
-    // haul ever runs. Set it here (construction-start) via the SAME finder GRM uses,
-    // reproducing the accepting state a live WorkPlaceComponent would hold. (The full
-    // WorkPlaceComponent_SetAccepting also drives a status-icon warning; only the
-    // gate-relevant +0x50 is reproduced here — the visual is deferred to the live WPC.)
-    {
-        WorkPlaceComponent* wpc = _entity->FindComponent<WorkPlaceComponent>();   // 0x140002e10
-        if (wpc != nullptr) {
-            wpc->isAccepting = true;
-            // 2c-B: mark the site's WorkPlaceComponent as a "Builder workplace" —
-            // WPC+0x48 = Builder marker = *(*(gw+0xb0)+0x38). Retail's construction-start
-            // handler FUN_14012f520 does this (the inert WPC controller never runs it in
-            // standalone). This keeps the seated builders consistent: the employment tick's
-            // Phase-1 housing-sync would RESET a citizen whose +0x1f0 (Builder) != its
-            // workplace's required profession (+0x48), so +0x48 must read Builder.
-            //
-            // NOTE (legacy off-path rationale): registering the site into the
-            // townMgr+0x100 profession BST makes BuildPathGraph (0x1400d70c0) produce
-            // pairs -> ProcessPaths drains -> the employment allocator (0x1400d43b0) runs
-            // its Phase-5B AssignHousing(null) churn over every idle laborer. That churn
-            // was ORIGINALLY believed to deadlock the WPC Scene mesh-visual toggle, which
-            // is why the off-path defers the SEAT to State8Enter (direct CitizenEmploy_
-            // SeatWorkersAt against the site entity) instead of registering. That deadlock
-            // is now neutralized by g_wpcRosterOnly (held across the allocator body, the
-            // builder pool, and the profession spinner), so the NATURAL register path below
-            // is default-on and verified safe: a 30s autostart run with a registered site
-            // stays hang-free and the town-hall Professions panel shows the site's real
-            // Builder capacity ("X of 3" via the CapProbe in builder_pool_driver.cpp — the
-            // same WorkPlaceComponent/WorkComponent/CalcMaxWorkers path ProfessionUI_Slot8
-            // and FindAvailableBuilding use). Seating stays deferred to State8Enter either
-            // way: seating at construction start would convert the idle Laborers that HAUL
-            // the raw materials into Builders before any hauling. Laborers haul; Builders build.
-            ProfessionList* profReg = GameUpdateLoop::_singleton ? GameUpdateLoop::_singleton->m_professionList : nullptr;
-            Profession* builderMarker = profReg ? profReg->field_0x38 : nullptr;
-            if (builderMarker != nullptr)
-                wpc->profession = builderMarker;
-            // NATURAL builder flow (BANISHED_BUILDER_NATURAL): register the site into
-            // the townMgr+0x100 profession BST keyed Builder — the step retail does at
-            // WPC OnCreate (FUN_14012f520 → AddWorkplaceToProfessionTree 0x1400895a0).
-            // This is what makes FindAvailableBuilding (0x14008d100) able to locate the
-            // site, so the tick-driven Builder pool seats idle laborers here. Capacity
-            // (WorkComponent+0x30) is computed lazily by FindAvailableBuilding via
-            // CalcMaxWorkers; accepting (WPC+0x50) was set just above. The employment
-            // allocator's AssignHousing churn (which townMgr+0x100 population activates)
-            // is freeze-guarded by g_wpcRosterOnly inside CitizenAssignCitizens.
-            if (townMgr) {
-                TownRegistry_RegisterWorkplace(townMgr, wpc);
-            }
-        }
-    }
-
+    // No workplace hand-off here (review F-175): retail 0x140108290 calls neither the
+    // WorkPlaceComponent finder (0x140002e10) nor RegisterWorkplace (0x1400895a0). The
+    // site becomes a Builder workplace in the WorkPlaceComponent's own state-0 enter
+    // (0x14012ee40 -> EnterBuilderProfession 0x14012f520: profession, BST register,
+    // SetMaxWorkers and the full SetAccepting).
 
     return 1;
 }

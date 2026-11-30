@@ -34,11 +34,11 @@
 // and RIP displacement wildcarded, 165 of 748 bytes — then finds all 25 copies
 // and reads each one's type-id global back out. The table is in the lane doc.
 //
-// So the port is ONE function with the type id as a parameter, and each address
-// gets a two-line thunk that supplies its own `BaseTypeInfo`.
+// So the port is ONE function with the type id as a parameter, and the typed
+// template wrappers in External.h supply each T's own `BaseTypeInfo`.
 //
 // ---------------------------------------------------------------------------
-// WHAT IS REGISTERED HERE, AND WHAT IS DELIBERATELY NOT
+// FOUR OF THE TWENTY-FIVE
 // ---------------------------------------------------------------------------
 // FOUR of the twenty-five:
 //
@@ -49,73 +49,28 @@
 //   0x180005dc0  ExternalPtr<Achievement::Goal>        GoalInstance+0x18
 //
 // The first three are the recipe's three: they are exactly what
-// `Serialize@ElementDescription` dispatches, and registering them is what
-// unblocks that row. The FOURTH is not in the recipe and is the reason this
-// port is verifiable at all — see the ORACLE section below.
+// `Serialize@ElementDescription` dispatches. The FOURTH is not in the recipe.
 //
-// The other twenty-one are measured, named and tabulated in the lane doc, and
-// they are NOT registered. That is a deliberate scope call, not an oversight:
-// they reach Video / Graphics / Audio / Collision2D resource loading (meshes,
-// materials, shaders, sounds, fonts), the oracle route below does not cover
-// them, and a defect in this body would land on all of them at once. They are a
-// one-line-each follow-on for whoever owns those namespaces, and the evidence
-// they need is already written down.
+// The other twenty-one are measured, named and tabulated in the lane doc. They
+// reach Video / Graphics / Audio / Collision2D resource loading (meshes,
+// materials, shaders, sounds, fonts). All twenty-five reach the one body below
+// through the typed wrappers in External.h.
 //
 // ---------------------------------------------------------------------------
-// THE FindOrLoad DEPENDENCY: NO LONGER THE DLL'S, AND THE NAME DOOR IS WHY
+// THE CALLEES
 // ---------------------------------------------------------------------------
-// (Updated 2026-09-13, ENDGAME B.3.1 step 2. This block previously said
-// `FindOrLoad` was unported and still fell through to the shipped DLL. That is
-// stale: the port landed, and the prediction the old text made came true
-// without a single edit in this file. The prediction is kept below because it
-// is the reason the outcome was free.)
-//
 // `?FindOrLoad@ExternalFactory@Object@@QEAAPEBVExternal@2@AEBVFilename@System@@@Z`
 // (0x1800bf320) IS PORTED. `RtObject_ExternalFactory_FindOrLoad` in
-// src/engine/object/external_compiled.cpp is the body, and that file registers
-// it BOTH ways: by mangled name via `RegisterRuntimeExport` and at the retail
-// address via `RegisterRuntimeAddr(0x1800bf320, ...)`.
+// src/engine/object/external_compiled.cpp is the body, reached here through
+// `ExternalFactory::FindOrLoadAs`.
 //
-// This file's one call site (`CallFindOrLoad`, below) reaches it through
-// `RT_EXPORT_ONCE`, i.e. by EXPORTED NAME through the PORT-AWARE resolver —
-// never by address. The resolver consults the port registry first
-// ([[reference_resolveaddr_consults_port_registry_first]]), so the name now
-// resolves to our own ported body. That is exactly the outcome the original
-// text predicted for the day the name got registered: "the moment that name is
-// registered, this call site picks that body up with no edit here." It did, and
-// no edit was needed.
-//
-// So this file still opens NO ADDRESS DOOR — not onto the DLL and not onto
-// anything else — which is the [[reference_porting_can_grow_the_cutover_surface]]
-// failure the gate doc flagged. Every callee it reaches, `FindOrLoad` included,
-// is reached by name and is therefore visible to
-// tools/unsatisfied_export_scan.py.
-//
-// Everything else this body calls is already ours: `External::GetPath`,
-// `Base::IsDerivedFrom`, `ExternalFactory::GetReferenceId` and
-// `ExternalFactory::GetPathForReferenceId` are all registered by name today.
-// Two former name doors are not doors any more — `Filename::AdjustDelimiters`
-// and `String::Serialize` are called as members of `System::Filename` /
-// `System::String` since B.3.1 step 2, so they are ordinary C++ calls.
+// `External::GetPath`, `Base::IsDerivedFrom`, `ExternalFactory::GetReferenceId`
+// and `ExternalFactory::GetPathForReferenceId` are member calls, and
+// `String::Serialize` is called as a member of `System::String`.
 //
 // ---------------------------------------------------------------------------
-// THE ORACLE
+// THE WRITE PATH
 // ---------------------------------------------------------------------------
-// Lane S's emission oracle (deleted with the DLL in ENDGAME A.4,
-// `the old DLL-era switch`) on the WRITE path, and it reaches this body
-// WITHOUT a new harness, because `src/engine/achievement/goal_serialize.cpp`
-// already probes the two functions that call it:
-//
-//     Achievement::Goal::Serialize   -> 0x1800042a0 over Goal+0x20
-//     GoalInstance::Persist          -> 0x180005dc0 over GoalInstance+0x18
-//
-// Both probes run OUR outer body against RETAIL's outer body into two recording
-// sinks. Registering these two addresses makes the `ours` side call THIS file
-// while the `theirs` side keeps calling the DLL's copy — so the comparison
-// becomes a real end-to-end test of this port, where before registration it
-// compared retail's inner body with itself. That is the difference between an
-// oracle and a self-check ([[reference_shadow_marker_is_not_an_oracle]]).
-//
 // IS THE WRITE PATH REPLAYABLE? RE-MEASURED, NOT INHERITED. The recipe warns
 // that `GetReferenceId` can register a NEW id and says to cap the prefix with
 // `stopAfter` as `SerializeReferenceTable` does. Read at 0x1800bf100 rather
@@ -125,18 +80,6 @@
 // factory. So the emission sequence is idempotent and the WHOLE body replays;
 // no `stopAfter` is needed and none is used. (`SerializeReferenceTable` needs
 // one because it WRITES an id into every node — a different function.)
-//
-// WHAT THE ORACLE DOES NOT REACH, stated because a partial oracle that reads
-// like a full one is worse than none:
-//   * the `Encoding` type == 3 arm. Lane S's sink binds all 16 Encoding slots
-//     to a recording thunk that returns the stub ReaderWriter POINTER, never 3.
-//   * both `FindOrLoad` call sites and the whole READ path: the sink pins
-//     `stream.direction = 1` (writing), and every load-side branch is behind
-//     `direction == 0`.
-//   * the reference-mode arm, unless the live factory's `+0x40` is set on the
-//     run. Both sides read the same live global, so whichever arm is taken is
-//     taken by both — but only ONE of the two is exercised per run, and the
-//     probe's own report is what says which.
 //
 // ---------------------------------------------------------------------------
 // LAYOUT NOTES A READER WILL WANT
@@ -178,16 +121,11 @@
 #include "io/Stream.h"
 #include "object/External.h"
 #include "object/external_visit.h"   // block VISITPASS: the mode-1 visit
+#include "object/external_compiled.h" // NOT RETAIL: FindOrLoadHitRow (VISITREPLAY.md)
 #include "system/Filename.h"
 #include "system/String.h"
 
 namespace Object {
-
-namespace {
-
-constexpr uint32_t kNoReferenceId = 0xFFFFFFFFu;
-
-}  // namespace
 
 // ============================================================================
 // void Object::ExternalPtr<T>::Serialize(IO::Serializer&)
@@ -225,6 +163,7 @@ bool ExternalPtrSerializeBody(External* cur, IO::Serializer& ser,
     // Encoding slot 2, fetched off the STREAM, not the Serializer.
     if (ser._stream->_encoding->GetKind() == 3) {
         if (cur == nullptr) return false;
+        ++RtObject::g_ptrCensus.visit;   // NOT RETAIL, print-only (VISITREPLAY.md section 1)
 
         // `scratch = cur->GetPath(); found = FindOrLoad(scratch); if (found)
         // (void)found->IsDerivedFrom(T)` -- the answer genuinely discarded, retail
@@ -241,6 +180,13 @@ bool ExternalPtrSerializeBody(External* cur, IO::Serializer& ser,
     ExternalFactory* factory = ExternalFactory::_singleton;      // r14
     System::Filename path;                                       // [rbp+0x40]
     IO::Stream* stream = ser._stream;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): ext.find_fastpath's reference-id
+    // arm. `refRow` is the row a reference id already named (the load tail then runs FindOrLoad's hit
+    // arm on it); `refStore` asks the extension to remember what the faithful tail finds.
+    const ExtFindFast* const fast = ExternalFactory::_extFindFast;
+    void* refRow = nullptr;
+    bool refStore = false;
+    uint32_t refStoreId = kNoReferenceId;
 
     if (factory->_referenceModeEnabled) {
         // ---- mode 2: reference id ------------------------------------------
@@ -258,18 +204,24 @@ bool ExternalPtrSerializeBody(External* cur, IO::Serializer& ser,
         }
 
         // The record's NAME is the third argument, NULL at both sites. The
-        // slot numbers are RETAIL's (+0x98 / +0x78); the profile DLL's differ
-        // ([[reference_encoding_vtable_offsets_differ_between_builds]]).
+        // slot numbers are RETAIL's (+0x98 / +0x78); the profile DLL's differ.
         ser._readerWriter->SerializeUInt(refId, nullptr);        // 0x1800043ad
         if (refId == kNoReferenceId) {                           // 0x1800043b7
             return false;
         }
 
         if (stream->_direction == IO::kReading) {                // 0x1800043c1
-            System::Filename tmp = factory->GetPathForReferenceId(refId);  // [rbp+0x48]
-            // 0x1800043dd release-then-adopt plus the AdjustDelimiters that
-            // follows it IS `Filename::operator=`, 0x180006770.
-            path = tmp;
+            // EXT SEAM (NOT RETAIL, VISITREPLAY.md): the id already named a row.
+            if (fast != nullptr && factory->_pathStack._size == 0)
+                refRow = fast->findRef(*factory, refId);
+            if (refRow == nullptr) {
+                System::Filename tmp = factory->GetPathForReferenceId(refId);  // [rbp+0x48]
+                // 0x1800043dd release-then-adopt plus the AdjustDelimiters that
+                // follows it IS `Filename::operator=`, 0x180006770.
+                path = tmp;
+                refStore = fast != nullptr && factory->_pathStack._size == 0;
+                refStoreId = refId;
+            }
         }
         // falls into the load tail
     } else {
@@ -292,13 +244,26 @@ bool ExternalPtrSerializeBody(External* cur, IO::Serializer& ser,
     // Saving skips it entirely: retail re-tests the direction here and jumps
     // straight to the release below.
     if (stream->_direction == IO::kReading) {
-        External* found = ExternalFactory::_singleton->FindOrLoadAs<External>(path);
+        // NOT RETAIL, print-only (VISITREPLAY.md section 1).
+        if (factory->_referenceModeEnabled)
+            ++RtObject::g_ptrCensus.read2;
+        else
+            ++RtObject::g_ptrCensus.read3;
+        External* found = nullptr;
+        if (refRow != nullptr) {
+            // EXT SEAM (NOT RETAIL, VISITREPLAY.md): FindOrLoad(GetPathForReferenceId(id))'s hit arm
+            // on the row the id named; src/ext/find_fastpath/find_fastpath.cpp has the argument.
+            const External* hit = RtObject::RtObject_ExternalFactory_FindOrLoadHitRow(factory, refRow);
+            found = const_cast<External*>(hit);   // CAST-OK: const_api
+        } else {
+            found = ExternalFactory::_singleton->FindOrLoadAs<External>(path);
+            if (refStore && found != nullptr)
+                fast->storeRef(*factory, refStoreId, path._data, path.GetLength());
+        }
         External* result = nullptr;
         if (found != nullptr && found->IsDerivedFrom(typeInfo.typeId)) {
             // CMOVNE: the loaded object survives only if it IS a T. A resource
-            // of the wrong type is dropped, not kept — this is the check the
-            // exe-side sibling in src/game/Component/ambient_externalptr_serialize.cpp
-            // deliberately relaxes, and this one must not. `FindOrLoad` is
+            // of the wrong type is dropped, not kept. `FindOrLoad` is
             // retail's `QEAAPEBV` (const result); FindOrLoadAs drops it once.
             result = found;
         }

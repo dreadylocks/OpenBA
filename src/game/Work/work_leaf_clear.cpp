@@ -2,26 +2,13 @@
 // Work-gap leaf batch: closure-safe exe sub-helpers referenced from
 // src/game/Work/{cleararea,harvestarea,plantarea}.cpp.
 //
-// Like the other work_base_*.cpp files, these are exe helpers resolved via
+// Like the other work_base_*.cpp files, these are exe helpers called by name from
 #include "Work/exe_bodies.h"
-// ResolveAddr(Module::Exe, 0xADDR) from the Work class reimpls. They resolve to 0
-// (silently skipped) unless registered. This file provides faithful 1:1 ports so the call
-// sites fire real logic in the standalone exe. A single registration point lives
-// in standalone (see lead-integrated reg_*.cpp).
+// the Work class reimpls. This file provides their faithful 1:1 ports.
 //
 // Each function is a 1:1 port of the decompiled exe helper; do not "improve"
 // behavior. Struct field offsets match the decompile EXACTLY (this[0x18] = byte
 // offset +0x18, BST node children left=+0x18 / right=+0x20, etc.).
-//
-// CLOSURE-SAFETY: every exe-code sub-callee below is either already registered
-// (snapshot-verified), a sibling ported in this file, or a Runtime engine export
-// reachable through engine_funcs.h globals. The three big Action-construction
-// ctors that several of these call sites ALSO reference (PerformWork ctor
-// 0x1400bffd0, ShowTool ctor4 0x1400c1530, ShowTool ctor3 0x1400bdd20) are
-// DEFERRED — their sub-callee closure (action copy-ctors 0x1400c59d0 / 0x1400c63b0
-// / 0x1400ca520, Entity_impl 0x1400c29a0, ShowTool_Action_Ctor 0x140042890) is
-// unregistered, so porting them now would build a half-null/drifted action and
-// silently corrupt — strictly worse than the safe no-op skip.
 //
 // Bodies are unconditional so this compiles as-is in the standalone exe.
 
@@ -30,26 +17,27 @@
 #include "system/MemoryAllocator.h"
 #include "Action/PathAvl.h"   // AvlRebalance (0x140013480)
 #include "Work/GridTile.h"      // GridTile (0x14009fc00 / 0x14009d7c0)
-#include "Player/exe_bodies.h"   // B3R: PlayerPath_FindComponent_3ea0
+#include "Player/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include <cstdint>
-#include <cstdlib>   // qsort
+#include "rt_libm.h"   // RtCrt_Qsort_18007f050: the MSVC CRT qsort (the exe's 0x14003ae10)
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "Entity/ComponentEntity.h"       // ENDGAME B.3.9 D5: ComponentEntity::TypeId()
 #include "Component/CitizenComponent.h"   // ENDGAME B.3.9 D5: CitizenComponent::TypeId()
 #include "Component/CropFieldComponent.h"
+#include "Component/BuildingState.h"
 #include "Component/StateMachineComponent.h"
 #include "Work/Work.h"          // WorkEntityAssignment / WorkEntitySetNode
 #include "Game/Map.h"
 #include "collection/Collection.h"
 
-// 0x140003ea0 — entity-resolve behind an action IBP: PlayerPath_FindComponent_3ea0
-// (Player/exe_bodies.h), called by name (B3R).
+// 0x140003ea0 — entity-resolve behind an action IBP:
+// ComponentEntity::FindComponent<StateMachineComponent>, called by name.
 
 // ============================================================
 // Shared exe sub-callees, called by name (B3R)
 // ============================================================
-// 0x14001ca60 — BST single-node remove + rebalance: WorkCellBST_Remove_ca60 (Work/exe_bodies.h).
+// 0x14001ca60 — BST single-node remove + rebalance: WorkCellBST_Remove_ca60 (Work/CellBst.h).
 // 0x140013480 — BST rebalance/fixup after insert: AvlRebalance (Action/PathAvl.h).
 
 // ============================================================
@@ -58,8 +46,8 @@
 // RCX is the field's CropFieldComponent (its +0x10 entity, +0x58 slot grid; the
 // address sits among CropFieldComponent's bodies): a member of that class.
 // Reads the entity's StateMachineComponent state byte (the pending state, or the
-// input when none is pending). If state == 0x09 AND the field has slots, every slot
-// whose state is 0 (empty) becomes 2 (mark the plant slot pending).
+// input when none is pending). If state == 9 (BuildingState::Plant) AND the field has
+// slots, every Empty slot becomes Done (mark the plant slot pending).
 // Closure: 0x140003ea0 (FindComponent<StateMachineComponent>). SAFE.
 void CropFieldComponent::MarkPlantSlots() {
     StateMachineComponent* machine = _entity->FindComponent<StateMachineComponent>();   // 0x140003ea0
@@ -68,10 +56,12 @@ void CropFieldComponent::MarkPlantSlots() {
     if (state < 0) state = machine->stateMachine.currentInput;
 
     int count = slots._size;
-    if (state == '\t' && count > 0) {
+    if (state == StateByte(BuildingState::Plant) && count > 0) {
         CropSlot* slots = this->slots._data;
         for (int i = 0; i < count; i++) {
-            if (slots[i].state == 0) slots[i].state = 2;
+            if (static_cast<CropSlotState>(slots[i].state) == CropSlotState::Empty) {
+                slots[i].state = static_cast<int32_t>(CropSlotState::Done);
+            }
         }
     }
 }
@@ -95,7 +85,7 @@ using EntitySet = Collection::Set<WorkEntityAssignment>;
 // key. On match calls the shared single-node remove (0x14001ca60: the same link
 // layout).
 // ABI: void fn(longlong* treeRootSlot, InternalBasePtr* key)
-// Closure: 0x14001ca60 (reg) + InternalBasePtr_CheckPtr (engine). SAFE.
+// Closure: 0x14001ca60 (WorkCellBST_Remove_ca60) + InternalBasePtr_CheckPtr (engine). SAFE.
 void WorkLeaf_BstRemoveByIBP_298a0(EntitySet* set, ComponentEntity* const* key) {
     WorkEntitySetNode* node = set->_root;
     if (node == nullptr) return;
@@ -141,7 +131,7 @@ static WorkEntitySetNode* WorkLeaf_BstNewNode_9b40(const WorkEntityAssignment* p
 // otherwise it walks to a leaf, allocates a child via 9b40, then rebalances via
 // 0x140013480. The count is incremented on every insert that adds a node.
 // ABI: undefined8* fn(longlong* treeRootSlot, undefined8* outNode, InternalBasePtr* ins)
-// Closure: 0x140029b40 (inlined) + 0x140013480 (reg) + MemAlloc/CheckPtr (engine). SAFE.
+// Closure: 0x140029b40 (inlined) + 0x140013480 (AvlRebalance) + MemAlloc/CheckPtr (engine). SAFE.
 WorkEntitySetNode** WorkLeaf_BstInsertByIBP_29920(EntitySet* set, WorkEntitySetNode** outNode, const WorkEntityAssignment* ins) {
     // Retail's ClearArea::Execute hands its reused Profession* stack slot here; the
     // tree's caller holds a typed node local.
@@ -239,11 +229,11 @@ void WorkLeaf_BstSerializeIBPpair_29c10(EntitySet* set, IO::Serializer* ser) {
             pair.entity = nullptr;
             pair.citizen = nullptr;
             pair.entity.InternalBasePtr::Serialize(*ser);
-            if (pair.entity.Get() != nullptr && !Object::IsDerivedFromNullSafe(pair.entity.Get(), tidEntity)) {
+            if (!pair.entity.IsNull() && !Object::IsDerivedFromNullSafe(pair.entity, tidEntity)) {
                 pair.entity = nullptr;
             }
             pair.citizen.InternalBasePtr::Serialize(*ser);
-            if (pair.citizen.Get() != nullptr && !Object::IsDerivedFromNullSafe(pair.citizen.Get(), tidCitizenAI)) {
+            if (!pair.citizen.IsNull() && !Object::IsDerivedFromNullSafe(pair.citizen, tidCitizenAI)) {
                 pair.citizen = nullptr;
             }
             // pair {entity, citizen} laid out contiguously for the insert key.
@@ -263,14 +253,15 @@ void WorkLeaf_BstSerializeIBPpair_29c10(EntitySet* set, IO::Serializer* ser) {
         while (node != nullptr) {
             // IBP A at node+0x00
             node->element.entity.InternalBasePtr::Serialize(*ser);
-            ComponentEntity* a = node->element.entity.Get();
-            if (a != nullptr && !Object::IsDerivedFromNullSafe(a, tidEntity)) {
+            // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+            // downcast; the answer is the same.
+            if (!node->element.entity.IsNull() && !Object::IsDerivedFromNullSafe(node->element.entity, tidEntity)) {
                 node->element.entity = nullptr;
             }
             // IBP B at node+0x08
             node->element.citizen.InternalBasePtr::Serialize(*ser);
-            CitizenComponent* b = node->element.citizen.Get();
-            if (b != nullptr && !Object::IsDerivedFromNullSafe(b, tidCitizenAI)) {
+            // NOT RETAIL (F-143): as for IBP A.
+            if (!node->element.citizen.IsNull() && !Object::IsDerivedFromNullSafe(node->element.citizen, tidCitizenAI)) {
                 node->element.citizen = nullptr;
             }
             // in-order successor
@@ -308,7 +299,8 @@ using GridTileArray = RawArray<GridTile>;
 // tile's distance, then qsort ascending by that field. Grid width is the int at
 // *param_1. Comparator (exe stub @0x14009d7b0): (int)a[+4] - (int)b[+4].
 // ABI: void fn(int* mapGrid, longlong* tileArray, int refCell)
-// Closure: qsort (CRT) + inline comparator. SAFE.
+// Closure: qsort (the exe's MSVC CRT qsort 0x14003ae10, hash-identical to the Runtime's
+// 0x18007f050 that RtCrt_Qsort_18007f050 ports) + inline comparator. SAFE.
 namespace {
 int WorkLeaf_TileDistCompare(const void* a, const void* b) {   // LEFT: qsort's comparator signature (int (*)(const void*, const void*)); each points at a 0x10-byte tile record
     int da = static_cast<const GridTile*>(a)->distance;   // CAST-OK: crt
@@ -329,7 +321,7 @@ void Map::SortTilesByDistance(GridTileArray* arr, int refCell) const {
             e.distance = dy * dy + dx * dx;
         }
     }
-    qsort(base, static_cast<size_t>(count), 0x10, &WorkLeaf_TileDistCompare);
+    RtCrt_Qsort_18007f050(base, static_cast<size_t>(count), 0x10, &WorkLeaf_TileDistCompare);   // JMP 0x14003ae10
 }
 
 // ============================================================
@@ -337,8 +329,9 @@ void Map::SortTilesByDistance(GridTileArray* arr, int refCell) const {
 // ============================================================
 // Scan the rectangle [x..x+w) x [y..y+h) of the grid, pushing tiles into the array
 // param_6. For every cell with an occupant push {cellIdx, 0, occupant}. If param_7
-// (collect-empty) is set, for cells whose terrain type lacks bits 0/1 AND whose
-// +0x2A byte == 0xFF AND that are not in the Map's +0xE8 set, push {cellIdx, 0, null}.
+// (collect-empty) is set, push {cellIdx, 0, null} for every cell whose terrain type has
+// bit 0 or 1, or whose +0x2A byte != 0xFF; a cell that lacks bits 0/1 AND has +0x2A ==
+// 0xFF gets one only if it is in the Map's +0xE8 set.
 // ABI: void fn(int* grid, int x, int y, int w, int h, longlong* outArr, char collectEmpty)
 // Closure: MemAlloc/MemFree/InternalBasePtr_Ctor (engine). SAFE.
 //
@@ -403,14 +396,14 @@ void Map::GetTilesInArea(int x, int y, int w, int h,
             }
 
             if (collectEmpty != '\0') {
-                uint8_t passByte = cell.terrainType;
+                uint8_t passByte = static_cast<uint8_t>(cell.terrainType);
                 uint32_t mask = 1u << (passByte & 0x1f);
                 bool emit;
-                if ((mask & 2) == 0 && (mask & 1) == 0 &&
-                    cell.field_0x2A == 0xFF) {
+                if ((mask & Bits(PathBits::Fast)) == 0 && (mask & Bits(PathBits::Faster)) == 0 &&
+                    cell.roadType == MapCell::kNoRoadBatch) {
                     // Pass/flag condition HOLDS: walk the Map's +0xE8 set (int keys).
                     // Exe: found (cellIdx <= *node) -> EMIT; exhausted -> SKIP.
-                    const AvlNode28* bnode = field_0xE8.root;   // key +0x00, left +0x10, right +0x18
+                    const AvlNode28* bnode = pendingRoadCells.root;   // key +0x00, left +0x10, right +0x18
                     emit = false;
                     while (bnode != nullptr) {
                         if (cellIdx < bnode->key) {

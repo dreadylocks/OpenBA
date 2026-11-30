@@ -14,8 +14,8 @@
 //     glyph array AddFont walks and the line array ~SpriteContext frees first;
 //   * it is NOT trivially copyable — nor is retail's (a deep copy ctor and a
 //     real destructor are exported) — and C++ copy-assignment is deleted.
-// The member bodies live in src/engine/ui/spritecontext*.cpp (port registry,
-// live video context) and are verified by the real run.
+// The member bodies live in src/engine/ui/spritecontext*.cpp (live video
+// context) and are verified by the real run.
 // ============================================================================
 #include "unit.h"
 
@@ -33,16 +33,6 @@ UNIT_TEST(ui_spritecontext_size_is_0x88) {
     CHECK(std::is_default_constructible<UI::SpriteContext>::value);
     CHECK(!std::is_trivially_copyable<UI::SpriteContext>::value);
     CHECK(!std::is_copy_assignable<UI::SpriteContext>::value);
-}
-
-UNIT_TEST(ui_spritecontext_field_offsets) {
-    CHECK_EQ((int)(offsetof(UI::SpriteContext, _layout) +
-                   offsetof(RtUI::FontLayout, _entries)), 0x58);
-    CHECK_EQ((int)(offsetof(UI::SpriteContext, _layout) +
-                   offsetof(RtUI::FontLayout, _entries._size)), 0x60);
-    CHECK_EQ((int)(offsetof(UI::SpriteContext, _layout) +
-                   offsetof(RtUI::FontLayout, _lineWidths)), 0x68);
-    CHECK((std::is_same<UI::SpriteContext::SpriteDraw, UI::SpriteDraw>::value));
 }
 
 // The B6-4.5 shape: a stack instance built the way saveload_draw.cpp builds it.

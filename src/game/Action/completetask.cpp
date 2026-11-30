@@ -11,7 +11,7 @@
 #include "CompleteTask.h"
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"   // ActCt_* task helpers
+#include "Action/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include <cstdio>
 #include <cstdint>
@@ -28,11 +28,11 @@
 
 // ============================================================
 // Helpers, called by name (B3R)
-//   0x1400f8760 ActCt_TryCompleteTask_8760 -- try complete task
-//   0x1400f8e30 ActCt_TaskCleanup_8e30     -- cleanup after task completion
-//   0x1400f8800 ActCt_TaskReassign_8800    -- task reassignment (used by CheckEntity)
+//   0x1400f8760 WorkScheduler::TryCompleteTask -- try complete task
+//   0x1400f8e30 WorkScheduler::TaskCleanup     -- cleanup after task completion
+//   0x1400f8800 WorkScheduler::TaskReassign    -- task reassignment (used by CheckEntity)
 // DAT_1401c3dd8 (the game state singleton; the task manager is *(it+0x118)) is read
-// through g_pGameWorldSingleton, the engine_funcs global bound to the same cell.
+// through GameUpdateLoop::_singleton (m_tutorial, the WorkScheduler at +0x118).
 // ============================================================
 
 // ============================================================
@@ -47,16 +47,16 @@ void CompleteTask::Persist(IO::Stream& stream) {
 
     // Work citizen ref (+0x20) with type validation.
     workEntity.InternalBasePtr::Serialize(ser);
-    if (workEntity.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(workEntity.Get(), CitizenComponent::TypeId())) {
+    if (!workEntity.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(workEntity, CitizenComponent::TypeId())) {
             workEntity = nullptr;
         }
     }
 
     // Target entity ref (+0x28) with type validation
     targetEntity.InternalBasePtr::Serialize(ser);
-    if (targetEntity.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(targetEntity.Get(), ComponentEntity::TypeId())) {
+    if (!targetEntity.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(targetEntity, ComponentEntity::TypeId())) {
             targetEntity = nullptr;
         }
     }
@@ -84,7 +84,7 @@ int  CompleteTask::AbstractImpl(ActionStack* actionStack) {
 
     // Lazy-resolve task index from the work citizen
     if (this->taskIndex == 0x7FFFFFFF) {
-        this->taskIndex = workEntity->field_0x30;
+        this->taskIndex = workEntity->lastWorkId;
     }
 
     // taskIdx < 0 is EXPECTED, not a gap. The build-material haul tree
@@ -120,7 +120,7 @@ int  CompleteTask::AbstractImpl(ActionStack* actionStack) {
 void CompleteTask::CheckEntity() {
     // Lazy-resolve task index
     if (this->taskIndex == 0x7FFFFFFF) {
-        this->taskIndex = workEntity->field_0x30;
+        this->taskIndex = workEntity->lastWorkId;
     }
 
     ComponentEntity* entityRef28 = this->targetEntity.Get();
@@ -154,12 +154,14 @@ bool CompleteTask::GetTarget(ComponentEntity** param) {
 // ============================================================
 #include "Object/factory_registration.h"
 
-// create 0x140021fc0 (inlined ctor). The tree's factory zeroed every field above
-// +0x10; kept (not a behaviour change of this step).
+// create 0x140021fc0 (inlined ctor): +0x20 / +0x28 = 0, then one qword store at +0x30
+// (140022019 MOV qword ptr [RBX + 0x30],0x7fffffff): taskIndex = 0x7FFFFFFF, the
+// "unresolved" value AbstractImpl replaces with the citizen's task, and taskParam = 0.
+// A version-0 record (Persist reads taskIndex only at version > 0) keeps it.
 CompleteTask::CompleteTask()
     : workEntity(nullptr),
       targetEntity(nullptr),
-      taskIndex(0),
+      taskIndex(0x7FFFFFFF),
       taskParam(0) {}
 
 // [3] 0x1400c5be0

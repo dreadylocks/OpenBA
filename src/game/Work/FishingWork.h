@@ -17,8 +17,8 @@
 //   [10] 0x1400ea8b0 GetTarget  [11] 0x140029860 GetPriority (`+0x50 > 0`, shared
 //   by 13 tables)  [12] = Work (0x140006b10)
 //   FishingComponent's CreateWork (resourceproduce_creatework.cpp, block MI-B) builds
-//   the work BY HAND (retail ctor 0x1400eaac0) and stamps 0x140161320; that
-//   registration serves FishingWork::Vtable() (B38 D5). The default ctor here builds
+//   the work (retail ctor 0x1400eaac0) from the default ctor and Work::InitFromEntity, then
+//   sizes its two arrays. The default ctor here builds
 //   what the tree's factory built (Work_GenericCtor: base init, leaf fields zeroed).
 // ============================================================================
 
@@ -64,7 +64,7 @@ public:
     using CitizenRefList = Collection::Array<Object::InternalPtr<CitizenComponent>, Collection::DefaultAllocator,
                                              Collection::ExplicitSpec<&rtcoll::kSpec_PtrZero>>;
     CitizenRefList citizenRefs;  // +0x48 (count +0x50, capacity +0x54)
-    // +0x58: per-spot state (0=avail, 1=assigned, 2=done); grows through 0x1400021d0
+    // +0x58: per-spot WorkSpotState (0 Available, 1 InUse, 2 NeedsReset); grows through 0x1400021d0
     // (stride 4, the new tail left as found): Array<int32_t>'s trait row.
     Collection::Array<int32_t> spotStates;   // +0x58 (count +0x60, capacity +0x64)
     int32_t  retryCount;         // +0x68: retry counter for fishing spot search

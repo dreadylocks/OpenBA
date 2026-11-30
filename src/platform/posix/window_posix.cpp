@@ -52,5 +52,28 @@ void QueryScreenForModes(int* maxW, int* maxH, int* nativeW, int* nativeH) {
     *nativeH = 0;
 }
 
+float RenderScale() {
+    return 1.0f;
+}
+
+bool RenderScaleAdjustable() {
+    return false;
+}
+
+void SetRenderScale(int percent) {
+    (void)percent;
+}
+
+bool FixedDisplaySurface() {
+    return false;
+}
+
+void SetPreferredFrameRate(float fps) {
+    (void)fps;
+}
+
+void ReapplyPreferredFrameRate() {
+}
+
 }  // namespace Window
 }  // namespace Platform

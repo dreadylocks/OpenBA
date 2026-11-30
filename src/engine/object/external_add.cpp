@@ -18,9 +18,10 @@
 // right. `??0VisitorStream@IO@@QEAA@XZ` (ordinal 511) and
 // `??1VisitorStream@IO@@UEAA@XZ` (ordinal 715) are both EXPORTED — this DLL
 // exports its private and protected members, and reading `QEAA`/`AEAA` as
-// "unexported" is the mistake reference_aeaa_is_private_not_unexported.md
-// records. What was genuinely missing was the LAYOUT, i.e. how many bytes to
-// reserve and which fields the inlined destructor touches.
+// "unexported" is a mistake: export status comes from the shipped export
+// directory, never from the mangling. What was genuinely missing was the
+// LAYOUT, i.e. how many bytes to reserve and which fields the inlined
+// destructor touches.
 //
 // src/engine/io/FileStream.h now pins it: `IO::VisitorStream` is 0x18
 // bytes, adds NO fields to `IO::Stream`, and its `Write` is literally
@@ -66,7 +67,7 @@
 //   ?GetPath@External@Object@@         0x180006250   ported, external.cpp
 //   Set<ResourceEntry>::Insert         0x18002ca00   ported, external_set.cpp
 //   the AVL node layout / EntryValue                 external_set.h
-//   ResourceEntry field offsets                      types/object/External.h
+//   ResourceEntry field offsets                      object/External.h
 //   Filename copy-ctor and the String release idiom  external_set.cpp
 //
 // so the only new code here is the descent, the clean-bit test, and the
@@ -79,6 +80,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 #include "external_set.h"
@@ -86,6 +88,7 @@
 #include "system/string_internal.h"
 #include "object/External.h"
 #include "io/FileStream.h"
+#include "object/resource_ext.h"   // NOT RETAIL: the ext.visit_replay / ext.find_fastpath seams
 
 // `??0Filename@System@@QEAA@AEBV01@@Z` (0x1800067d0) used to be forward-declared
 // here as a C entry point. ENDGAME B.3.1 step 2 calls it as what it is — the
@@ -113,16 +116,15 @@ void ExternalSerialize(::Object::External* self, IO::Stream& stream) {
 // ---------------------------------------------------------------------------
 // The comparator, and why it is spelled out here again.
 //
-// This is the third copy in the tree (external.cpp's `StriCmpAscii` /
-// `FilenameLess`, external_set.cpp's, and this one). They are duplicated rather
-// than shared because the other two are `static` in files other lanes own, and
-// because reference_a_rule_on_the_callers_side_gets_broken.md is about exactly
-// what happens when a shared helper drifts from the call site that depends on
-// it. The behaviour is pinned by the assertion below, not by inspection.
+// This is one of four copies in src/engine/object (external.cpp's `StriCmpAscii`
+// / `FilenameLess`, external_set.cpp's, External.h's `Object::detail` pair, and
+// this one). They are duplicated rather than shared because
+// of what happens when a shared helper drifts from the call site that depends
+// on it: a rule kept only on the caller's side gets broken.
 //
 // Retail's comparisons go through the CRT `_stricmp` at 0x18007eefc. The DLL
 // never calls `setlocale`, so that runs in the "C" locale: plain ASCII case
-// folding. `runtime/src` must not depend on a CRT whose locale behaviour
+// folding. `src/engine` must not depend on a CRT whose locale behaviour
 // differs between toolchains (PLAN §4.1).
 // ---------------------------------------------------------------------------
 int StriCmpAscii(const char* a, const char* b) {
@@ -156,8 +158,7 @@ bool FilenameLess(const char* a, const char* b) {
 // ---------------------------------------------------------------------------
 // EFFECTIVENESS COUNTERS.
 //
-// WAVE9's standing rule and reference_calls_zero_can_mean_always_took_the_
-// uncovered_branch.md: an entry count cannot tell a body that ran and did
+// WAVE9's standing rule: an entry count cannot tell a body that ran and did
 // nothing interesting from one that did. The two numbers that matter here are
 // `hitVisited` and `hitSkipped` — the clean-bit branch, which is the ONLY
 // branch in this function with a side effect beyond the tree — and they are
@@ -174,14 +175,77 @@ struct AddCounters {
 };
 AddCounters g_ac{};
 
+// ---------------------------------------------------------------------------
+// THE PASS CENSUS (NOT RETAIL, print-only; docs/extensions/handins/VISITREPLAY.md
+// section 1). Rows whose bit a first touch set, per loader bracket: the count
+// and an order-free sum of a mix of the row pointers (equal within one run when
+// two passes mark the same rows). The debug exe also sums a hash of the rows'
+// keys, which is comparable across runs (ext.visit_replay on against off).
+// Loader::Run prints and resets it (loops.cpp). Racy by design when the main
+// thread marks rows during a loader bracket: the line counts both.
+// ---------------------------------------------------------------------------
+#if defined(_DEBUG)
+#define OPENBA_VISITCENSUS_PATHHASH 1
+#else
+#define OPENBA_VISITCENSUS_PATHHASH 0
+#endif
+
+namespace {
+
+struct PassCensus {
+    uint64_t marked;
+    uint64_t ptrHash;
+    uint64_t pathHash;
+};
+PassCensus g_pass{};
+
+uint64_t CensusMix(uint64_t h) {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 33);
+}
+
+#if OPENBA_VISITCENSUS_PATHHASH
+uint64_t CensusPathHash(const char* s) {
+    uint64_t h = 1469598103934665603ull;
+    if (s == nullptr)
+        return h;
+    for (; *s; ++s) {
+        h ^= static_cast<unsigned char>(*s);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+#endif
+
+}  // namespace
+
+void VisitCensusPass(const char* what, const char* loopName, int bit) {
+    if (g_pass.marked != 0) {
+        // stderr: the perf exe strips printf (src/app/log_strip.h).
+        fprintf(stderr, "[VisitCensus] %s %s bit=%d marked=%llu ptrHash=%016llx pathHash=%016llx\n", what, loopName,
+                bit, (unsigned long long)g_pass.marked, (unsigned long long)g_pass.ptrHash,
+                (unsigned long long)g_pass.pathHash);
+    }
+    g_pass = PassCensus{};
+}
+
 // ============================================================================
 // Add's HIT arm, 1800be68b..1800be6c7, on the node the descent landed on:
 // OR the clean bit in, and when it was not already set run the reference-visit
 // pass over the object. Its own function because the visit pass's shortcut
 // (block VISITPASS, external_visit.cpp) reaches this arm with the node it
-// already holds, skipping the descent and nothing else.
+// already holds, skipping the descent and nothing else. `viaAdd` (NOT RETAIL)
+// says which of the two reached it, for ext.visit_replay's record.
+//
+// NOT RETAIL in shape only (docs/extensions/handins/VISITREPLAY.md): the arm is
+// split at its branch so ext.visit_replay can run the same two halves --
+// `ArmMark` (the OR, the counters, "was it clear") and `VisitRow` (the visit) --
+// on the rows a record names.
 // ============================================================================
-void RtObject_ExternalFactory_AddHit(ExternalFactory* self, rtresset::Node* node, ::Object::External* external) {
+bool RtObject_ExternalFactory_ArmMark(ExternalFactory* self, rtresset::Node* node) {
     // The clean-generation bit for THIS generation (the same expression as the
     // body's below: `_cleanBitIndex` masked with `& 0x1f`, as retail's SHL does).
     const uint32_t bit = 1u << (static_cast<uint32_t>(self->_cleanBitIndex) & 31u);
@@ -190,29 +254,94 @@ void RtObject_ExternalFactory_AddHit(ExternalFactory* self, rtresset::Node* node
     const uint32_t before = entry->usageMask;
     entry->usageMask = before | bit;                            // 1800be694
 
-    if ((bit & before) == 0) {
-        // First time this resource has been touched in this clean
-        // generation. Run the reference-visit pass.
-        ++g_ac.hitVisited;
-
-        // ---- the stack-constructed IO::VisitorStream --------------------
-        // 0x18 bytes of stack, built by the REAL constructor (ENDGAME
-        // B.3.9 IO: retail's ??0VisitorStream 0x1800bb090 -- vptr,
-        // direction 1, the Visitor encoding). `Stream::pad0c` is not
-        // written, as in retail.
-        alignas(8) unsigned char vsMem[sizeof(IO::VisitorStream)];
-        IO::VisitorStream* vs = ::new (vsMem) IO::VisitorStream();
-
-        ExternalSerialize(external, *vs);                       // 1800be6a9
-
-        // ---- the INLINED ~VisitorStream (1800be673..) --------------------
-        // Retail's two table stores and the encoding free are
-        // ~VisitorStream -> ~Stream; slot 0 with flags 0 runs exactly that
-        // (called non-virtually, as retail's inlined copy is).
-        vs->IO::VisitorStream::~VisitorStream();
-    } else {
+    if ((bit & before) != 0) {
         ++g_ac.hitSkipped;
+        return false;
     }
+    // First time this resource has been touched in this clean generation: the
+    // caller runs the reference-visit pass.
+    ++g_ac.hitVisited;
+    ++g_pass.marked;   // the pass census (print-only)
+    g_pass.ptrHash += CensusMix(reinterpret_cast<uintptr_t>(node));   // CAST-OK: the address is the datum
+#if OPENBA_VISITCENSUS_PATHHASH
+    g_pass.pathHash += CensusMix(CensusPathHash(entry->path._data));
+#endif
+    return true;
+}
+
+void RtObject_ExternalFactory_VisitRow(ExternalFactory* self, rtresset::Node* node, ::Object::External* external) {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): ext.visit_replay records the
+    // rows this visit hands to the arm. Null by default.
+    const ::Object::ExtVisitReplay* const replay = ::Object::ExternalFactory::_extVisitReplay;
+    if (replay != nullptr)
+        replay->visitBegin(*self, node);
+
+    // ---- the stack-constructed IO::VisitorStream --------------------
+    // 0x18 bytes of stack, built by the REAL constructor (ENDGAME
+    // B.3.9 IO: retail's ??0VisitorStream 0x1800bb090 -- vptr,
+    // direction 1, the Visitor encoding). `Stream::pad0c` is not
+    // written, as in retail.
+    alignas(8) unsigned char vsMem[sizeof(IO::VisitorStream)];
+    IO::VisitorStream* vs = ::new (vsMem) IO::VisitorStream();
+
+    ExternalSerialize(external, *vs);                       // 1800be6a9
+
+    // ---- the INLINED ~VisitorStream (1800be673..) --------------------
+    // Retail's two table stores and the encoding free are
+    // ~VisitorStream -> ~Stream; slot 0 with flags 0 runs exactly that
+    // (called non-virtually, as retail's inlined copy is).
+    vs->IO::VisitorStream::~VisitorStream();
+
+    if (replay != nullptr)
+        replay->visitEnd(*self, node);
+}
+
+void RtObject_ExternalFactory_AddHit(ExternalFactory* self, rtresset::Node* node, ::Object::External* external,
+                                     bool viaAdd) {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): ext.visit_replay records
+    // which rows a first-touch visit hands to this arm. Null by default.
+    const ::Object::ExtVisitReplay* const replay = ::Object::ExternalFactory::_extVisitReplay;
+    if (replay != nullptr)
+        replay->edge(*self, node, external, viaAdd);
+
+    if (!RtObject_ExternalFactory_ArmMark(self, node))
+        return;
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): ext.visit_replay hands the
+    // rows this visit would hand to the arm to it again, from the visit's last record.
+    if (replay != nullptr && replay->replay(*self, node, external))
+        return;
+    RtObject_ExternalFactory_VisitRow(self, node, external);
+}
+
+// ============================================================================
+// NOT RETAIL (docs/extensions/handins/VISITREPLAY.md): `Add(found)` for a
+// `found` whose row is already in hand. Add copies found->GetPath(), descends
+// `_resources` for it and runs the hit arm on the row it lands on. When the
+// row's key is `found->_path` character for character, that descent lands on
+// this row (the tree never holds two fold-equal keys: an insert meeting one
+// inserts nothing), so the hit arm can run there directly: `AddDirect` says
+// whether it can and, when it can, counts Add's call and hit. Otherwise Add runs.
+// ============================================================================
+bool RtObject_ExternalFactory_AddDirect(::Object::External* found, rtresset::Node* node) {
+    const char* key = rtresset::Elem(node)->path._data;
+    const char* path = found->_path._data;
+    bool same = (key == path);
+    if (!same && key != nullptr && path != nullptr)
+        same = std::strcmp(key, path) == 0;
+    if (!same || rtresset::Elem(node)->external != found)
+        return false;
+    ++g_ac.calls;
+    ++g_ac.hit;
+    return true;
+}
+
+void RtObject_ExternalFactory_AddFound(ExternalFactory* self, ::Object::External* found, rtresset::Node* node) {
+    if (!RtObject_ExternalFactory_AddDirect(found, node)) {
+        RtObject_ExternalFactory_Add(self, found);
+        return;
+    }
+    RtObject_ExternalFactory_AddHit(self, node, found, true);
 }
 
 // ============================================================================
@@ -286,7 +415,7 @@ extern "C" void RtObject_ExternalFactory_Add(ExternalFactory* self, ::Object::Ex
     if (node != nullptr) {
         // ---- HIT: 1800be68b..1800be6c7 ----------------------------------
         ++g_ac.hit;
-        RtObject_ExternalFactory_AddHit(self, node, external);
+        RtObject_ExternalFactory_AddHit(self, node, external, true);
     } else {
         // ---- MISS: 1800be699..1800be6c2 ---------------------------------
         ++g_ac.inserted;
@@ -300,7 +429,7 @@ extern "C" void RtObject_ExternalFactory_Add(ExternalFactory* self, ::Object::Ex
         rtresset::EntryValue value;
         value.external    = external;
         value.usageMask   = bit;
-        value.referenceId = 0xffffffffu;
+        value.referenceId = ::Object::kNoReferenceId;
 
         rtresset::Node* out = nullptr;
         rtresset::Insert(set, &out, &path, &value);             // 1800be6bd
@@ -328,3 +457,7 @@ void DumpAddCounters() {
 }
 
 }  // namespace RtObject
+
+// EXT SEAMS (NOT RETAIL, docs/extensions/handins/VISITREPLAY.md): object/resource_ext.h.
+const Object::ExtVisitReplay* Object::ExternalFactory::_extVisitReplay = nullptr;
+const Object::ExtFindFast* Object::ExternalFactory::_extFindFast = nullptr;

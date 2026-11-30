@@ -181,7 +181,7 @@ void PopulationComponent::ScanHabitability(Map* map, int cellIndex) {
                 const MapCell* tile = &map->cells.GetData()[(int64_t)(map->size * r + colStart)];
                 uint64_t remaining = (uint64_t)(unsigned int)((blockDim + colStart) - colStart);
                 do {
-                    unsigned int bit = 1u << (tile->terrainType & 0x1f);
+                    unsigned int bit = Bits(PathBitOf(tile->terrainType));
                     if ((bit & scan->_habitatTerrain) != 0) {
                         walkable++;
                     }
@@ -280,7 +280,7 @@ extern "C" void PopulationComponent_Serialize_Real(PopulationComponent* self, IO
 // the compiler's; every field = 0; flags |= 0xcb.
 PopulationComponent::PopulationComponent()
     : description(nullptr), habitatDim(0), _pad34{}, herdDim(0), _pad4C{},
-      smoothTimer{0}, scanIndex(0), field_0x6c(0) {
+      smoothTimer{0}, scanIndex(0), unusedSerializedInt(0) {
     OrFlagsInCtor(0xcb);
 }
 
@@ -387,7 +387,7 @@ void PopulationComponent::Startup() {
 // town-registry APPEND: the component is pushed (as an InternalBasePtr) onto the
 // TownManager's population array at (GameWorld+0xF0)+0xC0, whose count lives at
 // +0xC8. That array is the ONLY enumeration of the world's populations — it is
-// what DebugUI::Slot4 (0x1400619E0) walks to fill the "deer population" combo on
+// what DebugUI::OnCreated (0x1400619E0) walks to fill the "deer population" combo on
 // the debug panel's Game tab, reading each element's +0x18 PopulationDescription
 // for the row text. With slot 6 never installed the array stayed empty and the
 // combo had zero rows.

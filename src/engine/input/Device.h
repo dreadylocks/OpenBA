@@ -20,9 +20,8 @@
 // the `RtInput::` spellings for the callers outside this block
 // (src/diag/mouse_inject.cpp, singleton_ctors.cpp) as aliases of THIS class.
 //
-// `?_singleton@Device@Input@@0PEAV12@EA` (0x1801fe770) STAYS a data slot read
-// through RT_DATA_SLOT until the end of B.3 (carry-over 5); it is not declared
-// as a class static here, exactly as Application.h does for its singleton.
+// `?_singleton@Device@Input@@0PEAV12@EA` (0x1801fe770) is the class static
+// `Device::_singleton` (below), defined in input.cpp.
 //
 // PORTABILITY: no <windows.h> (PLAN.md sec. 4.1 decision 1). HWND / WPARAM /
 // LPARAM are spelled `void*` / `uint64_t` / `int64_t`, the COM pointers `void*`;
@@ -75,8 +74,27 @@ public:
         bool     pressed;        // +0x06 — Device::Pressed
         bool     released;       // +0x07 — Device::Released
         bool     repeat;         // +0x08 — key-repeat pulse for this frame
-        uint8_t  _unknown09[7];  // +0x09..+0x0F — never written by any body read so far
+        uint8_t  pad09[7];  // +0x09..+0x0F — never written by any body read so far
         int64_t  holdTicks;      // +0x10 — accumulated hold time, in System::Time ticks
+    };
+    // State::value's full scales: a pressed key / button, or a positive axis
+    // end, reads kFullScale; the wheel turned down reads kNegativeFullScale.
+    static constexpr int16_t kFullScale         = 0x7FFF;
+    static constexpr int16_t kNegativeFullScale = -0x7FFF;   // 0x8001
+
+    // The index of a mouse input in the mouse State block (Device::_mouse, 13
+    // records): the device-input codes the mouse bindings register
+    // (inputbindings.cpp column 3; the names are the game's RegisterInput
+    // names). Not the GameKey ids (GameKey::MouseLeft is 5, slot Left is 4).
+    enum class MouseInput : int32_t {
+        X       = 0x00,   // cursor x
+        Y       = 0x01,   // cursor y
+        DeltaX  = 0x02,   // x delta this frame
+        DeltaY  = 0x03,   // y delta this frame
+        Left    = 0x04,   // button 0 (VK_LBUTTON; the first of the 8 DirectInput buttons)
+        Right   = 0x05,   // button 1 (VK_RBUTTON)
+        Middle  = 0x06,   // button 2 (VK_MBUTTON)
+        Wheel   = 0x0C,   // the wheel (after the 8 buttons 4..11)
     };
 
     // The three State blocks, pinned by GetValue/Pressed/Released
@@ -89,9 +107,7 @@ public:
     static constexpr int kMouseInputCount    = 0x0D;   // 13
 
     // ---- the 31 exports (B37_SLOTS.md sec. 6) -------------------------------
-    // Access control is not ABI (reference_aeaa_is_private_not_unexported.md):
-    // retail's `AEAA`/`CA` (private) members are PUBLIC here because each
-    // registered door is a free function that has to call its member.
+    // Access control is not ABI: retail's `AEAA`/`CA` (private) members are PUBLIC here.
 
     // 0x1800e1660 input.cpp. Joystick index is the first int (retail
     // `MOVSXD`s EDX and multiplies by 0x1b0 on the device-0 branch only).
@@ -126,11 +142,13 @@ public:
     // ---- declared, NOT PORTED: nothing in the tree calls these (no name, no
     // address, no exe-slot binding). Left undefined on purpose. -------------
     static Device* Get();                                   // 0x180022c40  not ported
-    // ?_singleton@Device@Input@@0PEAV12@EA (0x1801fe770) — the class static (ENDGAME B.3.9 ENG, B39_RULES D7).
-    // The namespace's *PortInit redirects the minted storage row onto it, so
-    // the name door, the address door and this member are the same bytes.
-    // PUBLIC while foreign readers still reach the row through the doors.
+    // ?_singleton@Device@Input@@0PEAV12@EA (0x1801fe770) — the class static (ENDGAME B.3.9 ENG, B39_RULES D7),
+    // defined in input.cpp and set by Ctor_InputDevice (singleton_ctors.cpp).
     static Device* _singleton;
+    // EXT SEAM (NOT RETAIL, DESIGN.md hook rule 5; docs/android/P11_TOUCH_POINTER.md): called at the
+    // end of Update, after every UpdateState, when set (ext.touch_pointer's pointer writer). Null by
+    // default and under the faithful profile.
+    static void (*_extAfterUpdate)(Device& device);
     // By-value `System::Time` return: a hidden RETSLOT export (B37_SLOTS
     // sec. 4). A door would keep `(this, ret, ...)` and placement-new it.
     System::Time PressedTime(InputDevice device, int32_t joystick, int32_t input) const; // 0x1800e0e20  not ported
@@ -172,8 +190,7 @@ public:
     // calls its CreateDevice (COM +0x18) twice to fill the next two slots.
     // `PlatformShutdown` Releases it WITHOUT an Unacquire: a factory is never
     // acquired. Phase D.4 SDL I1: the three are OPAQUE platform input handles
-    // (src/platform/common/platform_input.h); the Win32 backend's are the
-    // IDirectInput8W / IDirectInputDevice8W retail stored here.
+    // (src/platform/common/platform_input.h); the SDL backend leaves them null.
     void*    _directInput;                                    // +0x11D8
     void*    _keyboardDevice;                                 // +0x11E0  (1800e1d15)
     void*    _mouseDevice;                                    // +0x11E8  (1800e1f81)
@@ -193,7 +210,7 @@ static_assert(!std::is_polymorphic<Device>::value,
               "Input::Device has no vtable: the ctor's first stores are State zeroes");
 static_assert(std::is_standard_layout<Device>::value, "reached by offset from outside");
 static_assert(sizeof(Device::State) == 0x18, "State is 0x18");
-static_assert(offsetof(Device::State, _unknown09) == 0x9, "State::_unknown09");
+static_assert(offsetof(Device::State, pad09) == 0x9, "State::pad09");
 static_assert(offsetof(Device::State, normalized) == 0x00, "State.normalized @ +0x00");
 static_assert(offsetof(Device::State, value)      == 0x04, "State.value @ +0x04");
 static_assert(offsetof(Device::State, pressed)    == 0x06, "State.pressed @ +0x06");

@@ -90,7 +90,8 @@ public:
     // WMA frame length in samples (2048 at 44.1 / 48 kHz).
     uint32_t FrameLength() const { return _frameLength; }
 
-    // seekTable[last] / (2 * channels): the samples a pass from packet 0 yields.
+    // seekTable[last] / (2 * channels): the samples a pass from packet 0 yields,
+    // capped at what PacketCount() packets can decode to (an untrusted table).
     uint64_t TotalSamples() const;
     // The seek table's position before `packet` (0 for packet 0), in samples.
     uint64_t SeekSamples(uint32_t packet) const;
@@ -106,8 +107,6 @@ public:
     //     next call (DecodePackets(NextPacket(), 0, ...) returns only that).
     // A packet the decoder rejects contributes no samples; Failed() then says
     // so until the next pass, and the pass returns fewer than its table says.
-    // One shipped sound has such packets: Tornado.wav's last six, which XAudio2
-    // turns into a noise burst (third_party/wmadec/EXTRACT.md).
     size_t DecodePackets(uint32_t firstPacket, uint32_t packetCount,
                          int16_t* out, size_t outSamples);
 
@@ -115,8 +114,10 @@ public:
     // [firstPacket, firstPacket + packetCount), BlockAlign() bytes each (the
     // Stream worker's Block::packets). Only the call's own packets are read, and
     // only during the call: the buffer may be reused as soon as it returns.
+    // chunkBytes is the chunk's size: a call whose packets do not fit in it
+    // decodes nothing and returns 0 (review F-096 / F-097).
     size_t DecodeChunk(uint32_t firstPacket, uint32_t packetCount, const uint8_t* chunk,
-                       int16_t* out, size_t outSamples);
+                       size_t chunkBytes, int16_t* out, size_t outSamples);
 
     // The packet a call continuing the current pass starts at (0 before any).
     uint32_t NextPacket() const { return _nextPacket; }

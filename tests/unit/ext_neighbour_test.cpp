@@ -747,8 +747,9 @@ UNIT_TEST(ext_neighbour_seat_store) {
     CHECK(Neighbour::FindSeatInRoom(mine, "wss://elsewhere.dev", "local-test").token.empty());
 }
 
-// world_maths.h: a lobby room's shared map is built with the engine's ported MSVC powf / sinf / cosf so
-// a Windows PC and a Mac build the same land. This digest of their results over the ranges worldgen and
+// A lobby room's shared map is the same land on a Windows PC and a Mac because worldgen and the start
+// spiral take the engine's ported MSVC powf / sinf / cosf (src/engine/crt/msvc_libm.h; upstream uses them
+// for every game since 2026-10-26, which retired this fork's switch for shared maps). This digest of their results over the ranges worldgen and
 // the start spiral use was taken on an arm64 Mac (clang); the same digest on Windows (GCC, x86-64 SSE2)
 // and Linux proves the two builds round every one of these the same.
 UNIT_TEST(ext_neighbour_world_maths_same_bits_everywhere) {

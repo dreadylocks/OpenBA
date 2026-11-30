@@ -21,7 +21,7 @@
 //   ConsumeProduceComponent_impl_ec50 (feature finalize/carve)  @ 0x1400cec50
 //   ConsumeProduceComponent_impl_c350 (box-blur smoothing)      @ 0x1400cc350
 //   ConsumeProduceComponent_impl_sub_eee0 (radial falloff brush)@ 0x1400ceee0  (shared callee)
-//   ConsumeProduceComponent_impl_sub_1460 == CRT powf           @ 0x140131460  (-> std::pow)
+//   ConsumeProduceComponent_impl_sub_1460 == CRT powf           @ 0x140131460  (-> MsvcLibm::Powf)
 //   FUN_140132010                  == CRT sqrtf                 @ 0x140132010  (-> std::sqrt)
 //
 // Heightfield scratch-struct field offsets (blueprint §1.1) — Ghidra's int* indexing:
@@ -35,12 +35,11 @@
 //   param_1[0x28a] +0xa28 sizeRow (int*) ; sizeRow[+0x24] = erodeIterations
 //   (Random @ hf+0x58 == param_1+0x16)
 //
-// ADD-ONLY: this file does not modify worldgen.cpp. The orchestrator wires these
-// three extern "C" entry points into the kFullPipeline branch separately.
 
 #include "Game/TerrainHeightfield.h"   // TerrainHeightfield, the stage declarations
 #include "Game/exe_bodies.h"
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
+#include "crt/msvc_libm.h"            // MsvcLibm::Powf (wg_powf below)
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -48,8 +47,6 @@
 #include <cmath>
 #include "system/Value.h"      // ENDGAME B.3.4b System caller batch (Random/Time/Color)
 #include "Game/worldgen_brush_curve.h"   // [WGPAR] the exact falloff memo of the eee0 brush
-#include "crt/msvc_libm.h"          // EXT SEAM (NOT RETAIL): MsvcLibm::Powf for ext.neighbour's shared map
-#include "ext/neighbour/world_maths.h"   // EXT SEAM (NOT RETAIL): Neighbour::PortableWorldMaths
 #include "Game/worldgen_erosion_par.h"   // [EROSIONPAR] the parallel droplet commit
 #include "system/parallel_for.h"         // [EROSIONPAR] System::ParallelFor
 #include <atomic>
@@ -80,14 +77,13 @@ static const     uint32_t kSignBitMask  = 0x80000000u; // 0x1401722c0 (float-neg
 
 // ============================================================================
 // powf / sqrtf — the exe's sub_1460 / FUN_140132010 are the CRT libm routines.
-// Worldgen never feeds inf/NaN, so the special-case branches are dead. Map to
-// std:: equivalents (blueprint §3). sub_1460(base, exp) == powf(base, exp).
+// Worldgen never feeds inf/NaN, so the special-case branches are dead. sqrtf maps to
+// std::sqrt (one instruction everywhere); powf is the exe's own MSVC CRT body, ported
+// bit-exact in MsvcLibm (crt/msvc_libm.h): MinGW's differs in the last bit and differs
+// again between mingw-w64 runtimes (WorldHash f32 changed from GCC 13 to 16, 2026-10-26).
+// sub_1460(base, exp) == powf(base, exp).
 // ============================================================================
-static inline float wg_powf(float base, float exp) { return std::pow(base, exp); }
-// EXT SEAM (NOT RETAIL): the engine's ported MSVC powf, the same bits on every platform, for a lobby
-// room's shared map (Neighbour::PortableWorldMaths). Its own curve memo below: the memo keys on the
-// brush only, so the two powfs must never share one.
-static inline float wg_powf_portable(float base, float exp) { return MsvcLibm::Powf(base, exp); }
+static inline float wg_powf(float base, float exp) { return MsvcLibm::Powf(base, exp); }
 static inline float wg_sqrtf(float v)               { return std::sqrt(v); }
 
 // XOR a float's bit pattern with the sign bit (== negate). Matches the exe's
@@ -145,9 +141,7 @@ static void wg_eee0_radial_brush(const TerrainHeightfield* hf, const float* cent
     // once instead of once per cell. One cache per process: worldgen runs on one
     // thread at a time (the loader).
     static WgBrushCurveCache s_curves(&wg_powf, &wg_sqrtf, kOne, kRadiusThreshold);
-    static WgBrushCurveCache s_curvesPortable(&wg_powf_portable, &wg_sqrtf, kOne, kRadiusThreshold);
-    WgBrushCurveCache& curves = Neighbour::PortableWorldMaths() ? s_curvesPortable : s_curves;   // EXT SEAM
-    WgBrushCurveCache::Curve& curve = curves.Get(falloffBase, cutoff);
+    WgBrushCurveCache::Curve& curve = s_curves.Get(falloffBase, cutoff);
 
     int half  = dim >> 1;                  // iVar9 = iVar9 >> 1
     int cxBase = (int)center[0] + half;    // (int)param_2[0] + half  (col)  -- see note
@@ -167,7 +161,7 @@ static void wg_eee0_radial_brush(const TerrainHeightfield* hf, const float* cent
             int col = dx + cxBase;
             if (col < 0 || col >= edge) continue;
 
-            float f = curves.Weight(curve, dx * dx + dy * dy);   // 1/(powf(base,-(d-cutoff))+1)
+            float f = s_curves.Weight(curve, dx * dx + dy * dy);   // 1/(powf(base,-(d-cutoff))+1)
 
             float* cell = &mask[(int64_t)row * edge + col];
             if (mode == 0) {
@@ -206,7 +200,8 @@ static void wg_eee0_radial_brush(const TerrainHeightfield* hf, const float* cent
 // REDISTRIBUTES: peaks get shaved, adjacent lower cells rise, slopes relax toward
 // local flatness. No global lowering toward sea level comes from this stage.
 // Net signed change of the whole field ~ 0 (the start cell never starts on the
-// border ring, so the outermost row/col is left untouched). Local amplitude
+// border ring; a border cell changes only as a step's lowest neighbour, which then
+// ends the droplet). Local amplitude
 // (max-min over a slope) shrinks; valley-floor mean is essentially unchanged.
 // => NOT the source of the ~8-unit normalization.
 // ============================================================================
@@ -529,6 +524,7 @@ struct ErodeJob {
     std::vector<std::vector<ErodeWrite>> scratch; // per speculator role: the overlay (every store)
     int             speculators;
     int             gap;
+    bool            forceSpec;   // WgErosionTuning::forceSpec (unit tests): see WaitSpeculated
     std::vector<ErodeFootprint> foot;          // commit-local, kWgErosionRing
     std::vector<uint8_t>        mark;          // commit-local, per cell: read by the droplet validated
     alignas(64) std::atomic<int> committed{0};   // droplets < committed are in the heightmap
@@ -606,6 +602,18 @@ struct ErodeJob {
         f.nw = s.nw;
     }
 
+    // forceSpec (unit tests): wait until a speculator has claimed droplet j and finished it. A
+    // speculator claims every droplet in turn (gap 0) and never waits on the commit, so this ends.
+    void WaitSpeculated(int j) {
+        const ErodeSlot& s = slots[j % kWgErosionRing];
+        int spins = 0;
+        for (;;) {
+            const uint64_t cur = s.state.load(std::memory_order_acquire);
+            if (cur == SlotState(j, kDone) || cur == SlotState(j, kFail)) return;
+            SpinPause(spins);
+        }
+    }
+
     // SOLO. Where droplets keep conflicting (long droplets on a steep converging slope: the
     // ramp of the tests and the bench) speculation costs more than it saves: the commit validates
     // long footprints and then re-runs the droplet anyway. Per block of kSoloBlock droplets the
@@ -644,6 +652,7 @@ struct ErodeJob {
                 __builtin_prefetch(n.writes + 24);
             }
             ErodeSlot& s = slots[j % kWgErosionRing];
+            if (forceSpec && !soloNow) WaitSpeculated(j);
             uint64_t cur = s.state.load(std::memory_order_acquire);
             if (cur == SlotState(j, kFree) &&
                 s.state.compare_exchange_strong(cur, SlotState(j, kTaken), std::memory_order_acq_rel)) {
@@ -666,6 +675,9 @@ struct ErodeJob {
                     RunLive(j, s);
                 }
             }
+            // forceSpec: droplet j + 1 (drawn above) was speculated before j was committed, so its
+            // validation always checks j's footprint.
+            if (forceSpec && !soloNow && j + 1 < iters) WaitSpeculated(j + 1);
             committed.store(j + 1, std::memory_order_release);
             if (soloNow) ++st.solo;
             if (j + 1 == blockEnd) {
@@ -791,6 +803,7 @@ void wg_f390_erosion_tuned(TerrainHeightfield* hfv, const WgErosionTuning& tunin
     job.lookahead = tuning.lookahead < 1 ? 1 : (tuning.lookahead > kMaxLookahead ? kMaxLookahead : tuning.lookahead);
     job.cap       = tuning.stepCap < 1 ? 1 : tuning.stepCap;
     job.gap       = tuning.gap < 0 ? 0 : (tuning.gap > job.lookahead ? job.lookahead : tuning.gap);
+    job.forceSpec = tuning.forceSpec && job.gap == 0;   // with a gap the commit runs droplets itself
     const size_t cells = size_t(job.edge) * size_t(job.edge);
     job.slots = std::vector<ErodeSlot>(kWgErosionRing);
     job.foot.assign(kWgErosionRing, ErodeFootprint{});
@@ -833,7 +846,7 @@ void wg_f390_erosion(TerrainHeightfield* hfv) {
 //   Pass A — patch groups (param_1[6]/[8]): for each group g (count param_1[8]),
 //     for each 0x1C-stride record in the group's recs[] (count at grp+8):
 //       rec = {float pt[2]@0, float a@8, float b@0xc, float c@0x10, float d@0x14, float e@0x18}
-//       eee0(hf, pt, cutoff=c, base=b, strength=1.0, mode 0 -> mulMask)   // MIN
+//       eee0(hf, pt, cutoff=b, base=c, strength=1.0, mode 0 -> mulMask)   // MIN
 //       eee0(hf, pt, cutoff=d, base=e, strength=a,   mode 1 -> subMask)   // MAX
 //
 //   Pass B — listC points (param_1[0xe]/[0x10]): for each 0xC-stride record
@@ -846,7 +859,7 @@ void wg_f390_erosion(TerrainHeightfield* hfv) {
 // HEIGHT EFFECT — a MULTIPLY-then-SUBTRACT carve, NOT mass-conserving:
 //   * mulMask in (0, 1]: where features are stamped it DROPS below 1.0, SCALING the
 //     height DOWN toward 0 (lowering). Untouched cells keep mul=1.0 (NO change).
-//   * subMask in [0, ~2.25]: where features are stamped it RISES above 0.0,
+//   * subMask in [0, ~2.0]: where features are stamped it RISES above 0.0,
 //     SUBTRACTING an absolute amount AFTER the scale — pulling heights toward / below
 //     sea level (0). Untouched cells keep sub=0.0 (NO change).
 //   Net: h' = mul*h - sub. Stamped regions are lowered both multiplicatively and
@@ -914,7 +927,7 @@ void wg_f390_carve(TerrainHeightfield* hfv) {
             center[0] = rec->x;
             center[1] = rec->y;
             float radius = rec->radius;
-            // eee0(center, cutoff=radius, base=2.0, strength=2.25, mode 1 -> subMask)
+            // eee0(center, cutoff=radius, base=2.25, strength=2.0, mode 1 -> subMask)
             wg_eee0_radial_brush(hfv, center, radius, kListCExp, kListCStrength, 1, subMaskHdr);
         }
     }
@@ -974,8 +987,8 @@ void wg_f390_smooth(TerrainHeightfield* hfv) {
     // Temp output buffer. Retail 0x1400cc388 calls Array<float>::SetSize(n) (0x140023a00), which leaves
     // the buffer as the allocation found it; the loop below writes only [0, dim) of each edge-wide row
     // and the copy-back (retail 0x1400cc4b0) reads all cellCount floats, so retail moves uninitialised
-    // floats into the last column and row of the heightmap. The port keeps them 0.0f (the fill form)
-    // until the user decides (known_port_issues row 1162).
+    // floats into the last column and row of the heightmap. The port keeps them 0.0f (the fill form),
+    // as ruled in known_port_issues row 1162.
     RawArray<float> tmpHdr = {nullptr, 0, 0};
     RawArraySetSize(tmpHdr, cellCount, 0.0f);
     float* tmp = tmpHdr.data;

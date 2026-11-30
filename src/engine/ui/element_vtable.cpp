@@ -5,13 +5,7 @@
 //
 // WHAT THIS FILE IS FOR
 // ---------------------------------------------------------------------------
-// `??_7Element@UI@@6B@` (DLL 0x180156160, 12 slots) is one of the four minted
-// UI vtables that `tools/runtime_census.py --unported --namespace UI` still
-// lists. As lane UIDATA established and standalone/reg_mint_promoted.cpp
-// restates, the row is not "unwritten data" — the table is already minted in
-// standalone/rt_data_mint_tables.inc. What was unwritten is its CONTENTS: a
-// minted slot is filled from the port registry and stays a NAMED ABORT TRAP
-// until the body behind it is ported.
+// `??_7Element@UI@@6B@` (DLL 0x180156160, 12 slots) is UI::Element's vtable.
 //
 // At the wave-10B baseline (docs/history/runtime_port/wave10b/baseline_shadow_7358732.txt)
 // the row read `slots=12 ported=3 TRAP=8 purecall=1`. The three that were ours
@@ -19,40 +13,18 @@
 // (ComputeLayout/Draw, wave 7 lane A, in element.cpp). Slot 4 (ComputeSize) is
 // `_purecall` in `Element` itself. This file is the other eight.
 //
-// Registering a vtable is NOT passive: our ported `??0Element` stamps this
-// table into every Element in the game, so the DLL's own
-// `UI::UserInterface::Update` dispatches straight into these bodies. That is
-// the whole risk and the whole point.
 //
-//   | slot | Export                      | Retail      | Ord  | Bytes | Oracle |
-//   |------|-----------------------------|-------------|------|-------|--------|
-//   |  1   | ?TypeName@Element@UI@       | 0x180035440 | 4385 |   8   | replay |
-//   |  2   | ?Type@Element@UI@           | 0x180035420 | 4178 |   7   | replay |
-//   |  3   | ?Persist@Element@UI@        | 0x180116870 | 3323 |  0x4b | pin    |
-//   |  7   | ?Update@Element@UI@         | 0x180116270 | 4489 | 0x5ec | pin    |
-//   |  8   | ?Enable@Element@UI@         | 0x180116910 | 2288 |  0xc8 | scratch|
-//   |  9   | ?Contains@Element@UI@       | 0x1801169e0 | 1862 | 0x101 | replay |
-//   | 10   | ?SetColor@Element@UI@       | 0x180035620 | 3847 |   4   | scratch|
-//   | 11   | ?GetBorder@Element@UI@      | 0x180035630 | 2468 |  0xe  | replay |
+//   | slot | Export                      | Retail      | Ord  | Bytes |
+//   |------|-----------------------------|-------------|------|-------|
+//   |  1   | ?TypeName@Element@UI@       | 0x180035440 | 4385 |   8   |
+//   |  2   | ?Type@Element@UI@           | 0x180035420 | 4178 |   7   |
+//   |  3   | ?Persist@Element@UI@        | 0x180116870 | 3323 |  0x4b |
+//   |  7   | ?Update@Element@UI@         | 0x180116270 | 4489 | 0x5ec |
+//   |  8   | ?Enable@Element@UI@         | 0x180116910 | 2288 |  0xc8 |
+//   |  9   | ?Contains@Element@UI@       | 0x1801169e0 | 1862 | 0x101 |
+//   | 10   | ?SetColor@Element@UI@       | 0x180035620 | 3847 |   4   |
+//   | 11   | ?GetBorder@Element@UI@      | 0x180035630 | 2468 |  0xe  |
 //
-// THE FOUR ORACLE DISPOSITIONS, AND WHY EACH ONE
-// ---------------------------------------------------------------------------
-//  * `replay`  — the body is a pure read (or writes only a caller-owned return
-//    slot) and re-running the shipped export on the SAME live object changes
-//    nothing. Full comparison, no qualification.
-//  * `scratch` — the body mutates `this`. Ours runs on the live object; a
-//    PRIVATE 0xC0-byte copy of the pre-state is handed to the shipped export
-//    and all 0xC0 bytes are compared. For `Enable` the copy additionally has
-//    its child array emptied — see that body for why, stated rather than
-//    hidden.
-//  * `pin`     — the body cannot be replayed (it emits into a stream, or it
-//    raises UI events and closes dialogs), so there is no post-state to
-//    compare. What IS checked, at registration time and through an ordinary
-//    diff site, is that the SHIPPED BYTES this port was transcribed from are
-//    the bytes in the loaded image: an FNV-1a-64 over the whole shipped body.
-//    That is a PRE-FLIGHT ON THE TRANSCRIPTION, not a post-state comparison
-//    against retail, and this file says so in both places rather than letting
-//    a `divergences=0` row imply more than it measured.
 //
 // A RETAIL DEAD BRANCH THIS LANE FOUND, AND KEPT
 // ---------------------------------------------------------------------------
@@ -93,9 +65,6 @@
 
 #include "ui/Element.h"
 #include "ui/UserInterface.h"
-// `enum class Module` + `ResolveAddr` (declared once there, byte-identical to
-// standalone/resolve.h) and `rtuielem::AtomicExport`/`AtomicAddr`, the B6-5
-// door caches.
 #include "element_common.h"
 #include "ui/DialogInstance.h"
 #include "ui/ToolTipDialog.h"   // B4: UserInterface::_toolTipDialog is typed
@@ -105,17 +74,9 @@
 
 using UI::Element;
 
-// ENDGAME B.3.6 block A: the eight slot bodies below MOVED into the members of
-// the real `UI::Element` (src/engine/ui/Element.h); each registered door is
-// now a one-line QUALIFIED delegation. A live Element wears the MINTED
-// `??_7Element@UI@@6B@`, whose slots resolve back to these very doors, so an
-// unqualified virtual call from a door would re-enter it (B34_BRIEFS A.1).
-//
-// RULE B6-5: UI is constructed on the loader thread while the main thread
-// draws. The doors of OTHER classes the member bodies call (UserInterface,
-// DialogInstance, the event-array grow helper, the type-info record) are
-// resolved through namespace-scope std::atomic slots, never through a
-// function-local static first-call cache inside a member.
+// The slot bodies below are members of the real `UI::Element` (src/engine/ui/Element.h).
+// They call the other classes they use (UserInterface, DialogInstance, the event-array grow
+// helper) by name.
 
 namespace {
 
@@ -127,8 +88,8 @@ namespace {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// One queued UI event, 0x30 bytes — the interior src/engine/ui/
-// UserInterface.h:176 leaves opaque, named from Element::Update's own eleven
+// One queued UI event, 0x30 bytes — the layout of `UI::Event`
+// (src/engine/ui/UserInterface.h), named from Element::Update's own eleven
 // record writes (nine distinct offsets) and lane UI1's:
 //
 //      +0x00 dialog      +0x08 element     +0x10 eventId
@@ -137,12 +98,12 @@ namespace {
 //      +0x28 dragData
 //
 // +0x24 is deliberately left uninitialised: retail never writes it and the grow
-// helper never copies it (userinterface_frame.cpp:277 records the same).
+// helper never copies it (userinterface_frame.cpp records the same).
 // ---------------------------------------------------------------------------
 struct EventRecord {
     void*    dialog;     // +0x00
     void*    element;    // +0x08
-    int32_t  eventId;    // +0x10
+    UI::EventId eventId; // +0x10
     int32_t  elementId;  // +0x14
     int32_t  mouseX;     // +0x18
     int32_t  mouseY;     // +0x1c
@@ -186,9 +147,8 @@ inline UI::DialogInstance* ToolTipDialogOf(const UI::UserInterface* u) {
 // ============================================================================
 // The member bodies
 // ============================================================================
-// Every body is byte-faithful to the retail DISASSEMBLY, not to Ghidra's C
-// (reference_ghidra_c_output_vs_disassembly.md). Where retail derefs without a
-// null check, so do we.
+// Every body is byte-faithful to the retail DISASSEMBLY, not to Ghidra's C.
+// Where retail derefs without a null check, so do we.
 namespace UI {
 
 // ---- slots 1/2 and the static TypeId -- ?TypeName@ 0x180035440
@@ -304,8 +264,7 @@ bool Element::Contains(int32_t x, int32_t y, UserInterface* ui) const {
 // retail's `00 00 00 00`.
 //
 // The two encoding slots are read from the OBJECT by byte displacement; retail's
-// IO::Encoding vtable has DIFFERENT offsets from the profile build's
-// (reference_encoding_vtable_offsets_differ_between_builds.md).
+// IO::Encoding vtable has DIFFERENT offsets from the profile build's.
 void Element::Persist(IO::Stream& stream) {
     ++g_elemCounts.persist;
     // The scope above IS an IO::Serializer: {stream, readerWriter}, built by
@@ -372,20 +331,20 @@ void Element::Update(const System::Time& time, UserInterface* ui,
     bool hovering;
     if (l < mx && mx < r && t < my && my < b && inClip) {
         hovering = true;
-        _flags = oldFlags | 0x00020000u;                        // BTS 0x11
+        _flags = oldFlags | kElementFlagHovered;                // BTS 0x11
         // DEAD (see banner); Ghidra itself folds this arm away.
-        if ((((oldFlags | 0x00020000u) ^ oldFlags) & kElementFlagHidden) != 0)
+        if ((((oldFlags | kElementFlagHovered) ^ oldFlags) & kElementFlagHidden) != 0)
             SetNeedsSizeCalc();
     } else {
         hovering = false;
-        _flags = oldFlags & ~0x00020000u;                       // BTR 0x11
-        if ((((oldFlags & ~0x00020000u) ^ oldFlags) & kElementFlagHidden) != 0)
+        _flags = oldFlags & ~kElementFlagHovered;               // BTR 0x11
+        if ((((oldFlags & ~kElementFlagHovered) ^ oldFlags) & kElementFlagHidden) != 0)
             SetNeedsSizeCalc();
     }
 
     // ---- 5. tooltip -------------------------------------------------------
     const uint32_t f = _flags;
-    if ((f & kElementFlagToolTip16) == 0) return;               // BT 0x10 / JNC exit
+    if ((f & kElementFlagRaisesEvents) == 0) return;            // BT 0x10 / JNC exit
 
     if ((f & kElementFlagToolTipValid) != 0) {                  // BT 0x13
         DialogInstance* const dlg = dialog->Get();
@@ -398,14 +357,14 @@ void Element::Update(const System::Time& time, UserInterface* ui,
             rec.mouseY    = my;
             rec.dragId    = 0;
             rec.dragData  = nullptr;
-            if ((f & 0x00100000u) == 0) {                       // BT 0x14 clear
-                rec.eventId = 0xf;                              // tooltip BEGIN
+            if ((f & kElementFlagToolTipShown) == 0) {          // BT 0x14 clear
+                rec.eventId = EventId::ToolTipBegin;            // tooltip BEGIN
                 rtcoll::RtColl_ArraySetSizeFill_180033690(&u->_events, u->_events._size + 1, &rec);
                 Object::InternalPtr<DialogInstance> dlgLocal(dialog->Get());
                 Object::InternalPtr<Element> elemLocal(this);
                 u->BeginToolTip(&dlgLocal, &elemLocal, mx, my);         // 0x180120860
             } else {
-                rec.eventId = 0x10;                             // tooltip MOVE
+                rec.eventId = EventId::ToolTipMove;             // tooltip MOVE
                 rtcoll::RtColl_ArraySetSizeFill_180033690(&u->_events, u->_events._size + 1, &rec);
                 DialogInstance* const tip = ToolTipDialogOf(u);
                 if (tip) {
@@ -417,11 +376,11 @@ void Element::Update(const System::Time& time, UserInterface* ui,
                 }
             }
             const uint32_t o = _flags;
-            _flags = o | 0x00100000u;                           // BTS 0x14
-            if ((((o | 0x00100000u) ^ o) & kElementFlagHidden) != 0)
+            _flags = o | kElementFlagToolTipShown;              // BTS 0x14
+            if ((((o | kElementFlagToolTipShown) ^ o) & kElementFlagHidden) != 0)
                 SetNeedsSizeCalc();                             // DEAD
 
-        } else if ((f & 0x00100000u) != 0) {
+        } else if ((f & kElementFlagToolTipShown) != 0) {
             dialog->Get()->EndHover(u);                                 // 0x180113d10
             DialogInstance* const tip = ToolTipDialogOf(u);
             bool clear = false;
@@ -441,8 +400,8 @@ void Element::Update(const System::Time& time, UserInterface* ui,
                 u->_toolTipOwner  = nullptr;
             }
             const uint32_t o = _flags;
-            _flags = o & ~0x00100000u;                          // BTR 0x14
-            if ((((o & ~0x00100000u) ^ o) & kElementFlagHidden) != 0)
+            _flags = o & ~kElementFlagToolTipShown;             // BTR 0x14
+            if ((((o & ~kElementFlagToolTipShown) ^ o) & kElementFlagHidden) != 0)
                 SetNeedsSizeCalc();                             // DEAD
         }
     }
@@ -457,19 +416,19 @@ void Element::Update(const System::Time& time, UserInterface* ui,
     rec.dragId    = 0;
     rec.dragData  = nullptr;
 
-    const bool wasHovering = (oldFlags & 0x00020000u) != 0;
+    const bool wasHovering = (oldFlags & kElementFlagHovered) != 0;
     if (!wasHovering) {
         if (!hovering) return;
-        rec.eventId = 0;                                        // hover ENTER
+        rec.eventId = EventId::HoverEnter;                      // hover ENTER
         rtcoll::RtColl_ArraySetSizeFill_180033690(&u->_events, u->_events._size + 1, &rec);
     } else if (!hovering) {
-        rec.eventId = 1;                                        // hover LEAVE
+        rec.eventId = EventId::HoverLeave;                      // hover LEAVE
         rtcoll::RtColl_ArraySetSizeFill_180033690(&u->_events, u->_events._size + 1, &rec);
         return;
     }
 
     // ---- 7. the input events ---------------------------------------------
-    auto push = [&](int32_t id) {
+    auto push = [&](EventId id) {
         rec.dialog    = dialog->Get();
         rec.element   = this;
         rec.eventId   = id;
@@ -484,10 +443,10 @@ void Element::Update(const System::Time& time, UserInterface* ui,
     if (state.dragActive) {
         // A drop only happens on the button the drag was started with; retail
         // returns without raising ANY other event when +0x04 is clear.
-        if (!state.b04) return;
+        if (!state.leftReleased) return;
         rec.dialog    = dialog->Get();
         rec.element   = this;
-        rec.eventId   = 0xc;                                    // DROP
+        rec.eventId   = EventId::Drop;                          // DROP
         rec.elementId = _elementId;
         rec.mouseX    = mx;
         rec.mouseY    = my;
@@ -499,13 +458,13 @@ void Element::Update(const System::Time& time, UserInterface* ui,
         return;
     }
 
-    if (state.buttonPressed) push(2);
-    if (state.b02)           push(4);
-    if (state.b03)           push(3);
-    if (state.b04)           push(5);
-    if (state.b05)           push(7);
-    if (state.b06)           push(6);
-    if (state.leftDown && (state.dragDx != 0 || state.dragDy != 0)) push(0xb);
+    if (state.buttonPressed) push(EventId::LeftPress);
+    if (state.middlePressed)           push(EventId::MiddlePress);
+    if (state.rightPressed)           push(EventId::RightPress);
+    if (state.leftReleased)           push(EventId::LeftRelease);
+    if (state.middleReleased)           push(EventId::MiddleRelease);
+    if (state.rightReleased)           push(EventId::RightRelease);
+    if (state.leftDown && (state.dragDx != 0 || state.dragDy != 0)) push(EventId::Drag);
 }
 
 }  // namespace UI

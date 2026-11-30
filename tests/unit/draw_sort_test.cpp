@@ -4,21 +4,21 @@
 // src/engine/graphics/draw_sort.h promises that DrawSort::SortFastExact leaves
 // the item array bit for bit as retail's sort (DrawSort::SortReference) does, for
 // every input, and that SortFast (SORTCMP's plain path) leaves it equal on every
-// field the consumer reads (byte-equal unless a tie group of agreeing _arg8 was
+// field the consumer reads (byte-equal unless a tie group of agreeing _maxInstances was
 // permuted). These tests check the two halves of the proof and the whole:
 //   * the key order IS the comparator: KeyLess(key(a), key(b)) == DrawItemLess(a, b)
-//     and KeyEqual <=> neither sorts first, over millions of random pairs drawn
+//     and KeyEqual <=> neither sorts first, over 500k random pairs drawn
 //     from small value pools (so every term ties often and the later terms
 //     decide), floats including +-0, +-inf, denormals and extremes;
 //   * SortKeyBits reverses the float order and merges +0 / -0;
 //   * BuildKeys refuses a NaN sort key and a pointer at or above 2^48;
 //   * whole lists of 2..4000 items, including full ties that differ only in
-//     _arg8 and the never-written pads, NaN lists and high pointers: SortFastExact's
+//     _maxInstances and the never-written pads, NaN lists and high pointers: SortFastExact's
 //     array memcmp-equal to SortReference's;
 //   * the shadow entry point reports a match and leaves the reference order;
 //   * SORTCMP: the plain path on the same random lists is ConsumerEqual to the
 //     reference item by item (byte-equal whenever the output has no tie); a
-//     planted differing-_arg8 tie makes it fall back and the output is byte-equal;
+//     planted differing-_maxInstances tie makes it fall back and the output is byte-equal;
 //     SortPlain leaves data untouched when it refuses; NaN lists stay inline; the
 //     run / tie / instancing census on crafted lists.
 //   * SORTMEMO: a memo hit (byte-equal input, or equal but for the pads) leaves
@@ -99,10 +99,10 @@ RendererDrawItem RandomItem(Rng& r, int pool, bool allowNaN, bool high) {
     SetPtr(it._instance, PtrVal(r, pool, high));
     SetPtr(it._userData, PtrVal(r, pool, high));
     it._flags   = r.Below(4) == 0 ? static_cast<uint16_t>(r.U32()) : static_cast<uint16_t>(0x8000 | r.Below(pool));
-    it._arg5    = r.Below(4) == 0 ? static_cast<uint16_t>(r.U32()) : static_cast<uint16_t>(r.Below(pool));
-    it._arg10   = r.Below(4) == 0 ? r.U32() : (r.Below(2) ? 0xFFFFFFFFu : static_cast<uint32_t>(r.Below(pool)));
+    it._node    = r.Below(4) == 0 ? static_cast<uint16_t>(r.U32()) : static_cast<uint16_t>(r.Below(pool));
+    it._animationInstanceId   = r.Below(4) == 0 ? r.U32() : (r.Below(2) ? 0xFFFFFFFFu : static_cast<uint32_t>(r.Below(pool)));
     it._sortKey = AnyKey(r, allowNaN);
-    it._arg8    = r.Below(3) == 0 ? r.Below(64) : 1;
+    it._maxInstances    = r.Below(3) == 0 ? r.Below(64) : 1;
     return it;
 }
 
@@ -116,7 +116,8 @@ bool SameBytes(const std::vector<RendererDrawItem>& a, const std::vector<Rendere
 UNIT_TEST(draw_sort_key_order_is_the_comparator) {
     Rng r{0x9E3779B97F4A7C15ull};
     long long pairs = 0, less = 0, equal = 0;
-    for (int round = 0; round < 2000000; ++round) {
+    // 500k pairs (2M before): ~10% are full ties, ~49k, well above the floor checked below.
+    for (int round = 0; round < 500000; ++round) {
         const int pool = 1 + r.Below(r.Below(2) ? 3 : 40);
         RendererDrawItem it[2] = { RandomItem(r, pool, false, false), RandomItem(r, pool, false, false) };
         // Often copy some leading terms across so the later ones decide.
@@ -128,8 +129,8 @@ UNIT_TEST(draw_sort_key_order_is_the_comparator) {
             if (same > 1) b._sortKey = r.Below(4) ? a._sortKey : (a._sortKey == 0.0f ? -a._sortKey : a._sortKey);
             if (same > 2) b._material = a._material;
             if (same > 3) b._instance = a._instance;
-            if (same > 4) b._arg5 = a._arg5;
-            if (same > 5) b._arg10 = a._arg10;
+            if (same > 4) b._node = a._node;
+            if (same > 5) b._animationInstanceId = a._animationInstanceId;
             if (same > 6) b._userData = a._userData;
             if (same > 7) b._geometry = a._geometry;
         }
@@ -202,11 +203,11 @@ UNIT_TEST(draw_sort_fast_equals_reference_bit_for_bit) {
         const bool high = r.Below(8) == 0;
         std::vector<RendererDrawItem> in(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i) in[static_cast<size_t>(i)] = RandomItem(r, pool, allowNaN, high);
-        // Full ties that differ only in _arg8 and the pads: copies of earlier items.
+        // Full ties that differ only in _maxInstances and the pads: copies of earlier items.
         const int dups = r.Below(n / 2 + 1);
         for (int d = 0; d < dups; ++d) {
             RendererDrawItem c = in[static_cast<size_t>(r.Below(n))];
-            c._arg8 = r.Below(64);
+            c._maxInstances = r.Below(64);
             c._pad24 = static_cast<int32_t>(r.U32());
             c._pad34 = static_cast<int32_t>(r.U32());
             in[static_cast<size_t>(r.Below(n))] = c;
@@ -241,7 +242,7 @@ UNIT_TEST(draw_sort_shadow_reports_and_counts) {
     DrawSort::TakeCounters();
     std::vector<RendererDrawItem> in(500);
     for (auto& it : in) it = RandomItem(r, 5, false, false);
-    in[10] = in[20]; in[10]._arg8 = 2; in[20]._arg8 = 3;   // a full tie with differing _arg8
+    in[10] = in[20]; in[10]._maxInstances = 2; in[20]._maxInstances = 3;   // a full tie with differing _maxInstances
     std::vector<RendererDrawItem> ref = in;
     DrawSort::SortReference(ref.data(), 500);
     DrawSort::Sort(in.data(), 500);
@@ -259,7 +260,7 @@ UNIT_TEST(draw_sort_shadow_reports_and_counts) {
     CHECK(c.compares > 500ull);
     CHECK(c.ties >= 1ull);
     CHECK(c.tiesArg8 >= 1ull);
-    // SORTCMP: the list took the plain path and fell back on the differing-_arg8 tie.
+    // SORTCMP: the list took the plain path and fell back on the differing-_maxInstances tie.
     CHECK_EQ(c.plainLists, DrawSort::kPlainSort ? 1ull : 0ull);
     CHECK_EQ(c.fallbacks, DrawSort::kPlainSort ? 1ull : 0ull);
     CHECK_EQ(c.shadowBytes, 0ull);
@@ -287,7 +288,7 @@ bool HasTie(const std::vector<RendererDrawItem>& sorted) {
 bool HasArg8Tie(const std::vector<RendererDrawItem>& sorted) {
     for (size_t i = 1; i < sorted.size(); ++i)
         if (!DrawSort::DrawItemLess(sorted[i - 1], sorted[i]) && !DrawSort::DrawItemLess(sorted[i], sorted[i - 1]) &&
-            sorted[i - 1]._arg8 != sorted[i]._arg8)
+            sorted[i - 1]._maxInstances != sorted[i]._maxInstances)
             return true;
     return false;
 }
@@ -307,10 +308,10 @@ std::vector<RendererDrawItem> GatherLike(Rng& r, int n, int meshes) {
         SetPtr(it._instance, 0x00000200C0000000ull + static_cast<uint64_t>(m) * 0x60);
         SetPtr(it._userData, 0x00000200D0000000ull + static_cast<uint64_t>(m / 3) * 0x200);
         it._flags   = static_cast<uint16_t>(m % 3 == 0 ? 0x8000 : 0);
-        it._arg5    = static_cast<uint16_t>(m % 4);
-        it._arg10   = 0xFFFFFFFFu;
+        it._node    = static_cast<uint16_t>(m % 4);
+        it._animationInstanceId   = 0xFFFFFFFFu;
         it._sortKey = 0.0f;
-        it._arg8    = (m % 2) ? 10 : 1;
+        it._maxInstances    = (m % 2) ? 10 : 1;
     }
     return v;
 }
@@ -338,11 +339,11 @@ UNIT_TEST(draw_sort_plain_is_consumer_exact) {
             for (int i = 0; i < n; ++i) in[static_cast<size_t>(i)] = RandomItem(r, pool, r.Below(16) == 0, r.Below(16) == 0);
         }
         // Planted full ties: copies of earlier items with fresh pads, and (sometimes)
-        // a fresh _arg8 or a sort key of the other zero sign.
+        // a fresh _maxInstances or a sort key of the other zero sign.
         const int dups = r.Below(n / 3 + 1);
         for (int d = 0; d < dups; ++d) {
             RendererDrawItem c = in[static_cast<size_t>(r.Below(n))];
-            if (r.Below(6) == 0) c._arg8 = r.Below(64);
+            if (r.Below(6) == 0) c._maxInstances = r.Below(64);
             if (c._sortKey == 0.0f && r.Below(2)) c._sortKey = -c._sortKey;
             c._pad24 = static_cast<int32_t>(r.U32());
             c._pad34 = static_cast<int32_t>(r.U32());
@@ -354,7 +355,7 @@ UNIT_TEST(draw_sort_plain_is_consumer_exact) {
         DrawSort::SortFast(fast.data(), n);
         bool ok = ConsumerSame(ref, fast);
         // A list whose output has no tie is byte-equal; so is one with a
-        // differing-_arg8 tie (it fell back to the keyed skeleton).
+        // differing-_maxInstances tie (it fell back to the keyed skeleton).
         if (ok && (!HasTie(ref) || HasArg8Tie(ref))) ok = SameBytes(ref, fast);
         if (!ok) {
             std::printf("  mismatch: round %d n %d\n", round, n);
@@ -374,7 +375,7 @@ UNIT_TEST(draw_sort_plain_falls_back_on_differing_arg8) {
     Rng r{99};
     DrawSort::g_profOn = 1;
     DrawSort::TakeCounters();
-    // (a) a harmless tie group: same keys and _arg8, different pads -> plain, no fallback.
+    // (a) a harmless tie group: same keys and _maxInstances, different pads -> plain, no fallback.
     std::vector<RendererDrawItem> in = GatherLike(r, 600, 50);
     for (int k = 0; k < 4; ++k) {
         RendererDrawItem c = in[100];
@@ -393,8 +394,8 @@ UNIT_TEST(draw_sort_plain_falls_back_on_differing_arg8) {
     CHECK_EQ(c.ties, 4ull);          // five equal keys: four adjacent pairs
     CHECK_EQ(c.tiesArg8, 0ull);
     CHECK_EQ(c.maxTie, 5ull);
-    // (b) the same list with one copy's _arg8 changed -> fallback, byte-equal.
-    in[300]._arg8 = in[100]._arg8 + 1;
+    // (b) the same list with one copy's _maxInstances changed -> fallback, byte-equal.
+    in[300]._maxInstances = in[100]._maxInstances + 1;
     ref = in; out = in;
     DrawSort::SortReference(ref.data(), 600);
     DrawSort::Sort(out.data(), 600);
@@ -418,7 +419,7 @@ UNIT_TEST(draw_sort_plain_refusal_leaves_data_and_keys) {
     Rng r{2024};
     std::vector<RendererDrawItem> in = GatherLike(r, 300, 30);
     in[250] = in[10];
-    in[250]._arg8 = in[10]._arg8 + 3;
+    in[250]._maxInstances = in[10]._maxInstances + 3;
     std::vector<DrawSort::Key> keys(300), keys0;
     bool nan = true, ptr = true;
     CHECK(DrawSort::BuildKeys(in.data(), 300, keys.data(), &nan, &ptr));
@@ -431,17 +432,18 @@ UNIT_TEST(draw_sort_plain_refusal_leaves_data_and_keys) {
     CHECK(std::memcmp(keys.data(), keys0.data(), keys.size() * sizeof(DrawSort::Key)) == 0);
     CHECK(groups >= 1u && groups <= 30u);
     // Without the differing tie it sorts: every adjacent pair in order.
-    in[250]._arg8 = in[10]._arg8;
+    in[250]._maxInstances = in[10]._maxInstances;
     CHECK(DrawSort::SortPlain(in.data(), 300, keys.data(), &cmp, &groups));
     for (size_t i = 1; i < in.size(); ++i) CHECK(!DrawSort::DrawItemLess(in[i], in[i - 1]));
     std::vector<RendererDrawItem> ref = before;
-    ref[250]._arg8 = ref[10]._arg8;
+    ref[250]._maxInstances = ref[10]._maxInstances;
     DrawSort::SortReference(ref.data(), 300);
     CHECK(ConsumerSame(ref, in));
 }
 
 UNIT_TEST(draw_sort_census_runs_and_instancing) {
     Rng r{31337};
+    DrawSort::MemoClear();
     DrawSort::g_profOn = 1;
     DrawSort::TakeCounters();
     // Distinct keys (one geometry each), presorted: one ascending run.
@@ -453,7 +455,7 @@ UNIT_TEST(draw_sort_census_runs_and_instancing) {
     CHECK_EQ(c.runs, 1ull);
     CHECK_EQ(c.ties, 0ull);
     uint64_t inst = 0;
-    for (const RendererDrawItem& it : in) inst += it._arg8 > 1 ? 1u : 0u;
+    for (const RendererDrawItem& it : in) inst += it._maxInstances > 1 ? 1u : 0u;
     CHECK_EQ(c.instItems, inst);
     CHECK(inst > 0u);
     // Reversed: every key a run of its own.
@@ -462,20 +464,13 @@ UNIT_TEST(draw_sort_census_runs_and_instancing) {
     DrawSort::Sort(work.data(), 400);
     c = DrawSort::TakeCounters();
     CHECK_EQ(c.runs, 400ull);
-    // The repeat census: the same buffer sorted again with the same key array is a hit
-    // (the buffer `work` was last sorted holding `in`'s keys).
+    CHECK_EQ(c.keyable, 1ull);
+    // A memo hit sorts nothing: no runs counted.
     work = in;
     DrawSort::Sort(work.data(), 400);
     c = DrawSort::TakeCounters();
-    CHECK_EQ(c.repeatChecks, 1ull);
-    CHECK_EQ(c.repeatHits, 1ull);
-    // ...and a different key array in that buffer is a miss.
-    std::swap(in[0], in[1]);
-    work = in;
-    DrawSort::Sort(work.data(), 400);
-    c = DrawSort::TakeCounters();
-    CHECK_EQ(c.repeatChecks, 1ull);
-    CHECK_EQ(c.repeatHits, 0ull);
+    CHECK_EQ(c.memoHits, DrawSort::kSortMemo ? 1ull : 0ull);
+    CHECK_EQ(c.keyable, DrawSort::kSortMemo ? 0ull : 1ull);
     DrawSort::g_profOn = 0;
 }
 
@@ -533,8 +528,8 @@ UNIT_TEST(draw_sort_memo_hit_is_a_fresh_sort) {
             in.resize(static_cast<size_t>(n));
             for (int i = 0; i < n; ++i) in[static_cast<size_t>(i)] = RandomItem(r, pool, r.Below(16) == 0, r.Below(16) == 0);
         }
-        // Planted full ties with fresh pads: harmless ones (same _arg8) and, in a
-        // quarter of the lists, one whose _arg8 differs (SORTCMP's fallback).
+        // Planted full ties with fresh pads: harmless ones (same _maxInstances) and, in a
+        // quarter of the lists, one whose _maxInstances differs (SORTCMP's fallback).
         const int dups = r.Below(n / 4 + 1);
         for (int d = 0; d < dups; ++d) {
             RendererDrawItem c = in[static_cast<size_t>(r.Below(n))];
@@ -544,7 +539,7 @@ UNIT_TEST(draw_sort_memo_hit_is_a_fresh_sort) {
         }
         if (r.Below(4) == 0) {
             RendererDrawItem c = in[0];
-            c._arg8 = in[0]._arg8 + 1;
+            c._maxInstances = in[0]._maxInstances + 1;
             in[static_cast<size_t>(1 + r.Below(n - 1))] = c;
         }
         const bool keyable = Keyable(in);
@@ -600,6 +595,10 @@ UNIT_TEST(draw_sort_memo_one_byte_forces_a_miss) {
     const int n = 300;
     int misses = 0, padHits = 0;
     for (int list = 0; list < 2; ++list) {
+        // Each list starts on an empty memo: list 1's `buf` may get list 0's freed address
+        // (glibc and macOS malloc often hand it back), and that entry's miss streak would
+        // carry over into MEMOBACKOFF's back-off.
+        DrawSort::MemoClear();
         std::vector<RendererDrawItem> in;
         if (list == 0) {
             in = GatherLike(r, n, 25);
@@ -626,10 +625,14 @@ UNIT_TEST(draw_sort_memo_one_byte_forces_a_miss) {
                 CHECK_EQ(c.memoHits, 0ull);
                 if (pad) { CHECK_EQ(c.memoPadHits, 1ull); padHits += static_cast<int>(c.memoPadHits); }
                 else     { CHECK_EQ(c.memoMisses, 1ull); misses += static_cast<int>(c.memoMisses); }
-                // Restore the entry to `in` (a pad hit left it there already).
+                // Restore the entry to `in` (a pad hit left it there already), then
+                // once more: a hit, which ends the miss streak before MEMOBACKOFF's
+                // threshold (kMemoBackoffAfter misses in a row).
                 Refill(buf, in);
                 DrawSort::Sort(buf.data(), n);
-                DrawSort::TakeCounters();
+                Refill(buf, in);
+                DrawSort::Sort(buf.data(), n);
+                CHECK_EQ(DrawSort::TakeCounters().memoHits, pad ? 2ull : 1ull);
             }
         }
         // A shorter list in the same buffer (count differs): a miss.
@@ -758,5 +761,141 @@ UNIT_TEST(draw_sort_memo_shadow_catches_a_corrupt_entry) {
     DrawSort::g_verify = 0;
     DrawSort::g_profOn = 0;
     DrawSort::g_report = nullptr;
+    DrawSort::MemoClear();
+}
+
+// ============================================================================
+// RADIXPLAIN: the plain path's radix placement against its per-segment
+// comparison sort, on the same keyed lists: the same verdict and the same bytes.
+// ============================================================================
+UNIT_TEST(draw_sort_radix_equals_segment_sort) {
+    Rng r{0x8ADC0FFEEull};
+    int lists = 0, refusals = 0, wide = 0;
+    long long items = 0;
+    for (int round = 0; round < 600; ++round) {
+        int n;
+        switch (r.Below(5)) {
+        case 0:  n = DrawSort::kRadixMinCount + r.Below(200); break;
+        case 1:  n = 256 + r.Below(3000); break;
+        case 2:  n = 3000 + r.Below(20000); break;
+        case 3:  n = DrawSort::kRadixMinCount - 1 - r.Below(32); break;   // below the threshold
+        default: n = r.Below(8) == 0 ? DrawSort::kPlainMaxCount - r.Below(4) : 1000 + r.Below(6000); break;
+        }
+        std::vector<RendererDrawItem> in;
+        const int shape = r.Below(6);
+        if (shape <= 2) {
+            // Gather-shaped: few prefixes, one geometry each; sometimes one prefix only.
+            in = GatherLike(r, n, shape == 0 ? 1 : 1 + r.Below(r.Below(2) ? 20 : 2000));
+        } else {
+            const int pool = 1 + r.Below(r.Below(3) ? 6 : 200);
+            in.resize(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) in[static_cast<size_t>(i)] = RandomItem(r, pool, false, false);
+        }
+        if (shape == 1) {
+            // Geometry addresses spread over the whole 48 bits: the packed word may not fit.
+            for (RendererDrawItem& it : in) SetPtr(it._geometry, r.Next() & 0x0000FFFFFFFFFFFFull);
+        }
+        if (shape == 2) {
+            // Few geometries: many full ties, harmless (same _maxInstances) unless planted.
+            for (RendererDrawItem& it : in) SetPtr(it._geometry, 0x00000200A0000000ull + static_cast<uint64_t>(r.Below(3)) * 0x120);
+        }
+        // Shape 2 (and the random pools) make full ties of their own: keep their
+        // _maxInstances equal so most lists are not refused, except in a quarter of them.
+        const bool plantRefusal = r.Below(4) == 0;
+        if (!plantRefusal)
+            for (RendererDrawItem& it : in) it._maxInstances = 1;
+        const int dups = r.Below(n / 3 + 1);
+        for (int d = 0; d < dups; ++d) {
+            RendererDrawItem c = in[static_cast<size_t>(r.Below(n))];
+            if (plantRefusal && r.Below(30) == 0) c._maxInstances = r.Below(64);
+            c._pad24 = static_cast<int32_t>(r.U32());
+            c._pad34 = static_cast<int32_t>(r.U32());
+            in[static_cast<size_t>(r.Below(n))] = c;
+        }
+        if (r.Below(10) == 0) DrawSort::SortReference(in.data(), n);
+        std::vector<DrawSort::Key> keys(static_cast<size_t>(n));
+        bool nan = false, ptr = false;
+        if (!DrawSort::BuildKeys(in.data(), n, keys.data(), &nan, &ptr)) continue;
+        std::vector<RendererDrawItem> seg = in, rad = in;
+        uint64_t cmp = 0;
+        uint32_t groupsSeg = 0, groupsRad = 0;
+        const bool okSeg = DrawSort::SortPlainSegments(seg.data(), n, keys.data(), &cmp, &groupsSeg);
+        const bool okRad = DrawSort::SortPlain(rad.data(), n, keys.data(), &cmp, &groupsRad);
+        if (okSeg != okRad || groupsSeg != groupsRad || !SameBytes(seg, rad)) {
+            std::printf("  mismatch: round %d n %d shape %d verdicts %d/%d\n", round, n, shape, okSeg, okRad);
+            CHECK(false);
+            break;
+        }
+        // On a refusal both left the list as it was.
+        if (!okSeg) CHECK(SameBytes(seg, in));
+        refusals += !okSeg;
+        wide += shape == 1;
+        ++lists;
+        items += n;
+    }
+    std::printf("  lists %d (refusals %d, wide geometry %d), items %lld: radix == segment sort\n",
+                lists, refusals, wide, items);
+    CHECK(refusals > 0);
+    CHECK(lists > 400);
+}
+
+// ============================================================================
+// MEMOBACKOFF: a buffer whose list changes every sort backs off the memo; every
+// output is still a fresh sort's bytes, and the memo hits again soon after the
+// list stops changing.
+// ============================================================================
+UNIT_TEST(draw_sort_memo_backoff_is_a_fresh_sort) {
+    if constexpr (!DrawSort::kSortMemo) UNIT_SKIP("kSortMemo off");
+    Rng r{0xBAC0FFull};
+    DrawSort::MemoClear();
+    DrawSort::g_profOn = 1;
+    DrawSort::TakeCounters();
+    const int n = 700;
+    std::vector<RendererDrawItem> buf(static_cast<size_t>(n));
+    std::vector<RendererDrawItem> in = GatherLike(r, n, 60);
+    bool ok = true;
+    // (1) a change every sort (one item moved, or a pad, or an inline-path NaN list now and then).
+    const int changing = 300;
+    for (int k = 0; k < changing && ok; ++k) {
+        const int what = r.Below(8);
+        if (what == 0) {
+            RandomPads(r, in, 3);
+        } else if (what == 1) {
+            in[static_cast<size_t>(r.Below(n))]._sortKey = std::numeric_limits<float>::quiet_NaN();
+        } else {
+            std::swap(in[static_cast<size_t>(r.Below(n))], in[static_cast<size_t>(r.Below(n))]);
+            in[static_cast<size_t>(r.Below(n))]._sortKey = 0.0f;
+            SetPtr(in[static_cast<size_t>(r.Below(n))]._geometry, 0x00000300A0000000ull + static_cast<uint64_t>(k) * 0x40);
+        }
+        Refill(buf, in);
+        DrawSort::Sort(buf.data(), n);
+        ok = SameBytes(buf, Fresh(in));
+    }
+    DrawSort::Counters c = DrawSort::TakeCounters();
+    CHECK(ok);
+    std::printf("  changing: hits %llu pad-hits %llu misses %llu skips %llu refreshes %llu stores %llu\n",
+                (unsigned long long)c.memoHits, (unsigned long long)c.memoPadHits,
+                (unsigned long long)c.memoMisses, (unsigned long long)c.memoSkips,
+                (unsigned long long)c.memoRefreshes, (unsigned long long)c.memoStores);
+    CHECK_EQ(c.memoHits + c.memoPadHits + c.memoMisses + c.memoNew + c.memoSkips + c.memoRefreshes,
+             static_cast<uint64_t>(changing));
+    CHECK(c.memoSkips > static_cast<uint64_t>(changing) / 2);
+    CHECK(c.memoStores < static_cast<uint64_t>(changing) / 8);
+    // (2) the list stops changing: within one full back-off plus two sorts the memo
+    // hits, and from then on every sort is a hit.
+    int firstHit = -1;
+    for (int k = 0; k < 200 && ok; ++k) {
+        Refill(buf, in);
+        DrawSort::Sort(buf.data(), n);
+        ok = SameBytes(buf, Fresh(in));
+        c = DrawSort::TakeCounters();
+        const bool hit = c.memoHits + c.memoPadHits == 1u;
+        if (hit && firstHit < 0) firstHit = k;
+        if (firstHit >= 0 && !hit) ok = false;
+    }
+    CHECK(ok);
+    CHECK(firstHit >= 0 && firstHit <= static_cast<int>(DrawSort::kMemoBackoffMax) + 2);
+    std::printf("  static again: first hit after %d sorts\n", firstHit);
+    DrawSort::g_profOn = 0;
     DrawSort::MemoClear();
 }

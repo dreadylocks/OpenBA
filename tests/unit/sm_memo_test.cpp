@@ -22,6 +22,7 @@
 #include "Component/sm_memo.h"
 #include "Component/ControllerComponent.h"     // the Controller node interface
 #include "Component/StateMachineComponent.h"   // StateMachine (the real Tick)
+#include "Component/BuildingState.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -69,8 +70,8 @@ struct Node final : ControllerComponent::Controller {
     Machine* m = nullptr;
 
     Node(int id_, const Table* t) : id(id_), table(t) {}
-    Node* Parent() const { return static_cast<Node*>(_data08); }
-    Node* Child()  const { return static_cast<Node*>(_data10); }
+    Node* Parent() const { return static_cast<Node*>(_parent); }
+    Node* Child()  const { return static_cast<Node*>(_child); }
 
     int  FindState(int stateId) override { return table->Find(stateId); }
     int  FindTransition(int stateIndex, int* desiredStateId) override;
@@ -181,14 +182,14 @@ struct World {
         bool got = false;
         for (Node* n : m.ctrl) {
             if (!got) { m.sm.pendingState = (int8_t)defaultState; got = true; }
-            n->_data08 = tail; tail->_data10 = n; tail = n;
+            n->_parent = tail; tail->_child = n; tail = n;
         }
     }
     // StateMachineComponent::RelinkAndResume (after a load: current = root, bytes kept).
     void Relink(Machine& m) {
         m.sm.tickMemo = SmMemo::kNone;
         Node* tail = m.root;
-        for (Node* n : m.ctrl) { n->_data08 = tail; tail->_data10 = n; tail = n; }
+        for (Node* n : m.ctrl) { n->_parent = tail; tail->_child = n; tail = n; }
         if (m.sm.currentInput < 0) return;
         Node* node = m.Current();
         while (node->Child()) node = node->Child();
@@ -266,11 +267,11 @@ void BuildWorld(World& w, int nMachines) {
         std::vector<const Table*> chain;
         int def = 0;
         switch (i % 5) {
-        case 0: chain = {&t.clearArea, &t.build, &t.workplace, &t.destroy}; def = 0; break;
-        case 1: chain = {&t.build, &t.residence, &t.destroy}; def = 1; break;
+        case 0: chain = {&t.clearArea, &t.build, &t.workplace, &t.destroy}; def = SmId(BuildingState::ClearSite); break;
+        case 1: chain = {&t.build, &t.residence, &t.destroy}; def = SmId(BuildingState::GatherMaterials); break;
         case 2: chain = {&t.boat}; def = (i / 5) % 2 ? 2 : 0; break;
-        case 3: chain = {&t.workplace, &t.build, &t.residence, &t.destroy}; def = 2; break;
-        default: chain = {&t.clearArea, &t.residence, &t.destroy}; def = 0x15; break;
+        case 3: chain = {&t.workplace, &t.build, &t.residence, &t.destroy}; def = SmId(BuildingState::Built); break;
+        default: chain = {&t.clearArea, &t.residence, &t.destroy}; def = SmId(BuildingState::Reclear); break;
         }
         for (const Table* tb : chain) {
             w.nodes.emplace_back(nodeId++, tb);

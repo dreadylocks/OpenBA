@@ -14,7 +14,7 @@
 // which `GetFileInfo` is a three-line wrapper around.
 //
 // Names and ordinals printed out of Runtime-x64.dll's export directory with
-// `pefile`. `tools/export_name_audit.py` re-checks them.
+// `pefile`.
 //
 //
 // This file was `filesystem_openfile_win.cpp` until Phase D.4 THREADS E.5: the
@@ -22,8 +22,7 @@
 // through Platform::FileOpenRead / FileRead / FileSeek32 / FileSize
 // (platform_file.h, the same argument blocks). All four Win32 entry points were
 // resolved out of the RUNTIME DLL's own import table with `pefile`, not guessed
-// from the call shape — `tools/dispatch_slot_map.py` is for the EXE's imports
-// and reports these as "NOT AN IMPORT SLOT":
+// from the call shape:
 //
 //     0x18014b320 CreateFileW   0x18014b110 ReadFile
 //     0x18014b0f0 SetFilePointer 0x18014b0f8 GetFileSize
@@ -103,33 +102,15 @@
 // and would stop being equivalent the moment a pack lived inside a pack.
 //
 // ---------------------------------------------------------------------------
-// 4. THE UNINITIALISED FIELD, and what it does to the oracle
+// 4. THE UNINITIALISED FIELD
 // ---------------------------------------------------------------------------
 // OpenFile's local FileInfo initialises +0x00, +0x08, +0x0C, +0x10, +0x18, +0x20
 // and +0x28 — **not +0x04**. The emit block then copies it out anyway:
 // `MOV EAX,[RBP-0x2c] ; MOV [RDI+4],EAX` (0x1800acb8e). Retail returns a dword
 // of its own stack garbage in every FileInfo it produces.
 //
-// That is faithful and it is reproduced. It also means **the oracle must not
-// compare +0x04** — ours and theirs have different stacks, so it differs on
-// every call and would report a 100% divergence
-// (reference_oracle_must_not_compare_unwritten_bytes.md). The exclusion is
-// stated at the comparison site, not hidden in a memcmp length.
+// That is faithful and it is reproduced.
 //
-// ---------------------------------------------------------------------------
-// 5. WHAT IS NOT PORTED
-// ---------------------------------------------------------------------------
-//   ?CloseFile@FileSystem@IO@@   0x1800accc0, ord 1726 — reached through the
-//       proper door. It is the teardown half and lane PKG's ClosePackages
-//       already calls it; porting the OPEN half without it is deliberate, and it
-//       is named in the registration block rather than silently absent.
-//   FUN_18000c200 — FileInfo::operator=, used by PlatformOpenFile to reset the
-//       caller's FileInfo. Called by ADDRESS through ResolveAddr, which is the
-//       proper door for an unexported internal, and named below.
-//   FUN_18007eefc — the CRT `_stricmp` OpenFile's BST walk needs. Same address
-//       lane PKG reaches for `IndexFind`; it is one of the four doors the
-//       integrator's address-door census flagged, and this rung ADDS a second
-//       live caller of it rather than removing the first.
 // ============================================================================
 
 #include <cstdint>
@@ -147,7 +128,7 @@
 #include "system/string_internal.h"
 #include "io/packfile_fold_index.h"   // block PATHINDEX: the hash index beside _packfileIndex
 
-#include <new>        // placement new into a raw FileInfo Filename slot
+#include <new>
 #include <atomic>     // MAPREAD: the emulated file pointer
 #include <mutex>      // MAPREAD: the side table's lock
 
@@ -194,7 +175,7 @@ inline int32_t StrLenOf(const char* data) {
 // ============================================================================
 // ?GetFileInfo@PackageFile@IO@@QEBA?AUFileInfo@FileSystem@2@XZ  retail 0x180025400
 // ============================================================================
-// `return FileInfo(this->_fileInfo)`, where `_fileInfo` is the PackageFile's own
+// `return FileInfo(this->_file)`, where `_file` is the PackageFile's own
 // embedded FileInfo at +0xC0 — the same +0xC0 lane PKG's ClosePackages hands to
 // CloseFile, which is the independent confirmation of the offset.
 // The body is `IO::PackageFile::GetFileInfo()` (src/engine/io/PackageFile.h
@@ -206,13 +187,12 @@ inline int32_t StrLenOf(const char* data) {
 // ?PlatformOpenFile@FileSystem@IO@@AEAA_NAEAUFileInfo@12@AEBV…@Z  0x1800adce0
 // ============================================================================
 // ENDGAME B.3.4 PACKAGE+FS commit 5b: the three IO::FileSystem bodies in this
-// file move onto the class VERBATIM; the doors keep their names, their
-// `extern "C"` linkage, their signatures and every registration line, and
-// delegate in one line each. No qualified `IO::` call is needed: IO::FileSystem
-// has no vtable at all, so B34_BRIEFS section A.1's re-entry hazard cannot
-// arise. This file is bound by B34_BRIEFS section D — nothing was added,
-// removed or reordered, and in particular NO lock, NO retry, NO positioned read
-// and NO null check was introduced on the open/read path. The two-loader race
+// file moved onto the class VERBATIM. No qualified `IO::` call is needed:
+// IO::FileSystem has no vtable at all, so B34_BRIEFS section A.1's re-entry
+// hazard cannot arise. Commit 5b was bound by B34_BRIEFS section D: it added,
+// removed or reordered nothing, and in particular introduced NO lock, NO retry,
+// NO positioned read and NO null check on the open/read path (the MAPREAD lock
+// and mapped read below are NOT RETAIL and marked as such). The two-loader race
 // LOADER_READ_SPIN.md describes has its own pending fix and it is not this one.
 
 // B.4 R-IO: the `RtIo_FileSystem_ReadFile` / `RtIo_FileSystem_OpenFile` doors
@@ -233,7 +213,7 @@ inline int32_t StrLenOf(const char* data) {
 //
 // *** VERBATIM. *** Identical control flow, identical callees, identical
 // statement order, identical comments. The only changes are the receiver's
-// spelling (`self->field` to `_field`) and three call sites that were ALREADY
+// spelling (`self->field` to `_field`) and two call sites that were ALREADY
 // direct calls within this file and are now direct MEMBER calls of the same
 // bodies: ReadFile's recursion into itself (0x1800ace7e) and OpenFile's call to
 // PlatformOpenFile (0x1800acace). Neither ever went through a resolve door, so
@@ -251,8 +231,8 @@ bool FileSystem::PlatformOpenFile(RtIO::FileInfo& fiRef,
     // `*fi = FileInfo();` — FileInfo's default ctor (1800add08..1800add30: the
     // four fields, the two Filename() null stores, winHandle), operator=
     // (1800add3f), then ~FileInfo on the temporary (1800add45 +0x28, 1800add75
-    // +0x20). B.4 Z LAST IO: the temporary's +0x04 is no longer zeroed (retail
-    // leaves it whatever the stack held, §4; the oracle excludes it).
+    // +0x20). B.4 Z LAST IO: the temporary's +0x04 is not zeroed (retail
+    // leaves it whatever the stack held, §4).
     *fi = RtIO::FileInfo();
 
     // WideString ws(*name); CreateFileW(ws, ...). ??0WideString(const String&);
@@ -298,10 +278,13 @@ int32_t FileSystem::_extWideCount = 0;
 bool (*FileSystem::_extIndexRestore)(FileSystem& fs) = nullptr;
 void (*FileSystem::_extIndexBuilt)(FileSystem& fs) = nullptr;
 
+// ext.menu_entry (NOT RETAIL, docs/extensions/handins/MENUENTRY.md): src/ext/menu_entry/ sets it.
+void (*FileSystem::_extPackagesClosed)(FileSystem& fs) = nullptr;
+
 int64_t FileSystem::PackedReadOffset(const RtIO::FileInfo& fi, bool* wide) const {
     const uint32_t tag = static_cast<uint32_t>(fi.handle);
-    const uint32_t packIndex = tag >> 24;
-    const uint32_t fileIndex = tag & 0x00FFFFFFu;
+    const uint32_t packIndex = tag >> RtIO::FileInfo::kPackIndexShift;
+    const uint32_t fileIndex = tag & RtIO::FileInfo::kFileIndexMask;
     if (_extWidePackages != nullptr && packIndex < static_cast<uint32_t>(_extWideCount)) {
         const ExtWidePackage& w = _extWidePackages[packIndex];
         // The low dword must be the FileInfo's own offset: a FileInfo opened
@@ -402,11 +385,11 @@ namespace {
 // sum, 1800ace43/46); null for a loose or nested FileInfo or an unmapped package.
 PackedMap* PackedMapOfEntry(Collection::Array<PackageFile*>& packfiles, const RtIO::FileInfo& fi,
                             int32_t cursor, int64_t* abs) {
-    if (static_cast<uint32_t>(fi.handle) > 0xFFFFFFFDu) return nullptr;    // loose
-    const uint32_t packIndex = static_cast<uint32_t>(fi.handle) >> 24;
+    if (!RtIO::FileInfo::IsPackedHandle(fi.handle)) return nullptr;        // loose
+    const uint32_t packIndex = static_cast<uint32_t>(fi.handle) >> RtIO::FileInfo::kPackIndexShift;
     if (packIndex >= static_cast<uint32_t>(packfiles._size)) return nullptr;
     const PackageFile* const pkg = packfiles[packIndex];
-    if (static_cast<uint32_t>(pkg->_file.handle) <= 0xFFFFFFFDu) return nullptr;   // nested
+    if (RtIO::FileInfo::IsPackedHandle(pkg->_file.handle)) return nullptr;         // nested
     PackedMap* const m = PackedMapFor(pkg->_file.winHandle);
     if (m == nullptr || m->map.data == nullptr) return nullptr;
     *abs = static_cast<int32_t>(static_cast<uint32_t>(fi.baseOffset) + static_cast<uint32_t>(cursor));
@@ -446,11 +429,11 @@ void FileSystem::PackedMapNoteRead(const RtIO::FileInfo& fi, int32_t cursor, int
 // needing the engine's own mapping.
 bool FileSystem::PackedEntryOrigin(const RtIO::FileInfo& fi, Platform::FileHandle* package,
                                    int64_t* offset) const {
-    if (static_cast<uint32_t>(fi.handle) > 0xFFFFFFFDu) return false;    // loose
-    const uint32_t packIndex = static_cast<uint32_t>(fi.handle) >> 24;
+    if (!RtIO::FileInfo::IsPackedHandle(fi.handle)) return false;        // loose
+    const uint32_t packIndex = static_cast<uint32_t>(fi.handle) >> RtIO::FileInfo::kPackIndexShift;
     if (packIndex >= static_cast<uint32_t>(_packfiles._size)) return false;
     const PackageFile* const pkg = _packfiles[packIndex];
-    if (static_cast<uint32_t>(pkg->_file.handle) <= 0xFFFFFFFDu) return false;   // nested
+    if (RtIO::FileInfo::IsPackedHandle(pkg->_file.handle)) return false;         // nested
     int64_t abs = static_cast<int32_t>(static_cast<uint32_t>(fi.baseOffset));
     if (_extWidePackages != nullptr) {
         bool wide = false;
@@ -479,6 +462,12 @@ void PackedMapRelease(Platform::FileHandle h) {
     }
 }
 
+// NOT RETAIL (review F-141, signed overflow): retail's 32-bit ADD of two int32 FileInfo fields
+// wraps; in C++ an int32 sum past INT32_MAX is undefined. Formed in uint32: the same bits.
+static int32_t WrapAdd32(int32_t a, int32_t b) {
+    return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+}
+
 // ============================================================================
 // ?ReadFile@FileSystem@IO@@QEAA_NAEAUFileInfo@12@HPEAX@Z      retail 0x1800ace00
 // ============================================================================
@@ -486,7 +475,7 @@ bool FileSystem::ReadFile(RtIO::FileInfo& fiRef, int32_t n, void* dst) {
     RtIO::FileInfo* const fi = &fiRef;
 
     // UNSIGNED: -1 and -2 both fall through to the loose path (§1).
-    if (static_cast<uint32_t>(fi->handle) > 0xFFFFFFFDu) {   // 1800ace23  JA
+    if (!RtIO::FileInfo::IsPackedHandle(fi->handle)) {       // 1800ace23  JA
         // ---- LOOSE ------------------------------------------------------
         uint32_t got = 0;                                    // 1800acf0f
         Platform::FileRead(fi->winHandle, dst,
@@ -503,20 +492,20 @@ bool FileSystem::ReadFile(RtIO::FileInfo& fiRef, int32_t n, void* dst) {
 
     RtIO::FileInfo pack = pkg->IO::PackageFile::GetFileInfo();  // 1800ace3d
 
-    const int32_t abs = fi->baseOffset + fi->cursor;         // 1800ace43/46
+    const int32_t abs = WrapAdd32(fi->baseOffset, fi->cursor);   // 1800ace43/46
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/LARGEPKM.md): fix.large_packages gives a
     // package past 2 GiB 64-bit entry offsets; every other package takes retail's int32 seek.
     bool wide = false;
     const int64_t abs64 = (_extWidePackages != nullptr) ? PackedReadOffset(*fi, &wide) : 0;
     bool ok;
     PackedMap* map = nullptr;                                // MAPREAD (banner above)
-    if (static_cast<uint32_t>(pack.handle) <= 0xFFFFFFFDu) {  // 1800ace4d  JBE
+    if (RtIO::FileInfo::IsPackedHandle(pack.handle)) {        // 1800ace4d  JBE
         // The containing .pkg is itself packed — no seek, just recurse.
         ok = true;
     } else {
         map = PackedMapFor(pack.winHandle);
         if (map != nullptr && PackedMapRead(*map, wide ? abs64 : abs, n, dst, &ok)) {
-            if (ok) fi->cursor += n;                         // 1800ace87
+            if (ok) fi->cursor = WrapAdd32(fi->cursor, n);   // 1800ace87
             return ok;
         }
         if (wide)
@@ -528,7 +517,7 @@ bool FileSystem::ReadFile(RtIO::FileInfo& fiRef, int32_t n, void* dst) {
     if (ok) {
         const int32_t before = pack.cursor;
         ok = ReadFile(pack, n, dst);                         // 1800ace7e — ITSELF
-        if (ok) fi->cursor += n;                             // 1800ace87
+        if (ok) fi->cursor = WrapAdd32(fi->cursor, n);       // 1800ace87
         // MAPREAD: a handle-path read moved the OS pointer to abs + got; once mapped
         // reads have run, the emulated pointer must follow it (an abs == -1 read with
         // the pointer still unknown leaves it unknown: the OS pointer stays true).
@@ -549,7 +538,8 @@ bool FileSystem::ReadFile(RtIO::FileInfo& fiRef, int32_t n, void* dst) {
 // ============================================================================
 // A FileInfo-RETURNING member, so the hidden return slot is the SECOND argument
 // (RCX = this, RDX = ret) and RAX is the slot on the way out — `MOV RAX,RDI` at
-// 0x1800acc2b. Getting that wrong is reference_hidden_retslot_wild_write.md.
+// 0x1800acc2b. Getting that wrong writes through a stale register yet reads back
+// correctly.
 RtIO::FileInfo FileSystem::OpenFile(const System::Filename& name) {
 
     // FileInfo's default ctor (1800ac8b3..: the four fields, the two
@@ -558,7 +548,7 @@ RtIO::FileInfo FileSystem::OpenFile(const System::Filename& name) {
     // object to release. ~lf runs at every return (1800acbc9 / 1800acbfa).
     RtIO::FileInfo lf;
     // +0x04 is DELIBERATELY left as-is: retail never writes it and copies it out
-    // anyway (§4). Reading it below reproduces that; the oracle excludes it.
+    // anyway (§4). Reading it below reproduces that.
 
     bool emitted = false;
 
@@ -606,7 +596,8 @@ RtIO::FileInfo FileSystem::OpenFile(const System::Filename& name) {
 
         if (node != nullptr && _existsInPackfileGate != 0) {  // 1800ac9bf
             lf.handle = static_cast<int32_t>(
-                (node->element.value.packIndex << 24) | node->element.value.fileIndex);  // 1800ac9c5..d1
+                (node->element.value.packIndex << RtIO::FileInfo::kPackIndexShift)
+                | node->element.value.fileIndex);                               // 1800ac9c5..d1
             const PackageFile* const pkg = _packfiles[node->element.value.packIndex];
             const RtIO::PackageFileEntry* const e = &pkg->_entries._data[node->element.value.fileIndex];
             lf.size       = static_cast<int32_t>(e->size);   // 1800ac9ee  +0xc
@@ -623,7 +614,7 @@ RtIO::FileInfo FileSystem::OpenFile(const System::Filename& name) {
         } else if (!PlatformOpenFile(lf, name)) {            // 1800acace
             return RtIO::FileInfo();                         // 1800acadb..acaff
         } else {
-            lf.handle = -2;                                  // 1800acb77
+            lf.handle = RtIO::FileInfo::kHandleLoose;        // 1800acb77
             emitted   = true;
         }
     }

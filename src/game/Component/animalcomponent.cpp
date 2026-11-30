@@ -3,7 +3,7 @@
 // the deer/livestock wander + aging + death pathway.
 //
 // AnimalComponent is the per-creature component. Its retail vtable (0x140162110)
-// overrides six slots; the five this file implements are:
+// overrides six slots; the four this file implements are:
 //
 //   [4]  Startup      0x140106d50  seed the death age from the description
 //   [6]  OnAdded      0x140106c20  latch the spawn cell, size the wander box,
@@ -13,15 +13,15 @@
 //
 // plus the three private helpers Update leans on:
 //
-//   AnimalComponent_FindHabitat     0x140106020  expanding ring scan for a free
+//   AnimalComponent::FindHabitat    0x140106020  expanding ring scan for a free
 //                                                terrain-type-2 (grass) cell
-//   AnimalComponent_SetWanderTimer  0x140106250  play an idle animation, arm the
+//   AnimalComponent::SetWanderTimer 0x140106250  play an idle animation, arm the
 //                                                move timer, pick a facing
-//   AnimalComponent_UpdateBehavior  0x140107320  age -> mesh visual scale
+//   AnimalComponent::UpdateBehavior 0x140107320  age -> mesh visual scale
 //
 // AnimalComponent_SetBounds (0x140105e20) is NOT re-ported here: it already has a
-// faithful port as PastureComponent_AnimalSetBounds (pasturecomponent.cpp) and is
-// registered by reg_component_gap_D.cpp:71; we call that body directly.
+// faithful port as AnimalComponent::GetWanderBox (pasturecomponent.cpp); we call
+// that body directly.
 //
 // ---- Struct fields (size 0x58, ctor 0x140106fc0) --------------------------
 //   +0x10 Entity IBP (owner)          +0x18 AnimalDescription (Object::Base)
@@ -51,7 +51,6 @@
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
-#include "err_line.h"   // HITCH_POSTDRAIN: one write per diagnostic line
 #include "Component/AnimalComponent.h"
 #include <cstdint>
 #include "Component/AnimalDescription.h"      // ENDGAME B.3.9 C1: 0x1401c6fd0 cell class
@@ -115,7 +114,7 @@ inline float MoveSpeed()  { return kRdata_140172280; }
 //   0x140003f60 ActCNR_FindComponent_3f60      (ModelComponent)
 //   0x1400c2ea0 ActHunt_MarkEntityRemoval_c2ea0
 //   0x140118950 GrowthComponent_ModifyFlags
-//   0x140105e20 PastureComponent_AnimalSetBounds
+//   0x140105e20 AnimalComponent::GetWanderBox
 //   0x1401250f0 ActMvDep_AnimHelper_50f0       (set animation)
 //   0x1400c5400 WorkBase_TaskListCleanup_c5400 (action stack clear)
 //   0x1400c54e0 Pf_ActStackPush_54e0
@@ -123,7 +122,7 @@ inline float MoveSpeed()  { return kRdata_140172280; }
 // 0x140003110 was Collection::Array<void*>::SetSize(n, fill) monomorphised into
 // the exe (ENDGAME B.3.2 step 2); ActHunt_DynArraySetCount_3110 confirmed the
 // 3-arg fill form matches SetSizeCore exactly, so the call site below is the
-// typed array's own SetSizeFill(n, &entity).
+// typed array's own 3-arg SetSize(n, entity).
 
 } // namespace
 
@@ -140,7 +139,7 @@ inline Map* MapGrid() {
 inline MapCell* CellArray(Map* grid) {
     return grid->cells.GetData();
 }
-inline uint8_t CellTerrain(const MapCell* cells, int64_t index) {
+inline PathType CellTerrain(const MapCell* cells, int64_t index) {
     return cells[index].terrainType;
 }
 inline ComponentEntity* CellOccupant(const MapCell* cells, int64_t index) {
@@ -168,13 +167,6 @@ inline int ClampCell(int v, int dim) {
     return v;
 }
 
-// --- rate-limited liveness tracing (stderr -> standalone_error.log) ---------
-int s_traceFirstUpdate = 0;
-int s_traceDeath       = 0;
-int s_traceMoveTo      = 0;
-int s_traceMissing     = 0;
-constexpr int kTraceCap = 24;
-
 } // namespace
 
 // ============================================================
@@ -184,7 +176,7 @@ constexpr int kTraceCap = 24;
 //   deathAge = desc->lifespanBase + RandFloatTol() * desc->lifespanVariance
 // RandFloatTol is symmetric in [-1,1), so the lifespan straddles the base.
 //
-// This is load-bearing for Update: the inert factory zeroes the body, so an
+// This is load-bearing for Update: the ctor zeroes deathAge, so an
 // animal that never runs Startup has deathAge == 0 and dies on its first tick.
 // ============================================================
 
@@ -234,20 +226,20 @@ int AnimalComponent::FindHabitat() {
         // Top and bottom edges.
         for (int x = x0; x <= xMax; ++x) {
             int64_t top = static_cast<int64_t>(y0) * grid->size + x;
-            if (CellTerrain(cells, top) == 0x02 && CellOccupant(cells, top) == 0)
+            if (CellTerrain(cells, top) == PathType::Normal && CellOccupant(cells, top) == 0)
                 return static_cast<int>(y0) * grid->size + x;
             int64_t bottom = static_cast<int64_t>(grid->size) * yMax + x;
-            if (CellTerrain(cells, bottom) == 0x02 && CellOccupant(cells, bottom) == 0)
+            if (CellTerrain(cells, bottom) == PathType::Normal && CellOccupant(cells, bottom) == 0)
                 return grid->size * yMax + x;
         }
 
         // Left and right edges, interior rows only.
         for (int y = static_cast<int>(y0) + 1; y <= yMax - 1; ++y) {
             int64_t left = static_cast<int64_t>(grid->size) * y + x0;
-            if (CellTerrain(cells, left) == 0x02 && CellOccupant(cells, left) == 0)
+            if (CellTerrain(cells, left) == PathType::Normal && CellOccupant(cells, left) == 0)
                 return static_cast<int>(x0) + grid->size * y;
             int64_t right = static_cast<int64_t>(grid->size) * y + xMax;
-            if (CellTerrain(cells, right) == 0x02 && CellOccupant(cells, right) == 0)
+            if (CellTerrain(cells, right) == PathType::Normal && CellOccupant(cells, right) == 0)
                 return y * grid->size + xMax;
         }
 
@@ -267,7 +259,7 @@ void AnimalComponent::UpdateBehavior() {
     AnimalDescription* desc = AnimalDesc(this);
     if (!desc) return;                       // retail trusts the type check; see notes
 
-    const float adultAge = desc->_f30;
+    const float adultAge = desc->_ageForOffspring;
     if (adultAge == 0.0f) return;
 
     float scale = (age / adultAge) * ScaleGain() + ScaleBase();
@@ -321,13 +313,13 @@ void AnimalComponent::SetWanderTimer(uint32_t animId, float seconds) {
     if (model && charDesc) {
         // ActMvDep_AnimHelper_50f0 is a forwarder: its body is PlayModelAnimation.
         model->PlayAnimation(animId, 0.0f,
-                           charDesc->_turnFilter, ScaleMax());   // 0x1401250f0
+                           charDesc->_defaultAnimationBlendTime, ScaleMax());   // 0x1401250f0
     }
 
     RtSystem_Time_Ctor(&moveTimer, seconds);
 
     AnimalDescription* desc = AnimalDesc(this);
-    if (!desc || !desc->_b3c) return;
+    if (!desc || !desc->_randomIdleHeading) return;
 
     System::Random* rng = Rng();
     if (!rng) return;
@@ -338,15 +330,15 @@ void AnimalComponent::SetWanderTimer(uint32_t animId, float seconds) {
 
     Math::Vector3 dir = src.Normalize();
 
-    character->field_0x28 = false;
+    character->steeredByMover = false;
 
     const Math::Vector3 src2(dir.x, dir.y, 0.0f);
     Math::Vector3 facing = src2.Normalize();
-    character->field_0x2C.x = facing.x;
-    character->field_0x2C.y = facing.y;
-    character->field_0x2C.z = facing.z;
+    character->moveDirection.x = facing.x;
+    character->moveDirection.y = facing.y;
+    character->moveDirection.z = facing.z;
 
-    character->field_0x3C = dir.Heading();
+    character->targetHeading = dir.Heading();
 }
 
 // ============================================================
@@ -364,7 +356,7 @@ void AnimalComponent::SetWanderTimer(uint32_t animId, float seconds) {
 //  4. Bail if the character already has a queued action, or if the move timer at
 //     +0x30 has not run out yet.
 //  5. Pick a destination. Penned animals (bit 20) never path. Otherwise: if bit
-//     22 is set, revalidate the habitat cell (must be terrain 2 with no building)
+//     22 is set, revalidate the habitat cell (must be terrain 2 with no occupant other than a trading post)
 //     and re-size the wander box. Then, if the animal has left its box OR a 1-in-4
 //     roll comes up, search for a new destination — up to 100 tries of a random
 //     tile inside the box, terrain-resolved and jittered by +/-0.4, re-running
@@ -407,15 +399,11 @@ void AnimalComponent::Startup() {
     AnimalDescription* desc = AnimalDesc(this);
     System::Random* rng  = Rng();
     if (!desc || !rng) {
-        if (s_traceMissing++ < kTraceCap) {
-            ErrLine("[AnimalUpd] Startup skipped: desc=%p rng=%p this=%p\n",
-                    static_cast<void*>(desc), static_cast<void*>(rng), static_cast<void*>(this));
-        }
         return;
     }
 
     float tol = rng->RandFloatTol();
-    deathAge = tol * desc->_f2c + desc->_f28;
+    deathAge = tol * desc->_maxAgeTolerance + desc->_maxAge;
 }
 void AnimalComponent::OnAdded() {
     const uint32_t flags = _flags;
@@ -443,7 +431,7 @@ void AnimalComponent::OnAdded() {
     AnimalDescription* desc = AnimalDesc(this);
     if (desc) {
         GetWanderBox(&wanderX, &wanderY, &wanderWidth, &wanderHeight,
-                                         desc->_i20);
+                                         desc->_roamSize);
     }
 
     // Retail: System::Time::Time(&t, 0.0f) then (*vtable[9])(this, &t). Slot 9 is
@@ -472,7 +460,7 @@ void AnimalComponent::Update(const System::Time* time) {
                                         ? GameUpdateLoop::_singleton->m_entityList : nullptr;
         if (entity == nullptr) return;
 
-        if ((entity->_entityFlags >> 10) & 1) return;
+        if (entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) return;
 
         entity->MarkForRemoval();
         if (corpseOwner) {
@@ -480,34 +468,13 @@ void AnimalComponent::Update(const System::Time* time) {
             corpseOwner->removalList
                 .SetSize(newCount, entity);
         }
-        // Running total, not a capped sample: at kTraceCap=24 this read as
-        // "24 deaths" against a 47-animal drain and hid the fact that old age
-        // accounts for the whole thing. Print a total every 10.
-        ++s_traceDeath;
-        if (s_traceDeath <= kTraceCap || (s_traceDeath % 10) == 0) {
-            ErrLine("[AnimalUpd] death #%d: this=%p entity=%p age=%.2f deathAge=%.2f\n",
-                    s_traceDeath, static_cast<void*>(this),
-                    static_cast<void*>(entity), newAge, death);
-        }
         return;
     }
 
     System::Random* rng  = Rng();
     AnimalDescription* desc = AnimalDesc(this);
     if (!desc) {
-        if (s_traceMissing++ < kTraceCap) {
-            ErrLine("[AnimalUpd] no AnimalDescription on this=%p (raw=%p) — tick skipped\n",
-                    static_cast<void*>(this), static_cast<void*>(_description));
-        }
         return;
-    }
-
-    // prevAge == 0 only on this animal's very first tick (Startup seeds +0x48,
-    // never +0x44, and the inert factory zeroes the body).
-    if (prevAge == 0.0f && s_traceFirstUpdate++ < kTraceCap) {
-        ErrLine("[AnimalUpd] first tick: this=%p desc=%p deathAge=%.2f flags=0x%08x cell=%d\n",
-                static_cast<void*>(this), static_cast<void*>(desc), death,
-                _flags, habitatCell);
     }
 
     const uint32_t flags = _flags;
@@ -518,7 +485,7 @@ void AnimalComponent::Update(const System::Time* time) {
         float seconds = 0.0f;
         bool rearm = true;
 
-        if (timer != 0 || newAge <= desc->_f30) {
+        if (timer != 0 || newAge <= desc->_ageForOffspring) {
             if (timer < 1) {
                 rearm = false;                       // nothing to run down
             } else {
@@ -532,7 +499,7 @@ void AnimalComponent::Update(const System::Time* time) {
                 }
             }
         } else {
-            const float interval = desc->_f34;
+            const float interval = desc->_offspringTerm;
             const float roll = rng ? rng->RandFloat() : 0.0f;
             seconds = (roll * interval + interval) * HoursToSec();
         }
@@ -551,10 +518,6 @@ void AnimalComponent::Update(const System::Time* time) {
 
     CharacterComponent* character = entity->FindComponent<CharacterComponent>();   // 0x1400012d0
     if (!character) {
-        if (s_traceMissing++ < kTraceCap) {
-            ErrLine("[AnimalUpd] no CharacterComponent on entity=%p — pathing skipped\n",
-                    static_cast<void*>(entity));
-        }
         return;
     }
 
@@ -586,17 +549,14 @@ void AnimalComponent::Update(const System::Time* time) {
                 // "building". Verified at instruction level, and retail's own animal
                 // update (0x140106420) calls exactly this function at 0x140106650.
                 // So the real rule is: a TRADING POST on the tile does not disqualify
-                // it; every other occupant does. That also bounds the blast radius of
-                // BANISHED_LIVE_TRADE_TIDS on animal pathing — the only tiles whose
-                // verdict changes when 0x1401c4b80 is registered are trading-post
-                // tiles. See reference_misnamed_component_finders.
+                // it; every other occupant does.
                 blocked = (buildingIBP == nullptr);
             }
 
-            if ((cells && CellTerrain(cells, cell) != 0x02) || blocked) {
+            if ((cells && CellTerrain(cells, cell) != PathType::Normal) || blocked) {
                 habitatCell = FindHabitat();
                 GetWanderBox(&wanderX, &wanderY, &wanderWidth, &wanderHeight,
-                                                 desc->_i20);
+                                                 desc->_roamSize);
             }
         }
 
@@ -630,13 +590,9 @@ void AnimalComponent::Update(const System::Time* time) {
 
         // DEVIATION (bring-up guard, not retail): Random::Rand(0) divides by the
         // range, so a wander box that was never sized — OnAdded skipped because
-        // flag bit 22 is clear, or SetBounds unresolved — would fault inside the
+        // flag bit 22 is clear — would fault inside the
         // search loop. Retail always has a sized box here.
         if (repath && (boxW <= 0 || boxH <= 0)) {
-            if (s_traceMissing++ < kTraceCap) {
-                ErrLine("[AnimalUpd] wander box unsized (w=%d h=%d) on this=%p — idling\n",
-                        static_cast<int>(boxW), static_cast<int>(boxH), static_cast<void*>(this));
-            }
             repath = false;
             wanderDir = 1;
         }
@@ -684,7 +640,7 @@ void AnimalComponent::Update(const System::Time* time) {
                 if (misses > 10) {
                     habitatCell = FindHabitat();
                     GetWanderBox(&wanderX, &wanderY, &wanderWidth, &wanderHeight,
-                                                     desc->_i20);
+                                                     desc->_roamSize);
                     misses = 0;
                 }
                 ++misses;
@@ -695,7 +651,7 @@ void AnimalComponent::Update(const System::Time* time) {
                 const int cx = ClampCell(static_cast<int>(dest[0] + half2), dim2);
                 const int cy = ClampCell(static_cast<int>(dest[1] + half2), dim2);
                 MapCell* const cells = CellArray(grid);
-                valid = cells && CellTerrain(cells, static_cast<int64_t>(cy) * dim2 + cx) == 0x02;
+                valid = cells && CellTerrain(cells, static_cast<int64_t>(cy) * dim2 + cx) == PathType::Normal;
             } while (!valid && attempts < 100);
 
             // Retail re-derives the final cell from the freshly-read grid rather
@@ -708,7 +664,7 @@ void AnimalComponent::Update(const System::Time* time) {
                 const int fx = ClampCell(static_cast<int>(dest[0] + half3), dim3);
                 const int fy = ClampCell(static_cast<int>(dest[1] + half3), dim3);
                 MapCell* const cells2 = CellArray(g2);
-                accept = cells2 && CellTerrain(cells2, static_cast<int64_t>(fy) * dim3 + fx) == 0x02;
+                accept = cells2 && CellTerrain(cells2, static_cast<int64_t>(fy) * dim3 + fx) == PathType::Normal;
             }
 
             if (accept) {
@@ -722,7 +678,7 @@ void AnimalComponent::Update(const System::Time* time) {
                 if (mem) {
                     CharacterComponent* moverIBP = character;
                     action = ::new (mem) MoveTo(&moverIBP, 0 /*Normal*/, 1,
-                                                dest, 0xf9f, 1, MoveSpeed());   // 0x1400c9170
+                                                dest, PathBits::AnimalWalk, 1, MoveSpeed());   // 0x1400c9170
                 }
                 // If the alloc fails, `action` stays null and we push a null IBP —
                 // the same degradation retail takes when MemAlloc fails
@@ -732,10 +688,6 @@ void AnimalComponent::Update(const System::Time* time) {
                 ActionStackPush(stack, &actionIBP);
                 moveTimer._ticks = 0;
 
-                if (s_traceMoveTo++ < kTraceCap) {
-                    ErrLine("[AnimalUpd] MoveTo: this=%p dest=(%.2f, %.2f, %.2f) attempts=%d\n",
-                            static_cast<void*>(this), dest[0], dest[1], dest[2], attempts);
-                }
                 return;
             }
 
@@ -744,7 +696,7 @@ void AnimalComponent::Update(const System::Time* time) {
         }
     }
 
-    const float retry = desc->_f40;
+    const float retry = desc->_idleTime;
     const float roll = rng ? Rng()->RandFloat() : 0.0f;
     SetWanderTimer(wanderDir, roll * retry + retry);
 }

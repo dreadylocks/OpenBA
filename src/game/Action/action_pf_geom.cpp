@@ -1,21 +1,20 @@
 // src/game/Action/action_pf_geom.cpp
 // Pathfinding / region-graph / geometry / heuristic leaf sub-helpers (PF porter wave).
 //
-// Faithful 1:1 ports of nine exe sub-helpers that are pure leaves (no NEEDS-PORT
+// Faithful 1:1 ports of six exe sub-helpers that are pure leaves (no NEEDS-PORT
 // children — only Math::Vector3 engine exports, System::MemoryAllocator/Random
 #include "Action/exe_bodies.h"
-// exports, and bit/array/index math). Their callers call them by name through
-// Action/exe_bodies.h (B3R); standalone/reg_pf_geom.cpp still registers them for readers
-// other blocks have.
+// exports, and bit/array/index math). Their callers call them by name.
 //
 // Transcribed literally from the Ghidra decompile/disassembly. Do NOT "improve",
 // simplify, or reorder. None of these are exercised on the autostart path, so a
-// wrong port is undetectable silent corruption — strictly worse than unregistered.
+// wrong port is undetectable silent corruption.
 //
-//   0x1400a5ec0  neighbour tile index by 8-direction code   (GridPathSearch::Neighbour)
+//   (0x1400a5ec0, the neighbour by direction code, is GridPathSearch::Neighbour, inline in
+//   Action/PathSearch.h so FindPath can carry the row and column)
 //   0x1400a6030  movement-cost octile/diagonal heuristic    (GridPathSearch::Heuristic)
 //   (0x1400a5ac0, the region-pair lookup, is RegionPairCache::Find in action_pf_region.cpp)
-//   0x1400aa810  ray/triangle (Moller-Trumbore) barycentric intersect (float)
+//   (0x1400aa810, the ray/triangle intersect, is in Game/worldgeometry_ray.cpp)
 //   0x1400ae180  edge-mask -> tile-shape LUT index (DAT_1401c22d0)
 //   0x14009d0a0  expanding-ring spiral search for nearest valid region cell     [loop]
 //   0x140018880  quadtree node subdivide / push 4 children
@@ -45,53 +44,12 @@ namespace {
 
 // Float constants (read from exe .rdata in the original; inlined here as bit-exact
 // values — verified via read_memory):
-//   DAT_14017226c = 0xb8d1b717 = -1.0e-4f   (barycentric epsilon)
 //   DAT_140172114 = 0x3f000000 =  0.5f
 //   DAT_140172280 = 0xbf800000 = -1.0f
-//   DAT_14017214c = 0x3f800000 =  1.0f      (g_fUVScale)
-static inline float C_eps()    { uint32_t b = 0xb8d1b717u; float f; __builtin_memcpy(&f, &b, 4); return f; }
 static inline float C_half()   { return 0.5f; }
 static inline float C_negone() { return -1.0f; }
-static inline float C_one()    { return 1.0f; }
 
 } // namespace
-
-// ============================================================
-// 0x1400a5ec0 — neighbour cell by 8-direction code
-// ============================================================
-// Decompose the cell into (row, col) on the square grid of `width`; apply the direction
-// delta (case 0..7); bounds-check; skip a cell whose blocked bit (0x80) is set while
-// respectBlocked; finally only return the cell if its terrain type's bit is set in
-// passableTypes.
-int GridPathSearch::Neighbour(int index, uint32_t dir) const {
-    int w = width;
-    int row = index / w;
-    int col = index % w;
-    switch (dir) {
-    case 0: col = col + 1; break;
-    case 1: col = col - 1; break;
-    case 2: row = row + 1; break;            // case 2: +row
-    case 3: row = row - 1; break;            // case 3: -row
-    case 4: col = col + 1; row = row + 1; break;
-    case 5: col = col + 1; row = row - 1; break;
-    case 6: col = col - 1; row = row - 1; break;
-    case 7: col = col - 1; row = row + 1; break;
-    default: break;
-    }
-    if ((-1 < col) && (col < w) && (-1 < row) && (row < w)) {
-        int cell = w * row + col;
-        char gateFlag = static_cast<char>(respectBlocked);
-        const uint8_t* byteMap = cellFlags;
-        if (gateFlag == 0 || (byteMap[cell] & 0x80) == 0) {
-            uint32_t passMask = passableTypes;
-            uint8_t cb = byteMap[cell];
-            if (((passMask >> (cb & 0x1f)) & 1) != 0)
-                return cell;
-            return -1;
-        }
-    }
-    return -1;
-}
 
 // ============================================================
 // 0x1400a6030 — movement-cost octile / diagonal heuristic
@@ -117,61 +75,6 @@ int GridPathSearch::Heuristic(int from, int to) const {
     }
     if (dy < dx) dy = dx;
     return dy * 10;
-}
-
-// ============================================================
-// 0x1400aa810 — ray/triangle (Moller-Trumbore) barycentric intersect
-// ============================================================
-// Args: (unused this), rayOrigin(float*P), rayDir(Vector3*D), maxT(float*),
-//   V0,V1,V2 (Vector3*), outT(float*), outNormal(Vector3* or null).
-// edge1=V1-V0, edge2=V2-V0, pvec=D x edge2, det=edge1.pvec; cull det<=0;
-// u=tvec.pvec (tvec=P-V0); cull u<-eps or u>det; qvec=tvec x edge1; v=D.qvec;
-// cull v<-eps or u+v>det; t=(1/det)*edge2.qvec; cull t<0 or t>*maxT; *outT=t;
-// if outNormal: *outNormal = normalize(edge1 x edge2). Returns 1 on hit, 0 else.
-// Transcribed from disasm 0x1400aa810 (decompiler retbuf-aliasing is misleading).
-int Pf_RayTriIntersect_aa810(void* /*self*/, const float* P, const float* D,
-                             const float* maxT, const float* V0, const float* V1,
-                             const float* V2, float* outT, float* outNormal) {
-    const Math::Vector3 Dv(D[0], D[1], D[2]);   // the ray direction (a copy of the three floats)
-    // edge1 = V1 - V0
-    Math::Vector3 edge1(V1[0] - V0[0], V1[1] - V0[1], V1[2] - V0[2]);
-    // edge2 = V2 - V0
-    Math::Vector3 edge2(V2[0] - V0[0], V2[1] - V0[1], V2[2] - V0[2]);
-    // pvec = D.Cross(edge2)
-    Math::Vector3 pvec = Dv.Cross(edge2);
-    // det = edge1.Dot(pvec)
-    float det = edge1.Dot(pvec).v;
-    // tvec = P - V0
-    Math::Vector3 tvec(P[0] - V0[0], P[1] - V0[1], P[2] - V0[2]);
-    // qvec = tvec.Cross(edge1)
-    Math::Vector3 qvec = tvec.Cross(edge1);
-    // u = tvec.Dot(pvec)
-    float u = tvec.Dot(pvec).v;
-    // v = D.Dot(qvec)
-    float v = Dv.Dot(qvec).v;
-
-    const float eps = C_eps();
-    if (det <= 0.0f) return 0;
-    if (eps > u) return 0;
-    if (u > det) return 0;
-    if (eps > v) return 0;
-    if (v + u > det) return 0;
-
-    // t = (1.0/det) * edge2.Dot(qvec)
-    float tdot = edge2.Dot(qvec).v;
-    float t = (C_one() / det) * tdot;
-    *outT = t;
-    if (t < 0.0f) return 0;
-    if (*maxT < t) return 0;
-    if (outNormal != nullptr) {
-        // outNormal = Normalize(edge1.Cross(edge2))
-        Math::Vector3 ncross = edge1.Cross(edge2);
-        Math::Vector3 nnorm  = ncross.Normalize();
-        outNormal[0] = nnorm.x;
-        outNormal[1] = nnorm.y;
-        outNormal[2] = nnorm.z;
-    }
-    return 1;
 }
 
 // Tile-shape variant LUT, retail .rdata 0x1401c22d0: 256 x int8 (read byte for byte,
@@ -230,7 +133,7 @@ int Pf_TileShapeLut_ae180(void* /*self*/, char p2, char p3, char p4, char p5,
 // 0x14009d0a0 — expanding-ring spiral search for nearest valid region cell
 // ============================================================
 // param_1[0] = grid width (square). param_1+0x20 (int* arithmetic, = BYTE 0x80) =
-// cell-record array base — the SAME array Pf_IsDstReachable_f810 reads at (int*)param_1+0x20.
+// cell-record array base — the SAME array Map::PathDistance reads at (int*)param_1+0x20.
 // (stride 0x30; +0x18 = regionId int). Starting from cell param_2, if that cell's
 // regionId < 0, spiral outward in rings of growing radius (1..3) testing the four
 // "side" walks of each ring; the first neighbour with regionId >= 0 returns that
@@ -241,7 +144,7 @@ int Map::NearestRegionId(int param_2) const {
     int iVar5 = size;
     int64_t lVar16 = (int64_t)iVar5;
     // Ghidra's `param_1 + 0x20` on int* is byte 0x80: the cell array (the same array
-    // Pf_IsDstReachable_f810 reads).
+    // Map::PathDistance reads).
     const MapCell* lVar6 = cells.GetData();
     uint32_t uVar8 = (uint32_t)(param_2 / iVar5);
     int iVar11 = param_2 % iVar5;
@@ -517,10 +420,6 @@ int PopulationComponent::PickTargetCell(int param_2) const {
     System::MemoryAllocator::MemFree(pvVar5);
     return iVar2_result;
 }
-
-// ===========================================================================
-// B4 FORWARD: the C spellings other blocks' files still call, one line each.
-// ===========================================================================
 
 // (Pf_QuadtreeSubdivide_18880 / Pf_QuadtreeInit_18dd0, the forwarders to
 // CharacterGridWalker::Subdivide / Init, had no caller left: deleted, B4 wave X.)

@@ -4,7 +4,7 @@
 //
 // `DestroyComponent` as a real C++ class with a compiler-generated vtable and its
 // state controller as an EMBEDDED MEMBER (B38_RULES.md D1-D6; there is no
-// multiple inheritance). The engine/types POD is a forwarder to this file.
+// multiple inheritance).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §2 and §6, bytes read 2026-09-26):
 //   reflected "DestroyComponent", parent "ControllerComponent", ti 0x1401c75f0
@@ -51,7 +51,7 @@ public:
     void          Startup() override;                             // [4]  0x14011db00
     void          OnMessage(int message, void* data,
                             uint32_t arg0, uint32_t arg1) override;  // [15] 0x14011daf0
-    int         GetDefaultState() const override { return 4; }  // [16] 0x140033c00
+    int         GetDefaultState() const override { return SmId(BuildingState::HaulAway); }  // [16] 0x140033c00
     Controller* GetController() override { return &_controller; }  // [17] 0x140004080
 
     // ---- non-virtual members (retail addresses; RCX = this) ----

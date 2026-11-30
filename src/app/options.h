@@ -4,12 +4,11 @@
 // ENDGAME C.3. Every environment flag the exe honours is a field of the one
 // `Options` struct below, filled ONCE at boot by `OptionsInit()` (called from
 // the top of WinMain, before anything else looks at the environment) and read
-// everywhere else through `Opt()`. NOTHING in the tree calls getenv outside
-// src/app/options.cpp — code/, runtime/, src/render/dx11/, engine/ and standalone/ all
-// read `Opt()`.
+// everywhere else through `Opt()`. NOTHING under src/ calls getenv outside
+// src/app/options.cpp: every other reader reads `Opt()`.
 //
 // HOW TO READ THIS FILE. Each field carries a one-line comment naming WHO SETS
-// IT — a Makefile target, a script under tools/, perf/, .vscode/launch.json,
+// IT — a script under tools/, perf/,
 // or a route documented in CLAUDE.md / docs/runtime_port/STATUS.md. A field
 // marked `[no tool reader]` is a diagnostic nothing outside the tree sets: it
 // is an ENDGAME C.4 delete candidate, kept here only so the inventory is
@@ -27,10 +26,17 @@
 // verified feature is unconditional code, not a flag). If you must: one field,
 // one comment naming the reader, one line in OptionsInit.
 //
-// STRING FIELDS point into the CRT environment block and stay valid for the
-// life of the process. The one place the environment is written is the
-// stress-town default block in OptionsInit (see options.cpp), and that runs
+// STRING FIELDS point into the CRT environment block, or at the static strings
+// the stress-town default block in OptionsInit fills in (see options.cpp), and
+// stay valid for the life of the process. That block sets fields only and runs
 // before any reader.
+//
+// ANDROID. An app process has no environment a launcher fills. The sanctioned source
+// there is the launch intent: the activity (android/app/src/main/java/org/openba/game/
+// OpenBAActivity.java) turns every string extra named BANISHED_* into that environment
+// variable before the native library loads, so OptionsInit reads the same flags the
+// same way (`tools/android.sh run BANISHED_AUTOSTART=1 ...`; docs/android/README.md).
+// No flag is Android-only.
 // ============================================================================
 #pragma once
 #include <cstdint>
@@ -50,8 +56,14 @@ struct Options {
                                         //   holds settings.cfg, Save\, Cache\); tools/game_dirs.sh sets it for the functional
                                         //   dir. Handed to Platform::SetUserDirOverride by main.cpp; nothing else reads it.
 
+    // ── harness: the device simulator (tools/device_sim.sh) ───────────────
+    bool windowAnySize = false;         // BANISHED_WINDOW_ANY_SIZE: the Win32 window may be larger than the desktop
+                                        //   (src/platform/win/window_hook_win.cpp lifts WM_GETMINMAXINFO's max track
+                                        //   size), so a 3392x2400 tablet window keeps its size on a 1440-high monitor.
+                                        //   tools/device_sim.sh sets it; inert off Windows.
+
     // ── harness drivers: menu → game (src/diag/autostart.cpp) ──────────────
-    bool        autostart            = false;  // Makefile sa-run, tools/cutover_run.sh, perf/mintsel, CLAUDE.md
+    bool        autostart            = false;  // tools/build.sh run, tools/cutover_run.sh, perf/mintsel, CLAUDE.md
     int         autostartFrames      = 0;      //   numeric value > 1 overrides the 60-frame menu settle; 0 = default
     int         autostartGames       = 0;      // BANISHED_AUTOSTART_GAMES — quit-to-menu → New Game repeats [no tool reader]
     bool        autoquit             = false;  // CLAUDE.md / STATUS.md quit route (settings round-trip)
@@ -88,18 +100,18 @@ struct Options {
     int         saveTestRepeat       = 0;      // src/diag/saveload_harness.cpp re-arm period [no tool reader]
     const char* userProfile          = nullptr;// %USERPROFILE% — where Documents\Banished\Save lives (not a BANISHED_* flag)
 
-    // ── world setup (read in code/Game; those sites migrate in the code/ pass) ─
+    // ── world setup (read in src/game and src/diag) ──────────────────────────
     const char* seed                 = nullptr;// tools/stress_run.sh, tools/dx11_state_diff, tools/trace_oracle, CLAUDE.md
     const char* mapSize              = nullptr;// tools/stress_run.sh, perf/README.md, CLAUDE.md — small|medium|large
     const char* climate              = nullptr;// perf/README.md, CLAUDE.md — mild|fair|harsh
     const char* difficulty           = nullptr;// perf/README.md stress command line
     const char* startCondition       = nullptr;// documented world-setup lever (ENDGAME C.3 tier 3)
-    const char* cameraPin            = nullptr;// CLAUDE.md "Camera Pinning" — x,y[,dist[,yaw]] or town[,dist[,yaw]];
+    const char* cameraPin            = nullptr;// CLAUDE.md "Camera Pinning" — x,y[,dist[,yaw[,pitch]]] or town[,dist[,yaw]];
                                                //   a trailing ",sweep" moves yaw / zoom / pitch every frame (HITCH_BGSAVE)
     const char* forceSpeed           = nullptr;// perf/README.md — game speed override
     const char* simprof              = nullptr;// perf/README.md — SIMPROF phase-split interval
 
-    // ── founding-town flags the stress town needs (read in code/Game) ────────
+    // ── founding-town flags the stress town needs (read in src/game and src/diag) ─
     const char* buildDemoFishingDock = nullptr;// perf/README.md stress town
     const char* buildDemoTradingPost = nullptr;// perf/README.md stress town
     const char* buildDemoCropField   = nullptr;// perf/README.md stress town
@@ -114,7 +126,7 @@ struct Options {
     bool        buildSyncLabor       = true;   //   default ON; only "=0" disables
 
     // ── perf: the stress town (src/diag/stress_harness.cpp, perf/README.md) ─
-    bool        stress               = false;  // tools/stress_run.sh / make sa-stress
+    bool        stress               = false;  // tools/stress_run.sh / tools/build.sh stress
     int         stressCitizens       = 800;    // STRESS_ARGS --citizens
     int         stressSets           = 3;      // STRESS_ARGS --sets; < 0 = |sets| in the spread layout (--spread)
     int         stressFrames         = 6000;   // STRESS_ARGS --frames
@@ -122,17 +134,45 @@ struct Options {
     int         stressSpeed          = 10;     // STRESS_ARGS --speed
     int         stressFoodMult       = 0;      // 0 = derive from the citizen count
     int         stressStaff          = 1;      // staff every workplace through the real seat cascade
-    int         stressCompProf       = 1;      // 0 off, 1 bucket Updates, 2 + per-frame slot-8 ticks, 3 = 1 + pathfinding shadow mode (perf/README.md);
-                                               //   4 = the verify shadows; 4 alone (no BANISHED_STRESS) arms ext.background_save's verify (HITCH_BGSAVE)
+    int         stressCompProf       = 0;      // 0 off (default: level 1 costs ~3 ms/frame at 50x), 1 bucket Updates, 2 + per-frame slot-8 ticks, 3 = 1 + pathfinding shadow mode (perf/README.md);
+                                               //   4 = the verify shadows; 4 alone (no BANISHED_STRESS) arms ext.background_save's verify (HITCH_BGSAVE);
+                                               //   5 = 4 + stressPinProvoke (stored as 4)
+    bool        stressPinProvoke     = false;  // BANISHED_STRESS_COMPPROF=5 — the render_pipe resource-pin race provoked
+                                               //   (src/diag/stress_harness.cpp PinProvoke, P13_OVERLAP 2.8): CHANGES the town
+                                               //   (outline repaints every frame, a deselect every 300 frames): never a
+                                               //   timing or a sim-identity run
     const char* stressCsv            = nullptr;// CSV path override; null = standalone_stress.csv
     bool        stressHomeWatch      = false;  // perf/README.md — the opt-in [HomeLoss] per-Update watch
     double      stressHitchMs        = 1000.0 / 140.0; // BANISHED_STRESS_HITCH_MS — HITCH: a frame whose Draw-to-Draw period
                                                //   exceeds the rolling median by more than this is logged to
                                                //   standalone_stress_hitch.csv (perf/README.md "Hitches"); 0 = off
+    int         stressHash           = 0;      // BANISHED_STRESS_HASH — tools/stress_run.sh --hash N: one [Stress::hash] line
+                                               //   (the sim-state digest: RNG, entities, path requests, citizens) every N
+                                               //   world frames, to find the first frame two runs differ; 0 = off (the CSV's
+                                               //   sim_hash column is written regardless, once per row)
+    bool        stressPathInline     = false;  // BANISHED_STRESS_PATH_INLINE — tools/stress_run.sh --inline-paths: the harness
+                                               //   drains the path worker and sets the pathfinder's runInline byte, so every
+                                               //   path request is searched on the main thread when it is made (no wall-clock
+                                               //   race). NOT RETAIL TIMING (perf/README.md "Repeatable town"); stress only
+    bool        stressHouses         = false;  // BANISHED_STRESS_HOUSES — tools/stress_run.sh --houses: the harness housing pass
+                                               //   (stress_harness.cpp HousePass) places COMPLETED houses, by the founding
+                                               //   town's siting, for the adults FindHome would move (perf/README.md "Houses");
+                                               //   off by default so older baselines stay comparable
+    bool        stressFullStaff      = false;  // BANISHED_STRESS_FULL_STAFF — tools/stress_run.sh --full-staff: the staffing
+                                               //   pass raises every workplace to its template's _maxWorkerCount (the panel
+                                               //   spinner's SetMaxWorkers) and seats that many instead of _defaultWorkers
+    bool        stressMaximize       = false;  // BANISHED_STRESS_MAXIMIZE — tools/stress_run.sh (default on; --no-maximize
+                                               //   turns it off): the harness maximizes a windowed game window once, when
+                                               //   the town's world first ticks, so every run draws the same view whatever
+                                               //   settings.cfg's window rect is or an outside window manager did at boot
+                                               //   (perf/README.md "Repeatable town"); stress only
 
     // ── perf: profiling and frame pacing ─────────────────────────────────────
     int         sample               = 0;      // tools/sample_report.py, perf/README.md — sampling profiler Hz; 0 = off
-    const char* fpsCap               = nullptr;// perf/README.md — "off"/"false"/0 disables the limiter, else a target FPS
+    bool        streamCacheShadow    = false;  // BANISHED_STREAMCACHE_SHADOW — ext.stream_cache: on every hit also read the entry's
+                                               //   block directory from the package and compare it with the cached copy
+                                               //   (docs/extensions/handins/STREAMCACHE2.md; set by hand, no script)
+    const char* fpsCap               = nullptr;// perf/README.md — "off"/"false"/0 disables the limiter, else a target FPS; menu AND game, over the settings cap ext.fps_cap (src/app/frame_limiter.h)
     const char* fpsHeadroom          = nullptr;// src/app/frame_limiter.cpp — % above the refresh rate [no tool reader]
     // RETIRED 2026-10-12 (PERFXEXT, docs/extensions/handins/PERFXEXT.md): the PerfX knobs
     // BANISHED_PERF_EXPERIMENTAL / _ANIM_CULL / _GEOMXF_LASTONLY / _ICON_LASTONLY /
@@ -161,7 +201,7 @@ struct Options {
     bool        noFolLock            = false;  // src/app/res_load_lock.cpp — kill switch for the resource-load lock
 
 
-    // ── code/Game readers migrated off getenv (ENDGAME C.2/C.4 close) ────────
+    // ── game, render and diag readers migrated off getenv (ENDGAME C.2/C.4 close) ─
     // RAW values, parsed at the reader exactly as the getenv call used to be.
     // Every one is [no tool reader] unless the comment says otherwise.
     const char* buildDemoForce       = nullptr;// BANISHED_BUILD_DEMO_FORCE — src/game/Component/buildcomponent_state8.cpp
@@ -184,17 +224,29 @@ struct Options {
     const char* forceForesterWork    = nullptr;// BANISHED_FORCE_FORESTERWORK — forester_force_harness.cpp
     const char* forceSnow            = nullptr;// BANISHED_FORCE_SNOW — gameupdateloop.cpp
     const char* forceDeviceLost      = nullptr;// BANISHED_FORCE_DEVICE_LOST — src/render/dx11/contextdata.cpp; "bgsave" =
-                                               //   on the first Present after a background save starts (src/diag/device_lost_drive.h)
-    const char* screenshotAt         = nullptr;// BANISHED_SCREENSHOT_AT — gameupdateloop.cpp
+                                               //   on the first Present after a background save starts (src/diag/device_lost_drive.h);
+                                               //   the Vulkan reader is src/render/vulkan/device.cpp (VK_ERROR_DEVICE_LOST)
+    const char* renderSwitch         = nullptr;// BANISHED_RENDER_SWITCH — src/diag/render_switch_drive.h (the dual exe,
+                                               //   BANISHED_RENDER_BACKEND=dx11+vulkan): "<frame>:<backend>,..." runs the
+                                               //   full video restart onto that backend at those game frames; a token
+                                               //   "failcreate=<backend>" fails that backend's first CreateDevice once
+                                               //   (the fallback); set by tools/dual_backend_check.sh
+    bool        d3dDebug             = false;  // BANISHED_D3D_DEBUG — src/render/dx11/d3d_debug.cpp: the D3D11 debug layer
+                                               //   (D3D11_CREATE_DEVICE_DEBUG) and its info queue drained to stderr after
+                                               //   each Present; set by hand for the review campaign's GPU pass
+                                               //   (docs/history/review_20261103/README.md, P6)
+    const char* screenshotAt         = nullptr;// BANISHED_SCREENSHOT_AT=<frame>[,ui] — gameupdateloop.cpp; ",ui" takes retail's
+                                               //   with-interface shot (the quickload bit) instead of the scene-only
+                                               //   one; tools/device_sim.sh sets it
     const char* showroom             = nullptr;// BANISHED_SHOWROOM=<template list> — src/diag/showroom.cpp; set by the
                                                //   issue #13 showroom run script (scratchpad showroom/run.sh)
+                                               //   and the forest bench (tools/showroom/README.md)
     const char* captureIngame        = nullptr;// BANISHED_CAPTURE_INGAME — gameupdateloop.cpp
     const char* achIgnoreMods        = nullptr;// BANISHED_ACH_IGNORE_MODS — gameupdateloop.cpp achievements
-    const char* fastTrig             = nullptr;// BANISHED_FAST_TRIG — src/game/Component/character_trig.cpp
     const char* treeGuards           = nullptr;// BANISHED_TREE_GUARDS — src/game/Entity/entitylist.cpp
     const char* treePrefetch         = nullptr;// BANISHED_TREE_PREFETCH — src/game/Entity/entitylist.cpp
 
-    // ── diagnostic traces still read from code/Game ──────────────────────────
+    // ── diagnostic traces (read in src/game and src/ext) ─────────────────────
     const char* mapTrace             = nullptr;// BANISHED_MAP_TRACE — minimap / map UI / tool UI
     const char* movetickTrace        = nullptr;// BANISHED_MOVETICK_TRACE — charactercomponent.cpp, citizenai_executor.cpp
     const char* plagueTrace          = nullptr;// BANISHED_PLAGUE_TRACE — citizencomponent.cpp, citizen_updatehealth.cpp
@@ -217,7 +269,7 @@ struct Options {
     bool        sceneCensus          = false;  // src/diag/scene_watch.cpp [no tool reader]
     bool        forceLod0            = false;  // src/diag/scene_watch.cpp [no tool reader]
     bool        lodCensus            = false;  // src/diag/scene_watch.cpp [no tool reader]
-    bool        citizenVitals        = true;   // src/diag/citizen_vitals.cpp — default ON, "0" disables [no tool reader]
+    bool        citizenVitals        = false;  // BANISHED_VITALS=1 — src/diag/citizen_vitals.cpp [no tool reader]
 
     // ── gameplay harnesses: RAW values, parsed at the harness ────────────────
     // Every one is `[no tool reader]` except BANISHED_PANEL_HOLD
@@ -239,6 +291,8 @@ struct Options {
     const char* birthTrace           = nullptr;// BANISHED_BIRTH_TRACE
     const char* forceBirth           = nullptr;// BANISHED_FORCE_BIRTH
     const char* forceBirthFrame      = nullptr;// BANISHED_FORCE_BIRTH_FRAME
+    const char* spouseProbe          = nullptr;// BANISHED_SPOUSE_PROBE — frame; tools/harness_route.sh marry
+    const char* nomadHarness         = nullptr;// BANISHED_NOMAD_HARNESS — period; tools/harness_route.sh immigration
     const char* foodPanel            = nullptr;// BANISHED_FOOD_PANEL — which food panel to open
     const char* foodPanelFrame       = nullptr;// BANISHED_FOOD_PANEL_FRAME
     const char* foodPanelClose       = nullptr;// BANISHED_FOOD_PANEL_CLOSE ("2" = close through the active tool)
@@ -263,10 +317,17 @@ struct Options {
     const char* tradeSell            = nullptr;// BANISHED_TRADE_SELL — interval
     const char* tradeSellPerRow      = nullptr;// BANISHED_TRADE_SELL_PERROW
     const char* tradeSellSeed        = nullptr;// BANISHED_TRADE_SELL_SEED
+    const char* tradeWatch           = nullptr;// BANISHED_TRADE_WATCH — period[,autotrade]; tools/harness_route.sh trade / autotrade
     const char* panelHold            = nullptr;// BANISHED_PANEL_HOLD — tools/capture_window.ps1 opens one building's panel
     const char* panelHoldFrame       = nullptr;// BANISHED_PANEL_HOLD_FRAME
     const char* panelHoldClick       = nullptr;// BANISHED_PANEL_HOLD_CLICK — "<control>:<id>"
     const char* panelHoldClickEvery  = nullptr;// BANISHED_PANEL_HOLD_CLICK_EVERY
+    const char* panelHoldTab         = nullptr;// BANISHED_PANEL_HOLD_TAB=<index> -- shows that tab of the held panel (-1 = the last)
+    const char* panelHoldReopen      = nullptr;// BANISHED_PANEL_HOLD_REOPEN=1 -- closes the held panel, selects its building again, logs the tab shown
+    const char* templateDump         = nullptr;// BANISHED_TEMPLATE_DUMP=<DescriptionTypeName|*> -- src/diag/template_dump.cpp lists the
+                                               //   placeable buildings whose template carries that description (a mod's template paths)
+    const char* clearOverlap         = nullptr;// BANISHED_CLEAR_OVERLAP=<start>[,<delay>[,<period>[,<deadline>]]] --
+                                               //   src/diag/clear_overlap_harness.cpp; tools/harness_route.sh clearoverlap
 
     // ── the mouse injector (src/diag/mouse_inject.cpp) [no tool reader] ─────
     const char* mouseInject          = nullptr;// comma-separated step script
@@ -278,6 +339,8 @@ struct Options {
     const char* mouseTarget          = nullptr;// #name | @x,y | an element id
 
     // ── the tool/placement harness (src/diag/tool_harness.cpp) [no tool reader]
+    // except the route tools/device_sim.sh drives: BANISHED_TOOL_HARNESS=utility with a comma list in
+    // BANISHED_UTILITY_TEMPLATE, BANISHED_PLACEMENT_TEMPLATE and BANISHED_FINGER_TAP.
     const char* toolHarness          = nullptr;
     const char* placementTemplate    = nullptr;
     const char* placementCell        = nullptr;
@@ -289,6 +352,9 @@ struct Options {
     const char* fencedRuns           = nullptr;
     const char* fencedSide           = nullptr;
     const char* utilityTemplate      = nullptr;
+    const char* fingerTap            = nullptr;// BANISHED_FINGER_TAP=<fx>,<fy>[,<frames>[,<hold>]] — one synthetic finger tap (held <hold> frames) at that
+                                               //   fraction of the window, <frames> (default 30) after the harness
+                                               //   fires (tool_harness.cpp); tools/device_sim.sh sets it
     const char* mapTestPattern       = nullptr;
     const char* dlgSettingsRoute     = nullptr;
     const char* housePanelIndex      = nullptr;
@@ -318,9 +384,12 @@ struct Options {
     const char* cellDump             = nullptr;// BANISHED_CELL_DUMP — directory; each save load writes cells_raw.txt / cells_fixed.txt
     bool        cellTrace            = false;  // BANISHED_CELL_TRACE — log footprintCount wraps and buildable -> unbuildable re-sorts
 
+    // ── the water-mesh dump (src/diag/water_dump.cpp; tools/water_view/water_view.sh)
+    const char* waterDump            = nullptr;// BANISHED_WATER_DUMP — directory; each water-copy rebuild writes water_dump.bin (heights + water mesh)
+
     // ── NOT read by the exe ──────────────────────────────────────────────────
-    // BANISHED_DIR      — Makefile only (where sa-deploy copies the exe).
-    // BANISHED_GAME_DIR — tools/game_dir_lock.sh only (the shared game directory).
+    // BANISHED_DIR      — tools/build.sh and the scripts under tools/ (where deploy copies the exe).
+    // BANISHED_GAME_DIR — tools/game_dir_lock.sh and tools/trace_oracle/capture_arm.sh (the shared game directory).
     // BANISHED_STRIP_LOGS is not an environment flag at all: it is the
     // -DBANISHED_STRIP_LOGS compile define (see src/app/log_strip.h).
 };

@@ -8,6 +8,14 @@
 #include "ext/savetail.h"
 
 #include "ext/restricted_foods/restricted_foods.h"   // RestrictedFoods::Codec()
+#include "ext/item_priority/item_priority.h"   // ItemPriority::Codec()
+#include "ext/item_limits/item_limits.h"   // ItemLimits::Codec()
+#include "ext/trader_request/trader_request.h"   // TraderRequest::Codec()
+#include "ext/storage_filter/storage_filter.h"   // StorageFilter::Codec()
+#include "ext/tool_names/tool_names.h"   // ToolNames::Codec()
+#include "ext/family_tree/family_tree.h"   // FamilyTree::Codec()
+#include "ext/map_overlays/map_overlays.h"   // MapOverlays::Codec()
+#include "ext/winter_ice/ice_town.h"   // WinterIce::WalkCodec()
 #include "ext/neighbour/save_state.h"                // Neighbour::Codec() (this fork, docs/fork/NEIGHBOUR_TOWNS.md)
 
 #include <cstring>
@@ -17,7 +25,18 @@ namespace SaveTail {
 namespace {
 
 const StateCodec* const* Codecs(int& n) {
-    static const StateCodec* const kCodecs[] = { &RestrictedFoods::Codec(), &Neighbour::Codec() };
+    static const StateCodec* const kCodecs[] = {
+        &RestrictedFoods::Codec(),
+        &ItemPriority::Codec(),
+        &ItemLimits::Codec(),
+        &TraderRequest::Codec(),
+        &StorageFilter::Codec(),
+        &ToolNames::Codec(),
+        &FamilyTree::Codec(),
+        &MapOverlays::Codec(),
+        &WinterIce::WalkCodec(),
+        &Neighbour::Codec(),   // this fork (docs/fork/NEIGHBOUR_TOWNS.md)
+    };
     n = static_cast<int>(sizeof(kCodecs) / sizeof(kCodecs[0]));
     return kCodecs;
 }

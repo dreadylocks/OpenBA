@@ -11,6 +11,7 @@
 #include "unit.h"
 #include "ext/registry.h"
 #include "io/settings_file.h"
+#include "system/Configuration.h"   // System::kGameVersion (the pseudo mods' game version)
 
 #include <string>
 
@@ -41,17 +42,49 @@ const Ext::Entry& E(const char* id) {
 
 }  // namespace
 
+// The class B / C rows ruled ON by default for 1.0.3 (2026-11-08, DESIGN.md section 2).
+static bool BcOnByDefault(const char* id) {
+    static const char* const kBcOn[] = {
+        "path_workers", "fast_paths", "anim_batch", "spread_warmth", "drain_split", "walk_batch_grid",
+        "restricted_foods", "item_priority", "tool_names", "recipe_skip", "high_limits", "boat_lane",
+        "walk_on_ice", "map_overlays",
+        "better_camera",   // Wider zoom: ON on a desktop (the Android first run seeds it off)
+        "trader_request",  // ruled ON 2026-11-11 (TRADERREQUEST.md): a post with no request is retail's
+    };
+    for (const char* on : kBcOn)
+        if (std::strcmp(id, on) == 0) return true;
+    return false;
+}
+
 UNIT_TEST(ext_registry_table_shape) {
-    // The three fixes block FIXPILOT wires, default ON, no class.
+    // These fixes: default ON, no class.
     for (const char* id : {"icon_slide", "residence_goto", "tavern_counter", "start_barn_height",
                            "ui_scale_layout", "rock_seat", "terrain_resort",
-                           "large_packages", "createbar_scale"}) {
+                           "large_packages", "boot_device_lost", "slider_drag_clamp",
+                           "dialog_position_drift", "alloc_tiebreak", "outline_with_panel",
+                           "foundation_piles", "path_query_first", "crop_planting_exit",
+                           "firefighter_wells", "unresolved_seeds",
+                           "commute_cost", "nomad_arrival", "mods_persist",
+                           "save_failure_notice", "boat_reach_notice", "cancel_refund",
+                           "autotrade_free_goods", "input_fetch_room", "stranded_wade",
+                           "debug_spawn_origin", "statusbar_empty_town",
+                           "stream_free_wait", "minimap_outline_clip", "decal_fog_order",
+                           "shadow_zoom_pulse", "priority_after_load",
+                           "reflection_hills", "edge_scroll_focus"}) {
         const Ext::Entry& e = E(id);
         CHECK(e.tier == Ext::Tier::Fix);
         CHECK(e.cls == Ext::Class::None);
         CHECK(e.defaultOn);
         CHECK(e.displayName != nullptr && e.displayName[0] != '\0');
         CHECK(e.description != nullptr && e.description[0] != '\0');
+    }
+    // stable_order is a fix that ships OFF (ruled 2026-11-19): on, the town's random sequence is no
+    // longer retail's, and a town only repeats with deterministic paths too (STABLEORDER.md section 5).
+    {
+        const Ext::Entry& e = E("stable_order");
+        CHECK(e.tier == Ext::Tier::Fix);
+        CHECK(e.cls == Ext::Class::None);
+        CHECK(!e.defaultOn);
     }
     // Every id is [a-z0-9_]+ (never a `.`: `ext:<id>` must not name a file),
     // unique, and every B / C entry carries a formatVersion (SAVETAIL).
@@ -62,13 +95,38 @@ UNIT_TEST(ext_registry_table_shape) {
         if (Ext::IsLockedClass(e.cls)) CHECK(e.formatVersion >= 1);
         if (e.tier == Ext::Tier::Fix) CHECK(e.cls == Ext::Class::None);
         else CHECK(e.cls != Ext::Class::None);
-        // Class A ships ON, class B / C OFF (DESIGN.md section 2, ruled 2026-10-18).
+        // Class A ships ON (DESIGN.md section 2, ruled 2026-10-18). Class B / C ship OFF except the rows
+        // ruled ON for 1.0.3 (2026-11-08): kBcOn above. terrain_edit, town_screenshot and family_tree
+        // stay OFF.
         // The unit_* test rows keep OFF: the lock tests below start from nothing on.
         // eye_camera is class A but changes how the game is played: the player's call, OFF.
-        // no_fog is class A but changes how the map looks: the player's call, OFF.
+        // show_grid is class A but changes how the map looks: the player's call, OFF (no_fog was too; ON since 1.0.3 at retail's fog).
+        // fps_counter is class A but adds the toolbar's extension button: the player's call, OFF (FPSCOUNTER).
+        // building_finder is class A but adds a tab to the extension window: OFF (BUILDINGFINDER).
+        // storage_metrics is class A but adds a tab to the Town Hall window: OFF (STORAGEMETRICS).
+        // dynamic_professions is class A but replaces the Professions window: OFF (DYNAMICPROFESSIONS).
+        // texture_quality is class A but lowers texture detail: the player's call, OFF (TEXQUALITY).
+        // phone_menu is class A but moves the desktop menu: OFF; the Android first run turns it on (PHONEMENU).
+        // fps_cap is class A but caps a desktop's game, retail's uncapped: OFF; the Android first run turns it on (P8).
+        // touch_mode is class A but puts camera controls over a desktop's game: OFF; the Android first run turns it on.
+        // touch_pointer is class A but takes a touch screen's fingers from the mouse: OFF; the Android first run turns it on.
+        // render_pipe_replay is class A but delays the drawn motion 8 ms and is still being looked at on Vulkan
+        // and the phone: OFF, Experimental tab (ruling 2026-11-15, SMOOTHREPLAY).
+        // citizen_skins is class A but changes how every citizen looks and reads each mod's skin file: the
+        // player's call, OFF (CITIZENSKINS).
+        // render_backend was OFF in the table until 1.0.3; ON since (maintainer ruling 2026-11-08).
         if (e.tier == Ext::Tier::Extension && std::strncmp(e.id, "unit_", 5) != 0)
-            CHECK(e.defaultOn == (e.cls == Ext::Class::A && std::strcmp(e.id, "eye_camera") != 0 &&
-                                  std::strcmp(e.id, "no_fog") != 0));
+            CHECK(e.defaultOn == (e.cls == Ext::Class::A ? (std::strcmp(e.id, "eye_camera") != 0 &&                                  std::strcmp(e.id, "show_grid") != 0 &&
+                                  std::strcmp(e.id, "fps_counter") != 0 &&
+                                  std::strcmp(e.id, "citizen_skins") != 0 &&
+                                  std::strcmp(e.id, "building_finder") != 0 &&
+                                  std::strcmp(e.id, "storage_metrics") != 0 &&
+                                  std::strcmp(e.id, "dynamic_professions") != 0 &&
+                                  std::strcmp(e.id, "texture_quality") != 0 &&
+                                  std::strcmp(e.id, "phone_menu") != 0 && std::strcmp(e.id, "fps_cap") != 0 &&
+                                  std::strcmp(e.id, "touch_mode") != 0 && std::strcmp(e.id, "touch_pointer") != 0 &&
+                                  std::strcmp(e.id, "render_pipe_replay") != 0)
+                                                         : BcOnByDefault(e.id)));
     }
     CHECK(!Ext::ValidId("a.b"));
     CHECK(!Ext::ValidId("Abc"));
@@ -84,6 +142,12 @@ UNIT_TEST(ext_registry_table_shape) {
     // Fixes come first in the table (the menu order).
     CHECK(Ext::EntryAt(0).tier == Ext::Tier::Fix);
     CHECK(Ext::EntryAt(Ext::EntryCount() - 1).tier == Ext::Tier::Extension);
+}
+
+// The Extensions dialog has Ext::kMaxEntries rows and drops the entries past them: the table must fit
+// (it outgrew the dialog's former 64 rows at 90 entries, and the newest default-on rows went missing).
+UNIT_TEST(ext_registry_fits_the_extensions_dialog) {
+    CHECK(Ext::EntryCount() <= Ext::kMaxEntries);
 }
 
 UNIT_TEST(ext_registry_absent_keys_take_defaults) {
@@ -283,15 +347,20 @@ UNIT_TEST(ext_registry_in_game_change_keeps_the_request) {
 }
 
 UNIT_TEST(ext_registry_pseudo_mods_for_save) {
-    Ext::Install(ResolveText("ext.unit_a=1\next.unit_b=1\next.unit_c=1\n"),
-                 Ext::Profile::PerEntry, false);
+    // The shipped B / C rows off (some ship ON, DESIGN.md section 2, 1.0.3): only the unit rows count.
+    Ext::State s = ResolveText("ext.unit_a=1\next.unit_b=1\next.unit_c=1\n");
+    for (int i = 0; i < Ext::EntryCount(); ++i) {
+        const Ext::Entry& e = Ext::EntryAt(i);
+        if (Ext::IsLockedClass(e.cls) && std::strncmp(e.id, "unit_", 5) != 0) e.slot(s) = false;
+    }
+    Ext::Install(s, Ext::Profile::PerEntry, false);
     Ext::PseudoMod mods[4];
     // Class A never goes in the save; B and C do, as `ext:<id>`.
     CHECK_EQ(Ext::PseudoModsForSave(mods, 4), 2);
     CHECK_STREQ(mods[0].path.c_str(), "ext:unit_b");
     CHECK_EQ(mods[0].formatVersion, 1);
-    CHECK_EQ(mods[0].field10, 0);
-    CHECK_EQ(mods[0].field14, 0x010007ffu);
+    CHECK_EQ(mods[0].versionMajor, 0);
+    CHECK_EQ(mods[0].gameVersion, System::kGameVersion);
     CHECK_STREQ(mods[1].path.c_str(), "ext:unit_c");
     CHECK_STREQ(mods[1].name.c_str(), "Unit C");
     CHECK_EQ(mods[1].formatVersion, 3);
@@ -304,7 +373,7 @@ UNIT_TEST(ext_registry_pseudo_mods_for_save) {
     CHECK_EQ(Ext::ProvideExtraModsForSave(rec, 4), 2);
     CHECK_STREQ(rec[0].path, "ext:unit_b");
     CHECK_STREQ(rec[1].name, "Unit C");
-    CHECK_EQ(rec[1].field14, 0x010007ffu);
+    CHECK_EQ(rec[1].gameVersion, System::kGameVersion);
     CHECK_EQ(rec[1].formatVersion, 3);
 
     // It reports the ACTIVE set: a B toggled off in game is still in this
@@ -357,4 +426,30 @@ UNIT_TEST(ext_registry_duplicate_key_last_line_wins) {
     s = ResolveText("profile=faithful\nprofile=all\n", nullptr, &r);
     CHECK(r.profile == Ext::Profile::All);
     CHECK(s.fix.icon_slide && s.ext.unit_b && s.ext.unit_c);
+}
+
+// Review F-262: the fix rows another thread reads (the save job, the renderer's recovery) are read
+// through Ext::LiveFix()'s atomics, which follow every write of the row: Install, the dialog's
+// SetRequested (live under a game's lock, fixes are never locked) and UnlockForGame.
+UNIT_TEST(ext_registry_live_fixes_follow_the_rows) {
+    const std::memory_order r = std::memory_order_relaxed;
+    Ext::Install(ResolveText(""), Ext::Profile::PerEntry, false);
+    CHECK(Ext::LiveFix().save_failure_notice.load(r) == Ext::Fix().save_failure_notice);
+    CHECK(Ext::LiveFix().boot_device_lost.load(r) == Ext::Fix().boot_device_lost);
+    const Ext::State off = ResolveText("fix.save_failure_notice=0\nfix.boot_device_lost=0\n");
+    Ext::Install(off, Ext::Profile::PerEntry, false);
+    CHECK(!Ext::LiveFix().save_failure_notice.load(r));
+    CHECK(!Ext::LiveFix().boot_device_lost.load(r));
+    int owner = 0;
+    Ext::LockForGame(&owner);
+    CHECK(Ext::SetRequested(E("save_failure_notice"), true));
+    CHECK(Ext::LiveFix().save_failure_notice.load(r));
+    CHECK(!Ext::LiveFix().boot_device_lost.load(r));
+    CHECK(Ext::SetRequested(E("boot_device_lost"), true));
+    CHECK(Ext::LiveFix().boot_device_lost.load(r));
+    CHECK(Ext::SetRequested(E("save_failure_notice"), false));
+    Ext::UnlockForGame(&owner);
+    CHECK(!Ext::LiveFix().save_failure_notice.load(r));
+    CHECK(Ext::LiveFix().boot_device_lost.load(r));
+    Ext::Install(ResolveText(""), Ext::Profile::PerEntry, false);
 }

@@ -92,5 +92,15 @@ bool ConsumePumpEvent(const SDL_Event& ev) {
     return ev.type == SDL_EVENT_KEY_DOWN && HandleWindowChord(ev.key);
 }
 
+bool RotateDragReturnsCursor() {
+    return false;
+}
+
+void TextEntryChanged(bool /*active*/) {
+}
+
+void AddScreenKeys(uint8_t* /*dik*/) {
+}
+
 }  // namespace Input
 }  // namespace Platform

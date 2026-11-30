@@ -2,8 +2,8 @@
 // src/ext/resources/text_parser.cpp -- our .rsc text dialect (text_parser.h)
 // ============================================================================
 // NOT RETAIL. A hand-written recursive-descent reader over a tiny tokenizer:
-// identifiers (letters, digits, '_', '.', ':' and a leading '-' / "0x" for
-// numbers), quoted strings (no escapes: a backslash inside the quotes is a path
+// identifiers (letters, digits, '_', '-', and '.' past the first character, so
+// numbers with a leading '-' / "0x" too), quoted strings (no escapes: a backslash inside the quotes is a path
 // delimiter, as in `"Font\FontSmall.rsc"`), the punctuation = ; : | { } [ ],
 // and `//` comments. Anything else is a syntax error with its line number.
 // ============================================================================
@@ -145,14 +145,25 @@ private:
         return ParseBlock(o.body, err);
     }
 
+    // Hardening (review F-038): ParseBlock -> ParseField -> ParseBlock recurses once per
+    // `T f[{` level, 5 bytes of text each, so unbounded nesting overflowed the stack.
+    // The embedded files nest blocks at most 2 deep; anything past kMaxDepth is refused.
+    static constexpr int kMaxDepth = 64;
+
     bool ParseBlock(Block& b, std::string& err) {
+        if (_depth >= kMaxDepth) {
+            err = Where() + "blocks nested too deep";
+            return false;
+        }
         if (!Expect(T::Punct, "{", err)) return false;
+        ++_depth;
         while (!(_tok.kind == T::Punct && _tok.text == "}")) {
             if (_tok.kind == T::End) { err = Where() + "unexpected end of file inside a block"; return false; }
             Field f;
             if (!ParseField(f, err)) return false;
             b.fields.push_back(f);
         }
+        --_depth;
         return Advance(err);   // over the '}'
     }
 
@@ -206,6 +217,7 @@ private:
 
     Lexer _lex;
     Tok   _tok{T::End, "", 1};
+    int   _depth = 0;   // blocks open (F-038)
 };
 
 }  // namespace

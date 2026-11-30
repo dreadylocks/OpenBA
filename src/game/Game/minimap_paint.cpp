@@ -20,10 +20,8 @@
 // creates the display GPU buffers (minimap+0x08/+0x10) and uploads both pixel
 // arrays — the CreateAndUpload tail is shared with src/game/Game/minimap_upload.cpp.
 //
-// In standalone the exe function is unavailable (ResolveAddr(Exe,0x1400a5140)==NULL),
-// so GameUpdateLoop::Draw's paint block was skipped and the minimap stayed blank.
-// This clean port lets it run: gameupdateloop.cpp wires fn_ImageCapture_DrawCheck to
-// Minimap_PaintTerrain when the exe address doesn't resolve (standalone).
+// GameUpdateLoop::Draw (step 3, gameupdateloop.cpp) calls Minimap::PaintTerrain by name
+// while terrainImage is still null.
 //
 // Minimap struct (== GameWorld+0x148):
 //   +0x00 byte  dirty flag
@@ -39,10 +37,7 @@
 //   fog start=1000 end=1001 color(1,1,1,1); clear color 0xff000000 then 0xffff00ff.
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Graphics::{Camera,Scene},
-// Video::{Context,RenderBuffer,ImageBuffer} are real classes. These headers go
-// AHEAD of "resolve.h" — resolve.h pulls <windows.h>, whose <wingdi.h> declares
-// a global `Rectangle` FUNCTION that hides `Volume::Rectangle`'s class name
-// inside Volume.h's own static_asserts (Camera.h and Geometry.h include Volume.h).
+// Video::{Context,RenderBuffer,ImageBuffer} are real classes.
 #include "graphics/Camera.h"
 #include "graphics/Scene.h"
 #include "video/Context.h"       // also brings Video::{Device,RenderBuffer,Viewport}
@@ -60,11 +55,12 @@
 #include "Game/Minimap.h"
 #include "Game/WorldGeometry.h"
 #include "graphics/SunLight.h"
+#include "graphics/stagger_hold.h"   // ext.staggered_passes: the capture invalidates held targets
 #include "Game/exe_constants.h"   // kRdata_14017214c
 
 // B.4 GAME-b: the painter is Minimap::PaintTerrain and reads the minimap, the
-// context, the camera and the video configuration by name. Its doors (ENDGAME
-// B.3.5 / B3R): Video_RenderBuffer_Ctor / _Dtor; the Camera is constructed
+// context, the camera and the video configuration by name. It calls
+// Video_RenderBuffer_Ctor / _Dtor by name; the Camera is constructed
 // directly (X5-GAME); the Frustum, Renderer and Scene are typed locals built by
 // their real ctors (ENDGAME B7 CTOR: their doors are deleted).
 
@@ -159,7 +155,7 @@ void Minimap::PaintTerrain(Video::Context& context, Graphics::Geometry* worldGeo
     context.SetViewport(viewport);
 
     const float clearDepth = kRdata_14017214c;   // DAT_14017214c == 1.0
-    context.Clear(1, 0xff000000, clearDepth, 0);
+    context.Clear(Video::ClearFlags::Color, System::kColorBlack, clearDepth, 0);
 
     // Redirect rendering to the off-screen buffer (saving the current + default).
     const Video::RenderBuffer* savedRenderBuffer = context._renderBuffer;
@@ -177,7 +173,7 @@ void Minimap::PaintTerrain(Video::Context& context, Graphics::Geometry* worldGeo
 
     context.SetDefaultRenderBuffer(renderBuffer);
     context.SetRenderBuffer(renderBuffer);
-    context.Clear(7, 0xffff00ff, clearDepth, 0);
+    context.Clear(Video::ClearFlags::All, 0xffff00ff, clearDepth, 0);
 
     // Fog + context flags matching the retail minimap render setup.
     const Math::Vector4 fogColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -185,14 +181,14 @@ void Minimap::PaintTerrain(Video::Context& context, Graphics::Geometry* worldGeo
     const float fogEnd   = 1001.0f;  // DAT_14017224c
     context.SetFog(fogStart, fogEnd, fogColor);
 
-    context._unknown03b8 = Math::Vector4(0.0f, 0.0f, clearDepth, 0.0f);   // +0x3b8..+0x3c4
+    context._userPosition = Math::Vector4(0.0f, 0.0f, clearDepth, 0.0f);   // +0x3b8..+0x3c4
     // Context +0x288: Context::PixelConstantStaging::pixel[4] (Video/Context.h).
     Math::Vector4& row = context._pixelConstantStaging.pixel[4];
     row.x = 0.0f;         // +0x288
     row.y = 0.0f;         // +0x28c
     row.z = clearDepth;   // +0x290
     row.w = 0.0f;         // +0x294
-    context._dirty |= 0x10800;
+    context._dirty |= RtVideo::kDirtyGlobalConstants | RtVideo::kDirtyPixelConstants;
 
     renderer._shaderDetail = 0;   // +0x3c (SetShaderDetail's field)
 
@@ -208,7 +204,12 @@ void Minimap::PaintTerrain(Video::Context& context, Graphics::Geometry* worldGeo
     scene.AddGlobalObject(worldGeom);
     scene.AddGlobalObject(sunLight);
     scene.Clean();
+    // NOT RETAIL (ext.staggered_passes, graphics/stagger_hold.h): this draw renders the water's
+    // reflection image with the top-down camera and no reflected scene, so no target the game
+    // frame holds may be reused across it.
+    Graphics::StaggerHold::Invalidate();
     renderer.Draw(context, 0.0f, scene, *camera);
+    Graphics::StaggerHold::Invalidate();
     scene.RemoveGlobalObject(sunLight);
     scene.RemoveGlobalObject(worldGeom);
 

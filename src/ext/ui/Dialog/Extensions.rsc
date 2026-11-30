@@ -1,14 +1,15 @@
 // Dialog/Extensions.rsc -- the Extensions dialog, its menu button and the save-load notices
 // (NOT RETAIL; authored for this port, src/ext).
 //
-// Shape of the dialog: a column (dialogBody) holding a heading row, one tab with the entry list,
-// and a right-aligned button row. The list is the game's own Mods list (Dialog/Mod.rsc:tableList,
+// Shape of the dialog: a column (dialogBody) holding a heading row, three tabs with an entry list each
+// (Optional, shown first: the registry rows off by default; Default: the rows on by default), and a
+// right-aligned button row. The list is the game's own Mods list (Dialog/Mod.rsc:tableList,
 // tableMods, borderLine) taken by reference, so the Extensions dialog sits in the same frame and
 // scrolls the same way as the Mods dialog next to it; everything of ours derives from a game element
 // and overrides only what differs.
 //
 // Controller: src/game/Dialog/extensionsdialog.cpp. It looks up, by name: buttonOk, buttonCancel
-// (SharedElements), textProfile, tableMods, and in each row (template 0 = entryRow) textModName,
+// (SharedElements), textProfile, tableOptional, tableDefault, and in each row (template 0 = entryRow) textModName,
 // textModDescription, textKind, textState, imageTier, checkLoaded. textModName / textModDescription
 // take the registry's text through the general table's "Parameter" (@0); textKind / textState keys
 // are chosen by the controller from our table. src/ext/load_notice.cpp names the three notice dialogs.
@@ -26,7 +27,7 @@ Dialog resource		// the dialog object: Dialog/Extensions.rsc
 	ElementDescription _templates [ "entryRow" ]			// GetTemplate(0): one per registry entry
 
 	// Built along with the dialog (as SaveLoad.rsc lists its own notices); DoLoad shows them.
-	External _references [ "extensionNotInBuild" "extensionNewer" "extensionTurnedOff" ]
+	External _references [ "extensionNotInBuild" "extensionNewer" "extensionTurnedOff" "saveFailed" "modsInGame" ]
 }
 
 GroupDescription dialogRoot
@@ -67,10 +68,16 @@ RibbonDescription buttonRow
 	ElementDescription _elements [ "SharedElements.rsc:buttonCancel" "SharedElements.rsc:buttonOk" ]
 }
 
-// One tab, in the Mods dialog's tab frame.
+// Three tabs in the Mods dialog's tab frame; the first (shown when the dialog opens) is Optional. Experimental
+// (maintainer ruling 2026-11-08) holds Ext::Experimental's rows (the phone extensions, staggered passes) whatever
+// their default.
 TabDescription tabExtensions : "Mod.rsc:tabMod"
 {
-	Tab _tabs [ { ElementDescription _button = "tabButton"; ElementDescription _content = "entryList"; } ]
+	Tab _tabs [
+		{ ElementDescription _button = "tabButtonOptional"; ElementDescription _content = "entryListOptional"; }
+		{ ElementDescription _button = "tabButtonDefault"; ElementDescription _content = "entryListDefault"; }
+		{ ElementDescription _button = "tabButtonExperimental"; ElementDescription _content = "entryListExperimental"; }
+	]
 }
 
 ButtonDescription tabButton : "Mod.rsc:buttonMod"
@@ -80,14 +87,27 @@ ButtonDescription tabButton : "Mod.rsc:buttonMod"
 
 TextDescription tabCaption : "Mod.rsc:labelMod"
 {
-	StringTable _stringTable = "ExtensionsStringTable.rsc"; String _text = "ExtensionsTab";
+	StringTable _stringTable = "ExtensionsStringTable.rsc"; String _text = "ExtensionsTabOptional";
 }
 
-// The tab's content: the column headers over the scrolling list.
+ButtonDescription tabButtonOptional : "tabButton" { ElementDescription _content = "tabCaptionOptional"; }
+ButtonDescription tabButtonDefault  : "tabButton" { ElementDescription _content = "tabCaptionDefault"; }
+TextDescription tabCaptionOptional  : "tabCaption" { String _text = "ExtensionsTabOptional"; }
+TextDescription tabCaptionDefault   : "tabCaption" { String _text = "ExtensionsTabDefault"; }
+ButtonDescription tabButtonExperimental : "tabButton" { ElementDescription _content = "tabCaptionExperimental"; }
+TextDescription tabCaptionExperimental  : "tabCaption" { String _text = "ExtensionsTabExperimental"; }
+
+// A tab's content: the column headers over the scrolling list. entryList / tableList / tableMods are
+// the bases (the in-game window's pages derive from entryList and tableList too); each tab has its
+// own list and table, so the controller finds each table by its own name.
 RibbonDescription entryList : "Mod.rsc:modGroup"
 {
 	ElementDescription _elements [ "columnHeaders" "tableList" ]
 }
+
+RibbonDescription entryListOptional : "entryList" { ElementDescription _elements [ "columnHeaders" "tableListOptional" ] }
+RibbonDescription entryListDefault  : "entryList" { ElementDescription _elements [ "columnHeaders" "tableListDefault" ] }
+RibbonDescription entryListExperimental : "entryList" { ElementDescription _elements [ "columnHeaders" "tableListExperimental" ] }
 
 RibbonDescription columnHeaders : "Mod.rsc:headerLine"
 {
@@ -109,12 +129,27 @@ TextDescription headerDesc : "header" { String _text = "ExtensionsHeaderDesc"; i
 TextDescription headerOn   : "header" { String _text = "ExtensionsHeaderOn";   int _minWidth = 48; }
 
 // The scrolling list and the ribbon the rows go into, as the Mods dialog has them; the controller
-// finds "tableMods" and appends one entryRow per registry entry.
-ContainerDescription tableList : "Mod.rsc:tableList" { ElementDescription _content = "tableMods"; }
+// finds "tableOptional" / "tableDefault" and appends one entryRow per registry entry of that half.
+// Its size is the game's own (596 x 350), set here too: a mod that makes the Mods window wider (MegaMod does) would otherwise leave a
+// strip of empty list beside our rows.
+ContainerDescription tableList : "Mod.rsc:tableList"
+{
+	int _width = 596;
+	int _height = 350;
+	int _scrollSpacing = 4;
+	ElementDescription _content = "tableMods";
+}
 
 RibbonDescription tableMods : "Mod.rsc:tableMods"
 {
 }
+
+ContainerDescription tableListOptional : "tableList" { ElementDescription _content = "tableOptional"; }
+ContainerDescription tableListDefault  : "tableList" { ElementDescription _content = "tableDefault"; }
+RibbonDescription tableOptional : "tableMods" { }
+RibbonDescription tableDefault  : "tableMods" { }
+ContainerDescription tableListExperimental : "tableList" { ElementDescription _content = "tableExperimental"; }
+RibbonDescription tableExperimental : "tableMods" { }
 
 // ---------------------------------------------------------------------------------------------
 // A row: [icon] [name / kind / state column] ... [description] ... [toggle]. The text column is a
@@ -161,12 +196,19 @@ RibbonDescription entryColumn
 	bool _vertical = true; ElementDescription _elements [ "textModName" "textKind" "textState" ]
 }
 
+// The name / kind / state column wraps short of the description, which starts 200 px into the row's text
+// area: a long name ("Seamless audio loops ...") or state ("Disabled for this game, enabled from the next")
+// otherwise runs under the description.
 TextDescription textModName : "Mod.rsc:textModName"
 {
+	bool _wordWrap = true; int _wordWrapSize = 192;
 }
 
+// The description's wrap width is our own, not the game's: the row puts the toggle 230 px past the description's left edge, and a mod that
+// widens the Mods window's description text (MegaMod does) would otherwise push the text over the toggle.
 TextDescription textModDescription : "Mod.rsc:textModDescription"
 {
+	int _wordWrapSize = 192;
 }
 
 // Small-font notes from our table: the base for the kind, the state and the profile texts.
@@ -180,12 +222,14 @@ TextDescription smallNote
 TextDescription textKind : "smallNote"
 {
 	String _text = "ExtensionsKindFix";
+	bool _wordWrap = true; int _wordWrapSize = 192;
 }
 
 // ... and ExtensionsStateEnabled / Disabled / LockedEnabled / LockedDisabled / LockedOn / LockedOff.
 TextDescription textState : "smallNote"
 {
 	String _text = "ExtensionsStateEnabled";
+	bool _wordWrap = true; int _wordWrapSize = 192;
 }
 
 // The toggle: the Mods "loaded" check with our tooltip.
@@ -208,6 +252,23 @@ LabelDescription labelExtensions : "MainMenu.rsc:labelMod"
 {
 	StringTable _stringTable = "ExtensionsStringTable.rsc"; String _text = "Extensions";
 	SpriteSheet _spriteSheet = "ExtensionsSprites.rsc"; String _spriteName = "ExtensionsIcon";
+}
+
+// ext.phone_menu's "Game files" button (issue #96; ExtensionsDialog_AttachGameFilesButton):
+// on Android the main and pause menus open the app's game-files screen with it. The Mods button's
+// shape, as buttonExtensions, with our caption, icon (a floppy disk, tools/ext_sprites.py) and
+// tooltip. Not based on MainMenu.rsc:buttonSave / labelSaveGame for the Save icon: a provided object
+// derived from those crashed the next load (docs/known_port_issues.md, issue #96 row).
+ButtonDescription buttonGameFiles : "MainMenu.rsc:buttonMod"
+{
+	ElementDescription _content = "labelGameFiles";
+	StringTable _toolTipStringTable = "ExtensionsStringTable.rsc"; String _toolTipText = "GameFilesTip";
+}
+
+LabelDescription labelGameFiles : "MainMenu.rsc:labelMod"
+{
+	StringTable _stringTable = "ExtensionsStringTable.rsc"; String _text = "GameFiles";
+	SpriteSheet _spriteSheet = "ExtensionsSprites.rsc"; String _spriteName = "GameFilesIcon";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -252,6 +313,21 @@ Dialog extensionTurnedOff : "SaveLoad.rsc:modsMissing"
 	]
 }
 
+// fix.save_failure_notice (docs/retail_bugs.md §27): a save that did not reach the disk. The same
+// MessageBox base with only OK showing; src/ext/save_failure_notice adds it to the game's UI
+// (not modal: the save's last state runs inside the game's update) and sets @0 to the save folder.
+Dialog saveFailed : "SaveLoad.rsc:modsMissing"
+{
+	ElementDescription _rootElement = "MessageBox.rsc:main";
+	ElementOverride _override
+	[
+		{ String _name = "text"; ElementDescription _element = "noticeSaveFailed"; }
+		{ String _name = "buttonYes"; }			// no element: hidden
+		{ String _name = "buttonNo"; }
+		{ String _name = "buttonCancel"; }
+	]
+}
+
 // The message box's text element, our table.
 TextDescription notice : "MessageBox.rsc:text"
 {
@@ -261,3 +337,19 @@ TextDescription notice : "MessageBox.rsc:text"
 TextDescription noticeNotInBuild : "notice" { String _text = "ExtensionNotInBuild"; }
 TextDescription noticeNewer      : "notice" { String _text = "ExtensionNewer"; }
 TextDescription noticeTurnedOff  : "notice" { String _text = "ExtensionTurnedOff"; }
+TextDescription noticeSaveFailed : "notice" { String _text = "SaveFailed"; }
+
+// fix.mods_persist (docs/retail_bugs.md §23): the pause menu's Mods button asks first. The same
+// MessageBox base with Yes and No showing; src/ext/mods_persist shows it modally (Yes = open Mods).
+Dialog modsInGame : "SaveLoad.rsc:modsMissing"
+{
+	ElementDescription _rootElement = "MessageBox.rsc:main";
+	ElementOverride _override
+	[
+		{ String _name = "text"; ElementDescription _element = "noticeModsInGame"; }
+		{ String _name = "buttonOk"; }
+		{ String _name = "buttonCancel"; }
+	]
+}
+
+TextDescription noticeModsInGame : "notice" { String _text = "ModsInGame"; }

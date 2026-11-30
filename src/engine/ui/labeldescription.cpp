@@ -4,8 +4,8 @@
 //
 // ??_7LabelDescription@UI@@6B@ (retail 0x180156b30), ten slots:
 //   0  deleting dtor      0x180042730  LabelDescription.h (the class's own)
-//   1  TypeName           0x1800423b0  here
-//   2  Type               0x180042390  here
+//   1  TypeName           0x1800423b0  LabelDescription.h (DECLARE_TYPE)
+//   2  Type               0x180042390  LabelDescription.h (DECLARE_TYPE)
 //   3  GetFileVersion     0x1800d2950  here  (returns 0x2304)
 //   4  External::Compile  0x1800066e0  already ported
 //   5  Serialize          0x1800d2820  here
@@ -16,12 +16,11 @@
 // plus ??1LabelDescription@UI@@UEAA@XZ (0x1800d2960) and the factory pair.
 //
 // ENDGAME B.3.6 block C3: every slot body is a `UI::LabelDescription` member
-// (src/engine/ui/LabelDescription.h) and the doors delegate with a
-// QUALIFIED call. It DERIVES FROM UI::TextDescription, a real class in the same
-// block now, so Serialize's base call is the qualified member
+// (src/engine/ui/LabelDescription.h). It DERIVES FROM UI::TextDescription, a real
+// class in the same block now, so Serialize's base call is the qualified member
 // `UI::TextDescription::Serialize`. The TextDescription applier
-// (0x18011ef70, element_bodies_b5.cpp's non-slot door) is still reached by
-// address.
+// (0x18011ef70, element_bodies_b5.cpp) is the member
+// `TextDescription::CreateInstance`, called by name.
 //
 // ENDGAME B.3.9 block UI-A (B39_RULES D1/D2): the class is CONCRETE. The
 // out-of-line ctor (`??0LabelDescription@UI@@QEAA@XZ`, 0x1800d29d0) is the
@@ -77,12 +76,12 @@ bool LabelDescription::Serialize(IO::Stream& streamv) {
     Object::SerializeExternal<UI::SpriteSheet>(ser, _spriteSheet); // 1800d287b ExternalPtr<SpriteSheet>
     _spriteName.Serialize(ser);           // 1800d288c System::String
 
-    rw->SerializeUInt(_word90, nullptr);                     // 1800d28a3
-    rw->SerializeUInt(_word94, nullptr);                     // 1800d28bb
-    rw->SerializeInt(_word98, nullptr);                      // 1800d28d3
-    rw->SerializeInt(_word9c, nullptr);                      // 1800d28eb
-    rw->SerializeInt(_worda0, nullptr);                      // 1800d2903
-    rw->SerializeInt(_worda4, nullptr);                      // 1800d291b
+    rw->SerializeUInt(_textAlignment, nullptr);                     // 1800d28a3
+    rw->SerializeUInt(_labelPosition, nullptr);                     // 1800d28bb
+    rw->SerializeInt(_textWidth, nullptr);                      // 1800d28d3
+    rw->SerializeInt(_spacing, nullptr);                      // 1800d28eb
+    rw->SerializeInt(_imageWidth, nullptr);                      // 1800d2903
+    rw->SerializeInt(_imageHeight, nullptr);                      // 1800d291b
 
     // ~Serializer (0x1800b99b0) inlined here: rw's scalar deleting dtor                  // 1800d2934
     return true;
@@ -93,7 +92,7 @@ bool LabelDescription::Serialize(IO::Stream& streamv) {
 // ============================================================================
 // RETSLOT (B6-2). LabelElement is 0x130 and its constructor is OUT OF LINE
 // (0x1800d2620, the real ctor since B.3.9). The base applier is TextDescription's (0x18011ef70,
-// element_bodies_b5.cpp's door, reached by address) and it DOES take the Dialog.
+// element_bodies_b5.cpp, a member call) and it DOES take the Dialog.
 //
 // THE SPRITE ASSIGNMENT IS GUARDED BY A CHANGE TEST, and the two halves of the
 // pair are compared SEPARATELY (`CMP qword [RDI+0x100],RBX` then
@@ -135,12 +134,12 @@ Object::InternalPtr<Element>* LabelDescription::CreateInstance(
         __builtin_memcpy(&elem->_sprite.spriteIndex, &idxSlot, 8);        // 1800d27a2 QWORD
     }
 
-    elem->_align        = static_cast<int32_t>(_word90);     // 1800d27a9 .. 1800d27eb
-    elem->_mode         = _word94;
-    elem->_minTextWidth = _word98;
-    elem->_gap          = _word9c;
-    elem->_iconWidth    = _worda0;
-    elem->_iconHeight   = _worda4;
+    elem->_align        = static_cast<int32_t>(_textAlignment);     // 1800d27a9 .. 1800d27eb
+    elem->_mode         = _labelPosition;
+    elem->_minTextWidth = _textWidth;
+    elem->_gap          = _spacing;
+    elem->_iconWidth    = _imageWidth;
+    elem->_iconHeight   = _imageHeight;
 
     elem->_iconColor = _id;                                  // 1800d27f1
 

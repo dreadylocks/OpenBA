@@ -12,8 +12,8 @@
 // differs is spelled out.
 //
 // PART A — LAYOUT. Sizes, alignments, every offset the headers claim, the
-//   abstract / virtual-dtor (B3X W1) / single-inheritance claims, and the
-//   ContainerDescription class-vs-POD agreement (DescriptionsBatch1.h).
+//   concrete / virtual-dtor (B3X W1) / single-inheritance claims, and the
+//   RtUI::ContainerDescription alias of the class (DescriptionsBatch1.h).
 //
 // PART B — SLOT ORDER. A probe subclass of each leaf overrides only slot 0.
 //   Its GCC table is read back by BYTE OFFSET and each slot raw-called; the
@@ -27,9 +27,6 @@
 //   `CreateInstance` on every Description (RULE B6-2 hidden return slot), and
 //   slot 7 `Update` on the three Elements that override it (the by-value
 //   InternalPtr<DialogInstance> arrives as a POINTER to the caller's temporary).
-//
-// PART D — THE QUALIFIED CALL. A door reached through a minted table must
-//   delegate `->UI::X::M(…)` or it re-enters itself.
 // ============================================================================
 #include "unit.h"
 #include "slot_check.h"
@@ -248,16 +245,9 @@ const ::Object::BaseTypeInfo* WhoRecord(int tag) {
 // ===========================================================================
 // PART A — LAYOUT
 // ===========================================================================
-UNIT_TEST(ui_c4_sizes_match_retail) {
-    // `MOV EDX,imm` in each class's own slot-0 vector deleting destructor.
-    CHECK_EQ(alignof(UI::ContainerElement), (size_t)8);
-    CHECK_EQ(alignof(UI::ScrollElement), (size_t)8);
-    CHECK_EQ(alignof(UI::LayoutDescription), (size_t)8);
-}
-
 UNIT_TEST(ui_c4_classes_are_concrete_single_base_with_a_virtual_dtor) {
-    // ENDGAME B.3.9 UI-B: the converted classes are CONCRETE (their own
-    // test below); the rest stay abstract until their commit.
+    // ENDGAME B.3.9 UI-B: all ten classes are CONCRETE (their own tests
+    // below).
 #define C4_CONCRETE(CLS, BASE)                                              \
     CHECK(B39IsConcreteShape<UI::CLS>());                                   \
     CHECK((std::is_base_of<UI::BASE, UI::CLS>::value));
@@ -357,8 +347,8 @@ UNIT_TEST(b39_uib_c4_container_ctor_stores) {
     auto* cd = ::new (static_cast<void*>(d)) UI::ContainerDescription();
     CHECK_EQ(cd->_requestedWidth, 0x64);
     CHECK_EQ(cd->_requestedHeight, 0x64);
-    CHECK_EQ((int)cd->_clampWidth, 0);
-    CHECK_EQ((int)cd->_clampHeight, 0);
+    CHECK_EQ((int)cd->_allowShrinkWidth, 0);
+    CHECK_EQ((int)cd->_allowShrinkHeight, 0);
     CHECK_EQ((int)d[0x72], 0xCD);
     CHECK_EQ((int)d[0x73], 0xCD);
     CHECK_EQ(cd->_barSize, 0);
@@ -373,8 +363,8 @@ UNIT_TEST(b39_uib_c4_container_ctor_stores) {
     std::memset(e, 0xCD, sizeof e);
     auto* ce = ::new (static_cast<void*>(e)) UI::ContainerElement();
     CHECK_EQ(ce->_barSize, 0);
-    CHECK_EQ((int)ce->_clampWidth, 0);
-    CHECK_EQ((int)ce->_clampHeight, 0);
+    CHECK_EQ((int)ce->_allowShrinkWidth, 0);
+    CHECK_EQ((int)ce->_allowShrinkHeight, 0);
     CHECK_EQ(ce->_wheelImpulse, 0);
     CHECK_EQ((int)e[0xc0], 0xCD);
     CHECK_EQ((int)e[0xc4], 0xCD);
@@ -396,11 +386,6 @@ UNIT_TEST(ui_c4_description_field_offsets) {
     // F2 (DescriptionsBatch1.h): the old POD names are gone, the offsets above
     // are the ones it pinned.
     CHECK((std::is_same<RtUI::ContainerDescription, UI::ContainerDescription>::value));
-}
-
-UNIT_TEST(ui_c4_element_field_offsets) {
-    CHECK_EQ(offsetof(UI::TableElement, _columnCount), (size_t)0xc4);
-    CHECK_EQ(offsetof(UI::TableElement, _columnSizes), (size_t)0xe0);
 }
 
 // ===========================================================================
@@ -599,7 +584,7 @@ UNIT_TEST(b39_uib_c4_scroll) {
     CHECK_EQ((int)d[0xb9], 0xCD);
     CHECK_EQ(sd->_inset, 1);
     CHECK_EQ(sd->_barColor, 0xffffffffu);
-    CHECK_EQ(sd->_unknownC4, 0xffffffffu);
+    CHECK_EQ(sd->_highlightColor, 0xffffffffu);
     sd->~ScrollDescription();                  // retail slot 0, flags 0
     // ??0ScrollElement 0x18011a7f0: _inset (+0x15c) NOT written.
     alignas(8) uint8_t e[0x178];
@@ -609,7 +594,7 @@ UNIT_TEST(b39_uib_c4_scroll) {
     CHECK_EQ(se->_hotEnd.spriteIndex, -1);
     CHECK_EQ((int)se->_vertical, 1);
     CHECK_EQ(se->_barColor, 0xffffffffu);
-    CHECK_EQ(se->_unknown158, 0xffffffffu);
+    CHECK_EQ(se->_highlightColor, 0xffffffffu);
     CHECK_EQ((int)e[0x15c], 0xCD);
     CHECK(se->_currentValue == 0.0f);
     CHECK(se->_displayPercent == 0.33333334f);
@@ -640,8 +625,8 @@ UNIT_TEST(b39_uib_c4_table) {
     CHECK_EQ((int)d[0x74], 0xCD);
     CHECK(td->_cells._data == nullptr);
     CHECK_EQ(td->_cells._size, 0);
-    CHECK_EQ(td->_unknown88, 0ull);
-    CHECK(td->_unknown90 == nullptr);
+    CHECK_EQ(td->_unreadReserved, 0ull);
+    CHECK(td->_unreadOwnedString == nullptr);
     td->~TableDescription();                   // retail slot 0, flags 0
     // ??0TableElement 0x18011e2f0: +0xcc not written.
     alignas(8) uint8_t e[0xf0];

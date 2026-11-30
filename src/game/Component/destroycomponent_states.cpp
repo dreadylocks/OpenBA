@@ -39,12 +39,12 @@
 // State 7's two, 0x14011d2a0 (rebuild/reclaim) and 0x14011d1a0 (remove), are now
 // PORTED below; they were null, and a null handler is a graceful no-op in the
 // ControllerLive dispatcher, so every click on a destroyed building's panel was
-// swallowed. Still DEFERRED (null): 0x14011d390 (state 6 event 2) and 0x14011bcc0
-// (states 4 and 5, event 0).
+// swallowed. 0x14011d390 (state 6 event 2) and 0x14011bcc0 (states 4 and 5, event 0)
+// are ported and registered below as well.
 //
 // The live DFA cursor lives on the entity's StateMachineComponent; the pump
 // that the UpgradeUI click handler calls (0x14011dfa0, ported disasm-faithfully
-// as RemovalCalc_StateMachine_dfa0 in keystone_a_removalcalcpath.cpp) drives
+// as DestroyComponent::RunStateMachine in keystone_a_removalcalcpath.cpp) drives
 // these handlers through the node linked at DestroyComponent+0x28.
 //
 // Handler placement (Ghidra-verified record layout for sub_3e50(state,A,B,C,D),
@@ -56,15 +56,9 @@
 // repeated poll — so A = enter-once, D = per-frame tick in our dispatcher,
 // the same placement the in-game-proven ResidenceComponent heat tick uses.
 //
-// STANDALONE deviations (each logged once at runtime):
-//   * state-3 mesh/scene ops (Scene::RemoveObject, rubble-mesh swap) skipped —
-//     visual-only; mirrors residencecomponent.cpp's SetMeshFlag skip.
 // NOW PORTED: sub_c530 contents-scatter (0x14011c530) — reclaimed goods spill as
 // RawMaterial ground piles over the footprint (was: dropped). See below.
 //
-// Default-ON via the default-on table (graduated 2026-07-25, upgrade path verified
-// end-to-end); BANISHED_LIVE_DESTROY is now a kill-switch (=0). See
-// destroycomponent.cpp.
 
 #include <new>
 #include "object/TypeInfo.h"
@@ -72,7 +66,7 @@
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Work/ClearStorage.h"   // B.3.8 CB1a (Vtable)
 #include "Work/Work.h"           // B.3.x W0: Work::GetPriority by name
-#include "Work/BuildStructure.h"   // B4 X4-WORK: BuildStructure_CreateInPlaceFull returns the typed work
+#include "Work/BuildStructure.h"   // B4 X4-WORK: BuildStructure (the 0x1400e59c0 ctor)
 #include "Component/RawMaterialDescription.h"   // B.3.8 CB1a (TypeId)
 #include "Component/DestroyDescription.h"       // ENDGAME B.3.9 C1: 0x1401c7628 cell class
 #include "Component/ModelDescription.h"         // ENDGAME B.3.9 C1: 0x1401c7a88 cell class
@@ -113,6 +107,8 @@
 #include "Game/WorkScheduler.h"
 #include "Game/WorkSchedulerNodes.h"   // WorkSchedulerIdNode (the by-id tree, B6 row 390)
 #include "Game/PlayerToolManager.h"
+#include "ext/registry.h"                       // Ext::Fix().cancel_refund
+#include "ext/cancel_refund/cancel_refund.h"
 
 // ============================================================
 // Helpers, called directly
@@ -123,14 +119,14 @@
 //     0x140002e10 WorkPlaceComponent (0x1401c80e0)   0x140004740 MultiObjectComponent (0x1401c7ac0)
 //     0x140004680 MapComponent (0x1401c79e0)         0x140003f60 ModelComponent (0x1401c7a50)
 //     0x140002f90 StatusIconComponent (0x1401c7e08)  0x140006270 StorageComponent (0x1401c7e78)
-//   0x14012c3f0 mesh state flag  CitizenComp_FUN_14012c3f0
-//   0x14012ead0 / 0x14012eb50    WorkComponent_CheckWorkSlot / _RegisterWorkSlot
-//   0x14012ec60 CitizenAI_WorkScheduler_Post
-//   0x14012f670 WorkPlaceComponent_LeaveBuilderProfession, 0x14012f520 WorkPlaceComponent::EnterBuilderProfession
-//   0x140103480 trade notify     NomadComp_FUN_140103480
-//   0x1400c2ea0 ActHunt_MarkEntityRemoval_c2ea0
-//   0x1400c3720 ComponentEntity_CtorFromDescription, 0x1400c48a0 EntityList_RegisterEntity_Impl
-//   0x140003870 ToolTile_SetTransformFromYaw_3870, 0x1401253d0 ActCNR_NR_SetVariant_1253d0
+//   0x14012c3f0 mesh state flag  StatusIconComponent::SetFlag
+//   0x14012ead0 / 0x14012eb50    WorkComponent::IsWorkPosted / CancelWork
+//   0x14012ec60 WorkComponent::PostWork
+//   0x14012f670 WorkPlaceComponent::LeaveBuilderProfession, 0x14012f520 WorkPlaceComponent::EnterBuilderProfession
+//   0x140103480 trade notify     PlayerToolManager::OnEntityRemoved
+//   0x1400c2ea0 ComponentEntity::MarkForRemoval
+//   0x1400c3720 ComponentEntity(ComponentDescription*), 0x1400c48a0 EntityList::RegisterEntity
+//   0x140003870 ModelComponent::SetTransformFromYaw, 0x1401253d0 ModelComponent::SelectMesh
 // 0x140003110 was Collection::Array<void*>::SetSize(n, fill) monomorphised
 // into the exe (ENDGAME B.3.2 step 2) — converted at its call site below.
 // WARNING: THE THIRD ARG OF 0x140003870 IS A FLOAT. It reads it from XMM2 (`movaps xmm6,xmm2`
@@ -139,7 +135,7 @@
 // yaw (user-reported on a storage barn, 2026-08-23; the spawn trace showed
 // yaw=1119092736 = 0x42B40000 = 90.0f — an obvious float bit pattern read as an int).
 // Ghidra types it `undefined4` and passes the raw 4 bytes, which hides the mistake.
-// Inverse of [reference_int_arg_typed_as_float_hides_at_index_zero].
+// Inverse of the trap where an int argument declared float passes its bit pattern (index 0 hides it).
 
 // starttown.cpp — world-registration (region-map cells + pick mesh) for a building
 // entity created at runtime; retail gets both from RegisterEntity's add-broadcast.
@@ -151,8 +147,8 @@ extern "C" ComponentEntity* g_pConstructionDemoEntity;
 
 // Drop the construction-demo pointers when the building being retired owns them; they
 // would otherwise dangle at a freed BuildComponent, and a reused heap block landing on
-// the same address would compare equal to it in BuildComponent_DemoGateSkip. The spawn
-// path retargets them to the replacement immediately afterwards.
+// the same address would compare equal to it in the construction force harness. The
+// spawn path retargets them to the replacement immediately afterwards.
 static void Destroy_ReleaseDemoSite(BuildComponent* buildComp) {
     if (buildComp && g_pConstructionDemoSite == buildComp) {
         g_pConstructionDemoSite   = nullptr;
@@ -160,9 +156,9 @@ static void Destroy_ReleaseDemoSite(BuildComponent* buildComp) {
     }
 }
 
-// keystone_a_removalcalcpath.cpp — RemovalCalc_helper_8d50, the disasm-verified
+// keystone_a_removalcalcpath.cpp — WorkScheduler::FindWorkAtCell (0x1400f8d50), the disasm-verified
 // work-manager AVL lookup (walks the tree at param_1+0x30 for payload key == param_3).
-// buildstructure.cpp — BuildStructure_CreateInPlaceFull, the full retail BuildStructure
+// buildstructure.cpp — BuildStructure(ComponentEntity* const*, bool), the full retail BuildStructure
 // ctor (0x1400e59c0 port).
 
 // ============================================================
@@ -240,18 +236,16 @@ bool DestroyComponent::TargetIsCurrent() {
 }
 
 // ============================================================
-// Scatter-path helpers (0x14011c530 dependencies), resolved once.
-//   0x14009f3e0  grid->world terrain query (returns out3, [2]=height). Registered
-//                mapquery, exercised in-game by ~100 sites.
+// Scatter-path helpers (0x14011c530 dependencies), called directly.
+//   0x14009f3e0  grid->world terrain query (returns out3, [2]=height):
+//                Map::GetTerrainPos.
 //   0x140129760  CreateRawMaterial_helper_9760 (PositionEntity) — places the
-//                cloned pile on a cell with a yaw. Registered (reg_action_rawmat).
+//                cloned pile on a cell with a yaw: Component::PositionRawMaterial.
 //   0x1401c7cb8  RawMaterialDescription type-id; 0x1401c7040 BuildDescription.
 // .rdata float constants (exe values verified via read_memory):
 //   DAT_140172114 = 0.5f  (cell-centre offset), DAT_1401720fc = 0.2f (max tile
 //   height for a valid drop), DAT_140172204 = 90.0f (RandTol yaw scale).
 // ============================================================
-// 0x14009f3e0 is Reimpl_MapGetTerrainPos and 0x140129760 ActRm_PositionEntity_9760,
-// both called directly.
 
 // Find the RawMaterialDescription in a resource TEMPLATE's component-description
 // array via GetTypeId (vtable+0x10). Its +0x48 caps each dropped pile at
@@ -282,7 +276,8 @@ static RawMaterialDescription* FindRawMatDescInTemplate(ComponentDescription* tm
 //   in [0, 0.2), clones the resource template, positions it (9760) with a random
 //   yaw, sets amount(+0x28)/clears +0x30, and registers it into the world. The
 //   placement cursor (col,row) persists across resource types. Overflow beyond the
-//   footprint (row reaches depth) is dropped, exactly as retail.
+//   footprint (row reaches depth) is dropped, exactly as retail (fix.cancel_refund lays
+//   it around the footprint instead).
 // The register category is read from recipe[pairIndex]->+0x20 (retail indexes the
 // build recipe by the scatter-pair index; benign for the ordered partial-build case).
 // ============================================================
@@ -305,7 +300,7 @@ void DestroyComponent::ScatterContents(int baseX, int baseY, int width, int dept
     BuildDescription* desc = static_cast<BuildDescription*>(rawDesc);
 
     int delivered = buildComp->laborProgress;
-    int required  = desc->_i30 * buildComp->costMultiplier;
+    int required  = desc->_workRequired * buildComp->costMultiplier;
     BuildCost* recipeBase = desc->_costs;
 
     // ---- Phase 1: scatter list ----
@@ -370,44 +365,44 @@ void DestroyComponent::ScatterContents(int baseX, int baseY, int width, int dept
             grid->GetTerrainPos(w1, w0, 0, nullptr);
             const MapCell* cp = &cellArr[static_cast<uintptr_t>(cell)];
             bool valid = (cp->blocker == nullptr) &&
-                         (static_cast<int8_t>(cp->terrainType) == 2) &&
+                         (cp->terrainType == PathType::Normal) &&
                          (0.0f <= w1[2]) && (w1[2] < kMaxHeight);
             if (valid) {
                 RawMaterialDescription* rmDesc = FindRawMatDescInTemplate(tmpl);
-                int stackSize = rmDesc ? rmDesc->_weight : 0;
-                if (stackSize > 0) {
-                    int per = 100 / stackSize;
-                    if (per > remaining) per = remaining;
+                // Retail divides with no test of the desc or its weight: 0x14011ca59
+                // `MOV EAX,0x64; CDQ; IDIV dword ptr [RCX+0x48]`, RCX the CMOVNZ result
+                // of the template scan or 0. Then CMOVG clamps to what is left.
+                int per = 100 / rmDesc->_weight;
+                if (per > remaining) per = remaining;
 
-                    ComponentEntity* mem = (::System::MemoryAllocator::_singleton)
-                        ? static_cast<ComponentEntity*>(::System::MemoryAllocator::MemAlloc(0x48, 8)) : nullptr;
-                    ComponentEntity* newEntity = mem
-                        ? ::new (mem) ComponentEntity(tmpl)
-                        : nullptr;
-                    if (newEntity) {
-                        ::Object::InternalPtr<ComponentEntity> entIBP(newEntity);
+                ComponentEntity* mem = (::System::MemoryAllocator::_singleton)
+                    ? static_cast<ComponentEntity*>(::System::MemoryAllocator::MemAlloc(0x48, 8)) : nullptr;
+                ComponentEntity* newEntity = mem
+                    ? ::new (mem) ComponentEntity(tmpl)
+                    : nullptr;
+                if (newEntity) {
+                    ::Object::InternalPtr<ComponentEntity> entIBP(newEntity);
 
-                        // RawMaterialComponent on the new entity → position + amount.
-                        RawMaterialComponent* rm = newEntity->FindComponent<RawMaterialComponent>();   // 0x1400223c0
-                        if (rm) {
-                            int yaw = random ? random->RandTol(2) : 0;
-                            rm->PositionRawMaterial(cell, static_cast<float>(yaw) * kYawScale);   // 0x140129760
-                            rm->quantity = per;
-                            rm->profession = nullptr;
-                        }
-
-                        // Register into the world with the recipe category.
-                        int category = 0;
-                        if (recipeBase) {
-                            ComponentDescription* catTmpl = recipeBase[pi].material;
-                            if (catTmpl) category = catTmpl->_category;
-                        }
-                        ::Object::InternalPtr<ComponentEntity> regIBP = entIBP;
-                        if (entityList) entityList->RegisterEntity(&regIBP, category);
-
-                        remaining -= per;
-                        placed++;
+                    // RawMaterialComponent on the new entity → position + amount.
+                    RawMaterialComponent* rm = newEntity->FindComponent<RawMaterialComponent>();   // 0x1400223c0
+                    if (rm) {
+                        int yaw = random ? random->RandTol(2) : 0;
+                        rm->PositionRawMaterial(cell, static_cast<float>(yaw) * kYawScale);   // 0x140129760
+                        rm->quantity = per;
+                        rm->profession = nullptr;
                     }
+
+                    // Register into the world with the recipe category.
+                    int category = 0;
+                    if (recipeBase) {
+                        ComponentDescription* catTmpl = recipeBase[pi].material;
+                        if (catTmpl) category = catTmpl->_category;
+                    }
+                    ::Object::InternalPtr<ComponentEntity> regIBP = entIBP;
+                    if (entityList) entityList->RegisterEntity(&regIBP, category);
+
+                    remaining -= per;
+                    placed++;
                 }
             }
 
@@ -417,6 +412,14 @@ void DestroyComponent::ScatterContents(int baseX, int baseY, int width, int dept
                 rowWorld++;
             }
         } while (row != depth && remaining > 0);
+
+        // Retail discards `remaining` here. fix.cancel_refund lays it around the footprint
+        // (docs/retail_bugs.md §26).
+        if (remaining > 0 && Ext::Fix().cancel_refund) {
+            RawMaterialDescription* rmDesc = FindRawMatDescInTemplate(tmpl);
+            int weight = rmDesc ? rmDesc->_weight : 0;
+            Ext::CancelRefund::PlaceOverflow(tmpl, weight, remaining, baseX, baseY, width, depth);
+        }
     }
 
 }
@@ -430,7 +433,7 @@ static void Destroy_MarkAndPushRemoval(ComponentEntity* entity) {
     // GameUpdateLoop::m_entityList (+0xe8): the removal array is its removalList (+0xd0).
     EntityList* entityList = GameUpdateLoop::_singleton->m_entityList;
     if (!entityList) return;
-    if (((entity->_entityFlags >> 10) & 1) != 0) return;
+    if ((entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0) return;
     entity->MarkForRemoval();
     entityList->removalList
         .SetSize(entityList->removalList._size + 1, entity);
@@ -445,7 +448,7 @@ static int Yard_Required(BuildComponent* prod) {
     if (!prod) return 0;
     Description* desc = prod->_description;
     if (!desc) return 0;
-    return static_cast<BuildDescription*>(desc)->_i30 * prod->costMultiplier;
+    return static_cast<BuildDescription*>(desc)->_workRequired * prod->costMultiplier;
 }
 
 // ============================================================
@@ -459,13 +462,17 @@ char DestroyComponent::State3Enter(StateMachine* sm) {
     if (yard && yard->IsWorkPosted())
         yard->CancelWork();
 
-    // STANDALONE: status-icon strip (StatusIconComponent_helper_c2a0) and the
-    // render-scene mesh removal / rubble swap are skipped — visual-only, and the
-    // standalone mesh pipeline is partial (same policy as ResidenceInit's
-    // SetMeshFlag skip in residencecomponent.cpp).
+    // Strip every status icon of the building (0x14012c2a0; retail tests the component for null first).
+    StatusIconComponent* icon = FindOn<StatusIconComponent>(_entity.Get());
+    if (icon) icon->ClearAllFlags();
 
-    int nextState = !burning ? 4 : 6;
+    BuildingState nextState = !burning ? BuildingState::HaulAway : BuildingState::Collapse;
     ::ControllerLive::RequestStateTransition(sm, nextState);
+
+    // Not burning: the "being demolished or upgraded" icon (BuildingIconSpriteSheet BuildDestroy = flag 5) goes on after the state
+    // request (0x14011d7b0 sets bit 0x20 and runs the SetFlag body inlined; a burning building goes to state 6 with no icon).
+    // Cancelling the demolition clears it again (CancelDemolition, SetFlag(5, 0)).
+    if (!burning && icon) icon->SetFlag(5, 1);
 
     // RETURN 0, NOT 1 — this is the state-machine ENTER WALK's stop bit, not a
     // success flag. StateMachine::Tick walks tail->parent through EVERY controller
@@ -506,7 +513,7 @@ char DestroyComponent::State4Enter(StateMachine* sm) {
     // (partially-built building has nothing to haul) -> straight to state 5.
     if (StorageEmpty() ||
         (prod && Yard_Delivered(prod) < Yard_Required(prod))) {
-        ::ControllerLive::RequestStateTransition(sm, 5);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Deconstruct);
         // Retail 0x14011cfd0 reaches its single `return uVar3 & 0xffffffffffffff00`
         // from this branch too (LAB_14011d139 sets uVar3 = 0 first) — AL is zero, so
         // the enter walk continues to the sibling controllers. Same stop-bit rule as
@@ -515,7 +522,7 @@ char DestroyComponent::State4Enter(StateMachine* sm) {
     }
 
     // Queue a ClearStorage work (type 1) on the production yard. Faithful ctor
-    // path: Work_Ctor25 base bind (field_10 = entity) + ClearStorage vtable +
+    // path: Work_Ctor25 base bind (_entity = entity) + ClearStorage vtable +
     // zeroed tail fields (ClearStorage_Ctor 0x1400e74b0 shape).
     WorkComponent* yard = FindOn<WorkComponent>(entity);
     if (yard && ::System::MemoryAllocator::_singleton) {
@@ -541,7 +548,7 @@ char DestroyComponent::State4Tick(StateMachine* sm) {
     if (!StorageEmpty()) return 1;
     WorkComponent* yard = FindOn<WorkComponent>(_entity.Get());
     if (!Destroy_ReclaimPending_ea20(yard)) {
-        ::ControllerLive::RequestStateTransition(sm, 5);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Deconstruct);
         if (yard) yard->CancelWork();
     }
     return 1;
@@ -554,19 +561,18 @@ char DestroyComponent::State5Enter() {
     ComponentEntity* entity = _entity.Get();
     BuildComponent* prod = FindOn<BuildComponent>(entity);
 
-    // Diagnostic: the refund+BuildStructure branch (which sets the +0x58 progress
-    // target that gates the replacement spawn) fires ONLY when the building has a
-    // live BuildComponent (d6c0) with Delivered(+0x48) != 0. When it doesn't, we
-    // fall to the ELSE branch: scatter + immediate mark-for-removal, NO spawn — the
-    // "building just vanishes" symptom. Log the decision inputs so a live upgrade
-    // shows exactly why (prod null vs Delivered==0).
+    // The refund+BuildStructure branch (which sets the +0x58 progress target that
+    // gates the replacement spawn) fires ONLY when the building has a live
+    // BuildComponent (d6c0) with Delivered(+0x48) != 0. When it doesn't, we fall to
+    // the ELSE branch: scatter + immediate mark-for-removal, NO spawn — the
+    // "building just vanishes" symptom.
 
     if (prod && Yard_Delivered(prod) != 0) {
         // Half-materials refund into +0x58.
         MultiObjectComponent* yard0 = FindOn<MultiObjectComponent>(entity);
         int mult = yard0 ? static_cast<int>(yard0->multiCount) : 1;
         Description* desc = prod->_description;
-        int base = desc ? static_cast<BuildDescription*>(desc)->_i30 : 0;
+        int base = desc ? static_cast<BuildDescription*>(desc)->_workRequired : 0;
         int recovered = (base * mult) / 2;
         if (recovered == 0) recovered = 1;
         progressTarget = recovered;
@@ -609,7 +615,7 @@ char DestroyComponent::State5Enter() {
 char DestroyComponent::State5Tick() {
     // 0) RETAIL GATE (0x14011c120 first branch): wait for the demolition work.
     // +0x54 = progress (credited one unit per completed builder PerformWork via
-    // vtable slot 15 / DestroyComponent_MsgReceive), +0x58 = the target the
+    // vtable slot 15 / DestroyComponent::OnMessage), +0x58 = the target the
     // state-5 enter computed. Until progress reaches the target the tick is a
     // pure no-op — no worker release, no trade notify, no mark-for-removal, no
     // spawn. Missing this gate raced the whole teardown on the first tick
@@ -632,7 +638,7 @@ char DestroyComponent::State5Tick() {
 
     // 1) Capture the OLD footprint (grid cell + rotation) and world transform.
     // FUN_140004680 is the MAPCOMPONENT finder — the same component
-    // DecalComponent_Draw reads its decal rect from (mapComp +0x28 minX, +0x2a minY,
+    // DecalComponent::OnAdded reads its decal rect from (mapComp +0x28 minX, +0x2a minY,
     // +0x2c width, +0x2e height, +0x30 rotation).
     //
     // ⚠ `rot` is 32-BIT. Retail c120 reads `*(int*)(fp + 0x30)` and writes
@@ -640,11 +646,11 @@ char DestroyComponent::State5Tick() {
     // in DEGREES, the ONLY one of these five fields that is not a short. This port
     // had it as int16_t on both sides: the low half landed correctly (0/90/180/270
     // all fit), so the rebuilt building's MESH looked right, but the high half was
-    // left as whatever ComponentEntity_CopyCtor put there. DecalComponent_Draw reads
+    // left as whatever ComponentEntity_CopyCtor put there. DecalComponent::OnAdded reads
     // the field as a full uint32_t, so the decal got `garbage<<16 | rot` and painted
     // its foundation at the wrong orientation — the "rebuilt house's decal footprint
-    // doesn't match" report (2026-08-23). Same class as the narrowed-store trap in
-    // [reference_narrowed_8byte_store_desyncs_count_and_cap].
+    // doesn't match" report (2026-08-23). Same class as the narrowed-store trap, where a
+    // store narrower than retail's leaves the upper bytes stale.
     // Retail loads the four shorts with MOVSX (0x14011c1a8..bb).
     MapComponent* fp = FindOn<MapComponent>(entity);
     int16_t sx = 0, sy = 0, sc = 0, sd = 0;
@@ -670,7 +676,7 @@ char DestroyComponent::State5Tick() {
     }
 
     // 2) Release workers from the old workplace, i.e. leave the BUILDER profession
-    //    (FUN_14012f670 = workplacecomponent.cpp WorkPlaceComponent_LeaveBuilderProfession,
+    //    (FUN_14012f670 = workplacecomponent.cpp WorkPlaceComponent::LeaveBuilderProfession,
     //    called directly). Skipping it is what would leave the roster half-torn-down
     //    on the entity we are about to remove.
     WorkPlaceComponent* wp = FindOn<WorkPlaceComponent>(entity);
@@ -771,8 +777,8 @@ char DestroyComponent::State5Tick() {
 // State 6 (collapse/rubble) — PORTED in destroycomponent_state6.cpp.
 // ============================================================
 // enter 0x14011d4d0 / update 0x14011d400 / trans38-tick 0x14011d490, plus the
-// rubble step 0x14011d5d0 and the material re-point 0x140125020. Gated at runtime
-// by BANISHED_LIVE_DESTROY_COLLAPSE; see that file's header for the mechanism.
+// rubble step 0x14011d5d0 and the material re-point 0x140125020; see that file's
+// header for the mechanism.
 
 // ============================================================
 // State-7 EVENT handlers — the destroyed-building panel's buttons.
@@ -799,7 +805,7 @@ char DestroyComponent::State5Tick() {
 // Both bodies are near-identical: re-seat the workplace onto the Builder profession,
 // then request state 5 (the rebuild/demolish worker state). They differ only in how
 // they set the DestroyComponent's +0x51 "has a build yard" flag, and in whether they
-// clear the queued upgrade target at +0x60.
+// re-point the queued upgrade target at +0x60.
 
 // Shared prologue: retail's FUN_14012f520 on the 2e10 (WorkPlaceComponent) match.
 static void Destroy_ReseatWorkplaceOnBuilder(ComponentEntity* entity) {
@@ -832,7 +838,7 @@ char DestroyComponent::State7Rebuild(StateMachine* sm) {
     // Retail runs a nested Tick(Time(0)) first when smc[0x51] < 0; ControllerLive's
     // RequestStateTransition bounds-checks the index instead, so a not-yet-settled
     // machine simply defers the request by one tick. See the note on that helper.
-    ::ControllerLive::RequestStateTransition(sm, 5);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Deconstruct);
     return 1;
 }
 
@@ -848,7 +854,7 @@ char DestroyComponent::State7Remove(StateMachine* sm) {
     BuildComponent* prod = FindOn<BuildComponent>(entity);
     if (prod) hasBuildComponent = true;
 
-    ::ControllerLive::RequestStateTransition(sm, 5);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Deconstruct);
     return 1;
 }
 
@@ -863,7 +869,7 @@ char DestroyComponent::State7Remove(StateMachine* sm) {
 // registration exists in dd00, so the handler does too. It reads no field of the
 // component (RCX unused): it stays a free function (B1).
 extern "C" char Destroy_State6Event2_ToRubble_d390(DestroyComponent* /*data*/, StateMachine* sm) {
-    ::ControllerLive::RequestStateTransition(sm, 7);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Rubble);
     return 1;
 }
 
@@ -896,14 +902,14 @@ char DestroyComponent::CancelDemolition(StateMachine* sm) {
     if (burning) {
         WorkPlaceComponent* wp = FindOn<WorkPlaceComponent>(entity);
         if (wp) wp->LeaveBuilderProfession();
-        ::ControllerLive::RequestStateTransition(sm, 7);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Rubble);
         return 1;
     }
 
-    int next;
+    BuildingState next;
     if (!build) {
         // No build yard: nothing was under construction, go straight back to state 2.
-        next = 2;
+        next = BuildingState::Built;
     } else {
         // Pick the resume state from how far the model got. The variant source is the
         // MultiObjectComponent's (+0x48) first child entity when there is one — the
@@ -920,13 +926,13 @@ char DestroyComponent::CancelDemolition(StateMachine* sm) {
                                           ? static_cast<ModelDescription*>(obj) : nullptr;
 
         if (modelVariant < 0) {
-            next = 0;                       // no mesh chosen yet — back to the start
+            next = BuildingState::ClearSite;   // no mesh chosen yet — back to the start
         } else {
             // group[variantIdx] is a ModelMeshGroup (0x18 bytes); +0x10 is its mesh
             // COUNT (+0x08 the mesh array destroycomponent_state6.cpp walks).
             const ModelMeshGroup* groups = modelDesc->_meshGroups;
             int meshCount = groups[variantIdx].meshCount;
-            next = (modelVariant == meshCount - 1) ? 2 : 8;
+            next = (modelVariant == meshCount - 1) ? BuildingState::Built : BuildingState::Construct;
         }
     }
 
@@ -968,42 +974,42 @@ extern "C" void DestroyCtrl_PopulateTable() {
     auto& t = DestroyDispatch::table;
     if (t.count != 0) return;   // idempotent
 
-    TableRegisterState(t, 3, &DestroyState3Enter,
+    TableRegisterState(t, BuildingState::Demolish, &DestroyState3Enter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 6, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
 
     // sub_3e50(6, A=d4d0, B=d400, D=d490): A -> enter, B -> update, D -> trans38.
-    TableRegisterState(t, 6, &DestroyState6Enter,
+    TableRegisterState(t, BuildingState::Collapse, &DestroyState6Enter,
                        nullptr, &DestroyState6Tick,
                        &DestroyState6Update);
-    TableAddTransition(t, 7, nullptr);
+    TableAddTransition(t, BuildingState::Rubble, nullptr);
     // sub_4020(2, d390) — state 6's only event.
-    TableAddEvent(t, 2, &Destroy_State6Event2_ToRubble_d390);
+    TableAddEvent(t, BuildingEvent::ToRubble, &Destroy_State6Event2_ToRubble_d390);
 
-    TableRegisterState(t, 7, nullptr, nullptr, nullptr, nullptr);
-    TableAddTransition(t, 0, nullptr);
-    TableAddTransition(t, 8, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableRegisterState(t, BuildingState::Rubble, nullptr, nullptr, nullptr, nullptr);
+    TableAddTransition(t, BuildingState::ClearSite, nullptr);
+    TableAddTransition(t, BuildingState::Construct, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
     // sub_4020(0, d2a0) / sub_4020(1, d1a0) — the destroyed-building panel's
     // Rebuild/Reclaim and Remove buttons. Registration order matches dd00.
-    TableAddEvent(t, 0, &DestroyState7Rebuild);
-    TableAddEvent(t, 1, &DestroyState7Remove);
+    TableAddEvent(t, BuildingEvent::Rebuild, &DestroyState7Rebuild);
+    TableAddEvent(t, BuildingEvent::Remove, &DestroyState7Remove);
 
-    TableRegisterState(t, 4, &DestroyState4Enter,
+    TableRegisterState(t, BuildingState::HaulAway, &DestroyState4Enter,
                        nullptr, &DestroyState4Tick,
                        nullptr);
-    TableAddTransition(t, 5, nullptr);
-    TableAddTransition(t, 2, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
+    TableAddTransition(t, BuildingState::Built, nullptr);
     // sub_4020(0, bcc0) — cancel, registered on state 4 AND state 5.
-    TableAddEvent(t, 0, &DestroyCancel);
+    TableAddEvent(t, BuildingEvent::Cancel, &DestroyCancel);
 
-    TableRegisterState(t, 5, &DestroyState5Enter,
+    TableRegisterState(t, BuildingState::Deconstruct, &DestroyState5Enter,
                        nullptr, &DestroyState5Tick,
                        nullptr);
-    TableAddTransition(t, 0, nullptr);
-    TableAddTransition(t, 2, nullptr);
-    TableAddTransition(t, 8, nullptr);
-    TableAddTransition(t, 7, nullptr);
-    TableAddEvent(t, 0, &DestroyCancel);
+    TableAddTransition(t, BuildingState::ClearSite, nullptr);
+    TableAddTransition(t, BuildingState::Built, nullptr);
+    TableAddTransition(t, BuildingState::Construct, nullptr);
+    TableAddTransition(t, BuildingState::Rubble, nullptr);
+    TableAddEvent(t, BuildingEvent::Cancel, &DestroyCancel);
 }

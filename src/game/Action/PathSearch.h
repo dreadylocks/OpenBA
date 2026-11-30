@@ -29,6 +29,7 @@
 #include <type_traits>
 #include "collection/Collection.h"
 #include "Action/PathAvl.h"          // AvlTreeHead, AvlNode30
+#include "Action/grid_search.h"      // GridSearch::kCellBlocked / kCellTypeMask (the cellFlags byte)
 
 class Map;
 
@@ -324,15 +325,25 @@ struct GridPathSearch {
     uint8_t    _padD7;            // +0xD7
     int32_t    width;             // +0xD8 grid edge in cells
     uint8_t    _padDC[4];         // +0xDC
-    uint8_t*   cellFlags;         // +0xE0 per cell: terrain type (bits 0-6), blocked (bit 7)
+    uint8_t*   cellFlags;         // +0xE0 per cell: terrain type (bits 0-6), blocked (bit 7):
+                                  //       GridSearch::kCellTypeMask / kCellBlocked
 
+    // 0x1400a5ec0, -1 when not walkable (below). Retail takes the cell index and splits it
+    // into (row, col) on entry; here the caller passes the split and gets the neighbour's.
+    int      Neighbour(int& row, int& col, uint32_t direction) const;
     // action_pf_geom.cpp
-    int      Neighbour(int cell, uint32_t direction) const;   // 0x1400a5ec0, -1 when not walkable
     int      Heuristic(int from, int to) const;               // 0x1400a6030
     // action_pf_astar.cpp. FindPath returns retail's RAX: bit 0 = found, the upper
     // bytes whatever the last write left (the caller tests the low byte only).
     uint64_t FindPath(int start, int goal);                   // 0x14001d040
-    int      Run(int start, int goal, int32_t* path);          // 0x14001ce00, path cap 0x4000
+    // 0x14001ce00, path cap 0x4000. GRIDSEARCH: the production body runs the bucket search
+    // (grid_search.h) and writes retail's `search.sequence` / `search.open.count`; retail's
+    // AVL body is RunAvl, run by Run when the bucket search reports Unsupported, by
+    // ext.fast_paths (its fallback and shadow) and by the COMPPROF=4 shadow VerifyRun.
+    int      Run(int start, int goal, int32_t* path);
+    int      RunAvl(int start, int goal, int32_t* path);       // retail's 0x14001ce00, verbatim
+    // NOT RETAIL (action_pf_astar.cpp): Run's g_verifyOn shadow, RunAvl vs the bucket search.
+    void     VerifyRun(int start, int goal, int count, const int32_t* path);
 };
 static_assert(sizeof(GridPathSearch) == 0xE8, "GridPathSearch is 0xE8 (PathfinderThread +0x78..+0x160)");
 static_assert(offsetof(GridPathSearch, _padD7) == 0xD7, "GridPathSearch::_padD7");
@@ -346,6 +357,45 @@ static_assert(offsetof(GridPathSearch, respectBlocked) == 0xD6, "GridPathSearch:
 static_assert(offsetof(GridPathSearch, width) == 0xD8, "GridPathSearch::width @ +0xD8");
 static_assert(offsetof(GridPathSearch, cellFlags) == 0xE0, "GridPathSearch::cellFlags @ +0xE0");
 static_assert(std::is_trivially_copyable<GridPathSearch>::value, "raw record");
+
+// ============================================================
+// 0x1400a5ec0 — neighbour cell by 8-direction code
+// ============================================================
+// Retail opens with `row = index / width; col = index % width`. FindPath, the one caller,
+// makes that split once per expanded cell instead of once per neighbour and passes (row,
+// col) in; the rest is retail's body: apply the direction delta (case 0..7), bounds-check,
+// skip a cell whose blocked bit (0x80) is set while respectBlocked, and return the cell
+// only if its terrain type's bit is set in passableTypes. On return (row, col) is the
+// neighbour's; when the cell is returned, it is width * row + col with 0 <= row, col <
+// width, so its `/ width` and `% width` are exactly that row and col (FindPath relies on
+// this to carry the pair instead of dividing).
+inline int GridPathSearch::Neighbour(int& row, int& col, uint32_t dir) const {
+    int w = width;
+    switch (dir) {
+    case 0: col = col + 1; break;
+    case 1: col = col - 1; break;
+    case 2: row = row + 1; break;            // case 2: +row
+    case 3: row = row - 1; break;            // case 3: -row
+    case 4: col = col + 1; row = row + 1; break;
+    case 5: col = col + 1; row = row - 1; break;
+    case 6: col = col - 1; row = row - 1; break;
+    case 7: col = col - 1; row = row + 1; break;
+    default: break;
+    }
+    if ((-1 < col) && (col < w) && (-1 < row) && (row < w)) {
+        int cell = w * row + col;
+        char gateFlag = static_cast<char>(respectBlocked);
+        const uint8_t* byteMap = cellFlags;
+        if (gateFlag == 0 || (byteMap[cell] & GridSearch::kCellBlocked) == 0) {
+            uint32_t passMask = passableTypes;
+            uint8_t cb = byteMap[cell];
+            if (((passMask >> (cb & 0x1f)) & 1) != 0)
+                return cell;
+            return -1;
+        }
+    }
+    return -1;
+}
 
 // ---------------------------------------------------------------------------
 // A worker command: the 0x10 bytes every enqueuer (0x1400a6fe0, 0x1400a6a30,
@@ -528,14 +578,14 @@ struct RegionPairEntry {                     // stride 0x18 (0x14001cca0)
     int32_t regionA;                         // +0x00 the larger id, -1 = empty
     int32_t regionB;                         // +0x04 the smaller id
     int32_t distance;                        // +0x08
-    uint32_t field_0x0C;                     // +0x0C never read; 0x1400a5b30 stores a stale stack dword
+    uint32_t unusedDistanceHigh;                     // +0x0C never read; 0x1400a5b30 stores a stale stack dword
     int64_t time;                            // +0x10 System::Time ticks of `now` when stored
 };
 static_assert(sizeof(RegionPairEntry) == 0x18, "RegionPairEntry stride 0x18");
 static_assert(offsetof(RegionPairEntry, regionA) == 0x00, "RegionPairEntry::regionA @ +0x00");
 static_assert(offsetof(RegionPairEntry, regionB) == 0x04, "RegionPairEntry::regionB @ +0x04");
 static_assert(offsetof(RegionPairEntry, distance) == 0x08, "RegionPairEntry::distance @ +0x08");
-static_assert(offsetof(RegionPairEntry, field_0x0C) == 0x0C, "RegionPairEntry +0x0C");
+static_assert(offsetof(RegionPairEntry, unusedDistanceHigh) == 0x0C, "RegionPairEntry +0x0C");
 static_assert(offsetof(RegionPairEntry, time) == 0x10, "RegionPairEntry::time @ +0x10");
 
 struct RegionPairCache {

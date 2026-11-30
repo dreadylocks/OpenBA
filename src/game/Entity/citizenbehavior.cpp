@@ -10,6 +10,8 @@
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Entity/CitizenBehavior.h"
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the item count
+#include "ext/item_limits/item_limits.h"
 #include "Game/Map.h"                          // Map::size / cells / PathDistance
 #include "Component/ComponentDescription.h"   // StorageComponent::Item::_resource sub-descriptions
 #include "Component/Description.h"
@@ -18,7 +20,6 @@
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "Game/exe_constants.h"   // kRdata_*
-#include "Game/force_work.h"   // ForceWork::Readable — CollectStats stale-entry guard
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -35,21 +36,22 @@
 #include "Entity/ComponentEntity.h"
 #include "Game/ProfessionList.h"
 #include "Entity/exe_bodies.h"
-#include "Action/exe_bodies.h"      // Pf_IsDstReachable_f810, Pf_EntityAnchorCell_7fb0, PathPairs_Clear_25b30
+#include "Action/exe_bodies.h"      // EntityAnchorCell, PathPairs_Clear_25b30
 #include "Action/PathAvl.h"         // PathCostTreeInsert (0x140025a10)
-#include "Component/exe_bodies.h"   // CitizenEmploy_Strat_c4b0, PathGraph_ReassignWorkers, CitizenAssignCitizens, CitizenComp_AssignHousing
+#include "Component/exe_bodies.h"
 #include "diag/stress_harness.h"     // g_pfProfOn, the [Stress::pathgraph] drain line
-#include "Game/exe_bodies.h"        // EventLog_AddEvent, ResizeStride0x20
-#include "Work/exe_bodies.h"        // WorkBase_TreeNodeFree_e320, WorkBase_CalcDistance_8830
+#include "Game/exe_bodies.h"
+#include "Work/exe_bodies.h"        // WorkBase_TreeNodeFree
 #include "Game/EventLog.h"   // EventLog::AddEvent (0x140095580)
 #include "Action/region_search.h"   // RegionSearch::Stats (the [Stress::pairs] line)
 #include "diag/err_line.h"          // ErrLine: one write per diagnostic line
 #include "Entity/path_cost_index.h"  // PathCostIndex (HITCH_PAIRSPREAD): the m_bst map's storage
 #include "ext/drain_split/drain_split.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/HITCH_DRAINSPLIT.md): ext.drain_split (class B), the drain's AssignCitizens owed a frame
+#include "Object/type_cache.h"   // PERF (TYPECACHE): Type() through the vptr cache
 #include <chrono>
 
-// Tick-driven Builder pool (builder_pool_driver.cpp). No-op unless BANISHED_BUILDER_NATURAL
-// is set. Called at the end of CitizenBehavior_Update.
+// Builder pool tick (builder_pool_driver.cpp): an empty body. Called at the end of
+// CitizenBehavior::Update.
 extern "C" void BuilderPool_Tick();
 
 
@@ -83,12 +85,15 @@ extern "C" void BuilderPool_Tick();
 // Original: Entity_impl_c2b0
 void CitizenBehavior::Update(const System::Time* deltaTime) {
     // Advance timers
-    field_0x190._ticks += deltaTime->_ticks;       // pathAccumTimer
-    field_0x198._ticks -= deltaTime->_ticks;       // statsTimer
-    field_0x1A0._ticks -= deltaTime->_ticks;       // notifyTimer
+    pathGraphTimer._ticks += deltaTime->_ticks;       // pathAccumTimer
+    statsTimer._ticks -= deltaTime->_ticks;       // statsTimer
+    diseaseRiskTimer._ticks -= deltaTime->_ticks;       // notifyTimer
 
     // CountResources â€” Entity_helper_9ed0(self)
     CountResources();
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C) counts the
+    // limited items on the same storages; nothing while the row is off or no limit is set
+    Ext::ItemLimits::CountTown(this);
 
     // CheckThresholds â€” Entity_helper_c100(self, deltaTime)
     CheckThresholds(deltaTime);
@@ -106,9 +111,9 @@ void CitizenBehavior::Update(const System::Time* deltaTime) {
     // AssignCitizens a split drain owes runs here, at the drain's place in the first Update of the
     // next frame (or now, if the path-graph branch below is due: it may rebuild the cost map).
     // g_pending is never set while the row is off.
-    if (Ext::DrainSplit::g_pending) Ext::DrainSplit::RunDue(pathGraph, pathInterval <= field_0x190._ticks);
+    if (Ext::DrainSplit::g_pending) Ext::DrainSplit::RunDue(pathGraph, pathInterval <= pathGraphTimer._ticks);
 
-    if (pathInterval <= field_0x190._ticks) {
+    if (pathInterval <= pathGraphTimer._ticks) {
         // Try to process pending paths. The null tests on the path graph are the
         // tree's (the ctor always allocates it; retail has none): listed, kept.
         bool pathsDone = false;
@@ -118,49 +123,45 @@ void CitizenBehavior::Update(const System::Time* deltaTime) {
         if (!pathsDone) {
             // Build new path graph
             if (pg) pg->BuildPathGraph();
-        } else if (pg && pg->m_pendingIdx < 0 && pathInterval < field_0x190._ticks) {
+        } else if (pg && pg->m_pendingIdx < 0 && pathInterval < pathGraphTimer._ticks) {
             // Clamp accumulated time: subtract intervals until within one interval.
-            // Guard against pathInterval <= 0 (BANISHED_PATHGRAPH_FAST forces 0, or a failed
-            // interval resolve) â€” `acc -= 0` would spin forever. This branch is reached only
+            // Guard against pathInterval <= 0: `acc -= 0` would spin forever. This branch is reached only
             // when ProcessPaths returns true (pairs drained), which requires townMgr+0x100 to
             // be non-empty (e.g. a registered construction site) â€” so it stayed latent until
             // the natural builder flow first populated that BST.
             if (pathInterval > 0) {
-                int64_t acc = field_0x190._ticks;
+                int64_t acc = pathGraphTimer._ticks;
                 do {
                     acc -= pathInterval;
                 } while (pathInterval < acc);
-                field_0x190._ticks = acc;
+                pathGraphTimer._ticks = acc;
             } else {
-                field_0x190._ticks = 0;   // no positive interval to modulo by -> reset the accumulator
+                pathGraphTimer._ticks = 0;   // no positive interval to modulo by -> reset the accumulator
             }
         }
     }
 
     // Stats collection (periodic)
-    if (field_0x198._ticks < 1) {
+    if (statsTimer._ticks < 1) {
         CollectStats();
         // Reset timer from DAT_1401721fc (float seconds)
         {
             System::Time newTime;
             newTime._ticks = 0;
             RtSystem_Time_Ctor(&newTime, kRdata_1401721fc);   // 0x1401721fc
-            field_0x198._ticks = newTime._ticks;
+            statsTimer._ticks = newTime._ticks;
         }
     }
 
     // Notification timer reset: retail stores a dword 0 into +0x1A8 (the float's bits)
-    if (field_0x1A0._ticks < 0) {
-        field_0x1A8 = 0.0f;
-        field_0x1A0._ticks = 0;
+    if (diseaseRiskTimer._ticks < 0) {
+        diseaseRisk = 0.0f;
+        diseaseRiskTimer._ticks = 0;
     }
 
-    // Tick-driven Builder pool (BANISHED_BUILDER_NATURAL, opt-in): keep registered
-    // construction sites staffed by seating idle Laborers as Builders via the real
-    // FindAvailableBuilding cascade, nearest-first, capped by site capacity. No-op unless
-    // the natural flow is enabled. This is the headless stand-in for the player's town-hall
-    // Builder count â€” the engine has no player-free first-builder seater (the periodic
-    // employment allocator only rebalances already-staffed sites). See builder_pool_driver.cpp.
+    // Tick-driven Builder pool (builder_pool_driver.cpp): the body is empty. The engine has no
+    // player-free first-builder seater (the periodic employment allocator only rebalances
+    // already-staffed sites); see that file's header.
     BuilderPool_Tick();
 }
 
@@ -226,14 +227,14 @@ void PathGraph::CostClear() {
 }
 
 // ============================================================
-// CitizenBehavior::ProcessPaths (0x1400d6f00)
+// PathGraph::ProcessPaths (0x1400d6f00)
 // ============================================================
 // Processes up to 7 pending path distance calculations per call.
-// For each pair (cellA, cellB), computes path cost via fn_Map_CalcPathCost.
+// For each pair (cellA, cellB), computes path cost via Map::PathDistance.
 // If cost < 2 (unreachable), falls back to Euclidean grid distance.
 // Stores result in a BST keyed by (max(regionA, regionB), min(regionA, regionB)).
 // When all pairs are processed (pendingIdx < 0), triggers worker reassignment
-// via fn_PathGraph_ReassignWorkers and fn_PathGraph_AssignCitizens.
+// via PathGraph::ReassignWorkers and PathGraph::AssignCitizens.
 //
 // Original: FUN_1400d6f00
 // NOT RETAIL -- HITCH_PAIRSPREAD diagnostic (only while g_pfProfOn): one [Stress::pairs]
@@ -385,7 +386,7 @@ bool PathGraph::ProcessPaths() {
 }
 
 // ============================================================
-// CitizenBehavior::BuildPathGraph (0x1400d70c0)
+// PathGraph::BuildPathGraph (0x1400d70c0)
 // ============================================================
 // Rebuilds the path distance graph when no computation is pending.
 // 1. Collects grid cell IDs for all buildings
@@ -416,8 +417,8 @@ void PathGraph::BuildPathGraph() {
     // Retail (0x1400d70c0): lVar3 = *(gw+0xf0), loop over *(int*)(lVar3+0x28)
     // entries of *(longlong*)(lVar3+0x20) — the CitizenBehavior/town RESIDENCE
     // list, NOT gw+0xb0 (that is the ProfessionList, used only in Step 4 keys).
-    int buildingCount = town->field_0x20._size;
-    Object::InternalPtr<ComponentEntity>* buildingArray = town->field_0x20._data;
+    int buildingCount = town->residences._size;
+    Object::InternalPtr<ComponentEntity>* buildingArray = town->residences._data;
 
     // Dynamic array for building grid IDs
     int* buildingCells = nullptr;
@@ -465,7 +466,7 @@ void PathGraph::BuildPathGraph() {
     // The map's cell array, for region lookups
     MapCell* cells = map->cells.GetData();
 
-    // Building list at citizenBehavior+0xb0 (via game world +0xb0)
+    // The ProfessionList at game world +0xb0 (m_professionList)
     int profGroupCount = buildingList->professions.GetSize();
 
 
@@ -474,7 +475,7 @@ void PathGraph::BuildPathGraph() {
         Profession* profKey = buildingList->professions.GetData()[gi];
 
         // Look up profession BST at citizenBehavior+0x100
-        ProfessionBucket* profNode = town->field_0x100._root;
+        ProfessionBucket* profNode = town->workplacesByProfession._root;
         int entityCount = 0;
         while (profNode != nullptr) {
             if (profKey < profNode->element.key) {
@@ -490,7 +491,7 @@ void PathGraph::BuildPathGraph() {
         // For each entity in this profession group
         for (int64_t ei = 0; ei < entityCount; ei++) {
             // Re-lookup profession BST (same pattern as decompiled code)
-            ProfessionBucket* lookupNode = town->field_0x100._root;
+            ProfessionBucket* lookupNode = town->workplacesByProfession._root;
             ProfessionBucket* foundNode = nullptr;
             while (lookupNode != nullptr) {
                 if (profKey < lookupNode->element.key) {
@@ -511,8 +512,9 @@ void PathGraph::BuildPathGraph() {
             int entityCell = -1;
             entityCell = EntityAnchorCell(&entityIBP, nullptr);   // 0x140087fb0
 
-            // Get entity's region ID
-            int entityRegion = cells[(int64_t)(uint32_t)entityCell].regionId;
+            // Get entity's region ID. The index is sign-extended, as retail's
+            // MOVSXD R11,EAX at 0x1400d732a does on EntityAnchorCell's result.
+            int entityRegion = cells[(int64_t)entityCell].regionId;
             ++dbgEntities;
             if (entityRegion >= 0) ++dbgEntRegionOk;
 
@@ -537,9 +539,8 @@ void PathGraph::BuildPathGraph() {
 
                     if (found) continue;
 
-                    // Add pair to pairs array
-                    // Each pair is {int entityCell, int buildingCell} = 8 bytes
-                    PathCellPair pairData = { entityCell, buildingCell };
+                    // Add pair to pairs array: {max, min} of the two cells (8 bytes)
+                    PathCellPair pairData = MakePathCellPair(entityCell, buildingCell);
                     int curPairCount = (int)pg->m_pairCount;
                     int newPairCount = curPairCount + 1;
 
@@ -597,7 +598,7 @@ void PathGraph::BuildPathGraph() {
 // ============================================================
 // CitizenBehavior::CountResources (0x140089ed0)
 // ============================================================
-// Iterates two entity arrays (workplaces at +0x00/+0x08 and buildings
+// Iterates two entity arrays (storageLocations at +0x00/+0x08 and marketLocations
 // at +0x10/+0x18), finds StorageComponent on each entity, then iterates
 // stored items to find RawMaterialDescription and tally resource counts
 // by profession type (RawMaterialFlags at +0x5c of the description).
@@ -613,7 +614,7 @@ void PathGraph::BuildPathGraph() {
 // DISASM-FAITHFUL — verified against 0x140089ed0 on 2026-07-19. NOTE: the
 // flag/profession NAMES were derived from the old wrong toolkit-order flag
 // table; the real bit 5 = EDIBLE (not Fuel), bit 6 = Fuel — and bit 6 is not
-// tallied here at all. See engine/types/RawMaterialDescription.h.):
+// tallied here at all. See Component/RawMaterialDescription.h.):
 //   bit 5  (Edible)    -> entry 5                  offset 0xa0
 //   bit 7  (Wood)      -> entry 3  (Fisherman)    offset 0x60
 //   bit 8  (Stone)     -> entry 9  (Stonecutter)  offset 0x120
@@ -667,7 +668,7 @@ void CitizenBehavior::CountResources() {
             Component* comp = entity->_components[i].Get();
             if (!comp) continue;
             // virtual slot 2 (+0x10): Type()
-            int compTypeId = static_cast<int>(comp->Type());
+            int compTypeId = static_cast<int>(TypeCache::TypeOf(comp));   // PERF TYPECACHE: the same answer
             if (static_cast<uint32_t>(compTypeId) == targetId) {
                 if (::Object::IsDerivedFromNullSafe(comp, targetId)) {
                     return comp;
@@ -755,10 +756,10 @@ void CitizenBehavior::CountResources() {
     // --- Phase 1: Iterate first entity array (+0x00/+0x08) ---
     // These entities have StorageComponent; their items are tallied for both
     // profession resource counts AND notification summaries.
-    int64_t firstCount = static_cast<int64_t>(field_0x00._size);
+    int64_t firstCount = static_cast<int64_t>(storageLocations._size);
     for (int64_t idx = 0; idx < firstCount; idx++) {
         // Find StorageComponent on this entity
-        Component* storageComp = findComponent(field_0x00._data[idx].Get(), StorageComponent::TypeId());
+        Component* storageComp = findComponent(storageLocations._data[idx].Get(), StorageComponent::TypeId());
         // (found by the type id and IsDerivedFrom above: B10)
         StorageComponent* storage = static_cast<StorageComponent*>(storageComp);
 
@@ -784,7 +785,7 @@ void CitizenBehavior::CountResources() {
                 for (int k = 0; k < subCompCount; k++) {
                     Description* subComp = itemEntity->_subDescs[k];
                     if (!subComp) continue;
-                    int compTypeId = static_cast<int>(subComp->Type());
+                    int compTypeId = static_cast<int>(TypeCache::TypeOf(subComp));   // PERF TYPECACHE: the same answer
                     if (static_cast<uint32_t>(compTypeId) == rawMatTypeId) {
                         if (::Object::IsDerivedFromNullSafe(subComp, rawMatTypeId)) {
                             rawMat = static_cast<RawMaterialDescription*>(subComp);
@@ -804,7 +805,7 @@ void CitizenBehavior::CountResources() {
             uint32_t flags = rawMat->_flags;
 
             // Update notification summary: split by flag 0x1c40
-            // 0x1c40 = Tool(6) | Health(10) | Clothing(11) | Textile(12)
+            // 0x1c40 = Fuel(6) | Wood(10) | Stone(11) | Iron(12) (RawMaterialFlags)
             if (notifySummary) {
                 if ((flags & 0x1c40) == 0) {
                     // Normal resources (food, fuel, etc.)
@@ -832,10 +833,10 @@ void CitizenBehavior::CountResources() {
 
     // --- Phase 2: Iterate second entity array (+0x10/+0x18) ---
     // Same logic as Phase 1 but WITHOUT notification summary updates.
-    int64_t secondCount = static_cast<int64_t>(field_0x10._size);
+    int64_t secondCount = static_cast<int64_t>(marketLocations._size);
     for (int64_t idx = 0; idx < secondCount; idx++) {
         // Find StorageComponent on this entity
-        Component* storageComp = findComponent(field_0x10._data[idx].Get(), StorageComponent::TypeId());
+        Component* storageComp = findComponent(marketLocations._data[idx].Get(), StorageComponent::TypeId());
         StorageComponent* storage = static_cast<StorageComponent*>(storageComp);
 
         // Read item count from storage (+0x30)
@@ -855,7 +856,7 @@ void CitizenBehavior::CountResources() {
                 for (int k = 0; k < subCompCount; k++) {
                     Description* subComp = itemEntity->_subDescs[k];
                     if (!subComp) continue;
-                    int compTypeId = static_cast<int>(subComp->Type());
+                    int compTypeId = static_cast<int>(TypeCache::TypeOf(subComp));   // PERF TYPECACHE: the same answer
                     if (static_cast<uint32_t>(compTypeId) == rawMatTypeId) {
                         if (::Object::IsDerivedFromNullSafe(subComp, rawMatTypeId)) {
                             rawMat = static_cast<RawMaterialDescription*>(subComp);
@@ -897,7 +898,7 @@ void CitizenBehavior::CountResources() {
 // Original: Entity_helper_c100
 void CitizenBehavior::CheckThresholds(const System::Time* deltaTime) {
     float notifyInterval = 120.0f; // DAT_140172210 = 120.0f seconds
-    // GameUpdateLoop +0x138 is the event notifier (still void* in GameUpdateLoop.h)
+    // GameUpdateLoop +0x138 is the event notifier (m_eventNotifier, an EventLog*)
     EventLog* notifMgr = GameUpdateLoop::_singleton->m_eventNotifier;
 
     // Part 1: Check profession resource thresholds (21 entries)
@@ -998,7 +999,7 @@ void CitizenBehavior::CheckThresholds(const System::Time* deltaTime) {
 //     +0x50: educated percentage (0-100)
 //     +0x60: health percentage (0-100)
 //     +0x70: working percentage (0-100)
-//   +0x80..+0x490: 21 profession entries, each 0x30 bytes with 3 sub-arrays:
+//   +0x80..+0x460: 21 profession entries, each 0x30 bytes with 3 sub-arrays:
 //     +0x00: currentCount (profRes entry +0x00)
 //     +0x10: field_0C (profRes entry +0x0C) — accumulated per-tick resource delta
 //     +0x20: field_10 (profRes entry +0x10) — accumulated resource count
@@ -1007,11 +1008,6 @@ void CitizenBehavior::CheckThresholds(const System::Time* deltaTime) {
 //
 // Original: FUN_14008a730
 void CitizenBehavior::CollectStats() {
-    // The per-citizen SA-guard below is VirtualQuery-backed (~80 us/syscall). All
-    // citizens live in a couple of engine-heap arenas, so let the probe cache those
-    // regions for the duration of this pass â€” nothing is unmapped while it runs.
-    ForceWork::ResetReadableCache();
-
     // -- Phase 1: Iterate all citizens, accumulate counters --
     // Field names are CitizenComponent.h's (W0-H1). The tree's local names are kept
     // where the header names the field differently: `happinessSum` sums +0x50
@@ -1030,33 +1026,6 @@ void CitizenBehavior::CollectStats() {
 
     for (int i = 0; i < citizenCount; i++) {
         CitizenComponent* c = citizenArray[i].Get();
-
-        // SA-guard: skip an entry that is not a readable citizen. Retail's array holds
-        // only live citizens, so this can only trip on a standalone list-integrity bug
-        // â€” the town citizen list (self+0xA0/+0xA8) has no verified unregister when a
-        // citizen entity is freed, and CheckPtr is an empty function in the shipping
-        // Runtime, so it cannot null a stale weak ref. Observed live: an entry whose
-        // +0x288 CitizenDescription read back as 0x760, so `descPtr + 0x44` faulted at
-        // 0x7a4 (ACCESS_VIOLATION in CollectStats, 2026-07-21 and again 2026-07-24).
-        // CollectStats only AVERAGES â€” dropping a dead entry changes a statistic, never
-        // simulation state, which is much cheaper than aborting the process. The stale
-        // entry itself is the real bug; the log names it so it can be root-caused.
-        const bool guardFailed =
-            !ForceWork::Readable(c, 0x28C) ||
-            !ForceWork::Readable(c->description, 0x11C);
-        if (guardFailed) {
-            static int s_reported = 0;
-            if (s_reported++ < 20) {
-                std::fprintf(stderr, "[CollectStats] SKIP stale citizen[%d/%d]=%p desc=%p "
-                             "â€” entry in the town citizen list is not live (list-integrity "
-                             "bug: citizen freed without unregistering)\n",
-                             i, citizenCount, static_cast<void*>(c),
-                             ForceWork::Readable(c, 0x28C)
-                                 ? static_cast<void*>(c->description) : nullptr);
-                std::fflush(stderr);
-            }
-            continue;
-        }
 
         // Read citizen fields
         float age = c->age;
@@ -1141,10 +1110,7 @@ void CitizenBehavior::CollectStats() {
             healthPct = static_cast<int>(
                 ((healthSum / fCount) / maxHealth) * 100.0f);
         }
-        if (adults > 0) {
-            educatedPct = static_cast<int>(
-                (static_cast<float>(educated) / static_cast<float>(adults)) * 100.0f);
-        }
+        educatedPct = EducatedPercent(educated, adults);
         workingPct = static_cast<int>(
             (static_cast<float>(working) / fCount) * 100.0f);
     }
@@ -1155,7 +1121,7 @@ void CitizenBehavior::CollectStats() {
     // 21 professions, 3 values each, at hist + 0x80 + profIdx*0x30 + {0, 0x10, 0x20}
     // The +0x150 data is an array of Collection::Array<int32_t> (0x10 each): [0..7]
     // the population series, then three series per profession entry.
-    Collection::Array<int32_t>* hist = field_0x150._data;
+    Collection::Array<int32_t>* hist = statHistory._data;
 
     for (int prof = 0; prof < 21; prof++) {
         Collection::Array<int32_t>* histSlot = &hist[8 + prof * 3];   // hist + 0x80 + prof * 0x30
@@ -1170,13 +1136,13 @@ void CitizenBehavior::CollectStats() {
         int curArrayCount = histSlot[0].GetSize();
         histSlot[0].SetSize(curArrayCount + 1, profEntry.currentCount);
 
-        // Push field_0x0C (+0x0C)
+        // Push consumedCount (+0x0C)
         int f0CArrayCount = histSlot[1].GetSize();
-        histSlot[1].SetSize(f0CArrayCount + 1, profEntry.field_0x0C);
+        histSlot[1].SetSize(f0CArrayCount + 1, profEntry.consumedCount);
 
-        // Push _field10 (+0x10)
+        // Push producedCount (+0x10)
         int f10ArrayCount = histSlot[2].GetSize();
-        histSlot[2].SetSize(f10ArrayCount + 1, profEntry._field10);
+        histSlot[2].SetSize(f10ArrayCount + 1, profEntry.producedCount);
     }
 
     // -- Phase 3: Push population stats --
@@ -1195,8 +1161,8 @@ void CitizenBehavior::CollectStats() {
     // -- Phase 4: Clear per-tick accumulators in profResources --
     // Clear +0x0C and +0x10 of each ProfessionResourceEntry
     for (int e = 0; e < 21; e++) {
-        professionResources._data[e].field_0x0C = 0;  // +0x0C of entry
-        professionResources._data[e]._field10 = 0;    // +0x10 of entry
+        professionResources._data[e].consumedCount = 0;  // +0x0C of entry
+        professionResources._data[e].producedCount = 0;    // +0x10 of entry
     }
 }
 
@@ -1273,8 +1239,8 @@ void ZeroProfResEntry(ProfessionResourceEntry* e) {
     e->currentCount  = 0;       // +0x00 / +0x04: retail's u64 0 (H7: two stores)
     e->previousCount = 0;
     e->maxCount      = 100;     // +0x08 / +0x0C: retail's u64 100 (H7: two stores)
-    e->field_0x0C    = 0;
-    e->_field10      = 0;       // +0x10 u32; +0x14 left untouched
+    e->consumedCount    = 0;
+    e->producedCount      = 0;       // +0x10 u32; +0x14 left untouched
     e->timer._ticks  = 0;       // +0x18 u64
 }
 void AssignProfResEntry(uint8_t* d, const uint8_t* s) {
@@ -1324,11 +1290,11 @@ const rtcoll::ArraySpec kSpec_IntPair = {                // exe 0x140017f60
 // +0x180), each Set's root qword and dword count (+0x100 at 0x140090b08 /
 // 0x140090b0b, +0x160 at 0x140090b60 / 0x140090b63). The body is the rest.
 CitizenBehavior::CitizenBehavior() {
-    field_0x190._ticks = 0;                   // 0x140090b82
-    field_0x198._ticks = 0;                   // 0x140090b89
-    field_0x1A0._ticks = 0;                   // 0x140090b90
-    field_0x1AC = 0;                          // 0x140090b97: one qword store over +0x1AC / +0x1B0 (H7: two stores)
-    field_0x1B0 = 0;
+    pathGraphTimer._ticks = 0;                   // 0x140090b82
+    statsTimer._ticks = 0;                   // 0x140090b89
+    diseaseRiskTimer._ticks = 0;                   // 0x140090b90
+    totalTradeValue = 0;                          // 0x140090b97: one qword store over +0x1AC / +0x1B0 (H7: two stores)
+    totalNomadsAccepted = 0;
     professionResources.SetSize(0x15);        // 0x1400177c0
     ProfessionResourceEntry* prices = professionResources._data;
     if (prices) {
@@ -1340,8 +1306,8 @@ CitizenBehavior::CitizenBehavior() {
             prices[i].maxCount = kDefaultPrices[i];
     }
     notifyEntries.SetSize(2);                 // 0x14000f090
-    field_0x150.SetSize(0x47);                // 0x140017640
-    field_0x1A8 = 0.0f;                       // retail's dword store of 0 (the same bits)
+    statHistory.SetSize(0x47);                // 0x140017640
+    diseaseRisk = 0.0f;                       // retail's dword store of 0 (the same bits)
     PathGraph* sub = static_cast<PathGraph*>(System::MemoryAllocator::MemAlloc(0x28, 4));
     if (sub) {
         sub->m_pairs = nullptr;

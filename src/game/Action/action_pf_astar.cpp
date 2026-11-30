@@ -1,9 +1,8 @@
 // src/game/Action/action_pf_astar.cpp
 // Wave 3 (Action) — KEYSTONE batch: A* pathfinder core + worker-thread command
 // queue/dispatcher + region flood-fill. Faithful 1:1 ports of the exe pathfinding
-// closure. NONE of this is exercised on the autostart path, so a wrong transcription
-// is undetectable silent corruption — every offset below is cross-checked against the
-// Ghidra decompile AND disassembly. Do NOT "improve" or simplify.
+// closure. A wrong transcription is silent corruption — every offset below is
+// cross-checked against the Ghidra decompile AND disassembly. Do NOT "improve" or simplify.
 //
 // B.4 ACT-a: the records are named (src/game/Action/PathSearch.h, Game/PathfinderThread.h,
 // Game/Map.h) and the bodies are their members:
@@ -27,6 +26,7 @@
 #include "Action/exe_bodies.h"
 #include "Action/PathSearch.h"
 #include "Action/PathAvl.h"
+#include "Action/grid_search.h"   // GRIDSEARCH: the bucket grid search Run runs
 #include "Game/PathfinderThread.h"
 #include "Game/Map.h"
 #include "Work/exe_bodies.h"          // WorkImpl_Sqrtf_132010
@@ -34,10 +34,12 @@
 #include "system/Thread.h"     // ENDGAME B.3.4b System callers
 #include "stress_harness.h"   // PFBENCH: g_pfProfOn / PfProf_* (stress harness only; one branch when off)
 #include "ext/fast_paths/fast_paths.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/FASTPATHS.md): ext.fast_paths, cases 2 and 5 below
+#include "ext/path_query_first/path_query_first.h"   // EXT SEAM (NOT RETAIL): fix.path_query_first, command 6
 #include <atomic>      // std::atomic_signal_fence (ApplyCommand case 5: retail's per-iteration reloads)
 #include <cstdint>
-#include <cstdio>    // [FLOODDIAG] diagnostic reporting
+#include <cstdio>
 #include <cstdlib>
+#include "ext/winter_ice/walk_type.h"   // EXT SEAM (NOT RETAIL, WINTERICE.md 5.2): ext.walk_on_ice, a frozen lake cell reads as type 9
 #include "ext/neighbour/shared_map.h"   // EXT SEAM: ext.neighbour, the neighbour's solid tiles (NOT RETAIL)
 
 // Ghidra decompile uses `uint`/`ushort` for the unsigned grid-index math; alias them
@@ -298,6 +300,13 @@ uint64_t GridPathSearch::FindPath(int start, int goal) {
     search.open.root = nullptr;                  // two dword stores in retail (H7)
     search.open.count = 0;
     search.sequence = 0;
+    // Row and column are carried, not divided out per neighbour (retail divides four times
+    // per neighbour; the values are the same): the expanded cell is split once per pop and
+    // the goal once per search, and Neighbour hands back the neighbour's pair, whose
+    // division by `width` gives back exactly that pair (PathSearch.h). `width` is written
+    // only by the command dispatcher (0x1400a6430), never during a search.
+    const int goalRow = goal / width;
+    const int goalCol = goal % width;
     iVar10 = Heuristic(start, goal);             // 0x1400a6030
     search.Relax(start, -1, 0, iVar10);          // 0x14001d320
     uVar13 = 0;  // d320's RAX-on-exit only ever flows to the masked (&...ff00) return below
@@ -323,6 +332,8 @@ uint64_t GridPathSearch::FindPath(int start, int goal) {
         PathSearchNode* cur = &search.nodes.data[iVar10];
         cur->openStamp = cur->openStamp + -1;
         cur->closedStamp = static_cast<int>(uVar14);
+        const int curRow = iVar10 / width;
+        const int curCol = iVar10 % width;
         iVar18 = 4;
         if (static_cast<char>(allowDiagonal) != '\0') {
             iVar18 = 8;
@@ -330,15 +341,16 @@ uint64_t GridPathSearch::FindPath(int start, int goal) {
         iVar19 = 0;
         if (iVar18 != 0) {
             do {
-                iVar11 = Neighbour(iVar10, iVar19);   // 0x1400a5ec0
+                int nbrRow = curRow;
+                int nbrCol = curCol;
+                iVar11 = Neighbour(nbrRow, nbrCol, iVar19);   // 0x1400a5ec0
                 uVar13 = static_cast<uint64_t>(static_cast<uint32_t>(iVar11));
                 if (-1 < iVar11) {
-                    iVar21 = width;
-                    uVar15 = iVar10 % iVar21 - iVar11 % iVar21;
-                    uVar14 = iVar10 / iVar21 - iVar11 / iVar21;
+                    uVar15 = curCol - nbrCol;
+                    uVar14 = curRow - nbrRow;
                     uVar16 = static_cast<int>(uVar15) >> 0x1f;
                     uVar17 = static_cast<int>(uVar14) >> 0x1f;
-                    uVar13 = static_cast<uint64_t>(cellFlags[iVar11] & 0x7f);
+                    uVar13 = static_cast<uint64_t>(cellFlags[iVar11] & GridSearch::kCellTypeMask);
                     if (((uVar15 ^ uVar16) - uVar16) + ((uVar14 ^ uVar17) - uVar17) == 1) {
                         iVar21 = stepCost[static_cast<int>(uVar13)] * 10;
                     } else {
@@ -354,9 +366,8 @@ uint64_t GridPathSearch::FindPath(int start, int goal) {
                     uVar13 = static_cast<uint64_t>(static_cast<uint>(search.generation));
                     if ((static_cast<uint>(search.nodes.data[iVar11].openStamp) != static_cast<uint>(search.generation)) ||
                         (iVar21 < search.nodes.data[iVar11].gCost)) {
-                        iVar12 = width;
-                        uVar15 = iVar11 % iVar12 - goal % iVar12;
-                        uVar16 = iVar11 / iVar12 - goal / iVar12;
+                        uVar15 = nbrCol - goalCol;
+                        uVar16 = nbrRow - goalRow;
                         uVar14 = static_cast<int>(uVar15) >> 0x1f;
                         iVar20 = (uVar15 ^ uVar14) - uVar14;
                         uVar14 = static_cast<int>(uVar16) >> 0x1f;
@@ -395,8 +406,11 @@ LAB_14001d298:
 //   cell indices into `path` (cap 0x4000), reversed (index 0 = start). Returns the
 //   path length (clamped to 0x4000). Retail's R9 (the fourth argument slot) is never
 //   read: 0x1400a6430 leaves it unset (0x1400a6558).
+// GRIDSEARCH (docs/extensions/handins/GRIDSEARCH.md): this is RETAIL'S BODY, VERBATIM,
+// over the AVL PathOpenSet, kept as RunAvl. The production Run (the name case 5 calls)
+// is below it: the same search over the bucket open set of grid_search.h.
 // ============================================================
-int GridPathSearch::Run(int start, int goal, int32_t* path) {
+int GridPathSearch::RunAvl(int start, int goal, int32_t* path) {
     PathSearchNode* lVar1;
     int iVar2;
     uint64_t uVar3;
@@ -440,6 +454,65 @@ int GridPathSearch::Run(int start, int goal, int32_t* path) {
         } while (goal != -1);
     }
     return iVar5;
+}
+
+// ============================================================
+// 0x14001ce00 — GridPathSearch::Run, FAITHFUL PERF WORK (GRIDSEARCH). The grid A* over
+// grid_search.h's bucket open set at heuristic scale 1: the same pops in the same order
+// as RunAvl above (the proof is in grid_search.cpp; unit test grid_search_test.cpp), so
+// the same path, count and return value. `search.generation` is bumped and
+// `search.sequence` / `search.open.count` are left as retail's run leaves them (the
+// PFBENCH expansion figure reads them); the node array `search.nodes` is not written:
+// nothing but RunAvl, which stamps its own generation, reads it.
+// The scratch is the searching thread's own: the pathfinder worker, or a path_workers
+// pool thread with its own grid. Inputs the bucket search does not reproduce (none in
+// retail's four movement profiles) run RunAvl instead.
+// ============================================================
+int GridPathSearch::Run(int start, int goal, int32_t* path) {
+    thread_local GridSearch::Searcher searcher;
+    GridSearch::SearchInput in;
+    in.width = width;
+    in.cellFlags = cellFlags;
+    in.stepCost = stepCost;
+    in.passableTypes = passableTypes;
+    in.allowDiagonal = allowDiagonal != 0;
+    in.manhattan = manhattan != 0;
+    in.respectBlocked = respectBlocked != 0;
+    in.start = start;
+    in.goal = goal;
+    in.heuristicScale = 1;
+    const GridSearch::SearchResult r = searcher.Run(in, path);
+    if (r.status == GridSearch::Status::Unsupported) {
+        return RunAvl(start, goal, path);
+    }
+    search.generation = search.generation + 1;
+    search.sequence = r.inserted;
+    search.open.count = r.openLeft;
+    if (g_verifyOn) {
+        VerifyRun(start, goal, r.count, path);   // NOT RETAIL: GRIDSEARCH's COMPPROF=4 shadow
+    }
+    return r.count;
+}
+
+// ============================================================
+// NOT RETAIL -- the GRIDSEARCH verification shadow (BANISHED_STRESS_COMPPROF=4,
+// g_verifyOn). Run calls it after the bucket search: rerun the same (start, goal)
+// through retail's AVL search (RunAvl, its own generation) and compare the count, every
+// path entry, `search.sequence` (relaxations) and `search.open.count` with what the
+// bucket search produced. RunAvl's stamps and tree are invisible to the next bucket
+// search (it never reads `search.nodes`; RunAvl's own entry releases the tree).
+// ============================================================
+__attribute__((noinline))
+void GridPathSearch::VerifyRun(int start, int goal, int count, const int32_t* path) {
+    const int seqFast = search.sequence;
+    const int openFast = search.open.count;
+    static thread_local int32_t ref[0x4000];
+    const int n = RunAvl(start, goal, path != nullptr ? ref : nullptr);
+    bool ok = n == count && search.sequence == seqFast && search.open.count == openFast;
+    for (int i = 0; ok && path != nullptr && i < n; ++i) {
+        ok = ref[i] == path[i];
+    }
+    StressHarness_Verify("GridSearch", ok, (static_cast<long long>(start) << 32) | static_cast<uint32_t>(goal));
 }
 
 // ============================================================
@@ -683,11 +756,12 @@ void PathfinderThread::ApplyCommand(const PathCommandArgs& cmd) {
     case 2:
         pbVar3 = &grid.cellFlags[cmd.arg1];
         if (Ext::FastPaths::Engaged()) Ext::FastPaths::NoteCellTerrain(*pbVar3, cmd.arg2);   // EXT SEAM (NOT RETAIL, docs/extensions/handins/FASTPATHS.md): ext.fast_paths' type counts
-        *pbVar3 = static_cast<uint8_t>((*pbVar3 & 0x80) | static_cast<uint8_t>(cmd.arg2));
+        *pbVar3 = static_cast<uint8_t>((*pbVar3 & GridSearch::kCellBlocked) | static_cast<uint8_t>(cmd.arg2));
         return;
     case 3:
         pbVar3 = &grid.cellFlags[cmd.arg1];
-        *pbVar3 = static_cast<uint8_t>((static_cast<uint8_t>(-(cmd.arg2 != 0)) & 0x80U) | (*pbVar3 & 0x7f));
+        *pbVar3 = static_cast<uint8_t>((static_cast<uint8_t>(-(cmd.arg2 != 0)) & GridSearch::kCellBlocked) |
+                                       (*pbVar3 & GridSearch::kCellTypeMask));
         return;
     case 4:
         iVar2 = cmd.arg2;
@@ -739,10 +813,20 @@ void PathfinderThread::ApplyCommand(const PathCommandArgs& cmd) {
                 lVar4 = lVar5;
             } while (lVar5 < iVar2);
         }
+        // [PFBENCH] e2e split: the publish stamp (stress harness only, NOT RETAIL), taken
+        // before the ready store so a late stamp cannot land on the slot's next request
+        // (review F-279).
+        if (g_pfProfOn) PfProf_Ready(slot);
         results.data[slot].ready = 1;
-        if (g_pfProfOn) PfProf_Ready(slot);   // [PFBENCH] e2e split: publish stamp (stress harness only)
         return;
     }
+    case Ext::PathQueryFirst::kCommand:
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/PATHQUERYFIRST.md): fix.path_query_first's
+        // head-of-queue query; retail queues no command 6. Apply re-enters this function as case 5, so
+        // the worker holds two 0x10000-byte path buffers at once (well inside its 2 MB stack,
+        // src/platform/common/platform_thread.h).
+        Ext::PathQueryFirst::Apply(*this, cmd);
+        return;
     }
 }
 
@@ -767,10 +851,10 @@ static void EnqueueNode(PathfinderThread* self, const PathCommandArgs& cmd) {
         self->queueTail->next = node;
         node->prev = self->queueTail;
     }
-    self->queueCount = self->queueCount + 1;
+    StoreQueueCount(&self->queueCount, LoadQueueCount(&self->queueCount) + 1);   // NOT RETAIL: atomic (pathfinder_queue_count.h)
     self->queueTail = node;
     self->lock.Unlock();
-    if ((self->_runFlags & 1) == 0) {
+    if (!self->IsWorking()) {
         self->Start();
     }
 }
@@ -859,8 +943,8 @@ PathTicket* PathfinderThread::RequestPath(PathTicket* ticket, int start, int goa
     local.arg2 = goal;
     local.arg3 = iVar1;
     // [PFBENCH] stress harness only: stamp the slot's enqueue time and the depth of the
-    // queue it lands behind (an unlocked relaxed read; the count is only reported).
-    if (g_pfProfOn) PfProf_Enqueue(iVar1, __atomic_load_n(&queueCount, __ATOMIC_RELAXED));
+    // queue it lands behind (an unlocked atomic read; the count is only reported).
+    if (g_pfProfOn) PfProf_Enqueue(iVar1, LoadQueueCount(&queueCount));
     if (runInline == 0) {
         EnqueueNode(this, local);
     } else {
@@ -983,13 +1067,14 @@ void Map::FillZone(uint32_t cell, uint16_t zone) {
         iVar13 = iVar12 * iVar4;
         iVar12 = (iVar4 + 1) * iVar12 + -1;
         if ((lVar14c->zone == 0) &&
-            ((1 << (lVar14c->terrainType & 0x1f) & 0xe1fU) != 0)) {
+            ((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(*lVar14c)) & 0x1f) & Bits(PathBits::Walk)) != 0)) {
             iVar7 = uVar8 - 1;
             uVar10 = uVar8;
             if (iVar13 <= iVar7) {
                 pbVar11 = lVar14c - 1;
                 do {
-                    if ((1 << (pbVar11->terrainType & 0x1f) & 0xe1fU) == 0) break;
+                    if ((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(*pbVar11)) & 0x1f)
+                         & Bits(PathBits::Walk)) == 0) break;
                     iVar7 = iVar7 + -1;
                     uVar10 = uVar10 - 1;
                     pbVar11 = pbVar11 - 1;
@@ -1000,7 +1085,8 @@ void Map::FillZone(uint32_t cell, uint16_t zone) {
                 pbVar11 = lVar14c + 1;
                 do {
                     uVar8 = static_cast<uint>(uVar9);
-                    if ((1 << (pbVar11->terrainType & 0x1f) & 0xe1fU) == 0) break;
+                    if ((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(*pbVar11)) & 0x1f)
+                         & Bits(PathBits::Walk)) == 0) break;
                     iVar7 = iVar7 + 1;
                     uVar8 = uVar8 + 1;
                     uVar9 = static_cast<uint64_t>(uVar8);
@@ -1029,7 +1115,8 @@ void Map::FillZone(uint32_t cell, uint16_t zone) {
                     local_res20.cell = uVar3 - size;
                     const MapCell* c = &cells.GetData()[local_res20.cell];
                     if ((c->zone == 0) &&
-                        ((1 << (c->terrainType & 0x1f) & 0xe1fU) != 0)) {
+                        ((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(*c)) & 0x1f)
+                          & Bits(PathBits::Walk)) != 0)) {
                         puVar5 = cellQueue.NewNode(&local_res20);   // 0x14001a9b0
                         if (cellQueue.tail == nullptr) {
                             cellQueue.head = puVar5;
@@ -1047,7 +1134,8 @@ void Map::FillZone(uint32_t cell, uint16_t zone) {
                     local_res20.cell = size + uVar10;
                     const MapCell* c = &cells.GetData()[local_res20.cell];
                     if ((c->zone == 0) &&
-                        ((1 << (c->terrainType & 0x1f) & 0xe1fU) != 0)) {
+                        ((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(*c)) & 0x1f)
+                          & Bits(PathBits::Walk)) != 0)) {
                         puVar5 = cellQueue.NewNode(&local_res20);   // 0x14001a9b0
                         if (cellQueue.tail == nullptr) {
                             cellQueue.head = puVar5;

@@ -1,4 +1,4 @@
-// engine/src/ui/buildui.cpp
+// src/game/Dialog/buildui.cpp
 // Clean reimplementation of BuildUI panel methods.
 //
 // BuildUI (0x50 bytes): Building info panel showing build progress.
@@ -39,7 +39,7 @@
 #include "Component/ClearAreaComponent.h"   // X::TypeId() (B.3.8 callers)
 #include "Component/RawMaterialDescription.h"   // X::TypeId() (B.3.8 callers)
 #include "Entity/ComponentEntity.h"   // X::TypeId() (B.3.8 callers)
-#include "Component/exe_bodies.h"   // B3R: WorkPlaceComponent_SetAccepting
+#include "Component/exe_bodies.h"
 #include "Component/MapComponent.h"          // B4 DLG-a: by-name reads
 #include "Component/WorkPlaceComponent.h"
 #include "Component/StorageComponent.h"
@@ -72,7 +72,7 @@ static int CountOccupiedBuildTiles_Impl(ClearAreaComponent* clearArea)
     // Find the MapComponent on the entity (FindComponent<MapComponent>, 0x140004680)
     MapComponent* bc = entityRef->FindComponent<MapComponent>();
 
-    // The footprint, read signed (the tree's int16 reads; the header says uint16):
+    // The footprint, read signed (int16):
     //   tileX0 = originX, tileY0 = originY, tileX1 = width, tileY1 = height
     int originX = (int)(int16_t)bc->tileX0;
     int originY = (int)(int16_t)bc->tileY0;
@@ -205,12 +205,11 @@ void BuildUI::OnCreated() {
         System::String zeroStr("0");
         textTotal->SetParameter(0, zeroStr);
 
-        // smComp (the site's build-material storage, found via fn_FindComponent_SM =
-        // ClearAreaComponent) can be null in standalone if that component isn't present
-        // / its type-id didn't resolve. Retail always has it; guard the deref so a
-        // partial panel (no capacity number) beats a crash.
+        // smComp (the site's build-material storage, FindComponent<ClearAreaComponent>)
+        // can be null in standalone if that component isn't present. Retail always has
+        // it; guard the deref so a partial panel (no capacity number) beats a crash.
         int capacity = smComp ? (int)smComp->clearState : 0;
-        System::String capStr = System::String::Format("%d", (uint64_t)(uint32_t)capacity);
+        System::String capStr = System::String::Format("%d", (int)(uint32_t)capacity);
         textTotal->SetParameter(1, capStr);
     }
 
@@ -259,7 +258,7 @@ void BuildUI::OnCreated() {
             int multiplier = posComp->costMultiplier;
             {
                 System::String reqStr =
-                    System::String::Format("%d", (uint64_t)(uint32_t)(entryCount * multiplier));
+                    System::String::Format("%d", (int)(uint32_t)(entryCount * multiplier));
                 rowTextTotal->SetParameter(1, reqStr);
             }
 
@@ -293,10 +292,10 @@ void BuildUI::OnCreated() {
             }
         } else if (rowIdx == resourceCount && resourceComp != nullptr) {
             // Total row: shows total required labour
-            int totalCount = resourceComp->_i30;
+            int totalCount = resourceComp->_workRequired;
             int multiplier = posComp->costMultiplier;
             System::String totStr =
-                System::String::Format("%d", (uint64_t)(uint32_t)(totalCount * multiplier));
+                System::String::Format("%d", (int)(uint32_t)(totalCount * multiplier));
             rowTextTotal->SetParameter(1, totStr);
         } else {
             // Empty row: clear text and sprite (blanks table rows beyond the material
@@ -354,13 +353,13 @@ void BuildUI::OnUpdateLayout() {
     ClearAreaComponent* smComp = entity ? entity->FindComponent<ClearAreaComponent>() : nullptr;
     // Progress/percent math below unconditionally derefs smComp (+0x48 capacity, +0x10
     // entity self-ref via CountOccupiedBuildTiles). If the build-material storage
-    // component isn't found (standalone: missing component / unresolved type-id), skip
-    // this update rather than fault. Slot4 already set an initial "0/total" display.
+    // component isn't found (standalone: missing component), skip this update rather
+    // than fault. Slot4 already set an initial "0/total" display.
     if (smComp == nullptr) return;
 
     // Check if build is complete: cost * multiplier <= laborProgress
     if (posComp != nullptr && resourceComp != nullptr) {
-        int totalRequired = resourceComp->_i30;
+        int totalRequired = resourceComp->_workRequired;
         int multiplier = posComp->costMultiplier;
         if (totalRequired * multiplier <= posComp->laborProgress) {
             return;  // Build complete, nothing to update
@@ -374,7 +373,7 @@ void BuildUI::OnUpdateLayout() {
 
     // Update header textTotal param 0 with remaining count
     {
-        System::String remStr = System::String::Format("%d", (uint64_t)remaining);
+        System::String remStr = System::String::Format("%d", (int)remaining);
         textTotal->SetParameter(0, remStr);
     }
 
@@ -423,7 +422,7 @@ void BuildUI::OnUpdateLayout() {
 
             // Update row textTotal param 0 with delivered count
             {
-                System::String delStr = System::String::Format("%d", delivered);
+                System::String delStr = System::String::Format("%d", static_cast<int>(delivered));
                 rows[i].total->SetParameter(0, delStr);
             }
 
@@ -436,13 +435,13 @@ void BuildUI::OnUpdateLayout() {
         // Update the total row (at index = rowTotal in the array)
         {
             System::String rowStr =
-                System::String::Format("%d", (uint64_t)(uint32_t)posComp->laborProgress);
+                System::String::Format("%d", (int)(uint32_t)posComp->laborProgress);
             rows[rowTotal].total->SetParameter(0, rowStr);
         }
 
         // Calculate totals for progress
         int multiplier = posComp->costMultiplier;
-        totalRequired = resourceComp->_i30 * multiplier + (int)smComp->clearState + sumCapacity;
+        totalRequired = resourceComp->_workRequired * multiplier + (int)smComp->clearState + sumCapacity;
         totalDelivered = posComp->laborProgress + sumDelivered + remaining;
     }
 
@@ -455,24 +454,23 @@ void BuildUI::OnUpdateLayout() {
 
     // Update progress bar
     progress->_currentValue = ratio;
-    System::String pctStr = System::String::Format("%d", (uint64_t)(uint32_t)percent);
+    System::String pctStr = System::String::Format("%d", (int)(uint32_t)percent);
     progress->SetProgressTextParameter(0, pctStr);
 }
 
 // Slot9: On button click (event 0x12, id 6000), toggle workplace enabled state.
 // [9] 0x1400b1ea0
-void BuildUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4,
+void BuildUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4,
                              int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     if (!SA_DialogEntityAlive(this)) return;
 
-    if (param3 == 0x12 && param4 == 6000) {
+    if (param3 == UI::EventId::Activated && param4 == 6000) {
         // Get entity at +0x28, check IsA ComponentEntity
         ComponentEntity* checkedEntity = BuildUI_Entity(_dataSource);
 
         // Find the WorkPlaceComponent on the entity. Retail (BuildUI_Update 0x1400b1ea0)
-        // calls FUN_140002e10 — the DAT_1401c80e0 (WorkPlaceComponent) finder. It must NOT
-        // be fn_FindComponent_Work: despite the name that helper is the DAT_1401c8070
-        // (StorageLocation/WorkComponent) finder, FUN_140003050.
+        // calls FUN_140002e10 — the DAT_1401c80e0 (WorkPlaceComponent) finder, not
+        // FUN_140003050, the DAT_1401c8070 (StorageLocation/WorkComponent) finder.
         WorkPlaceComponent* workplaceComp =
             checkedEntity ? checkedEntity->FindComponent<WorkPlaceComponent>() : nullptr;
 

@@ -31,17 +31,15 @@
 //     ??1TextFileStream / ??1VisitorStream                    all UEAA, all exported
 //
 // (Run against the export table, not grepped. `AEAA`/`IEAA` mean PRIVATE and
-// PROTECTED, not unexported — this DLL exports both, and
-// reference_aeaa_is_private_not_unexported.md is the lane that learned it.)
+// PROTECTED, not unexported — this DLL exports both.)
 //
-// So a caller can construct any of these by calling retail's own ctor on a
-// stack buffer. What it CANNOT do without this header is size that buffer or
+// What a caller CANNOT do without this header is size a stack buffer or
 // reach the fields the caller itself reads — and all three callers read fields
 // directly, because MSVC inlined each destructor into the caller's epilogue.
 //
 // The technique is not new here either: src/engine/save/saveload_meta.cpp
-// already stack-constructs an IO::CompressedMemoryStream this way, piecemeal
-// through exported ctors with the vtable stamped by RT_VTABLE_ONCE.
+// builds the real IO::CompressedMemoryStream on raw stack storage with
+// placement new.
 //
 // ---------------------------------------------------------------------------
 // EVERY SIZE BELOW IS MEASURED, NOT INFERRED
@@ -96,7 +94,7 @@ namespace RtIo {
 //
 //  3. ?Create@FileStream@IO@@IEAA_NAEBVFilename@System@@@Z (0x1800aa8f0)
 //     assigns the CreateFileW result into `this+0x20` through FUN_18000c200,
-//     which filesystem_openfile_probe.cpp has already identified as
+//     which filesystem_openfile.cpp has already identified as
 //     `FileInfo::operator=`, and then returns `*(int*)(this+0x20) != -1` —
 //     FileInfo::handle's documented "nothing opened" sentinel.
 //
@@ -105,9 +103,8 @@ namespace RtIo {
 //
 // THE CONSTRUCTOR LEAVES ONE FIELD UNWRITTEN. ??0FileStream (0x1800aaa10)
 // writes +0x18 q, +0x20 d, +0x28 q, +0x30 d, +0x38 q(-1), +0x40 q, +0x48 q.
-// That never touches +0x24 — which is FileInfo::_unk04, the field
-// FileSystem.h ALREADY records as "never initialised by OpenFile" and which
-// filesystem_openfile.cpp's oracle already excludes. Two unrelated
+// That never touches +0x24 — which is FileInfo::copiedUnwrittenWord, the field
+// FileSystem.h ALREADY records as "never initialised by OpenFile". Two unrelated
 // functions leave the same field alone; that agreement is the point.
 //
 // Recorded rather than zeroed: a `= {}` in a port would be a behavioural
@@ -185,7 +182,7 @@ static_assert(sizeof(FileStream) == 0x50,
 //
 // It ends at +0x38 because 0x1801554d0+0x40 == 0x180155510 ==
 // ??_7CompressedCopyFileStream@IO@@6B@ (ordinal 1407) — the same adjacency
-// argument compressedstream.cpp:725 uses to bound the table above it.
+// argument compressedstream.cpp:373 uses to bound the table above it.
 //
 // DECLARED AS A DISTINCT TYPE ANYWAY, not a typedef, because the vtable it
 // carries is a different pointer and a caller that stamps the wrong one gets a
@@ -334,16 +331,16 @@ static_assert(sizeof(CompressedFileStream) == 0xb8,
 struct TextFileStream {
     FileStream base;             // +0x00
     int32_t    objectVersion;    // +0x50
-    int32_t    _unk54;           // +0x54 — never written by either ctor
+    int32_t    _pad54;           // +0x54 — never written by either ctor
     char*      objectName;       // +0x58  System::String, refcounted
     char*      objectType;       // +0x60  System::String, refcounted
     int32_t    requestedFormat;  // +0x68  ctor: 6
     int32_t    activeEncoding;   // +0x6c  ctor: 6 — the BOM selector
     void*      buffer;           // +0x70  owned, bare MemFree
-    void*      _unk78;           // +0x78  zeroed by the ctor, never freed
+    void*      bufferSizeAndCursor;           // +0x78  zeroed by the ctor, never freed
 };
 static_assert(offsetof(RtIo::TextFileStream, base) == 0x0, "TextFileStream::base");
-static_assert(offsetof(RtIo::TextFileStream, _unk54) == 0x54, "TextFileStream::_unk54");
+static_assert(offsetof(RtIo::TextFileStream, _pad54) == 0x54, "TextFileStream::_pad54");
 static_assert(offsetof(TextFileStream, objectVersion)   == 0x50,
               "??0TextFileStream 0x1800ba55d writes +0x50 = 0; SetObject writes the version there");
 static_assert(offsetof(TextFileStream, objectName)      == 0x58,
@@ -460,16 +457,12 @@ namespace IO {
 // ---------------------------------------------------------------------------
 // IO::FileStream — vtable 0x180154960, 8 slots, 0x50 bytes.
 // ---------------------------------------------------------------------------
-// ABSTRACT: slot 0 (0x18000c090) is left PURE because its body is the
-// by-address registration at file_stream.cpp, filling slot 0 of the live minted
-// table (rt_data_mint_tables.inc:2423), and nothing holds a `FileStream` by
-// value. `IO::BinaryFileStream` is the one that must be concrete.
 class FileStream : public Stream {
 public:
     // ENDGAME B.3.9 IO -- ??0FileStream@IO@@QEAA@XZ 0x1800aaa10, eleven
     // stores and nothing else (no encoding): the Stream base, `_filename`
     // null, then the FileInfo's handle -1, size/cursor (one qword) 0,
-    // baseOffset 0, both names null, winHandle -1. FileInfo::_unk04 (+0x24)
+    // baseOffset 0, both names null, winHandle -1. FileInfo::copiedUnwrittenWord (+0x24)
     // and the padding at +0x34 are NOT written -- a `= {}` would be a
     // divergence. B.4 Z LAST IO: the FileInfo's stores (1800a8243..1800a8268)
     // are its own default ctor, run as the member's construction after
@@ -601,21 +594,16 @@ static_assert(offsetof(FileStream, _file) ==
 // `OpenWithFormat` is what makes slot 8 unmistakable at a glance.
 //
 // Slot 1 is FileStream's `GetSource` (0x1800aab50), also inherited and NOT
-// overridden, so this class overrides seven of the ten and adds two.
+// overridden, so this class overrides six of the ten and adds two.
 //
-// ⚠ ITS CONSTRUCTION SITE IS NOT IN THIS BLOCK'S FILE SET. `External::SaveText`
-// stack-builds one — `RtIo::TextFileStream ts;` at
-// src/engine/io/external_savetext.cpp:286, with a real ctor door at
-// :299 and an independent re-stamp at :362. That file is not block 4's, which
-// is exactly why section 4.3's "no real constructors" is non-negotiable here:
-// a C++ constructor would swap the table under an object built elsewhere.
-// ABSTRACT (slot 0 pure, body registered by RT_DELDTOR row 41 in
-// deleting_dtor.cpp) because nothing holds a `TextFileStream` by value.
+// ITS CONSTRUCTION SITE: `External::SaveText` (src/engine/io/external_savetext.cpp)
+// builds one with the constructor below on raw stack storage and ends it with a
+// qualified `~TextFileStream()`.
 //
 // ---------------------------------------------------------------------------
-// +0x78 IS TWO int32s, NOT THE POD'S `void* _unk78`
+// +0x78 IS TWO int32s, NOT THE POD'S `void* bufferSizeAndCursor`
 // ---------------------------------------------------------------------------
-// The `RtIo::TextFileStream` POD above models +0x78 as `void* _unk78`, "zeroed
+// The `RtIo::TextFileStream` POD above models +0x78 as `void* bufferSizeAndCursor`, "zeroed
 // by the ctor, never freed", and text_file_stream.cpp reached the two real
 // fields through explicit offsets rather than edit that POD — deliberately, so
 // the disagreement stayed visible at the point of use. The CLASS resolves it,
@@ -657,7 +645,7 @@ public:
     // System@@W4Format@Text@4@@Z`. Named `OpenWithFormat`, not `Open`: see the
     // banner. It is the body that INSTALLS `_buffer`, and it CLOSES the file
     // before returning, which is why `Read` never touches the handle.
-    virtual bool OpenWithFormat(const System::Filename& path, int32_t format);
+    virtual bool OpenWithFormat(const System::Filename& path, Text::Format format);
 
     // slot 9  +0x48  0x1800ba940 — `(Filename const&, Text::Format,
     // Text::Format)`. THE LAST TWO ARGUMENTS ARE BOTH FORMATS: the mangled
@@ -665,7 +653,7 @@ public:
     // `MOV [RCX+0x68],R8D ; MOV [RCX+0x6c],R9D` stores both as DWORDS, which a
     // `Filename const&` in R9 could not be.
     virtual bool Create(const System::Filename& path,
-                        int32_t requestedFormat, int32_t activeEncoding);
+                        Text::Format requestedFormat, Text::Format activeEncoding);
 
     // ---- the 0x80 bytes, at retail's offsets -------------------------------
     int32_t _objectVersion;    // +0x50  ?GetObjectVersion@ is `MOV EAX,[RCX+0x50]`
@@ -677,9 +665,9 @@ public:
     // own ~Strings, reverse declaration order, after the body.
     System::String _objectName;  // +0x58  ?GetObjectName@ LEAs it
     System::String _objectType;  // +0x60  ?GetObjectType@ LEAs it
-    int32_t _requestedFormat;  // +0x68  ctor: 6 ("detect from the data")
-    int32_t _activeEncoding;   // +0x6c  ctor: 6 — THE BOM SELECTOR
-    uint8_t* _buffer;          // +0x70  owned, bare MemFree in the dtor door (the transcoded bytes OpenWithFormat installs)
+    Text::Format _requestedFormat;  // +0x68  ctor: Text::Format::Detect (6)
+    Text::Format _activeEncoding;   // +0x6c  ctor: Text::Format::Detect (6) — THE BOM SELECTOR
+    uint8_t* _buffer;          // +0x70  owned, bare MemFree in the dtor (the transcoded bytes OpenWithFormat installs)
     int32_t _bufSize;          // +0x78  bytes in _buffer — see the banner
     int32_t _bufCursor;        // +0x7c  position IN _buffer
 };
@@ -725,13 +713,10 @@ static_assert(offsetof(TextFileStream, _bufCursor) == 0x7c,
 // overridden, so this class overrides exactly slots 2..6 and adds nothing.
 // The table is bounded by a STRING: the qword at 0x180155a58 is "External".
 //
-// ⚠ ITS CONSTRUCTION SITE IS ITS OWN PORTED CTOR (0x1800bb090,
-// iobase_vtables.cpp), which does the base->derived vptr restamp by hand
-// against `RT_DATA_SLOT("??_7VisitorStream@IO@@6B@")`. Section 4.3: that ctor
-// does NOT convert, and `??_7VisitorStream@` is additionally stamped from
-// OUTSIDE src/engine/io (external_add.cpp), so its minted row stays.
-// ABSTRACT (slot 0 pure, 0x18002bf80 registered by address at
-// iobase_vtables.cpp) because nothing holds a `VisitorStream` by value.
+// ITS CONSTRUCTION SITE: `?Add@ExternalFactory@Object@@`
+// (src/engine/object/external_add.cpp) builds one with the constructor below on
+// raw stack storage and ends it with a qualified `~VisitorStream()`. The five
+// stream slot bodies are in iobase_vtables.cpp.
 //
 // DO NOT CONFUSE THIS WITH `IO::Visitor` (??_7Visitor@IO@@6B@, 0x1801558b0),
 // which is a 26-slot `ReaderWriter` subclass. VisitorStream is the Stream;
@@ -792,12 +777,12 @@ static_assert(offsetof(TextFileStream, _activeEncoding) ==
 static_assert(offsetof(TextFileStream, _buffer) ==
                   offsetof(RtIo::TextFileStream, buffer), "alias buffer");
 // The one place the class says MORE than the POD: the POD's single `void*
-// _unk78` covers the class's `_bufSize` + `_bufCursor` pair. Same eight bytes,
+// bufferSizeAndCursor` covers the class's `_bufSize` + `_bufCursor` pair. Same eight bytes,
 // and the pin is that the pair STARTS where the POD's field does.
 static_assert(offsetof(TextFileStream, _bufSize) ==
-                  offsetof(RtIo::TextFileStream, _unk78),
+                  offsetof(RtIo::TextFileStream, bufferSizeAndCursor),
               "the class's int32 pair starts at the POD's _unk78");
-static_assert(sizeof(RtIo::TextFileStream::_unk78) ==
+static_assert(sizeof(RtIo::TextFileStream::bufferSizeAndCursor) ==
                   sizeof(TextFileStream::_bufSize) + sizeof(TextFileStream::_bufCursor),
               "two int32s cover exactly the POD's one pointer-sized field");
 // B.4 Z LAST IO: the RtIo POD view holds a FileInfo, which has real special

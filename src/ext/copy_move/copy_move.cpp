@@ -718,7 +718,7 @@ void CopyMoveTool::Draw(Video::Context* context, char flag) {
 // The tool, made current the way PlayerToolManager::SelectTool does it (toolbardialog.cpp steps 3 and 8).
 // Null when the manager is locked by a tutorial step (+0x80), as SelectTool would refuse another tool.
 CopyMoveTool* Start(PlayerToolManager* manager) {
-    if (manager == nullptr || manager->field_0x80) {
+    if (manager == nullptr || manager->tutorialRestricted) {
         return nullptr;
     }
     if (manager->currentTool != nullptr) {
@@ -726,7 +726,7 @@ CopyMoveTool* Start(PlayerToolManager* manager) {
         delete manager->currentTool.Get();
         manager->currentTool = nullptr;
     }
-    manager->field_0x20 = nullptr;   // no toolbar group is active
+    manager->activeToolGroup = nullptr;   // no toolbar group is active
     void* mem = System::MemoryAllocator::MemAlloc(sizeof(CopyMoveTool), 8);   // Base's operator delete frees it
     if (mem == nullptr) {
         return nullptr;

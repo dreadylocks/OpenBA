@@ -5,7 +5,7 @@
 // Layout: DialogInstance base (0xB8), +0xB8 = sprite sheet, +0xC0 = mod index
 //
 // The mod is an RtIO::Mod (src/engine/io/Modification.h): name / author /
-// description are System::Strings, file a System::Filename, i18 / i1c the
+// description are System::Strings, file a System::Filename, version / userVersion the
 // version pair, `set` the Filename-keyed resource set, `files` the
 // Array<Filename> of the mods this one conflicts with.
 
@@ -33,7 +33,7 @@
 #include <utility>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "system/Configuration.h"   // B3R: System::Configuration::GetVersionString
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 // ============================================================
 // File-local helper: ModDetails_StringArrayPush (FUN_14006e290)
@@ -181,10 +181,9 @@ void ModDetailsDialog::OnOpened() {
 
     // Version: "%i (%s)" with version number and version string
     {
-        // ?GetVersionString@Configuration@System@@ is a by-value static; its door
-        // placement-constructed the result over this (empty) local.
-        System::String versionStr = System::Configuration::GetVersionString((uint32_t)mod.i18, false);
-        System::String formatted = System::String::Format("%i (%s)", (uint64_t)(uint32_t)mod.i1c,
+        // ?GetVersionString@Configuration@System@@ is a by-value static.
+        System::String versionStr = System::Configuration::GetVersionString((uint32_t)mod.version, false);
+        System::String formatted = System::String::Format("%i (%s)", (int)(uint32_t)mod.userVersion,
                          versionStr._data);
         textVersion->SetParameter(0, formatted);
     }
@@ -224,8 +223,8 @@ void ModDetailsDialog::OnOpened() {
 
     if (conflictCount == 0) {
         // Hide conflict title and list when no conflicts
-        textConflictTitle->SetFlagsOnOff(1, 0);
-        textConflictList->SetFlagsOnOff(1, 0);
+        textConflictTitle->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        textConflictList->SetFlagsOnOff(UI::kElementFlagHidden, 0);
     } else {
         // Set conflict list text (DocumentTextElement)
         textConflictList->SetText(conflictResult);
@@ -348,11 +347,11 @@ void ModDetailsDialog::OpenUpdateDialog(const char* rscPath) {
 // ============================================================
 // OnElementEvent (0x14006D6A0): OnCommand — button dispatch.
 // ============================================================
-void ModDetailsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (param3 == 0x12)
+void ModDetailsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+    if (param3 == UI::EventId::Activated)
         printf("[ModDetailsDialog::OnEvent] click id=%d\n", param4);
 
-    if (param3 != 0x12)
+    if (param3 != UI::EventId::Activated)
         return;
 
     if (param4 == 0) {

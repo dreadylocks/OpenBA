@@ -1,6 +1,6 @@
 // src/game/Component/resourceproduce_creatework.cpp
-// Component vtable slot 18 (+0x90) — CreateWork — for the three food-production
-// ResourceProduceComponent subclasses.
+// Component vtable slot 18 (+0x90) — CreateWork — for the ResourceProduceComponent
+// subclasses: Fishing, Hunt, Herbalist, Forester, Market and ConsumeProduce.
 //
 // Slot 18 is `_purecall` on the ResourceProduceComponent base vtable (0x1401643f0),
 // i.e. pure virtual: every concrete subclass MUST override it. The shared state
@@ -36,7 +36,7 @@
 #include "Work/ConsumeProduce.h"
 #include "Component/MarketComponent.h"
 #include <new>
-#include "Action/exe_bodies.h"   // InteractNodeCount (0x140123070)
+#include "Action/exe_bodies.h"
 #include "Component/FishingComponent.h"
 #include "Component/HuntComponent.h"
 #include "Component/HerbalistComponent.h"
@@ -44,14 +44,13 @@
 #include "Component/ConsumeProduceComponent.h"
 #include "Component/InteractComponent.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"
 #include "Component/ComponentDescription.h"
 #include "Entity/ComponentEntity.h"
 
 // ENDGAME B.3.8 MI-B: each work is now built as its REAL class (src/game/Work/<X>.h):
-// `new (mem) X()` runs the base init and the leaf's field zeroing, calls the work's
-// *_ResolveFuncs (the reason the hand builds had to call it themselves: a work posted
-// with null helper pointers died the first time the scheduler asked it anything), and
-// the compiler stamps the class's own table; then Work::InitFromEntity is the body of
+// `new (mem) X()` runs the base init and the leaf's field zeroing, and the compiler
+// stamps the class's own table; then Work::InitFromEntity is the body of
 // the entity-seeded base ctor 0x1400f72e0 (Work_Ctor25). Same bytes as the hand build,
 // with no read-back of the Work vtable addresses (0x140161320/620/5a0/3a0/710/220).
 namespace {
@@ -113,7 +112,7 @@ W* AllocWork(int size) {
             // Zero the kind-2 slot array the ctor allocates (retail's trailing loop).
             const int cnt = work->spotStates._size;
             int32_t* slots = work->spotStates._data;
-            if (slots) for (int i = 0; i < cnt; ++i) slots[i] = 0;
+            if (slots) for (int i = 0; i < cnt; ++i) slots[i] = static_cast<int32_t>(WorkSpotState::Available);
         }
     }
     return WrapIBP(out, work);
@@ -183,7 +182,7 @@ W* AllocWork(int size) {
         StateMachineComponent* sm = entity->FindComponent<StateMachineComponent>();   // 0x140003ea0
         char st = sm->stateMachine.pendingState;
         if (st < 0) st = sm->stateMachine.currentInput;
-        if (st != 14 && !self->plantTrees && !self->cutTrees) {
+        if (st != StateByte(BuildingState::Paused) && !self->plantTrees && !self->cutTrees) {
             // retail: one word store of 0x101 over +0x50 / +0x51
             self->plantTrees = true;
             self->cutTrees = true;
@@ -193,7 +192,7 @@ W* AllocWork(int size) {
     ForesterWork* work = AllocWork<ForesterWork>(0x60);
     if (!work) return WrapIBP(out, nullptr);
 
-    // The ctor zeroes +0x48/+0x50/+0x58 and runs ForesterWork_ResolveFuncs.
+    // The ctor zeroes +0x48/+0x50/+0x58.
     new (work) ForesterWork();
     work->InitFromEntity(&entity);
 
@@ -221,7 +220,7 @@ W* AllocWork(int size) {
 
     ComponentEntity* entity = _entity.Get();
 
-    // The ctor zeroes +0x48/+0x50 and runs MarketWork_ResolveFuncs.
+    // The ctor zeroes +0x48/+0x50.
     new (work) MarketWork();
     work->InitFromEntity(&entity);
 
@@ -246,7 +245,7 @@ W* AllocWork(int size) {
 //                                                  description's CHILD list here.
 //   cpDesc   = first child whose GetTypeId == ConsumeProduceDescription (0x1401c7388)
 //   work     = ConsumeProduceAction_Ctor(MemAlloc(0x78,8), &entity,
-//                                        &cpDesc->_toolType, cpDesc->_i3c)
+//                                        &cpDesc->_messageType, cpDesc->_messageId)
 //
 // ⚠ retail dereferences cpDesc UNGUARDED after the loop — with no matching child it
 // reads [0x38] off a null and faults. That deref is left faithful: a ConsumeProduce
@@ -267,16 +266,16 @@ static ConsumeProduce* ConsumeProduceAction_Ctor(ConsumeProduce* work, Component
                                                  const int* productIdx, int second) {
     if (!work) return nullptr;
 
-    // The REAL ConsumeProduce (Work/ConsumeProduce.h): base init, its field zeroing
-    // and ConsumeProduce_ResolveFuncs; then Work_Ctor25's body; then the 4-arg ctor's
-    // own seeding below (the same stores the hand build wrote).
+    // The REAL ConsumeProduce (Work/ConsumeProduce.h): base init and its field zeroing;
+    // then Work_Ctor25's body; then the 4-arg ctor's own seeding below (the same
+    // stores the hand build wrote).
     new (work) ConsumeProduce();
     work->InitFromEntity(entity);
 
-    work->field_48 = 0;
-    work->field_4c = 0;
-    work->field_50 = productIdx ? *productIdx : 0;
-    work->field_54 = second;
+    work->_outputBlocked = 0;
+    work->_completedCycles = 0;
+    work->_notifyComponentType = productIdx ? *productIdx : 0;
+    work->_notifyMessage = second;
     // +0x58..+0x74: the two arrays' ctors (the four qword stores of 0x1400e9200).
 
     {
@@ -284,15 +283,15 @@ static ConsumeProduce* ConsumeProduceAction_Ctor(ConsumeProduce* work, Component
         if (pos) {
             const int n0 = pos->NodeCount(0);
             const int n2 = pos->NodeCount(2);
-            // 0x1400032e0 is field_58.SetSize, 0x1400021d0 is field_68.SetSize (retail
+            // 0x1400032e0 is _slotCitizens.SetSize, 0x1400021d0 is _spotStates.SetSize (retail
             // ConsumeProduceAction_Ctor calls them at 1400e92d8 / 1400e92e3). 0x1400021d0
             // leaves a grown tail as-found. Safe — the zero loop right below (retail
             // 1400e9300) writes all the slots before any is read.
-            work->field_58.SetSize(n0);
-            work->field_68.SetSize(n2);
-            const int cnt = work->field_68._size;
-            int32_t* slots = work->field_68._data;
-            if (slots) for (int i = 0; i < cnt; ++i) slots[i] = 0;
+            work->_slotCitizens.SetSize(n0);
+            work->_spotStates.SetSize(n2);
+            const int cnt = work->_spotStates._size;
+            int32_t* slots = work->_spotStates._data;
+            if (slots) for (int i = 0; i < cnt; ++i) slots[i] = static_cast<int32_t>(WorkSpotState::Available);
         }
     }
     return work;
@@ -312,9 +311,7 @@ extern "C" void ConsumeProduce_DumpRecipes(const ConsumeProduceDescription* cpDe
     const ComponentDescription* descRoot = entity->_description;
     ConsumeProduceDescription* cpDesc = nullptr;
     if (descRoot) {
-        const uint32_t want = ConsumeProduceDescription::TypeId();   // cell 0x1401c7388 (D5);
-                                                                      // TypeId_ConsumeProduceComponent
-                                                                      // is a documented misnomer.
+        const uint32_t want = ConsumeProduceDescription::TypeId();   // cell 0x1401c7388 (D5)
         const int    n   = descRoot->_subDescCount;
         Description** const arr = descRoot->_subDescs;
         for (int i = 0; i < n && arr; ++i) {
@@ -332,8 +329,8 @@ extern "C" void ConsumeProduce_DumpRecipes(const ConsumeProduceDescription* cpDe
     ConsumeProduce* obj = nullptr;
     if (mem) {
         // Faithful unguarded description read — see the note above.
-        const int first  = static_cast<int32_t>(cpDesc->_toolType);
-        const int second = cpDesc->_i3c;
+        const int first  = static_cast<int32_t>(cpDesc->_messageType);
+        const int second = cpDesc->_messageId;
         obj = ConsumeProduceAction_Ctor(mem, &entity, &first, second);
     }
 

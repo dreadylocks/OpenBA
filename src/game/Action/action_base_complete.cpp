@@ -1,20 +1,17 @@
 // src/game/Action/action_base_complete.cpp
 // Wave 3 (Action) — CompleteTask / ShowTool exe sub-helpers (closure-safe subset).
 //
-// The CompleteTask / ShowTool action .cpp files call them by name through
-// Action/exe_bodies.h (B3R); the registration (RegisterActionCompleteBatch in
-// standalone/reg_action_complete.cpp) stays for readers other blocks still have.
+// The CompleteTask / ShowTool action .cpp files call them by name: they are members of
+// WorkScheduler (Game/WorkScheduler.h) and CitizenComponent (Component/CitizenComponent.h).
 //
 // Wired (closure-safe): CompleteTask BST helpers 0x1400f8760 / 0x1400f8800 / 0x1400f8e30
 // and ShowTool 0x1401173b0 / 0x1401176e0. Each is a 1:1 port of the decompiled exe
 // helper (Ghidra); do NOT "improve" behavior.
 //
-// DEFERRED (NOT in this file): DropOffRawMaterial transfer helpers 0x1400c7570 /
-// 0x1400c7620 — their closure pulls in unregistered code sub-callees (the deep
-// create-raw-material spawn FUN_1400c78c0, MoveTo action ctor FUN_1400c9170, the
+// NOT in this file: the DropOffRawMaterial transfer helpers 0x1400c7570 / 0x1400c7620 are
+// DropOffRawMaterial::SpillAllStorage / ::Deposit (action_pf_roots_drop.cpp); a draft of
 #include "Action/exe_bodies.h"
-// task-list append FUN_1400c54e0, and an allocator dispatch slot). Drafted in
-// docs/history/notes/wave3_drafts/action_base_complete.cpp.draft; wire once that closure lands.
+// them is in docs/history/notes/wave3_drafts/action_base_complete.cpp.draft.
 //
 // B3R: every dispatch-slot and engine_funcs door this file read is a direct call now:
 // the IsDerivedFrom door is Object::IsDerivedFromNullSafe, the Time ctor slot
@@ -23,8 +20,7 @@
 
 // The runtime type headers come FIRST: they reach src/engine/volume/Volume.h,
 // whose global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()`
-// once <windows.h> has been seen (through resolve.h and this file's own
-// <windows.h> below).  ENDGAME B.3.5 batch K1.
+// once <windows.h> has been seen.  ENDGAME B.3.5 batch K1.
 #include "graphics/Geometry.h"
 #include "graphics/Mesh.h"
 #include "graphics/GraphicsMesh.h"
@@ -133,11 +129,11 @@ void WorkScheduler::TaskReassign(CitizenComponent* const* entityRef, int taskIdx
 // Walks the id tree (trees[0]) to the matching task node, then:
 //  1. For each of the 14 action-list trees (trees[1..14]), find and remove (ca60) the node
 //     whose key == taskIdx.
-//  2. Find/remove the matching node in the field_0x10 ORDER tree (key compared against the
+//  2. Find/remove the matching node in the queueOrderTree ORDER tree (key compared against the
 //     Work's +0x24 field; this tree uses the 0x28-node layout: parent@+0x08,
 //     less@+0x10, greater@+0x18 — remove via a6e0). A long-lived offset inversion here
 //     (fixed 2026-07-26) meant the order-tree node was never found.
-//  3. The Work's slot 10 (GetTarget) gives a key; look it up in the field_0x120 bucket
+//  3. The Work's slot 10 (GetTarget) gives a key; look it up in the professionBucketRoot bucket
 //     tree and remove the task's entry from that bucket (ca60).
 //  4. Work slots 9 then 8, DeletePtr the Work, then remove the task node itself (ca60).
 //
@@ -178,11 +174,11 @@ void WorkScheduler::TaskCleanup(int taskIdx) {
         }
     }
 
-    // 3. Remove from the order tree (field_0x10) keyed on the Work's +0x24 field.
+    // 3. Remove from the order tree (queueOrderTree) keyed on the Work's +0x24 field.
     {
-        // The Work's queue-order key (Work::field_24, +0x24).
-        int wantKey = task->work->field_24;
-        WorkSchedulerCountNode* n = field_0x10.root;
+        // The Work's queue-order key (Work::_queueOrder, +0x24).
+        int wantKey = task->work->_queueOrder;
+        WorkSchedulerCountNode* n = queueOrderTree.root;
         while (n != nullptr) {
             int k = n->key;
             // Retail 8e30 step: `want < nodeKey -> node+0x10`, `nodeKey < want ->
@@ -192,20 +188,20 @@ void WorkScheduler::TaskCleanup(int taskIdx) {
             } else if (k < wantKey) {
                 n = n->right;   // greater
             } else {
-                WorkBST_BSTRemove_a6e0(&field_0x10,
+                WorkBST_BSTRemove_a6e0(&queueOrderTree,
                                        n);   // 0x14001a6e0
                 break;
             }
         }
     }
 
-    // 4. Work slot 10 -> key; look it up in the field_0x120 bucket tree and remove the entry.
+    // 4. Work slot 10 -> key; look it up in the professionBucketRoot bucket tree and remove the entry.
     {
         Work* owner = task->work.Get();
         Profession* keyTmp = nullptr;
         Profession** keyPtr = owner->GetTarget(&keyTmp);   // slot 10, retslot
 
-        WorkBucketNode* node = field_0x120;
+        WorkBucketNode* node = professionBucketRoot;
         if (node != nullptr) {
             while (true) {
                 Profession* v = node->bucket.key;
@@ -260,25 +256,25 @@ void CitizenComponent::HideTool() {
     ModelComponent* model = character->modelComponent.Get();
     model->meshInstance.Detach(&meshInstance);
 
-    if (GameUpdateLoop::_singleton) {
-        Graphics::Scene* scene = GameUpdateLoop::_singleton->m_graphicsScene;
-        scene->RemoveObject(static_cast<uint32_t>(toolSceneId));
-    }
+    // 0x14011773e MOV RCX,[0x1401c3dd8]; MOV RCX,[RCX + 0x60]; CALL Scene::RemoveObject,
+    // with no test of the world.
+    Graphics::Scene* scene = GameUpdateLoop::_singleton->m_graphicsScene;
+    scene->RemoveObject(static_cast<uint32_t>(toolSceneId));
     toolId = -1;          // one qword store of -1 in retail (H7)
     toolSceneId = -1;
 }
 
 // Reimpl of Entity_impl_73b0 — show a tool mesh on the citizen.
 //   - If a tool is already shown (toolSceneId >= 0), hide it first (FUN_1401176e0).
-//   - toolId >= 0: the mesh from the citizen description's _refs table, with g_fUVScale.
+//   - toolId >= 0: the mesh from the citizen description's _tools table, with g_fUVScale.
 //   - toolId < 0: the storage's largest stack: its ModelDescription for the mesh and its
-//     RawMaterialDescription for the UV scale. (The crash-prone path the ShowTool call
-//     site deliberately guards off; ported faithfully.)
+//     RawMaterialDescription for the UV scale. (ShowTool::AbstractImpl reaches it with
+//     toolId -2, the carry path; ported faithfully.)
 //   - Set the mesh on the tool MeshInstance, write the UV-scale vector (its _color),
 //     attach it at the model's "tool" node, then add it to the scene and record the ids.
 void CitizenComponent::ShowTool(int toolId) {
     ComponentEntity* parent = _entity.Get();
-    if (((parent->_entityFlags >> 10) & 1) != 0) return;  // removed flag
+    if ((parent->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0) return;  // removed flag
 
     if (toolSceneId >= 0) HideTool();
 
@@ -348,8 +344,8 @@ void CitizenComponent::ShowTool(int toolId) {
         }
         uvScale = rawComp->_carryScale;
     } else {
-        // the mesh table of the citizen description (_refs, +0x138)
-        meshPtr = description->_refs[toolId];
+        // the mesh table of the citizen description (_tools, +0x138)
+        meshPtr = description->_tools[toolId];
         uvScale = kRdata_14017214c;   // g_fUVScale, 0x14017214c
     }
 
@@ -369,8 +365,10 @@ void CitizenComponent::ShowTool(int toolId) {
 
     // attach the tool geometry to the model's "tool" node
     // LEFT: MeshInstance::_mesh (Runtime) is an untyped ExternalPtr handle.
+    // 0x140117620 MOV RBX,[RAX + 0xe8]; 0x140117647 CALL GetNodeIndexFromName (RCX = RBX),
+    // with no test of the mesh.
     const Graphics::GraphicsMesh* graphicsMesh = model->meshInstance._mesh.Get();
-    int nodeIdx = graphicsMesh ? graphicsMesh->GetNodeIndexFromName("tool") : -1;
+    int nodeIdx = graphicsMesh->GetNodeIndexFromName("tool");
     model->meshInstance.Attach(tool, nodeIdx);
 
     // MeshInstance::Update(time=0) via slot 1, unconditionally as retail
@@ -381,19 +379,13 @@ void CitizenComponent::ShowTool(int toolId) {
         static_cast<Graphics::Geometry*>(tool)->Update(timeVal);
     }
 
-    // add to scene + record object id
-    if (GameUpdateLoop::_singleton) {
-        Graphics::Scene* scene = GameUpdateLoop::_singleton->m_graphicsScene;
-        uint32_t objId = scene->AddObject(tool);
-        this->toolId = toolId;
-        toolSceneId = static_cast<int32_t>(objId);
-        SceneWatch_Note(objId, tool, "ShowTool 0x1401173b0");
-    }
+    // add to scene + record object id (0x14011768b..0x1401176aa, no test of the world)
+    Graphics::Scene* scene = GameUpdateLoop::_singleton->m_graphicsScene;
+    uint32_t objId = scene->AddObject(tool);
+    this->toolId = toolId;
+    toolSceneId = static_cast<int32_t>(objId);
+    SceneWatch_Note(objId, tool, "ShowTool 0x1401173b0");
 }
-
-// ===========================================================================
-// B4 FORWARD: the C spellings other blocks' files still call, one line each.
-// ===========================================================================
 
 // (ActCt_TaskCleanup_8e30, the B4 FORWARD to TaskCleanup: its two callers call
 // TaskCleanup now, deleted, B4 X4-WORK.)

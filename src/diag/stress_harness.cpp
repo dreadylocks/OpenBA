@@ -2,8 +2,8 @@
 // BANISHED_STRESS — large-scale stress test + performance baseline. See stress_harness.h
 // for the knob list. Three responsibilities live here:
 //
-//   1. ENV BUNDLE (StressHarness_Init, from WinMain before anything reads env): turn the
-//      single BANISHED_STRESS=1 into the autostart/medium-map/uncapped/pinned-camera
+//   1. ENV BUNDLE: src/app/options.cpp's ApplyStressDefaults turns the single
+//      BANISHED_STRESS=1 into the autostart/medium-map/uncapped/pinned-camera
 //      configuration a baseline needs, without overriding anything the user set.
 //      The WORLD content (buildings, citizens, food) is built by starttown.cpp, which
 //      asks this module for its targets — see StartTown_StressSpawnStructures and the
@@ -22,6 +22,8 @@
 //      cbf0->ca20->c5f0->c4b0 chain a spinner click runs). Nothing is assigned by hand;
 //      after the seat everything is organic. A workplace that is not yet accepting
 //      (state-13 enter for the ResourceProduce family) is simply retried next pass.
+//      The food top-up (FoodPass) and, with --houses, the housing pass (HousePass) keep the
+//      town fed and housed the same way: the harness plays the missing player.
 //
 // Everything here is fprintf(stderr)-based so it survives the release log strip.
 #include "stress_harness.h"
@@ -39,7 +41,7 @@
 #include <vector>
 #include "Component/CitizenAIComponent.h"
 #include "Component/CitizenComponent.h"
-#include "Component/exe_bodies.h"   // AttendanceComponent_GetJobHostComponent (0x140002e10)
+#include "Component/exe_bodies.h"   // CitizenEmploy_SeatWorkers
 #include "Work/exe_bodies.h"
 #include "Entity/ComponentEntity.h"         // B4: FindComponent<T>
 #include "Entity/EntityList.h"              // B4: GameUpdateLoop::m_entityList
@@ -54,6 +56,10 @@
 #include "Component/WorkComponent.h"
 #include "Component/WorkDescription.h"
 #include "Game/PlayerToolManager.h"         // B4: GameUpdateLoop::m_toolManager
+#include "Game/PlayerController.h"          // the CSV's view columns: the camera distance
+#include "Game/WeatherSimulation.h"         // REPEATABLE: the [Stress] weather line (temperature)
+#include "video/Device.h"                   // the CSV's view columns: the back buffer size
+#include "platform_window.h"                // THE VIEW: MaximizeOnPrimaryDisplay (Opt().stressMaximize)
 #include "ext/fast_paths/fast_paths.h"      // PFBENCH: shadow mode switch (COMPPROF level 3)
 #include "Component/ModelComponent.h"       // OFFSCREEN: the character's transform / yaw
 #include "Action/MoveTo.h"                  // OFFSCREEN: the class of a character's top chain
@@ -73,12 +79,24 @@
 #include "volume/frustum_cull.h"   // FRUSTUMCULL: the scene cull counters and its COMPPROF=4 shadow hook
 #include "graphics/gather_prefetch.h"   // GATHERPF: the faithful gather's counters (the `gather` row)
 #include "graphics/skin_memo.h"    // SKINMEMO: the bone memo counters (/skin row) and its COMPPROF=4 shadow hook
+#include "graphics/pass_split.h"   // issue #253: the per-scene-group CPU split ([Stress::pipe])
+#include "ext/draw_batch/draw_batch.h"   // issue #253: the instancing batch counters (COMPPROF >= 2)
+#include "draw_batch/instance_bank.h"    // issue #253: the backend's instance cap (src/render/common)
+#include "graphics/xform_memo.h"   // XFORMMEMO: the instance-transform memo counters (/xform row) and its shadow hook
+#include "Object/type_cache.h"     // TYPECACHE: the Type() cache's COMPPROF=4 shadow hook
 #include "ext/draw_gather/draw_gather.h"   // DRAWGATHER: the [Stress::gather] counters
 #include "ext/render_pipe/render_pipe.h"   // RENDERPIPE: the [Stress::pipe] counters
+#include "graphics/stagger_hold.h"         // ext.staggered_passes: the [Stress::stagger] counters
 #include "platform/common/cpu/topology.h"             // CPULIMIT: the '# cpu' meta line
 #include "ext/walk_batch/walk_batch.h"   // WALKBATCH: the /char walkbatch row's counters
 #include "ext/spread_warmth/spread_warmth.h"   // HITCH_PFBURST: the [Stress::warmth] counters
 #include "ext/drain_split/drain_split.h"       // HITCH_DRAINSPLIT: the [Stress::drainsplit] counters
+#include "Component/HighlightComponent.h"   // P13_OVERLAP 2.8: COMPPROF=5's outline repaints (PinProvoke)
+#include "Component/MapComponent.h"         //   its targets: the outlines Repaint builds (fields, orchards)
+#include "Game/Map.h"                       // REPEATABLE: Map::pathfinder (the sim digest, the inline arm)
+#include "Game/PathfinderThread.h"          // REPEATABLE: nextToken, runInline, DrainQueue
+#include "system/Value.h"                   // REPEATABLE: System::Random (the sim digest's rng part)
+#include "Game/starttown_stress.h"          // HOUSES: the founding stress town's siting (HousePass)
 #define WIN32_LEAN_AND_MEAN
 #if defined(_WIN32)
 #include <windows.h>
@@ -179,13 +197,32 @@ void Resolve() {
             // SKINMEMO: every memo hit recomputed with the faithful GetBones, all `count` matrices compared
             SkinMemo::g_report = [](bool ok, long long detail) { StressHarness_Verify("SkinBones", ok, detail); };
             SkinMemo::g_verify = 1;
+            // XFORMMEMO: every memo hit recomputed with the virtual GetInstanceTransform, 64 bytes compared
+            XformMemo::g_report = [](bool ok, long long detail) { StressHarness_Verify("XformMemo", ok, detail); };
+            XformMemo::g_verify = 1;
+            // TYPECACHE: every cache hit asked Type() too (and every own-type narrowing IsDerivedFrom).
+            // Millions of checks a frame: a mismatch is reported at once ("TypeCache", exact), the
+            // matches as one "TypeCache/1024ok" check per 1024 (the verify lock per check would
+            // stall the run).
+            TypeCache::g_report = [](bool ok, long long detail) {
+                static std::atomic<long long> s_ok{0};
+                if (!ok) {
+                    StressHarness_Verify("TypeCache", false, detail);
+                    return;
+                }
+                if ((s_ok.fetch_add(1, std::memory_order_relaxed) & 1023) == 1023)
+                    StressHarness_Verify("TypeCache/1024ok", true, 0);
+            };
+            TypeCache::g_verify = 1;
             // DRAWSORT: the draw-item sort's shadow (retail's sort on a copy, whole arrays compared)
             DrawSort::g_report = [](bool ok, long long detail) { StressHarness_Verify("DrawItemSort", ok, detail); };
             DrawSort::g_verify = 1;
         }
         SkinMemo::g_prof = cp >= 1 ? 1 : 0;   // SKINMEMO: the /skin row's RDTSC split and the still census
+        Ext::DrawBatch::SetCounting(cp >= 2);   // issue #253: the per-shader instancing rows
     }
     g_pfProfOn   = 1;   // PFBENCH: the pathfinding columns are part of every stress row
+    PassSplit::g_on = 1;   // issue #253: the [Stress::pipe] line's per-group split
     if (Opt().stressCsv) {
         std::strncpy(s_csvPath, Opt().stressCsv, sizeof(s_csvPath) - 1);
         s_csvPath[sizeof(s_csvPath) - 1] = 0;
@@ -232,6 +269,7 @@ void PipeWindowReset() {
     s_pipeMainSum = 0; s_pipeMainN = 0;
     s_pipePacketTicks.store(0, std::memory_order_relaxed); s_pipePacketN.store(0, std::memory_order_relaxed);
     s_pipeEmitTicks.store(0, std::memory_order_relaxed);   s_pipeEmitN.store(0, std::memory_order_relaxed);
+    for (int k = 0; k < PassSplit::kSlots; ++k) PassSplit::g_ticks[k].store(0, std::memory_order_relaxed);   // issue #253
 }
 long long s_simIters = 0;
 std::vector<float> s_updSamples;   // per-Update ms, for p95
@@ -267,6 +305,9 @@ struct HitchRing {
 struct HitchCur {   // the period being accumulated
     int updates = 0; int speed = 0; int frame = 0; int markers = 0;
     double updMs = 0, drawMs = 0, harnessMs = 0; double ph[kHitchPh] = {0}; long long pf[3] = {0};
+    int pfRequests = 0;       // PATHBURST: command-5 path requests enqueued in the period (PfProf_Enqueue)
+    int pfPathDistCalls = 0;  // PATHBURST: Map::PathDistance calls in the period (PfProf_Main)
+    double seg[2] = {0};   // HITCH_TAIL: ext.render_pipe's fence / tail hooks, main thread ms
 };
 // Two classes of period, with their own rings: MainLoop::Frame draws every loop and Updates
 // only when the fixed-step accumulator has a step, so at speed 50 a draw-only period is ~1 ms
@@ -307,7 +348,8 @@ void HitchOpenCsv() {
                              "update_ms,med_update_ms,draw_ms,med_draw_ms,outside_ms,med_outside_ms,harness_ms,"
                              "ph_paircache_ms,ph_animation_ms,ph_entitylist_ms,ph_weather_ms,ph_citizenlist_ms,ph_postsim_ms,"
                              "med_paircache_ms,med_animation_ms,med_entitylist_ms,med_weather_ms,med_citizenlist_ms,med_postsim_ms,"
-                             "pf_pathdistance_ms,pf_fillzones_ms,pf_syncwait_ms,markers\n");
+                             "pf_pathdistance_ms,pf_fillzones_ms,pf_syncwait_ms,markers,pf_requests,pf_pathdistance_calls,"
+                             "fence_ms,pipe_tail_ms\n");
     std::fflush(s_hitchCsv);
 }
 // Close the period [t0, t1) (QPC): test it, log it if it is a hitch, push it into the rings.
@@ -339,9 +381,10 @@ void HitchPeriod(long long t0, long long t1) {
                              s_hCur.harnessMs);
                 for (int i = 0; i < kHitchPh; ++i) std::fprintf(s_hitchCsv, "%.3f,", s_hCur.ph[i]);
                 for (int i = 0; i < kHitchPh; ++i) std::fprintf(s_hitchCsv, "%.3f,", cls.ph[i].Median());
-                std::fprintf(s_hitchCsv, "%.3f,%.3f,%.3f,%d\n",
+                std::fprintf(s_hitchCsv, "%.3f,%.3f,%.3f,%d,%d,%d,%.3f,%.3f\n",
                              TscMs(s_hCur.pf[PF_MAIN_PATHDISTANCE]), TscMs(s_hCur.pf[PF_MAIN_FILLZONES]),
-                             TscMs(s_hCur.pf[PF_MAIN_SYNCWAIT]), s_hCur.markers);
+                             TscMs(s_hCur.pf[PF_MAIN_SYNCWAIT]), s_hCur.markers,
+                             s_hCur.pfRequests, s_hCur.pfPathDistCalls, s_hCur.seg[0], s_hCur.seg[1]);
                 std::fflush(s_hitchCsv);
             }
         }
@@ -369,8 +412,10 @@ FILE* s_compOut = nullptr;
 // worker reads it after it dequeued that command under the same lock, so the lock pair
 // orders the two. A slot past the table gets no wait sample (counted as a request).
 constexpr int kPfSlots = 8192;
-long long s_pfEnqTsc[kPfSlots];
-long long s_pfReadyTsc[kPfSlots];   // E2E SPLIT: the worker's publish stamp
+// Atomic (relaxed): a path worker reads the enqueue stamp and writes the ready
+// stamp while the main thread writes, reads and resets them (review F-279).
+std::atomic<long long> s_pfEnqTsc[kPfSlots];
+std::atomic<long long> s_pfReadyTsc[kPfSlots];   // E2E SPLIT: the worker's publish stamp
 int       s_pfEnqFrame[kPfSlots];   // E2E SPLIT: Update frame at the enqueue
 int       s_pfFrame = 0;            // E2E SPLIT: Update frames since the harness began
 // The worker's window and the main thread's e2e / queue window, under one lock taken
@@ -440,6 +485,143 @@ Census TakeCensus(GameUpdateLoop* gw) {
     }
     if (c.citizens) { c.ageMean = age / c.citizens; c.hungerMean = hunger / c.citizens; }
     return c;
+}
+
+// ── REPEATABLE: the sim-state digest (perf/README.md "Repeatable town") ─────────────
+// Two runs of one exe with one seed build the same town only if this digest agrees row by row.
+// Four parts, so a mismatch says WHAT differs first: the world Random's whole state (every draw
+// of the sim and of the audio scene advances it), the entity count, the path requests made so
+// far (the pathfinder's token counter), and every citizen's vitals, action-stack depth and
+// position (float bits). Nothing here is a pointer value: addresses differ run to run.
+// The cost is one pass over the citizens plus 2.5 KB of Random state: once per CSV row, or
+// every BANISHED_STRESS_HASH frames when the bisecting line is asked for.
+struct SimHash {
+    uint64_t rng = 0, ent = 0, pf = 0, cit = 0;
+    int pop = 0;
+    uint64_t All() const {
+        uint64_t h = rng;
+        h = h * 0x100000001b3ULL ^ ent;
+        h = h * 0x100000001b3ULL ^ pf;
+        h = h * 0x100000001b3ULL ^ cit;
+        return h;
+    }
+};
+
+struct Fnv {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    void Bytes(const void* p, size_t n) {
+        const unsigned char* b = static_cast<const unsigned char*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 0x100000001b3ULL;
+        }
+    }
+    void U32(uint32_t v) { Bytes(&v, sizeof(v)); }
+    void F32(float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, sizeof(u));
+        U32(u);
+    }
+};
+
+SimHash TakeSimHash(GameUpdateLoop* gw) {
+    SimHash s;
+    if (!Readable(gw)) return s;
+    if (Readable(gw->m_random)) {
+        Fnv f;
+        f.Bytes(gw->m_random, sizeof(System::Random));
+        s.rng = f.h;
+    }
+    if (Readable(gw->m_entityList)) {
+        Fnv f;
+        f.U32(static_cast<uint32_t>(gw->m_entityList->masterArray._size));
+        s.ent = f.h;
+    }
+    Map* map = gw->m_game;
+    if (Readable(map) && Readable(map->pathfinder)) {
+        Fnv f;
+        f.U32(static_cast<uint32_t>(map->pathfinder->nextToken));
+        f.U32(static_cast<uint32_t>(map->pathfinder->results.size));
+        s.pf = f.h;
+    }
+    CitizenBehavior* town = gw->m_citizenList;
+    if (!Readable(town)) return s;
+    Object::InternalPtr<CitizenComponent>* arr = town->citizens._data;
+    const int n = town->citizens._size;
+    if (!arr || n <= 0 || n > 100000) return s;
+    Fnv f;
+    for (int i = 0; i < n; ++i) {
+        CitizenComponent* cz = arr[i].Get();
+        if (!Readable(cz)) {
+            f.U32(0xffffffffu);
+            continue;
+        }
+        ++s.pop;
+        f.F32(cz->age);
+        f.F32(cz->hunger);
+        f.F32(cz->health);
+        f.F32(cz->happiness);
+        CharacterComponent* ch = cz->character.Get();
+        if (!Readable(ch)) continue;
+        f.U32(static_cast<uint32_t>(ch->actionStack.current));
+        ModelComponent* mc = ch->modelComponent.Get();
+        if (!Readable(mc)) continue;
+        f.F32(mc->transform.translation.x);
+        f.F32(mc->transform.translation.y);
+        f.F32(mc->transform.translation.z);
+    }
+    s.cit = f.h;
+    return s;
+}
+
+// REPEATABLE: BANISHED_STRESS_PATH_INLINE (tools/stress_run.sh --inline-paths). Retail's pathfinder
+// answers on a worker thread and a mover polls the ready byte every sim tick (MoveTo::Execute
+// 0x1400c8570), so the tick a path lands on is the worker's wall-clock race against the sim:
+// at speed 50 one Update runs 50 ticks in a few ms and the worker finishes somewhere inside
+// them. Retail's own runInline byte (+0x5c, never set by retail: the ctor stores 0) makes every
+// enqueuer apply its command at once on the calling thread; the harness sets it on the first
+// Update of each world after draining what the load queued, so a path is ready on the tick
+// after it was asked for, in every run. The searches then cost main-thread time (the pf_search
+// columns say how much); the game itself never sets the byte. This removes the worker race only:
+// the update order (UpdateOrderLine below) still differs run to run, so the towns still drift.
+GameUpdateLoop* s_inlineWorld = nullptr;
+void PathInlineArm(GameUpdateLoop* gw) {
+    if (!Opt().stressPathInline || gw == nullptr || gw == s_inlineWorld) return;
+    Map* map = gw->m_game;
+    if (map == nullptr || map->pathfinder == nullptr) return;
+    s_inlineWorld = gw;
+    PathfinderThread* pf = map->pathfinder;
+    pf->DrainQueue();   // the load's queued commands applied, the worker finished
+    pf->runInline = 1;
+    std::fprintf(stderr, "[Stress] path requests inline: worker drained, "
+                         "runInline set, %d requests so far\n", pf->nextToken - 1);
+}
+
+// REPEATABLE: the second source, which the harness cannot remove. EntityList's update tree
+// (+0x68) is a Set<ComponentEntity*> ordered by ADDRESS, as retail's is, so the order in which
+// the entities tick, and so which citizen receives which draw of the world Random, follows where
+// the allocator put them; that differs run to run. One line per world before its first tick
+// (BANISHED_STRESS_HASH only): the digest of the entity ids taken in address order and the first
+// sixteen of them. Two runs with different `order` lines tick their towns in different orders.
+GameUpdateLoop* s_orderWorld = nullptr;
+void UpdateOrderLine(GameUpdateLoop* gw) {
+    if (gw == nullptr || gw == s_orderWorld || gw->m_entityList == nullptr) return;
+    s_orderWorld = gw;
+    EntityList* el = gw->m_entityList;
+    std::vector<std::pair<uintptr_t, int>> order;
+    order.reserve(static_cast<size_t>(el->masterArray._size));
+    for (int i = 0; i < el->masterArray._size; ++i) {
+        ComponentEntity* e = el->masterArray._data[i].Get();
+        if (e != nullptr)
+            order.push_back({reinterpret_cast<uintptr_t>(e), e->_entityId});   // CAST-OK: ptr_int
+    }
+    std::sort(order.begin(), order.end());
+    Fnv f;
+    for (const auto& p : order) f.U32(static_cast<uint32_t>(p.second));
+    std::fprintf(stderr, "[Stress::hash] frame=0 entities=%zu order=%016llx first ids in address order:",
+                 order.size(), static_cast<unsigned long long>(f.h));
+    for (size_t i = 0; i < order.size() && i < 16; ++i) std::fprintf(stderr, " %d", order[i].second);
+    std::fprintf(stderr, "\n");
 }
 
 #if defined(_WIN32)
@@ -620,7 +802,7 @@ void LogHomeLoss(CitizenComponent* cz, const char* where) {
                          "partner258=%p ring260=%p elder208=%p target228=%p depth=%d\n",
                  s_worldFrame, where, (void*)cz, Readable(name) ? name : "?",
                  cz->age, adultAge, cz->hunger,
-                 (int32_t)cz->field_0xB0, cz->statusFlags,
+                 static_cast<int32_t>(cz->lastErrand), cz->statusFlags,
                  cz->happinessFlags,
                  prof,
                  (void*)cz->workplace.Get(), (void*)cz->spouse.Get(),
@@ -785,6 +967,36 @@ void CharProfReport(FILE* o) {
                      (double)bCalls / n, interCalls > 0 ? 100.0 * (double)bCalls / (double)interCalls : 0.0,
                      TscMs(bTicks) / n, bNs, (double)(fullCalls > 0 ? fullCalls : 0) / n, fullNs,
                      savedMs, elMs > 0 ? 100.0 * savedMs / elMs : 0.0);
+        // The decline census (walk_batch.h Census): every intermediate character tick the
+        // batched walk saw, by the exit of its decision, then the node types behind the
+        // not-a-lone-MoveTo exits (walk = of which the chain is char_prof.h's walk class).
+        long long all = 0;
+        for (int i = 0; i < Ext::WalkBatch::kCensusCount; ++i) all += Ext::WalkBatch::g_census[i];
+        if (all > 0) {
+            std::fprintf(o, "[COMPPROF]   /char walkbatch census (ticks/frame, %% of %.1f):", (double)all / n);
+            for (int i = 0; i < Ext::WalkBatch::kCensusCount; ++i) {
+                const long long c = Ext::WalkBatch::g_census[i];
+                if (c == 0) continue;
+                std::fprintf(o, "  %s %.1f (%.1f%%)", Ext::WalkBatch::CensusName(i), (double)c / n,
+                             100.0 * (double)c / (double)all);
+            }
+            std::fprintf(o, "\n");
+            Ext::WalkBatch::CensusTypeRow rows[Ext::WalkBatch::kCensusTypeMax];
+            const int nr = Ext::WalkBatch::g_censusTypeCount;
+            for (int i = 0; i < nr; ++i) rows[i] = Ext::WalkBatch::g_censusTypes[i];
+            std::sort(rows, rows + nr, [](const Ext::WalkBatch::CensusTypeRow& a,
+                                          const Ext::WalkBatch::CensusTypeRow& b) { return a.ticks > b.ticks; });
+            for (int k = 0; k < nr && k < 16; ++k) {
+                const char* nm = ::Object::GetTypeNameById(rows[k].typeId);
+                std::fprintf(o, "[COMPPROF]   /char walkbatch decline %-10s %-26s ticks/frame=%8.1f (%5.1f%%)  walk-class %5.1f%%\n",
+                             Ext::WalkBatch::CensusName(rows[k].why), nm && nm[0] ? nm : "?",
+                             (double)rows[k].ticks / n, 100.0 * (double)rows[k].ticks / (double)all,
+                             100.0 * (double)rows[k].walkChain / (double)rows[k].ticks);
+            }
+            if (Ext::WalkBatch::g_censusTypeOverflow)
+                std::fprintf(o, "[COMPPROF]   /char walkbatch decline overflow %lld\n",
+                             Ext::WalkBatch::g_censusTypeOverflow);
+        }
     }
     // The node types that decided the class, by time (top 14).
     int idx[CharProf::kMaxNodes];
@@ -898,6 +1110,21 @@ void SkinMemoReport(FILE* o) {
                  hitMs, g_hits ? 1e6 * TscMs((long long)g_hitTicks) / (double)g_hits : 0.0,
                  savedMs);
 }
+// XFORMMEMO (graphics/xform_memo.h, issue #253): the instance transforms the instancing loops asked
+// for inside Renderer::Draw, how many the memo answered, the distinct keys and evictions.
+void XformMemoReport(FILE* o) {
+    using namespace XformMemo;
+    if (g_calls == 0 && g_declines == 0) return;
+    const double n = (double)s_interval;
+    std::fprintf(o, "[COMPPROF]   /xform instance-transform memo (XFORMMEMO) requests/frame=%8.1f hits=%8.1f (%5.1f%%) "
+                    "keys/frame=%8.1f evictions/frame=%.1f declines/frame=%.1f\n",
+                 (double)g_calls / n, (double)g_hits / n, g_calls ? 100.0 * (double)g_hits / (double)g_calls : 0.0,
+                 (double)g_misses / n, (double)g_evictions / n, (double)g_declines / n);
+}
+void XformMemoReset() {
+    using namespace XformMemo;
+    g_calls = g_hits = g_misses = g_evictions = g_declines = 0;
+}
 void SkinMemoReset() {
     using namespace SkinMemo;
     g_calls = g_callsInstanced = g_hits = g_hitsInstanced = g_misses = g_missesInstanced = 0;
@@ -950,38 +1177,32 @@ void DrawSortReport(FILE* o) {
     // SORTCMP's census: `plain` = keyed lists that took the plain sort, `fallback` = of
     // those, lists with a differing-_arg8 tie (keyed skeleton rerun); `groups/list` =
     // distinct 240-bit prefixes per plain list; `runs/list` = ascending runs of the key
-    // array before sorting (keyable lists, memo hits included); `same-as-last` = keyable lists whose key array
-    // hashes equal to the same buffer's previous sort; `max tie` = longest tie group;
-    // `arg8>1` = items that can open an instancing batch; `shadow byte-only` =
+    // array before sorting (keyable lists that were sorted: memo hits not included); `max tie` = longest
+    // tie group; `arg8>1` = items that can open an instancing batch; `shadow byte-only` =
     // COMPPROF=4 lists consumer-equal to retail but not byte-equal (a harmless tie
-    // permutation).
+    // permutation). (The repeat census, `same-as-last` and the memo line's `census raw / masked`,
+    // closed with SORTMEMO and is removed: it hashed every list twice per frame.)
     std::fprintf(o, "[COMPPROF]   draw sort/cmp: plain=%.1f fallback=%.2f /frame  groups/list=%.0f  runs/list=%.0f  "
-                    "same-as-last=%.1f%% (%.1f checked/frame)  max tie=%llu  arg8>1 items/frame=%.0f  "
-                    "shadow byte-only=%.2f /frame\n",
+                    "max tie=%llu  arg8>1 items/frame=%.0f  shadow byte-only=%.2f /frame\n",
                  (double)c.plainLists / n, (double)c.fallbacks / n,
                  c.plainLists ? (double)c.groups / (double)c.plainLists : 0.0,
                  c.keyable ? (double)c.runs / (double)c.keyable : 0.0,
-                 c.repeatChecks ? 100.0 * (double)c.repeatHits / (double)c.repeatChecks : 0.0,
-                 (double)c.repeatChecks / n, (unsigned long long)c.maxTie, (double)c.instItems / n,
+                 (unsigned long long)c.maxTie, (double)c.instItems / n,
                  (double)c.shadowBytes / n);
-    // SORTMEMO. The census (whatever kSortMemo says; over the same `checked` lists as
-    // `same-as-last`): `raw` = lists whose 56 bytes per item all hash equal to the same
-    // buffer's previous sort, `masked` = equal outside the two pad dwords (the memo's
-    // ceiling: a raw repeat is a memcpy hit, a masked-only one a permutation hit). The
-    // memo (kSortMemo, lists >= 32): `hit` = byte-equal input, stored output copied;
+    // SORTMEMO. The memo (kSortMemo, lists >= 32): `hit` = byte-equal input, stored output copied;
     // `pad-hit` = equal but for the pads, stored permutation applied; `miss` = an entry
-    // was there and the input differed; `new` = no entry for the buffer; `stores` =
-    // entries written after a sort; `full` = misses not stored (table full); `cmp` = MB of
-    // fresh input compared per frame (each side); `stored` = MB written into entries per
-    // frame; `entries` / `held` = the table at the end of the window. All 0 with the
-    // switch off except the census.
-    std::fprintf(o, "[COMPPROF]   draw sort/memo: census raw=%.1f%% masked=%.1f%%  memo hit=%.1f pad-hit=%.1f "
-                    "miss=%.1f new=%.2f stores=%.1f full=%.2f /frame  cmp=%.2f MB/frame  stored=%.2f MB/frame  "
-                    "entries=%llu held=%.1f MB\n",
-                 c.repeatChecks ? 100.0 * (double)c.repeatRaw / (double)c.repeatChecks : 0.0,
-                 c.repeatChecks ? 100.0 * (double)c.repeatMasked / (double)c.repeatChecks : 0.0,
+    // was there and the input differed; `new` = no entry for the buffer; `skip` = MEMOBACKOFF's
+    // sorts of a buffer in its back-off (memo untouched), `refresh` = the back-off's last sort
+    // (stored, not compared); `stores` = entries written after a sort; `full` = misses not stored
+    // (table full); `cmp` = MB of fresh input compared per frame (each side); `stored` = MB written
+    // into entries per frame; `entries` / `held` = the table at the end of the window. All 0 with
+    // the switch off.
+    std::fprintf(o, "[COMPPROF]   draw sort/memo: memo hit=%.1f pad-hit=%.1f "
+                    "miss=%.1f new=%.2f skip=%.1f refresh=%.2f stores=%.1f full=%.2f /frame  cmp=%.2f MB/frame  "
+                    "stored=%.2f MB/frame  entries=%llu held=%.1f MB\n",
                  (double)c.memoHits / n, (double)c.memoPadHits / n, (double)c.memoMisses / n,
-                 (double)c.memoNew / n, (double)c.memoStores / n, (double)c.memoFull / n,
+                 (double)c.memoNew / n, (double)c.memoSkips / n, (double)c.memoRefreshes / n,
+                 (double)c.memoStores / n, (double)c.memoFull / n,
                  (double)c.memoCompared / n / 1048576.0, (double)c.memoStored / n / 1048576.0,
                  (unsigned long long)c.memoEntries, (double)c.memoHeld / 1048576.0);
 }
@@ -989,14 +1210,63 @@ void DrawSortReport(FILE* o) {
 // GATHERPF: per DRAW frame of the window. `visible` = slot-3 dispatches (the visible list),
 // `draw items` = Renderer::AddDrawItem appends (every caller; all of them are reached from
 // the gather's dispatch).
+//
+// Issue #253: the same counts by the group's shader (main = 0, shadow = 1, refl = 2, other),
+// and MeshInstance::AddDrawItems' LOD pick: `multi` = calls on a mesh with more than one
+// detail level, `fallback` = those past the last switch distance (retail draws level 0),
+// `lists L0/L1/L2/L3+` = triangle lists queued per chosen level. The LOD and draw-item
+// counts cover both gathers; `visible` is the faithful walk's (ext.draw_gather's split is
+// on its [Stress::gather] line).
 void GatherReport(FILE* o) {
     const double n = s_interval > 0 ? (double)s_interval : 1.0;
+    uint64_t visible = 0;
+    uint64_t items   = 0;
+    for (int s = 0; s < kGatherShaderSlots; ++s) {
+        visible += g_gatherSlots[s].visible;
+        items += g_gatherSlots[s].drawItems;
+    }
     std::fprintf(o, "[COMPPROF]   gather (faithful walk): visible/frame=%.0f  draw items appended/frame=%.0f "
                     "(%.2f/visible)  passes/frame=%.2f\n",
-                 (double)g_gatherVisible / n,
-                 (double)g_gatherDrawItems / n,
-                 g_gatherVisible ? (double)g_gatherDrawItems / (double)g_gatherVisible : 0.0,
+                 (double)visible / n,
+                 (double)items / n,
+                 visible ? (double)items / (double)visible : 0.0,
                  (double)g_frustumCullPasses / n);
+    static const char* const kShaderNames[kGatherShaderSlots] = { "main", "shadow", "refl", "other" };
+    for (int s = 0; s < kGatherShaderSlots; ++s) {
+        const GatherSlotCounters& c = g_gatherSlots[s];
+        const uint64_t  multi = c.lodMulti;
+        const uint64_t* lv    = c.lodLevelItems;
+        std::fprintf(o, "[COMPPROF]   gather/%-6s visible/frame=%.0f  draw items/frame=%.0f  lod: multi/frame=%.0f "
+                        "fallback/frame=%.0f (%.1f%%)  lists/frame L0=%.0f L1=%.0f L2=%.0f L3+=%.0f\n",
+                     kShaderNames[s], (double)c.visible / n, (double)c.drawItems / n,
+                     (double)multi / n, (double)c.lodFallback / n,
+                     multi ? 100.0 * (double)c.lodFallback / (double)multi : 0.0,
+                     (double)lv[0] / n, (double)lv[1] / n, (double)lv[2] / n, (double)lv[3] / n);
+    }
+    // Issue #253: ext.draw_batch's instancing batches by shader (counted at COMPPROF >= 2,
+    // per draw frame of the window): `singles` = items with _arg8 <= 1, `batches` /
+    // `instances` = the _arg8 > 1 batches and the items they drew, `size` = batches of 1 /
+    // 2-8 / 9-32 / 33+, `ended by` = what closed each batch (`seam`: a wide batch stopped at a
+    // retail cut it may not cross), `at cap 52/104/208/988` = the batches the same lists take
+    // at those caps (wide batches, batch_fill.h; the backend's own cap is `cap`).
+    Ext::DrawBatch::BatchCounters bc[Ext::DrawBatch::kBatchShaderSlots];
+    Ext::DrawBatch::TakeWindow(bc);
+    for (int s = 0; s < Ext::DrawBatch::kBatchShaderSlots; ++s) {
+        const Ext::DrawBatch::BatchCounters& b = bc[s];
+        if (b.lists == 0) continue;
+        std::fprintf(o, "[COMPPROF]   draw batch/%-6s lists/frame=%.1f  singles=%.0f  batches=%.0f  instances=%.0f "
+                        "(%.1f/batch)  size 1/2-8/9-32/33+=%.0f/%.0f/%.0f/%.0f  ended by end/cap/instance/arg5/"
+                        "userData/arg10/seam=%.0f/%.0f/%.0f/%.0f/%.0f/%.0f/%.0f  cap=%d  at cap 52/104/208/988="
+                        "%.0f/%.0f/%.0f/%.0f\n",
+                     kShaderNames[s], (double)b.lists / n, (double)b.singles / n, (double)b.batches / n,
+                     (double)b.instances / n, b.batches ? (double)b.instances / (double)b.batches : 0.0,
+                     (double)b.sizes[0] / n, (double)b.sizes[1] / n, (double)b.sizes[2] / n, (double)b.sizes[3] / n,
+                     (double)b.breaks[0] / n, (double)b.breaks[1] / n, (double)b.breaks[2] / n,
+                     (double)b.breaks[3] / n, (double)b.breaks[4] / n, (double)b.breaks[5] / n,
+                     (double)b.breaks[6] / n, InstanceBank::Cap(),
+                     (double)b.wideSim[0] / n, (double)b.wideSim[1] / n, (double)b.wideSim[2] / n,
+                     (double)b.wideSim[3] / n);
+    }
 }
 
 void CompProfReport(int frame) {
@@ -1071,6 +1341,7 @@ void CompProfReport(int frame) {
         StillTerrainReport(o);
         PartReport(o);
         SkinMemoReport(o);
+        XformMemoReport(o);
         std::fflush(o);
     }
     s_charWin.Reset();
@@ -1078,13 +1349,16 @@ void CompProfReport(int frame) {
     s_tzWin.Reset(); s_tzEpoch0 = StillTerrain::g_epoch; s_tzFloor0 = StillTerrain::g_floor;
     s_partWin.Reset();
     SkinMemoReset();
+    XformMemoReset();
     Ext::WalkBatch::g_profTicks = 0; Ext::WalkBatch::g_profCalls = 0;   // WALKBATCH: the /char walkbatch row's window
+    Ext::WalkBatch::CensusReset();
     for (int i = 0; i < kCompSlots; ++i) { s_comp[i].ticks = 0; s_comp[i].calls = 0; }
     g_elProfDrainTicks = g_elProfPreTicks = g_elProfTreeTicks = g_elProfBucketTicks = 0;
     g_elProfTreeNodes = g_elProfBucketVisits = g_elProfBucketTicked = 0;
     g_frustumCullBoxes = g_frustumCullPasses = 0;
     for (int s = 0; s < kFrustumCullSiteCount; ++s) g_frustumCullSiteBoxes[s] = g_frustumCullSiteCalls[s] = 0;   // CULLROUTE
-    g_gatherVisible = g_gatherDrawItems = 0;   // GATHERPF
+    for (int s = 0; s < kGatherShaderSlots; ++s)   // GATHERPF (split by shader, issue #253)
+        g_gatherSlots[s] = GatherSlotCounters{};
 }
 
 // ── staffing pass ────────────────────────────────────────────────────────────
@@ -1102,7 +1376,7 @@ void StaffPass(GameUpdateLoop* gw, int worldFrame) {
     if (!arr || n <= 0) return;
 
     // 0x140002e10 = FindComponent_WorkPlace, 0x140003050 = FindComponent_Work (both
-    // Ghidra-misnamed; see reference_misnamed_component_finders): the two
+    // Ghidra-misnamed): the two
     // ComponentEntity::FindComponent<T> instances, called by name.
 
     struct Need { Profession* prof; int want; int have; int buildings; };
@@ -1111,7 +1385,7 @@ void StaffPass(GameUpdateLoop* gw, int worldFrame) {
     for (int i = 0; i < n; ++i) {
         ComponentEntity* ent = arr[i].Get();
         if (!ent) continue;
-        if (ent->_entityFlags & 0x400) continue;   // removed (+0x40)
+        if (ent->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) continue;   // removed (+0x40)
         WorkPlaceComponent* wpc = ent->FindComponent<WorkPlaceComponent>();   // 0x140002e10
         if (!wpc) continue;
         Profession* const prof = wpc->profession;   // +0x48
@@ -1126,10 +1400,17 @@ void StaffPass(GameUpdateLoop* gw, int worldFrame) {
             const Description* baseDesc = wc->_description;
             const WorkDescription* wd = static_cast<const WorkDescription*>(baseDesc);
             if (wd) {
-                const int dflt = wd->_i24;   // +0x24
-                const int mx   = wd->_i2c;   // +0x2c
+                const int dflt = wd->_defaultWorkers;   // +0x24
+                const int mx   = wd->_maxWorkerCount;   // +0x2c
                 want = dflt > 0 ? dflt : 1;
                 if (mx > 0 && want > mx) want = mx;
+                // --full-staff (Opt().stressFullStaff): the panel spinner's "+" pressed up to the
+                // template's maximum (WorkPlaceUI::AdjustJobCount -> SetMaxWorkers 0x14012fb00,
+                // which only writes the capacity when it grows), then seat that many.
+                if (Opt().stressFullStaff && mx > want) {
+                    if (wc->workState < mx) wpc->SetMaxWorkers(mx);
+                    want = mx;
+                }
             }
             // Effective capacity as the panel enforces it (workComp+0x30), when computed.
             const int cap = wc->workState;
@@ -1179,7 +1460,7 @@ int EdibleUnits(const StorageComponent* sc) {
     for (int i = 0; i < sc->storageSlots._size; ++i) {
         const StorageComponent::Item& it = sc->storageSlots._data[i];
         const RawMaterialDescription* rm = RawMatOf(it._resource);
-        if (rm && (rm->_flags & 0x20)) n += it._count;
+        if (rm && (rm->_flags & RawMaterialFlags::Edible)) n += it._count;
     }
     return n;
 }
@@ -1188,14 +1469,71 @@ int EdibleUnits(const StorageComponent* sc) {
 void UniqueStorageLocations(CitizenBehavior* townMgr, std::vector<StorageComponent*>& out) {
     out.clear();
     std::vector<ComponentEntity*> seen;
-    const int nLoc = townMgr->field_0x00._size;
+    const int nLoc = townMgr->storageLocations._size;
     for (int i = 0; i < nLoc; ++i) {
-        ComponentEntity* e = townMgr->field_0x00._data[i].Get();
-        if (!e || (e->_entityFlags & 0x400)) continue;
+        ComponentEntity* e = townMgr->storageLocations._data[i].Get();
+        if (!e || (e->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) continue;
         if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
         seen.push_back(e);
         StorageComponent* sc = e->FindComponent<StorageComponent>();
         if (sc) out.push_back(sc);
+    }
+}
+
+// ── P13_OVERLAP 2.8 (BANISHED_STRESS_COMPPROF=5, Opt().stressPinProvoke): the resource-pin race ──
+// ext.render_pipe's snapshot shares a HighlightComponent's outline EdgeMesh raw. Here, at the
+// step's start (StressHarness_UpdateBegin), up to kPinTargets entities whose outline Repaint
+// BUILDS (a MapComponent and no per-variant mesh: fields, orchards) are outlined and repainted
+// every frame: each Repaint deletes the mesh the packet in flight drew (a rebuild), so with the
+// steps claimed beside its emit the free lands in the window the pin guards (the [Stress::pin]
+// line counts the waits). Every kPinDeselectPeriod frames the first target is deselected for one
+// frame instead (Repaint with the flag clear: the free without a rebuild, a click elsewhere).
+// The entity-removal free (~HighlightComponent) is not provoked: a direct QueueDestroy skips the
+// building's deconstruction states and leaves its other scene objects dangling. This CHANGES the
+// town: never a timing or a sim-identity run.
+constexpr int kPinFirst          = 900;   // the town is built and staffed
+constexpr int kPinTargets        = 8;
+constexpr int kPinDeselectPeriod = 300;
+std::vector<const HighlightComponent*> s_pinSkip;   // entities whose Repaint built no outline (identities only)
+long long s_pinRepaints = 0, s_pinDeselects = 0;
+
+bool PinTargetModelless(ComponentEntity* e) {
+    ModelComponent* model = e->FindComponent<ModelComponent>();
+    return model == nullptr || model->meshGroup < 0 || model->meshIndex < 0;   // Repaint's build branch
+}
+
+void PinProvoke(GameUpdateLoop* gw, int worldFrame) {
+    if (worldFrame < kPinFirst) return;
+    EntityList* el = gw->m_entityList;
+    if (!el) return;
+    Object::InternalPtr<ComponentEntity>* arr = el->masterArray._data;
+    const int n = el->masterArray._size;
+    if (!arr || n <= 0) return;
+    const bool deselect = (worldFrame - kPinFirst) % kPinDeselectPeriod == kPinDeselectPeriod / 2;
+    int found = 0;
+    for (int i = 0; i < n && found < kPinTargets; ++i) {
+        ComponentEntity* e = arr[i].Get();
+        if (!e || (e->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) continue;
+        HighlightComponent* hc = e->FindComponent<HighlightComponent>();
+        if (!hc || !e->FindComponent<MapComponent>() || !PinTargetModelless(e)) continue;
+        if (std::find(s_pinSkip.begin(), s_pinSkip.end(), hc) != s_pinSkip.end()) continue;
+        if (deselect && found == 0 && hc->outlineMesh != nullptr) {
+            hc->highlightFlag = 0;
+            hc->Repaint();   // frees the outline the packet in flight drew, builds none
+            ++s_pinDeselects;
+            ++found;
+            continue;
+        }
+        hc->highlightFlag = 1;
+        hc->Repaint();   // frees the outline the packet in flight drew, builds the next
+        ++s_pinRepaints;
+        if (hc->outlineMesh == nullptr) {   // the description has no mask material: no outline here
+            hc->highlightFlag = 0;
+            hc->Repaint();
+            s_pinSkip.push_back(hc);
+            continue;
+        }
+        ++found;
     }
 }
 
@@ -1214,7 +1552,7 @@ void FoodCensus(GameUpdateLoop* gw, int worldFrame) {
         const int f = EdibleUnits(sc);
         const int used = sc->QueryCount();
         locFood += f; locUsed += used; locCap += sc->capacity;
-        if ((sc->rawMaterialFlags & 0x20) && dl < (int)sizeof(detail) - 40)
+        if ((sc->rawMaterialFlags & RawMaterialFlags::Edible) && dl < (int)sizeof(detail) - 40)
             dl += std::snprintf(detail + dl, sizeof(detail) - dl, " %d/%d/%d", f, used, sc->capacity);
     }
     int houseN = 0, houseFood = 0, houseEmpty = 0, allFood = 0;
@@ -1222,7 +1560,7 @@ void FoodCensus(GameUpdateLoop* gw, int worldFrame) {
     const int n = el->masterArray._size;
     for (int i = 0; i < n; ++i) {
         ComponentEntity* e = arr[i].Get();
-        if (!e || (e->_entityFlags & 0x400)) continue;
+        if (!e || (e->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) continue;
         StorageComponent* sc = e->FindComponent<StorageComponent>();
         if (!sc) continue;
         const int f = EdibleUnits(sc);
@@ -1269,10 +1607,10 @@ void FoodPass(GameUpdateLoop* gw) {
     if (deficit <= 0) return;
 
     std::vector<ComponentDescription*> foods;
-    for (int t = 0; t < townMgr->field_0x110._size; ++t) {
-        ComponentDescription* tmpl = townMgr->field_0x110._data[t];
+    for (int t = 0; t < townMgr->knownRawMaterials._size; ++t) {
+        ComponentDescription* tmpl = townMgr->knownRawMaterials._data[t];
         const RawMaterialDescription* rm = RawMatOf(tmpl);
-        if (rm && (rm->_flags & 0x20)) foods.push_back(tmpl);
+        if (rm && (rm->_flags & RawMaterialFlags::Edible)) foods.push_back(tmpl);
     }
     if (foods.empty()) return;
 
@@ -1301,6 +1639,128 @@ void FoodPass(GameUpdateLoop* gw) {
     if (deficit > 0) ++s_foodShort;
 }
 
+// ── housing pass (Opt().stressHouses, tools/stress_run.sh --houses) ──────────
+// The stress town never builds: its houses are the founding ones, so the children who grow
+// up stay with a parent, and every one of them runs CitizenComponent::FindHome (a loop over
+// every citizen, then every residence) on each idle update for the rest of the run. Like
+// FoodPass, the harness plays the missing player: every kHousePeriod world frames it counts
+// the households FindHome would move and, for those no free household slot is waiting for,
+// places COMPLETED houses through the founding stress town's own siting
+// (StressTown::Siting::PlaceHouse, starttown_stress.h: the same wood / stone alternation,
+// instant-build placement, 1-tile lanes, learned doors and pocket flood, plus a live-world
+// test: no resource, crop or walker on a footprint cell). The citizens move in by themselves.
+//
+// "Waiting" is CitizenComponent::Update's own gate for its FindHome calls
+// (citizencomponent.cpp, the adult section after the child / student test), minus the
+// transient idle test (the action stack empty):
+//   * an adult (age >= description->adultAge) out of school with NO home, or with a home and
+//     a parent (a grown child in a parent's house): FindHome(&slot, home == null);
+//   * a household in a residence of more than one household slot (the hostel): the
+//     shared-home re-search FindHome(&slot, false), which moves it to a free single house.
+// Free = an empty household slot of a single-household residence (what both calls take).
+constexpr int kHouseFirst      = 600;   // world frame of the first pass (the staffing pass's first)
+constexpr int kHousePeriod     = 300;   // world frames between passes
+constexpr int kHouseMaxPerPass = 32;    // houses one pass places at most
+
+struct HouseNeed {
+    int noHome = 0;       // adults out of school with no home
+    int withParent = 0;   // adults out of school housed with a parent
+    int shared = 0;       // households in a multi-household residence
+    int freeSlots = 0;    // empty household slots of single-household residences
+    int Waiting() const { return noHome + withParent + shared; }
+};
+
+HouseNeed CountHouseNeed(CitizenBehavior* townMgr) {
+    HouseNeed need;
+    const int nCit = townMgr->citizens._size;
+    for (int i = 0; i < nCit; ++i) {
+        CitizenComponent* c = townMgr->citizens._data[i].Get();
+        if (!c || !c->description) continue;
+        if (c->age < c->description->adultAge || c->school != nullptr) continue;
+        if (c->home == nullptr) {
+            ++need.noHome;
+        } else if (c->_parent != nullptr) {
+            ++need.withParent;
+        }
+    }
+    const int nRes = townMgr->residences._size;
+    for (int i = 0; i < nRes; ++i) {
+        ComponentEntity* e = townMgr->residences._data[i].Get();
+        if (!e || (e->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) continue;
+        ResidenceComponent* rc = e->FindComponent<ResidenceComponent>();
+        if (!rc) continue;
+        const int slots = rc->residentSlots._size;
+        for (int s = 0; s < slots; ++s) {
+            const bool empty = rc->residentSlots[s]._size < 1;
+            if (slots == 1 && empty) ++need.freeSlots;
+            if (slots > 1 && !empty) ++need.shared;
+        }
+    }
+    return need;
+}
+
+// Window counters (reset by HouseReport) and totals.
+int s_housePasses = 0, s_housePlaced = 0, s_housePlacedWin = 0;
+int s_houseNoSite = 0, s_houseNoSiteWin = 0, s_housePlaceNullWin = 0;
+int s_houseRejWin[5] = {0};   // unworkable, live, unreachable, door, pocket (candidate footprints)
+double s_houseMsWin = 0.0;
+
+void HousePass(GameUpdateLoop* gw) {
+    CitizenBehavior* townMgr = gw->m_citizenList;
+    StressTown::Siting* st = StressTown::Current();
+    if (!townMgr || !st) return;
+    const HouseNeed need = CountHouseNeed(townMgr);
+    const int deficit = std::min(need.Waiting() - need.freeSlots, kHouseMaxPerPass);
+    if (deficit <= 0) return;
+    const long long t0 = QpcNow();
+    st->log = false;   // counted here, one line per CSV row
+    st->BeginPass();
+    const int r0[5] = { st->rejUnworkable, st->rejLive, st->reachRejects, st->rejDoor, st->rejPocket };
+    int placed = 0;
+    for (int i = 0; i < deficit; ++i) {
+        if (st->PlaceHouse()) {
+            ++placed;
+            continue;
+        }
+        if (st->lastFail == StressTown::Fail::PlaceNull) {
+            ++s_housePlaceNullWin;
+            continue;
+        }
+        ++s_houseNoSite;   // no free footprint (or the template did not resolve): stop this pass
+        ++s_houseNoSiteWin;
+        break;
+    }
+    const int r1[5] = { st->rejUnworkable, st->rejLive, st->reachRejects, st->rejDoor, st->rejPocket };
+    for (int k = 0; k < 5; ++k) s_houseRejWin[k] += r1[k] - r0[k];
+    ++s_housePasses;
+    s_housePlaced += placed;
+    s_housePlacedWin += placed;
+    s_houseMsWin += QpcMs(QpcNow() - t0);
+}
+
+// One [Stress::house] line per CSV row, with or without the pass (the census is read-only):
+// the households FindHome would move, the free slots, and the pass's window.
+void HouseReport(GameUpdateLoop* gw, int worldFrame) {
+    CitizenBehavior* townMgr = gw->m_citizenList;
+    if (!townMgr) return;
+    const HouseNeed need = CountHouseNeed(townMgr);
+    std::fprintf(stderr, "[Stress::house] worldFrame=%d pass=%s citizens=%d waiting=%d (noHome=%d withParent=%d "
+                         "shared=%d) freeSlots=%d residences=%d | placed=%d (total %d, passes %d) "
+                         "noSite=%d (total %d) placeNull=%d rejects unworkable=%d live=%d unreachable=%d "
+                         "door=%d pocket=%d ms=%.1f\n",
+                 worldFrame, Opt().stressHouses ? "on" : "off", townMgr->citizens._size, need.Waiting(),
+                 need.noHome, need.withParent, need.shared, need.freeSlots, townMgr->residences._size,
+                 s_housePlacedWin, s_housePlaced, s_housePasses, s_houseNoSiteWin, s_houseNoSite,
+                 s_housePlaceNullWin, s_houseRejWin[0], s_houseRejWin[1], s_houseRejWin[2], s_houseRejWin[3],
+                 s_houseRejWin[4], s_houseMsWin);
+    std::fflush(stderr);
+    s_housePlacedWin = 0;
+    s_houseNoSiteWin = 0;
+    s_housePlaceNullWin = 0;
+    for (int& r : s_houseRejWin) r = 0;
+    s_houseMsWin = 0.0;
+}
+
 // ── CSV row ──────────────────────────────────────────────────────────────────
 void OpenCsv() {
     if (s_csv) return;
@@ -1327,6 +1787,13 @@ void OpenCsv() {
         Cpu::Describe(Cpu::Get(), cpu, sizeof(cpu));
         std::fprintf(s_csv, "# cpu %s\n", cpu);
     }
+    // REPEATABLE: stress_report.py reads this line to say whether two runs CAN build one town.
+    std::fprintf(s_csv, "# paths %s\n", Opt().stressPathInline ? "inline (searched on the main thread; no worker race)"
+                                                                : "async (retail's worker: arrival follows wall-clock time)");
+    // HOUSES: stress_report.py's WORKLOAD block says so when two compared runs differ in it.
+    std::fprintf(s_csv, "# houses %s\n", Opt().stressHouses ? "on (the harness housing pass places houses for FindHome's waiting households)"
+                                                            : "off (the founding houses only)");
+    if (Opt().stressFullStaff) std::fprintf(s_csv, "# staff full (every workplace seated to its _maxWorkerCount)\n");
     std::fprintf(s_csv, "wall_s,world,frame,speed,sim_iters,fps,frame_ms_mean,frame_ms_p95,"
                         "update_ms_mean,update_ms_p95,update_ms_per_iter,draw_ms_mean,"
                         "ph_paircache_ms,ph_animation_ms,ph_entitylist_ms,ph_weather_ms,"
@@ -1347,7 +1814,15 @@ void OpenCsv() {
                         "pipe_wait_us,pipe_latency_us,"
                         // HITCH (perf/README.md "Hitches"): appended. The window's longest
                         // Draw-to-Draw period and its hitch count / worst / summed excess.
-                        "frame_ms_max,hitch_n,hitch_excess_max_ms,hitch_excess_sum_ms\n");
+                        "frame_ms_max,hitch_n,hitch_excess_max_ms,hitch_excess_sum_ms,"
+                        // REPEATABLE (perf/README.md "Repeatable town"): appended. The sim
+                        // digest at the row (two runs built the same town while it agrees)
+                        // and its rng part (the first to split when a draw moves).
+                        "sim_hash,sim_hash_rng,"
+                        // THE VIEW at the row, appended: the camera distance and the back buffer.
+                        // A run whose window was not maximized, or whose pin had not applied,
+                        // draws and culls a different scene; the report can tell from these.
+                        "cam_dist,view_w,view_h\n");
     std::fflush(s_csv);
 }
 
@@ -1385,6 +1860,34 @@ static void EntityCensus(GameUpdateLoop* gw, int frame) {
         std::fprintf(stderr, "[Census]   %6d  %s + %s\n", kinds[i].count, kinds[i].a ? kinds[i].a : "?", kinds[i].b ? kinds[i].b : "?");
 }
 
+// THE VIEW (Opt().stressMaximize, tools/stress_run.sh; --no-maximize turns it off): once per
+// process, when the town's world first ticks, the windowed game window is maximised on the
+// primary display. Without it the view is whatever settings.cfg's VideoWindow* rect and an outside
+// window manager made of the new window (PowerToys FancyZones maximised it on the active monitor
+// in about half the runs of 2026-11-18 and left it at the persisted 2528 x 1345 in the rest). The
+// WM_SIZE this makes reaches Video::Device::SizeWindow, and the next frame resizes the swap chain,
+// before the first CSV row. One line says what the window became; the CSV's view_w / view_h
+// columns stay the per-row check.
+void MaximizeView() {
+    static bool s_done = false;
+    if (!Opt().stressMaximize || s_done) return;
+    s_done = true;
+    ::Video::Device* dev = ::Video::Device::_singleton;
+    if (dev == nullptr) return;
+    Platform::Rect before;
+    Platform::Window::GetClientRect(dev->windowHandle, &before);
+    Platform::Rect display;
+    const bool ok = Platform::Window::MaximizeOnPrimaryDisplay(dev->windowHandle, &display);
+    Platform::Rect after;
+    Platform::Window::GetClientRect(dev->windowHandle, &after);
+    std::fprintf(stderr, "[Stress] view: maximize %s, client %dx%d -> %dx%d on display (%d,%d %dx%d)\n",
+                 ok ? "applied" : "NOT applied (hidden, fullscreen or refused)",
+                 before.right - before.left, before.bottom - before.top,
+                 after.right - after.left, after.bottom - after.top,
+                 display.left, display.top, display.right - display.left, display.bottom - display.top);
+    std::fflush(stderr);
+}
+
 void EmitRow(GameUpdateLoop* gul, int frame) {
     s_hCur.markers |= kHmRow;   // HITCH: the harness's own row work lands in this period
     if (g_compProfOn >= 1) EntityCensus(GameUpdateLoop::_singleton, frame);
@@ -1398,7 +1901,7 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
     int speed = 0;
     {
         PlayerToolManager* eui = gul->m_toolManager;                    // +0x120
-        if (eui && eui->paused == 0) speed = eui->field_0x34;            // +0x30 / +0x34
+        if (eui && eui->paused == 0) speed = eui->gameSpeed;            // +0x30 / +0x34
     }
     const double fps = windowS > 0 ? s_drawN / windowS : 0.0;
     const double updMean = s_updN ? s_updMsSum / s_updN : 0.0;
@@ -1418,6 +1921,13 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
     // RENDERPIPE-1: the hand-off waits (us per draw frame of the window) and the packet
     // latency (hand-off -> Present done, mean us); 0 in the sequential split.
     const Ext::RenderPipe::Counters rp = Ext::RenderPipe::TakeWindow();
+    // Issue #253: the per-scene-group split, ms per pipelined frame (pass 1) and per emit.
+    double split[PassSplit::kSlots];
+    for (int k = 0; k < PassSplit::kSlots; ++k) {
+        const double ms = QpcMs(PassSplit::g_ticks[k].exchange(0, std::memory_order_relaxed));
+        const int    per = k < PassSplit::kP2Shadow ? s_pipeMainN : pipeEmitN;
+        split[k] = per > 0 ? ms / per : 0.0;
+    }
     const double pipeWaitUs    = s_drawN ? static_cast<double>(rp.waitUs) / s_drawN : 0.0;
     const double pipeLatencyUs = rp.latencyN ? static_cast<double>(rp.latencyUs) / rp.latencyN : 0.0;
     double frameMean = 0;
@@ -1433,6 +1943,13 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
     for (int i = 0; i < phN; ++i) ph[i] /= (s_updN ? s_updN : 1);
 
     Census c = TakeCensus(gw);
+    const SimHash sim = TakeSimHash(gw);   // REPEATABLE: the sim_hash columns
+    // THE VIEW columns: what the camera and the window were at this row.
+    const PlayerController* viewPc = GameUpdateLoop::_singleton->m_playerController;
+    const ::Video::Device* viewDev = ::Video::Device::_singleton;
+    const double viewDist = viewPc != nullptr ? static_cast<double>(viewPc->distance) : 0.0;
+    const int viewW = viewDev != nullptr ? viewDev->backBufferWidth : 0;
+    const int viewH = viewDev != nullptr ? viewDev->backBufferHeight : 0;
     double ws = 0, priv = 0; MemoryMB(&ws, &priv);
 
     // PFBENCH: take the window (one lock), fold in the main-thread brackets, summarise.
@@ -1467,7 +1984,8 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
                             "%.4f,%.4f,%.4f,"
                             "%.4f,%.4f,%.4f,"
                             "%.1f,%.1f,"
-                            "%.3f,%d,%.3f,%.3f\n",
+                            "%.3f,%d,%.3f,%.3f,"
+                            "%016llx,%016llx,%.1f,%d,%d\n",
                      pf.requests, pf.reqPerSimS, pf.searchUsP50, pf.searchUsP95, pf.searchUsMax,
                      pf.expandedMean, pf.expandedP95, pf.waitUsP50, pf.waitUsP95, pf.queueMax,
                      pf.fail, pf.workerBusyPct, pf.lenMean, pf.e2eUsP50, pf.e2eUsP95,
@@ -1477,7 +1995,9 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
                      pf.syncWaitMs, pf.pathDistanceMs, pf.fillZonesMs,
                      pipeMain, pipePacket, pipeEmit,
                      pipeWaitUs, pipeLatencyUs,
-                     s_hWinMax, s_hWinN, s_hWinExcessMax, s_hWinExcessSum);
+                     s_hWinMax, s_hWinN, s_hWinExcessMax, s_hWinExcessSum,
+                     static_cast<unsigned long long>(sim.All()), static_cast<unsigned long long>(sim.rng),
+                     viewDist, viewW, viewH);
         std::fflush(s_csv);
     }
     if (HitchOn()) {
@@ -1509,10 +2029,15 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
         if (Ext::DrawGather::Installed() || g.gathers != 0) {
             const double df = s_drawN > 0 ? static_cast<double>(s_drawN) : 1.0;
             std::fprintf(stderr, "[Stress::gather] draw_gather=%d per frame: gathers=%.1f nodes=%.0f visible=%.0f "
-                                 "geoTouched=%.0f (%.1f%% of nodes) refreshes=%.1f cleans=%.1f | window: logged=%llu rebuilds=%llu\n",
+                                 "(main/shadow/refl/other %.0f/%.0f/%.0f/%.0f) "
+                                 "geoTouched=%.0f (%.1f%% of nodes) refreshes=%.1f cleans=%.1f "
+                                 "fused walks/served/unused %.2f/%.2f/%.2f | window: logged=%llu rebuilds=%llu\n",
                          Ext::DrawGather::Installed() ? 1 : 0, g.gathers / df, g.nodesTested / df, g.visible / df,
+                         g.visibleByShader[0] / df, g.visibleByShader[1] / df, g.visibleByShader[2] / df,
+                         g.visibleByShader[3] / df,
                          g.geoTouched / df, g.nodesTested ? 100.0 * g.geoTouched / g.nodesTested : 0.0,
                          g.refreshes / df, g.cleans / df,
+                         g.fusedWalks / df, g.fusedServed / df, g.fusedUnused / df,   // issue #253 (FUSED)
                          static_cast<unsigned long long>(g.logged), static_cast<unsigned long long>(g.rebuilds));
         }
         // CULLPAR (ext.gather_threads, docs/extensions/handins/CULLPAR.md): the parallel walk's
@@ -1527,16 +2052,30 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
                          Ext::DrawGather::ParallelHelpers(), g.parWakes / df, g.parPasses / df, g.parTasks / df,
                          g.parTasks / pp, g.parTasks ? 100.0 * g.parHelper / g.parTasks : 0.0,
                          waitUs / df, waitUs / pp, static_cast<unsigned long long>(g.parSideGrew));
+            // DISPATCHPAR (issue #253): the fused gather's two dispatches as pool tasks.
+            const double dp = g.dispatchPar ? static_cast<double>(g.dispatchPar) : 1.0;
+            std::fprintf(stderr, "[Stress::gather] dispatch_par per frame: fused=%.2f helperTasks=%.2f (of 2/fused) "
+                                 "cuts=%.1f joinWait=%.1fus (%.2fus/fused) | window: stale=%llu\n",
+                         g.dispatchPar / df, g.dispatchHelper / df, g.dispatchCuts / df,
+                         1000.0 * QpcMs(static_cast<long long>(g.dispatchWaitTicks)) / df,
+                         1000.0 * QpcMs(static_cast<long long>(g.dispatchWaitTicks)) / dp,
+                         static_cast<unsigned long long>(g.dispatchStale));
         }
     }
     // RENDERPIPE (ext.render_pipe, docs/extensions/handins/RENDERPIPE0.md): printed only
-    // while the extension is installed or counted something.
+    // while the extension is installed or counted something. The pass-1 split: with
+    // ext.gather_threads' DISPATCHPAR on, the main group's dispatch runs at the shadow gather
+    // and is counted in the shadow slot, so an A/B against it must compare total pass-1 time.
     {
         if (Ext::RenderPipe::Installed() || rp.pipelined != 0 || rp.emits != 0) {
             std::fprintf(stderr, "[Stress::pipe] render_pipe=%d thread=%d draw main=%.3fms packet=%.3fms emit=%.3fms "
                                  "(main share %.1f%%) wait=%.1fus/frame latency=%.1fus | window: pipelined=%llu "
                                  "sequential=%llu emits=%llu waits=%llu (fence %llu) recoveries=%llu "
-                                 "drains step=%llu other=%llu discarded=%llu idle writes=%llu skips=%llu\n",
+                                 "drains step=%llu other=%llu discarded=%llu idle writes=%llu skips=%llu "
+                                 "| overlap: steps=%llu snapshots=%llu refused=%llu copy=%.3fms %lluKB/packet "
+                                 "copied=%llu items=%llu reused=%llu kept=%llu /packet "
+                                 "governor=%s removable=%lldus idle=%lldus (without the copies %lldus) "
+                                 "| split pass1 main/shadow/refl=%.3f/%.3f/%.3fms emit shadow/refl/main=%.3f/%.3f/%.3fms\n",
                          Ext::RenderPipe::Installed() ? 1 : 0, Ext::RenderPipe::Threaded() ? 1 : 0,
                          pipeMain, pipePacket, pipeEmit,
                          pipeMain + pipePacket > 0 ? 100.0 * pipeMain / (pipeMain + pipePacket) : 0.0,
@@ -1546,7 +2085,86 @@ void EmitRow(GameUpdateLoop* gul, int frame) {
                          static_cast<unsigned long long>(rp.waitsFence), static_cast<unsigned long long>(rp.recoveries),
                          static_cast<unsigned long long>(rp.drainStep),
                          static_cast<unsigned long long>(rp.drainOther), static_cast<unsigned long long>(rp.discarded),
-                         static_cast<unsigned long long>(rp.idleWrites), static_cast<unsigned long long>(rp.idleSkips));
+                         static_cast<unsigned long long>(rp.idleWrites), static_cast<unsigned long long>(rp.idleSkips),
+                         static_cast<unsigned long long>(rp.overlapped), static_cast<unsigned long long>(rp.snapshots),
+                         static_cast<unsigned long long>(rp.refused),
+                         rp.snapshots > 0 ? static_cast<double>(rp.snapshotUs) / 1000.0 / static_cast<double>(rp.snapshots) : 0.0,
+                         static_cast<unsigned long long>(rp.snapshots > 0 ? rp.snapshotKB / rp.snapshots : 0),
+                         static_cast<unsigned long long>(rp.snapshots > 0 ? rp.snapshotCopies / rp.snapshots : 0),
+                         static_cast<unsigned long long>(rp.snapshots > 0 ? rp.snapshotItems / rp.snapshots : 0),
+                         static_cast<unsigned long long>(rp.snapshots > 0 ? rp.snapshotReused / rp.snapshots : 0),
+                         static_cast<unsigned long long>(rp.snapshots > 0 ? rp.snapshotKept / rp.snapshots : 0),
+                         rp.governorOn ? "on" : "off", static_cast<long long>(rp.governorRemovableUs),
+                         static_cast<long long>(rp.governorIdleUs), static_cast<long long>(rp.governorIdleWithoutUs),
+                         split[PassSplit::kP1Main], split[PassSplit::kP1Shadow], split[PassSplit::kP1Refl],
+                         split[PassSplit::kP2Shadow], split[PassSplit::kP2Refl], split[PassSplit::kP2Main]);
+        }
+        // OVERLAP (ext.render_pipe, render thread only): the frame timeline on both threads, per
+        // Frame kind (step: the Frame ran fixed steps behind THE FENCE; plain: it did not) and per
+        // render-thread job. "begin" = the part of a wait the emit spent before its BeginCommands
+        // returned (the GPU's / display's pace). Periods run Frame tail to Frame tail.
+        if (Ext::RenderPipe::Threaded() && (rp.tlStepFrames != 0 || rp.tlPlainFrames != 0)) {
+            const auto per = [](uint64_t us, uint64_t n) {
+                return n > 0 ? static_cast<double>(us) / 1000.0 / static_cast<double>(n) : 0.0;
+            };
+            std::fprintf(stderr, "[Stress::overlap] step frames=%llu period=%.3fms fence=%.3fms (begin %.3f) "
+                                 "steps=%.3fms half=%.3fms | plain frames=%llu period=%.3fms half=%.3fms "
+                                 "handoff=%.3fms/frame (begin %.3f, waited %llu) | main wake=%.1fus | "
+                                 "render jobs=%llu wake=%.1fus emit=%.3fms begin=%.3fms tail=%.3fms "
+                                 "idle=%.3fms /job | gpu=%.3fms (n=%llu)\n",
+                         static_cast<unsigned long long>(rp.tlStepFrames),
+                         per(rp.tlStepPeriodUs, rp.tlStepFrames), per(rp.tlFenceUs, rp.tlStepFrames),
+                         per(rp.tlFenceBeginUs, rp.tlStepFrames), per(rp.tlStepsUs, rp.tlStepFrames),
+                         per(rp.tlHalfStepUs, rp.tlStepFrames),
+                         static_cast<unsigned long long>(rp.tlPlainFrames),
+                         per(rp.tlPlainPeriodUs, rp.tlPlainFrames), per(rp.tlHalfPlainUs, rp.tlPlainFrames),
+                         per(rp.tlHandoffUs, rp.tlPlainFrames), per(rp.tlHandoffBeginUs, rp.tlPlainFrames),
+                         static_cast<unsigned long long>(rp.tlHandoffN),
+                         1000.0 * per(rp.tlMainWakeUs, rp.tlMainWakeN),
+                         static_cast<unsigned long long>(rp.tlJobs), 1000.0 * per(rp.tlWakeUs, rp.tlJobs),
+                         per(rp.tlJobUs, rp.tlJobs), per(rp.tlBeginUs, rp.tlJobs), per(rp.tlTailUs, rp.tlJobs),
+                         per(rp.tlIdleUs, rp.tlJobs), per(rp.tlGpuUs, rp.tlGpuN),
+                         static_cast<unsigned long long>(rp.tlGpuN));
+        }
+    }
+    // SMOOTHREPLAY: ext.render_pipe's replayed frames, printed while a claim had the display clock on.
+    if (rp.replayClaims != 0) {
+        std::fprintf(stderr, "[Stress::replay] claims=%llu frames=%llu (%.2f/claim) no layer=%llu stopped=%llu "
+                             "yielded the lock=%llu tool frames=%llu gpu frame=%lldus (max %lld)\n",
+                     static_cast<unsigned long long>(rp.replayClaims),
+                     static_cast<unsigned long long>(rp.replayFrames),
+                     static_cast<double>(rp.replayFrames) / static_cast<double>(rp.replayClaims),
+                     static_cast<unsigned long long>(rp.replayNoLayer),
+                     static_cast<unsigned long long>(rp.replayStopped),
+                     static_cast<unsigned long long>(rp.replayYielded),
+                     static_cast<unsigned long long>(rp.replayTool),
+                     static_cast<long long>(rp.gpuFrameUs),   // -1: the backend does not measure it
+                     static_cast<long long>(rp.gpuFrameMaxUs));
+    }
+    // P13_OVERLAP 2.8: ext.render_pipe's resource pin (resource_pin.h), printed while it saw a free,
+    // with COMPPROF=5's own repaints and deselects (cumulative).
+    if (rp.pinChecks != 0 || Opt().stressPinProvoke) {
+        std::fprintf(stderr, "[Stress::pin] frees=%llu waits=%llu wait=%.3fms max=%.3fms timeouts=%llu | "
+                             "provoke: repaints=%lld deselects=%lld\n",
+                     static_cast<unsigned long long>(rp.pinChecks), static_cast<unsigned long long>(rp.pinWaits),
+                     static_cast<double>(rp.pinWaitUs) / 1000.0, static_cast<double>(rp.pinMaxUs) / 1000.0,
+                     static_cast<unsigned long long>(rp.pinTimeouts), s_pinRepaints, s_pinDeselects);
+    }
+    // ext.staggered_passes (issue #253, graphics/stagger_hold.h): the window's held / rendered
+    // decisions per pass. Printed only while the row counted something.
+    {
+        const Graphics::StaggerHold::Counters sc = Graphics::StaggerHold::TakeWindow();
+        const uint64_t shadowAll = sc.shadowHeld + sc.shadowRendered;
+        const uint64_t reflAll   = sc.reflectionHeld + sc.reflectionRendered;
+        if (shadowAll != 0 || reflAll != 0) {
+            std::fprintf(stderr, "[Stress::stagger] shadow held=%llu rendered=%llu (%.1f%% held) | "
+                                 "reflection held=%llu rendered=%llu (%.1f%% held)\n",
+                         static_cast<unsigned long long>(sc.shadowHeld),
+                         static_cast<unsigned long long>(sc.shadowRendered),
+                         shadowAll ? 100.0 * static_cast<double>(sc.shadowHeld) / static_cast<double>(shadowAll) : 0.0,
+                         static_cast<unsigned long long>(sc.reflectionHeld),
+                         static_cast<unsigned long long>(sc.reflectionRendered),
+                         reflAll ? 100.0 * static_cast<double>(sc.reflectionHeld) / static_cast<double>(reflAll) : 0.0);
         }
     }
     (void)frame;
@@ -1571,9 +2189,9 @@ extern "C" void StressHarness_Init() {
     // unset") now runs in src/app/options.cpp's ApplyStressDefaults(), called
     // from OptionsInit() before anything else reads the environment.
     std::fprintf(stderr, "[Stress] ENABLED citizens=%d sets=%d speed=%d frames=%d interval=%d "
-                         "foodMult=%d staff=%d compprof=%d csv=%s\n",
+                         "foodMult=%d staff=%d compprof=%d csv=%s houses=%s fullStaff=%s\n",
                  s_citizens, s_sets, s_speed, s_frames, s_interval, s_foodMult, s_staff,
-                 g_compProfOn, s_csvPath);
+                 g_compProfOn, s_csvPath, Opt().stressHouses ? "on" : "off", Opt().stressFullStaff ? "on" : "off");
     std::fflush(stderr);
 }
 
@@ -1588,8 +2206,14 @@ extern "C" void StressHarness_UpdateBegin(int frameNum) {
     if (!StressHarness_Enabled()) return;
     (void)frameNum;
     ++s_pfFrame;   // E2E SPLIT
+    PathInlineArm(GameUpdateLoop::_singleton);   // REPEATABLE: before the first sim tick, outside the timer
+    if (Opt().stressHash > 0) UpdateOrderLine(GameUpdateLoop::_singleton);   // REPEATABLE: once per world
     s_updT0 = QpcNow();
     if (!s_runT0) s_runT0 = s_updT0;
+    // P13_OVERLAP 2.8 (COMPPROF=5): at the step's start, where a claimed emit is likeliest
+    // still in its pass 2 (s_worldFrame: the previous Update's).
+    if (Opt().stressPinProvoke && GameUpdateLoop::_singleton != nullptr)
+        PinProvoke(GameUpdateLoop::_singleton, s_worldFrame);
 }
 
 extern "C" void StressHarness_UpdateEnd(GameUpdateLoop* gul, int frameNum) {
@@ -1604,7 +2228,7 @@ extern "C" void StressHarness_UpdateEnd(GameUpdateLoop* gul, int frameNum) {
     PlayerToolManager* eui = gul->m_toolManager;                        // +0x120
     int frameSpeed = 0;
     if (eui && eui->paused == 0) {                                       // +0x30
-        int spd = eui->field_0x34;                                       // +0x34
+        int spd = eui->gameSpeed;                                       // +0x34
         if (spd > 0) { s_simIters += spd; frameSpeed = spd; }
     }
     s_hCur.speed = frameSpeed;   // HITCH
@@ -1623,21 +2247,45 @@ extern "C" void StressHarness_UpdateEnd(GameUpdateLoop* gul, int frameNum) {
         s_runT0 = now; s_lastRow = 0; s_staffPasses = 0;
         s_updMsSum = s_drawMsSum = 0; s_updN = s_drawN = 0; s_simIters = 0;
         PipeWindowReset();
+        // OVERLAP: the render pipe's own window starts with the world too: its counters run from
+        // install (the menu and the load: every frame there is "sequential"), and the first row's
+        // [Stress::pipe] line counted them.
+        (void)Ext::RenderPipe::TakeWindow();
         s_updSamples.clear(); s_frameSamples.clear();
         s_simTicks = 0; s_lastGameTime = gul->m_gameTime;   // PFBENCH
         PfResetWindow();
         HitchReset(); s_hCur.markers |= kHmNewWorld;        // HITCH
         std::fprintf(stderr, "[Stress] world#%d %p first ticked at process frame %d\n",
                      s_worldNo, (void*)gw, frameNum);
+        MaximizeView();   // THE VIEW: once, before the first row
     }
     s_worldFrame = frameNum - s_worldSeenAt + 1;
+    // REPEATABLE: the town's temperature after its first Update, once per world. The ctor's
+    // noise is clock-seeded in retail (fix.stable_order: from the map seed), and at 34 F or
+    // below the weather skips a world-Random draw, so this line tells which town a run builds.
+    if (s_worldFrame == 1 && gw != nullptr && gw->m_weather != nullptr) {
+        std::fprintf(stderr, "[Stress] weather after world frame 1: %.2f F, type %d, season step %d\n",
+                     gw->m_weather->temperature, static_cast<int>(gw->m_weather->weatherType),
+                     gw->m_weather->seasonStep);
+    }
     s_hCur.frame = s_worldFrame;                               // HITCH
     if (s_worldFrame % 1800 == 0) s_hCur.markers |= kHmFrame1800;
 
     const long long harnessT0 = QpcNow();   // HITCH: the harness's own work below is not the game's
     if (gw && s_homeWatch) HomeShadowScan(gw);
+    // REPEATABLE: the bisecting digest line (BANISHED_STRESS_HASH=N, off by default), taken after
+    // the Update's sim and before the harness's own passes below touch the town.
+    if (gw && Opt().stressHash > 0 && s_worldFrame % Opt().stressHash == 0) {
+        const SimHash h = TakeSimHash(gw);
+        std::fprintf(stderr, "[Stress::hash] frame=%d all=%016llx rng=%016llx ent=%016llx pf=%016llx "
+                             "cit=%016llx pop=%d\n",
+                     s_worldFrame, static_cast<unsigned long long>(h.All()),
+                     static_cast<unsigned long long>(h.rng), static_cast<unsigned long long>(h.ent),
+                     static_cast<unsigned long long>(h.pf), static_cast<unsigned long long>(h.cit), h.pop);
+    }
     if (s_worldFrame % s_interval == 0) EmitRow(gul, frameNum);
     if (gw && s_worldFrame % s_interval == 0) FoodCensus(gw, s_worldFrame);
+    if (gw && s_worldFrame % s_interval == 0) HouseReport(gw, s_worldFrame);
     if (s_worldFrame % s_interval == 0 && Ext::SpreadWarmth::g_on) {   // HITCH_PFBURST: ext.spread_warmth, cumulative
         const Ext::SpreadWarmth::Stats& w = Ext::SpreadWarmth::GetStats();
         std::fprintf(stderr, "[Stress::warmth] frame=%d scans=%lld candidates=%lld searches=%lld maxFrameSearches=%d deferrals=%lld framesDeferring=%d maxStreak=%d budget=%d/%d\n",
@@ -1654,6 +2302,10 @@ extern "C" void StressHarness_UpdateEnd(GameUpdateLoop* gul, int frameNum) {
                      d.idleChanged);
     }
     if (gw && s_worldFrame >= kFoodFirst && (s_worldFrame - kFoodFirst) % kFoodPeriod == 0) FoodPass(gw);
+    if (Opt().stressHouses && gw && s_worldFrame >= kHouseFirst &&
+        (s_worldFrame - kHouseFirst) % kHousePeriod == 0) {
+        HousePass(gw);
+    }
 
     if (s_staff && gw && s_worldFrame >= kStaffFirst) {
         const int since = s_worldFrame - kStaffFirst;
@@ -1714,6 +2366,21 @@ extern "C" void StressHarness_PipeEmitEnd() {
     s_pipeEmitN.fetch_add(1, std::memory_order_relaxed);
     s_pipeEmitT0 = 0;
 }
+// HITCH_TAIL: main thread only (MainLoop::Frame's two ext.render_pipe hooks).
+static long long s_pipeSegT0[2] = {0, 0};
+extern "C" void StressHarness_PipeSegBegin(int seg) {
+    if (!StressHarness_Enabled() || seg < 0 || seg > 1) return;
+    s_pipeSegT0[seg] = QpcNow();
+}
+extern "C" void StressHarness_PipeSegEnd(int seg) {
+    if (!StressHarness_Enabled() || seg < 0 || seg > 1 || !s_pipeSegT0[seg]) return;
+    // The tail's Draw entry closes the previous period: only the part from that entry on
+    // is this period's (it holds the main half, already in draw_ms).
+    long long t0 = s_pipeSegT0[seg];
+    if (seg == 1 && s_lastDrawEntry > t0) t0 = s_lastDrawEntry;
+    s_hCur.seg[seg] += QpcMs(QpcNow() - t0);
+    s_pipeSegT0[seg] = 0;
+}
 
 static void CompProf_WatchBegin(Object::Base* comp, uint32_t tid) {
     if (!s_tidResolved) {
@@ -1770,7 +2437,7 @@ extern "C" void CompProf_End(int slot, long long qpcTicks) {
 
 // OFFSCREEN (char_prof.h). Token 0 = not counted, 1 = a CharacterComponent tick, 2 = the
 // ModelComponent tick of an entity that has a CharacterComponent, 3 = a StateMachineComponent
-// tick (SMMEMO's /sm row).
+// tick (SMMEMO's /sm row), 4 = a ParticleComponent tick (PARTREPEAT's /part row).
 extern "C" int CharProf_Begin(Object::Base* comp, int slot) {
     if (slot < 0) return 0;
     CharProfResolveTids();
@@ -1878,27 +2545,30 @@ extern "C" void CharProf_End(int token, long long tscTicks) {
 // ── PFBENCH hooks (stress_harness.h). Each runs only when g_pfProfOn is set. ──────
 extern "C" void PfProf_Enqueue(int slot, int queueDepth) {
     if (slot >= 0 && slot < kPfSlots) {
-        s_pfEnqTsc[slot] = CompProf_Now();
-        s_pfReadyTsc[slot] = 0;
+        s_pfEnqTsc[slot].store(CompProf_Now(), std::memory_order_relaxed);
+        s_pfReadyTsc[slot].store(0, std::memory_order_relaxed);
         s_pfEnqFrame[slot] = s_pfFrame;
     }
+    ++s_hCur.pfRequests;   // PATHBURST: per-period request count (RequestPath runs on the main thread)
     std::lock_guard<std::mutex> g(s_pfLock);
     s_pfMain.Enqueued(queueDepth);
 }
 
 // The worker's publish (ready = 1 in ApplyCommand case 5; the pool and ext.fast_paths
-// share that site). Unlocked per-slot stamp, read by PfProf_Taken on the main thread
-// after it has seen the ready byte.
+// share that site). Stamped just BEFORE the ready store, so the main thread, which
+// reads it in PfProf_Taken after it has seen the ready byte, never sees it land on
+// the slot's next request (review F-279).
 extern "C" void PfProf_Ready(int slot) {
-    if (slot >= 0 && slot < kPfSlots) s_pfReadyTsc[slot] = CompProf_Now();
+    if (slot >= 0 && slot < kPfSlots) s_pfReadyTsc[slot].store(CompProf_Now(), std::memory_order_relaxed);
 }
 
 extern "C" void PfProf_Search(int slot, long long t0, long long t1, int cells, int expanded) {
     PfStats::Request r;
     r.searchTicks = t1 - t0;
     r.waitTicks   = -1;
-    if (slot >= 0 && slot < kPfSlots && s_pfEnqTsc[slot] != 0 && t0 >= s_pfEnqTsc[slot])
-        r.waitTicks = t0 - s_pfEnqTsc[slot];
+    const long long enq = (slot >= 0 && slot < kPfSlots) ? s_pfEnqTsc[slot].load(std::memory_order_relaxed) : 0;
+    if (enq != 0 && t0 >= enq)
+        r.waitTicks = t0 - enq;
     r.expanded = expanded;
     r.cells    = cells;
     std::lock_guard<std::mutex> g(s_pfLock);
@@ -1906,15 +2576,17 @@ extern "C" void PfProf_Search(int slot, long long t0, long long t1, int cells, i
 }
 
 extern "C" void PfProf_Taken(int slot) {
-    if (slot < 0 || slot >= kPfSlots || s_pfEnqTsc[slot] == 0) return;
+    if (slot < 0 || slot >= kPfSlots) return;
+    const long long enq = s_pfEnqTsc[slot].load(std::memory_order_relaxed);
+    if (enq == 0) return;
     const long long now = CompProf_Now();
-    const long long e2e = now - s_pfEnqTsc[slot];
-    const long long ready = s_pfReadyTsc[slot];
-    const long long toReady = (ready > 0 && ready >= s_pfEnqTsc[slot]) ? ready - s_pfEnqTsc[slot] : -1;
+    const long long e2e = now - enq;
+    const long long ready = s_pfReadyTsc[slot].load(std::memory_order_relaxed);
+    const long long toReady = (ready > 0 && ready >= enq) ? ready - enq : -1;
     const long long toTaken = (ready > 0 && now >= ready) ? now - ready : -1;
     const int framesCrossed = s_pfFrame - s_pfEnqFrame[slot];
-    s_pfEnqTsc[slot] = 0;   // taken: the slot is free until its next enqueue stamps it
-    s_pfReadyTsc[slot] = 0;
+    s_pfEnqTsc[slot].store(0, std::memory_order_relaxed);   // taken: free until its next enqueue stamps it
+    s_pfReadyTsc[slot].store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(s_pfLock);
     s_pfMain.Taken(e2e);
     s_pfMain.TakenSplit(toReady, toTaken, framesCrossed);
@@ -1924,6 +2596,7 @@ extern "C" void PfProf_Main(int which, long long ticks) {
     if (which < 0 || which > PF_MAIN_SYNCWAIT || ticks <= 0) return;
     s_pfMainTicks[which].fetch_add(ticks, std::memory_order_relaxed);
     s_hCur.pf[which] += ticks;   // HITCH: main thread only (the three brackets are main-thread)
+    if (which == PF_MAIN_PATHDISTANCE) ++s_hCur.pfPathDistCalls;   // PATHBURST
 }
 
 PathGraphCostCounts g_pathGraphCost = { 0, 0, 0, 0, -1 };

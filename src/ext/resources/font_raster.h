@@ -26,10 +26,11 @@
 // three base fonts row for row (5472 / 5472, tests/unit/ext_font_raster_test.cpp).
 //
 // Standard C++ interface; the body is the platform seam
-// src/platform/win/font_raster_win.cpp (GDI) with the posix twin
-// src/platform/posix/font_raster_posix.cpp answering "absent".
+// src/platform/win/font_raster_win.cpp (GDI); the posix, darwin and android twins
+// rasterise through FreeType (src/platform/common/font_raster_freetype.cpp).
 // ============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -38,7 +39,7 @@ namespace Ext {
 namespace Resources {
 
 // The typeface the game's fonts are compiled from (the kit's Font/*.rsc
-// `_fontName`); sharp_ui checks the same name on UI::Font::_string20.
+// `_fontName`); sharp_ui checks the same name on UI::Font::_fontName.
 constexpr const char* kGameFace = "FrancophilSans";
 
 struct RasterGlyph {
@@ -67,6 +68,11 @@ bool RasterizeFont(const char* face, int32_t pixelHeight, const int32_t* codepoi
 // True when `face` can be selected (installed or the private file beside the
 // exe); the private load is remembered for the process. `why` says which.
 bool FaceAvailable(const char* face, std::string* why);
+
+// The faces a text picture (the family tree's) tries, the likeliest first, and how many. Each platform's
+// rasterizer says what it does best: Windows asks GDI for installed faces, so a system face leads; the
+// others look up face files (each face once per process), so the game's own face (kGameFace) leads there.
+const char* const* DefaultFaces(size_t& count);
 
 }  // namespace Resources
 }  // namespace Ext

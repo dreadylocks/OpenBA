@@ -115,7 +115,10 @@
 #include "async_gpu_create/async_create.h"   // NOT RETAIL: ext.async_gpu_create
 #include "share_gpu_data/share_create.h"     // NOT RETAIL: ext.share_gpu_data
 #include "create_on_demand/lazy_create.h"    // NOT RETAIL: ext.create_on_demand
+#include "ext/fullscreen_mode/fullscreen_mode.h"   // NOT RETAIL: ext.fullscreen_mode's borderless fullscreen
 #include "VideoDX11Data.h"
+#include "d3d_debug.h"                       // NOT RETAIL: BANISHED_D3D_DEBUG
+#include "options.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -125,19 +128,21 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include "system/String.h"   // -Iruntime/types
+#include "system/String.h"   // src/engine
 #include "system/Error.h"    // ENDGAME B.3.4b System callers: System::Error
 #include "system/WideString.h"  // ENDGAME B.3.4b System callers: System::WideString
 // ENDGAME B.3.5 block D2 / B35_FILEMAP §3f: the real `Video::Device` and its four
 // nested value types, replacing this file's four local name-and-layout mirrors.
 #include "video/Device.h"
+#include "video/refresh_rate_at.h"   // Video::RefreshRateAt (review F-171)
 // B5 DEV-A: the `Video::DeviceData` base `VideoDX11::DeviceData` derives from.
 #include "video/CompanionData.h"
-#include "application/Application.h"   // -Iruntime/types: ENDGAME B.3.7 callers (K5)
+#include "application/Application.h"   // src/engine: ENDGAME B.3.7 callers (K5)
 #include "platform_gfx.h"   // Platform::ResolveD3D11CreateDevice / ResolveCreateDXGIFactory1
 #include "ao/ao_depth_views.h"   // NOT RETAIL: ext.ambient_occlusion's readable main depth (CreateDepthBuffer)
+#include "render_backend.h"   // NOT RETAIL: Render::WindowPresentedByOtherBackend (ext.render_backend, FillSwapChainDesc)
 #if BANISHED_TWEAK_OVERLAY
-#include "tweak_overlay.h"   // the debug tweak overlay (debug flavour only, src/diag)
+#include "tweak_overlay_dx11.h"   // the debug tweak overlay's renderer (debug flavour only)
 #endif
 #include "platform_window.h"   // Phase D.4 SDL W2: the message ids; RENDER-3: window state, show, cursor
 #include "platform_thread.h"   // Platform::CurrentThreadId (TraceGeom)
@@ -203,7 +208,7 @@ namespace {
 // both callers here pass IID_IDXGIFactory1 and nothing else, so the resolved
 // pointer is typed as what it returns into: `IDXGIFactory1**`. The pointer is
 // already the product of the cast below; typing it means the
-// two call sites write straight into their IDXGIFactory1* (DeviceData::unk10 /
+// two call sites write straight into their IDXGIFactory1* (DeviceData::dxgiFactory /
 // the walk's local) with no `void**` cast of their own (the `com_iid` floor
 // ceiling is full).
 // ============================================================
@@ -270,7 +275,7 @@ const GUID kIID_IDXGIFactory1 =
 //   Device+0x100       deviceData              the active Video::DeviceData*.
 //   Configuration+0x1c/+0x20 windowWidth/Height  -1 = skip the override
 //   Configuration+0x24 multisample, +0x40 fullscreen,
-//   Configuration+0x42 field42                 not persisted; suppresses the ShowWindow
+//   Configuration+0x42 hideWindow              not persisted; suppresses the ShowWindow
 // ============================================================
 
 // Device.h keeps the HWND as `void*` (that header is <windows.h>-free); this is
@@ -301,13 +306,13 @@ inline ::Application::Application* AppOf()    { return ::Application::Applicatio
 // drift. They are now ALIASES of the real nested classes
 // `Video::Device::{DisplayMode,RefreshRate,Adapter,GraphicsInterface}`, so there
 // is ONE description and dx11 gets the class's own field names. RULE B5-1.2 /
-// B35_RULES §1.2: dx11 compiles with the shared include set, so this needs no
-// Makefile change and is simply another `runtime/types` header included here.
+// B35_RULES §1.2: dx11 compiles with the shared include set (BANISHED_INCLUDES in
+// CMakeLists.txt), so this is simply another `src/engine` header included here.
 //
 // WHAT THIS FILE PROVED THAT THE RUNTIME SIDE COULD NOT, and it is now recorded
 // in the header instead of here: `Adapter+0x2c`/`+0x30`, which Wave 6 lane B
 // could only describe as "ctor = -1, meaning not recovered", are the DXGI
-// enumeration coordinates. `DeviceData_EnumerateInterfaces` below is the WRITER
+// enumeration coordinates. `EnumerateDxgiInterfaceInto` below is the WRITER
 // (`EnumAdapters1`'s loop counter and `EnumOutputs`'s), and `dev->dxgiAdapterIndex`
 // / `dev->dxgiOutputIndex` (Device+0x14/+0x18, the copies `ValidateConfiguration`
 // makes) are where this file READS them back. Header fields renamed to
@@ -350,18 +355,10 @@ static_assert(sizeof(RefreshRate) == 8, "RefreshRate stride (Device+0x10 scales 
 // DXGI_OUTPUT_DESC::DeviceName instead (the same GDI name), so the
 // MONITORINFOEXW size assert that guarded the cbSize literal is gone with the
 // call.
-#if defined(_WIN32)
 static_assert(offsetof(DXGI_OUTPUT_DESC, Monitor) == 0x58,
               "DXGI_OUTPUT_DESC::Monitor offset (0x180004f59)");
 static_assert(offsetof(DXGI_OUTPUT_DESC, DeviceName) == 0 && sizeof(DXGI_OUTPUT_DESC::DeviceName) == 64,
               "DXGI_OUTPUT_DESC::DeviceName is WCHAR[32] at +0x0 (slot 1's name suffix)");
-#else
-// dxvk-native (Phase D.4 LINUX-1): its headers spell WCHAR as wchar_t, 4 bytes here, so the
-// DXGI descs are not retail's layout (DeviceName is 128 bytes and Monitor moves). Nothing
-// reads them by offset: every read below is by field name, and the two WCHAR texts go
-// through DxgiWideText (RENDER.md C.4).
-static_assert(sizeof(WCHAR) == 4, "dxvk-native's WCHAR is wchar_t, 4 bytes on Linux");
-#endif
 static_assert(sizeof(DXGI_SWAP_CHAIN_DESC) == 0x48,
               "DXGI_SWAP_CHAIN_DESC is the 9 qwords FillSwapChainDesc zeroes");
 static_assert(sizeof(DXGI_MODE_DESC) == 0x1c,
@@ -455,10 +452,10 @@ void FillSwapChainDesc(DeviceData* self, DXGI_SWAP_CHAIN_DESC* desc) {
 
     // ENDGAME B.3.5: `mode` is the real `Video::Device::DisplayMode` now, so its
     // refresh array is already typed and the cast is gone.
-    const RefreshRate* rates = mode.refreshData;
-    const int rateIndex = dev->refreshRateIndex;
-    desc->BufferDesc.RefreshRate.Numerator   = static_cast<UINT>(rates[rateIndex].numerator);
-    desc->BufferDesc.RefreshRate.Denominator = static_cast<UINT>(rates[rateIndex].denominator);
+    // Review F-171: RefreshRateAt bounds the index to this mode's list (refresh_rate_at.h).
+    const RefreshRate rate = Video::RefreshRateAt(mode, dev->refreshRateIndex);
+    desc->BufferDesc.RefreshRate.Numerator   = static_cast<UINT>(rate.numerator);
+    desc->BufferDesc.RefreshRate.Denominator = static_cast<UINT>(rate.denominator);
 
     desc->BufferDesc.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;   // 0x57
     desc->BufferDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
@@ -471,7 +468,14 @@ void FillSwapChainDesc(DeviceData* self, DXGI_SWAP_CHAIN_DESC* desc) {
     desc->BufferCount  = 2;
     desc->OutputWindow = WindowOf(dev);
     desc->Windowed     = (cfg->fullscreen == 0) ? TRUE : FALSE;
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): borderless is a windowed swap chain
+    // in the fullscreen popup AdjustDisplay makes.
+    if (Ext::FullscreenMode::Borderless()) desc->Windowed = TRUE;
     desc->SwapEffect   = DXGI_SWAP_EFFECT_DISCARD;
+    // EXT SEAM (NOT RETAIL, ext.render_backend, src/render/common/render_backend.h): after a Vulkan swap chain
+    // on this window, retail's blit model shows nothing once Present waits for a vertical blank (VideoVSync);
+    // the flip model does. One colour buffer, BGRA8, single-sampled: the description is valid for both.
+    if (Render::WindowPresentedByOtherBackend()) desc->SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc->Flags        = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;      // 2
 
     Video_DisplayMode_Dtor(&mode);
@@ -586,9 +590,6 @@ inline bool ResizeTraceOn() { return g_resizeTraceCalls <= kResizeTraceMax; }
 // The guard rejects impossible values rather than overriding real ones: no
 // window this small can be a render target, and no user ever chose one. 64
 // matches the sentinel repair in src/app/main.cpp (HarnessGuardUnattendedBoot).
-//
-// Kill-switch for A/B: BANISHED_WINDOW_GUARD=0 restores verbatim retail
-// behaviour (window collapses and stays collapsed).
 // ------------------------------------------------------------------
 constexpr int kMinSaneWindowDim = 64;
 
@@ -647,43 +648,18 @@ void TraceGeom(const char* stage, const ::Video::Device* dev) {
 // (Phase D.4 LINUX-1, plans/RENDER.md C.4: the ABI audit's wchar_t line).
 // ============================================================================
 // DXGI_ADAPTER_DESC1::Description (WCHAR[128]) and DXGI_OUTPUT_DESC::DeviceName (WCHAR[32])
-// feed System::WideString, retail's UTF-16 type (char16_t). On Windows WCHAR is 2 bytes and
-// get() is the reinterpret_cast it always was: the same pointer, nothing copied. Under
-// dxvk-native WCHAR is a 4-byte wchar_t holding UTF-32, which is narrowed here into UTF-16
-// (a code point above U+FFFF becomes a surrogate pair; an invalid one U+FFFD), NUL-
-// terminated, in a buffer that lives as long as this object -- so a WideString built from
-// get() must not outlive it (each use below builds one in the same scope).
+// feed System::WideString, retail's UTF-16 type (char16_t). WCHAR is 2 bytes and get() is the
+// reinterpret_cast it always was: the same pointer, nothing copied. (The 4 -> 2 narrowing the
+// Linux build needed went with that build's dx11 route in Vulkan P5.)
 template <size_t N>
 class DxgiWideText {
 public:
-#if defined(_WIN32)
     explicit DxgiWideText(const WCHAR (&text)[N])
         : p_(reinterpret_cast<const char16_t*>(text)) {}  // CAST-OK: win32
     const char16_t* get() const { return p_; }
 
 private:
     const char16_t* p_;
-#else
-    explicit DxgiWideText(const WCHAR (&text)[N]) {
-        size_t o = 0;
-        for (size_t i = 0; i < N && text[i] != 0; ++i) {
-            uint32_t cp = static_cast<uint32_t>(text[i]);
-            if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
-            if (cp >= 0x10000) {
-                cp -= 0x10000;
-                buf_[o++] = static_cast<char16_t>(0xD800 + (cp >> 10));
-                buf_[o++] = static_cast<char16_t>(0xDC00 + (cp & 0x3FF));
-            } else {
-                buf_[o++] = static_cast<char16_t>(cp);
-            }
-        }
-        buf_[o] = 0;
-    }
-    const char16_t* get() const { return buf_; }
-
-private:
-    char16_t buf_[2 * N + 1];   // every unit a surrogate pair, plus the NUL
-#endif
 };
 
 void TraceContainingOutput(IDXGISwapChain* sc) {
@@ -697,7 +673,7 @@ void TraceContainingOutput(IDXGISwapChain* sc) {
             fprintf(stderr, "[ResizeTrace] swapchain containing output '%ls' "
                     "desktop=(%ld,%ld)-(%ld,%ld) attached=%d\n",
                     od.DeviceName,
-                    // (long): LONG is long on Win64 and int32_t under dxvk-native
+                    // (long): LONG's printf spelling
                     (long)od.DesktopCoordinates.left, (long)od.DesktopCoordinates.top,
                     (long)od.DesktopCoordinates.right, (long)od.DesktopCoordinates.bottom,
                     od.AttachedToDesktop ? 1 : 0);
@@ -748,6 +724,7 @@ void TraceContainingOutput(IDXGISwapChain* sc) {
 // in the shipped code (`MOV dword ptr [RSP+0x60],0x1c` at 0x18000441d) and is
 // reproduced verbatim — see the quirks list.
 // ============================================================
+
 int DeviceData_Resize(DeviceData* self) {
     ::Video::Device* dev = self->_owner;
     ++g_resizeTraceCalls;
@@ -763,13 +740,24 @@ int DeviceData_Resize(DeviceData* self) {
     if (!Platform::Window::IsVisible(dev->windowHandle) && !BootWindow::IsPending())
         return 0;
 
-    // A minimized window has a 0x0 client rect, and IsWindowVisible() is still
-    // TRUE for it — so retail cheerfully latches that 0x0 the first time the
-    // player minimizes. Treat it like the not-visible case: leave
-    // kResetPending set and rebuild when the window comes back. Doing this
-    // before the guard below also stops us fighting a deliberate minimize.
-    if (Platform::Window::IsIconic(dev->windowHandle))
+    // NOT RETAIL: a minimized window has a 0x0 client rect, and IsWindowVisible()
+    // is still TRUE for it — so retail (0x180004340 tests IsWindowVisible only)
+    // cheerfully latches that 0x0 the first time the player minimizes. Treat it
+    // like the not-visible case: leave settingsChanged set and rebuild when the
+    // window comes back. Doing this before the guard below also stops us fighting
+    // a deliberate minimize.
+    if (Platform::Window::IsIconic(dev->windowHandle)) {
+        // Review S-052: retail's reset ends in SetFullscreenState(cfg->fullscreen)
+        // (0x1800044af), which is how a focus loss (OnActivate: cfg->fullscreen = 0)
+        // leaves exclusive mode. The rebuild waits for the restore; leaving exclusive
+        // mode does not. The restore's reset sets it again from cfg->fullscreen.
+        BOOL exclusive = FALSE;
+        IDXGISwapChain* const sc = self->swapChain;
+        if (ConfigOf()->fullscreen == 0 && sc != nullptr &&
+            sc->GetFullscreenState(&exclusive, nullptr) == 0 && exclusive)
+            sc->SetFullscreenState(FALSE, nullptr);
         return 0;
+    }
 
     ID3D11DeviceContext* ctx = self->d3dContext;
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -798,9 +786,23 @@ int DeviceData_Resize(DeviceData* self) {
     ::new (static_cast<void*>(&mode))
         DisplayMode(dev->GetDisplayMode(dev->displayModeIndex));
 
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): borderless leaves an exclusive
+    // swap chain BEFORE AdjustDisplay places the popup (leaving exclusive mode restores the desktop's
+    // mode and the window DXGI took over; retail's SetFullscreenState below comes after the resize), and
+    // takes the monitor's size, not the display mode's: the desktop is never switched.
+    const bool borderless = Ext::FullscreenMode::Borderless();
+    if (borderless) {
+        BOOL exclusive = FALSE;
+        if (self->swapChain != nullptr &&
+            self->swapChain->GetFullscreenState(&exclusive, nullptr) == 0 && exclusive)
+            self->swapChain->SetFullscreenState(FALSE, nullptr);
+    }
+
     if (cfg->fullscreen != 0 && self->wasFullscreen == 0) {
         dev->backBufferWidth  = mode.width;
         dev->backBufferHeight = mode.height;
+        if (borderless)
+            Ext::FullscreenMode::DesktopSize(dev->monitor, &dev->backBufferWidth, &dev->backBufferHeight);
     }
 
     // AdjustDisplay's windowed branch re-reads GetClientRect and writes the
@@ -862,14 +864,14 @@ int DeviceData_Resize(DeviceData* self) {
     RememberGoodSize(dev->backBufferWidth,
                      dev->backBufferHeight);
 
-    const RefreshRate* rates = mode.refreshData;   // ENDGAME B.3.5: typed, no cast
-    const int rateIndex = dev->refreshRateIndex;
+    // Review F-171: RefreshRateAt bounds the index to this mode's list (refresh_rate_at.h).
+    const RefreshRate rate = Video::RefreshRateAt(mode, dev->refreshRateIndex);
 
     DXGI_MODE_DESC target;
     target.Width                   = static_cast<UINT>(dev->backBufferWidth);
     target.Height                  = static_cast<UINT>(dev->backBufferHeight);
-    target.RefreshRate.Numerator   = static_cast<UINT>(rates[rateIndex].numerator);
-    target.RefreshRate.Denominator = static_cast<UINT>(rates[rateIndex].denominator);
+    target.RefreshRate.Numerator   = static_cast<UINT>(rate.numerator);
+    target.RefreshRate.Denominator = static_cast<UINT>(rate.denominator);
     target.Format                  = static_cast<DXGI_FORMAT>(28);  // sic — see quirks
     target.ScanlineOrdering        = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
     target.Scaling                 = DXGI_MODE_SCALING_UNSPECIFIED;
@@ -893,13 +895,20 @@ int DeviceData_Resize(DeviceData* self) {
         fflush(stderr);
     }
 
+    // EXT SEAM (NOT RETAIL, ext.render_backend): a flip-model chain (FillSwapChainDesc, after another backend
+    // presented on the window) needs at least two buffers; retail's blit chain is resized to one.
+    UINT bufferCount = 1;
+    {
+        DXGI_SWAP_CHAIN_DESC current{};
+        if (sc->GetDesc(&current) == 0 && current.SwapEffect != DXGI_SWAP_EFFECT_DISCARD) bufferCount = 2;
+    }
     if (hrTarget == 0 &&
-        sc->ResizeBuffers(1,
+        sc->ResizeBuffers(bufferCount,
                           static_cast<UINT>(dev->backBufferWidth),
                           static_cast<UINT>(dev->backBufferHeight),
                           DXGI_FORMAT_B8G8R8A8_UNORM,
                           DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) == 0 &&
-        sc->SetFullscreenState(cfg->fullscreen != 0 ? TRUE : FALSE,
+        sc->SetFullscreenState(cfg->fullscreen != 0 && !borderless ? TRUE : FALSE,
                                nullptr) == 0 &&
         CreateColorBuffer(self) &&
         CreateDepthBuffer(self)) {
@@ -953,6 +962,11 @@ int DeviceData_OnActivate(void* /*hwnd*/, uint32_t /*msg*/,
     if (cfg->fullscreen == 0 && dd->wasFullscreen == 0)
         return 1;
 
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): a borderless window has no
+    // exclusive mode to lose; it stays as it is when another window takes the focus.
+    if (dd->wasFullscreen == 0 && Ext::FullscreenMode::Borderless())
+        return 1;
+
     if (static_cast<unsigned short>(wParam) == 0) {      // WA_INACTIVE
         dd->wasFullscreen = 1;
         cfg->fullscreen = 0;
@@ -1001,7 +1015,7 @@ int DeviceData_OnSetCursor(void* /*hwnd*/, uint32_t /*msg*/,
 // ============================================================
 DeviceData::DeviceData(::Video::Device* owner)
     : ::Video::DeviceData(owner),
-      unk10(nullptr), swapChain(nullptr), d3dDevice(nullptr), d3dContext(nullptr),
+      dxgiFactory(nullptr), swapChain(nullptr), d3dDevice(nullptr), d3dContext(nullptr),
       depthBuffer(nullptr), colorBuffer(nullptr),
       wasFullscreen(0),                 // byte only — pad41 untouched, as shipped
       cursor(nullptr), cursorImage(nullptr),
@@ -1083,7 +1097,7 @@ void DeviceData::Shutdown() {
 #if BANISHED_TWEAK_OVERLAY
     // The debug tweak overlay releases its DX11 objects and its device / context references before
     // the device goes (device lost, a settings rebuild, exit); it re-inits on the next open frame.
-    Diag::TweakOverlay::OnDeviceShutdown();
+    Dx11TweakOverlay::OnDeviceShutdown();
 #endif
     ::Application::Application* app = AppOf();
     app->UnregisterMessageCallback(Platform::Window::kMsgSetCursor);   // 0x20
@@ -1180,11 +1194,11 @@ bool DeviceData::CreateDevice() {
     ::Video::Device* dev = _owner;
     StallDebug::Mark("  DX11 CreateDevice: entry");
 
-    if (createFactory(kIID_IDXGIFactory1, &unk10) != 0) {
+    if (createFactory(kIID_IDXGIFactory1, &dxgiFactory) != 0) {
         System::Error::SetText("VideoDX11: Couldn't create a dxgi factory!", false);
         return false;
     }
-    IDXGIFactory1* factory = unk10;
+    IDXGIFactory1* factory = dxgiFactory;
 
     IDXGIAdapter1* adapter = nullptr;
     if (factory->EnumAdapters1(static_cast<UINT>(dev->dxgiAdapterIndex),
@@ -1231,7 +1245,7 @@ bool DeviceData::CreateDevice() {
     // 6 — SW_SHOWDEFAULT (10) honours the STARTUPINFO the process was launched
     // with, so the resulting show-state is a property of the launcher, not of
     // this code. See the Task B note in the lane report.
-    if (cfg->field42 == 0) {
+    if (cfg->hideWindow == 0) {
         Platform::Window::ShowDefault(dev->windowHandle);
         // From here the engine window is ON SCREEN. Everything between this
         // point and the first splash Present is a visible, unpainted window,
@@ -1244,6 +1258,16 @@ bool DeviceData::CreateDevice() {
     DXGI_OUTPUT_DESC od;
     output->GetDesc(&od);
     dev->monitor = od.Monitor;
+
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): a borderless boot covers the output's
+    // desktop rect, whatever display mode step 4 picked.
+    if (Ext::FullscreenMode::Borderless()) {
+        const RECT& dr = od.DesktopCoordinates;
+        if (dr.right > dr.left && dr.bottom > dr.top) {
+            dev->backBufferWidth  = dr.right - dr.left;
+            dev->backBufferHeight = dr.bottom - dr.top;
+        }
+    }
 
     // 8 — settle the window, which may rewrite Device+0x04/+0x08.
     dev->AdjustDisplay();
@@ -1260,7 +1284,16 @@ bool DeviceData::CreateDevice() {
         D3D_FEATURE_LEVEL_10_0,   // 0xa000
     };
     D3D_FEATURE_LEVEL granted = static_cast<D3D_FEATURE_LEVEL>(0);
-    if (createDevice(adapter, static_cast<D3D_DRIVER_TYPE>(0), nullptr, 0,
+    // NOT RETAIL: BANISHED_D3D_DEBUG asks for the debug layer (retail passes 0); without the
+    // SDK layers installed that create fails, and the retail call below runs as before.
+    bool created = false;
+    if (Opt().d3dDebug) {
+        created = createDevice(adapter, static_cast<D3D_DRIVER_TYPE>(0), nullptr, D3D11_CREATE_DEVICE_DEBUG,
+                               levels, 3, D3D11_SDK_VERSION, &d3dDevice, &granted, &d3dContext) == 0;
+        D3dDebug::Attach(created ? d3dDevice : nullptr);
+    }
+    if (!created &&
+        createDevice(adapter, static_cast<D3D_DRIVER_TYPE>(0), nullptr, 0,
                      levels, 3, D3D11_SDK_VERSION,
                      &d3dDevice, &granted, &d3dContext) != 0) {
         System::Error::SetText("VideoDX11: Could not initialize the DX11 device! "
@@ -1298,6 +1331,13 @@ bool DeviceData::CreateDevice() {
         System::Error::SetText("VideoDX11: Could not initialize the swap chain!", false);
         return false;
     }
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): Alt+Enter is the extension's.
+    // Step 13's association is made before the swap chain exists and DXGI still answers the chord
+    // itself: it enlarges the window, and the WM_SIZE that follows puts it back (the window jumps and
+    // returns). Made again now, with the chord named, DXGI leaves the key to the window.
+    if (Ext::FullscreenMode::OwnsAltEnter()) {
+        factory->MakeWindowAssociation(WindowOf(dev), DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    }
 
     // 15 — adapter, output and factory are done with. The factory field is left
     // pointing at the released object (see slot 3's note).
@@ -1322,7 +1362,11 @@ bool DeviceData::CreateDevice() {
             "VideoDX11: Failed to create a valid depth buffer format "
             "DXGI_FORMAT_D24_UNORM_S8_UINT [%ix%i %AA]!",
             dev->backBufferWidth,
-            dev->backBufferHeight, aa);
+            dev->backBufferHeight,
+            // NOT RETAIL (UB, vararg type): retail's text has `%A` (a hex double) where the
+            // colour-buffer message has `%ixAA`, and passes the int; the int is passed as the
+            // double `%A` reads. The format text is retail's.
+            static_cast<double>(aa));
         System::Error::SetText(msg._data, false);
         return false;
     }
@@ -1465,9 +1509,14 @@ void GfxInterfaceArraySetLength(::Video::Device* dev, int newCount,
 
     GraphicsInterface* base = *dataP;
     int i = (oldBase == base) ? oldCount : 0;
+    // NOT RETAIL (UB, null-pointer arithmetic): retail forms `base + i` and then tests it for
+    // null (MSVC's placement-new check); with a failed MemAlloc that is null + i, which is
+    // undefined and lets the compiler drop the test. The test is made once, on `base`: the same
+    // answer for every element.
+    if (base == nullptr)
+        i = newCount;
     for (; i < newCount; ++i) {
         GraphicsInterface* dst = base + i;
-        if (!dst) continue;
         const GraphicsInterface* src = (i < oldCount) ? (oldBase + i) : proto;
         ::new (static_cast<void*>(dst)) GraphicsInterface(*src);   // 0x18000ce10
     }
@@ -1508,9 +1557,12 @@ void AdapterArraySetLength(GraphicsInterface* gi, int newCount,
 
     Adapter* base = gi->adapterData;
     int i = (oldBase == base) ? oldCount : 0;
+    // NOT RETAIL (UB, null-pointer arithmetic): as GfxInterfaceArraySetLength, the per-element
+    // null test on `base + i` is made once on `base`.
+    if (base == nullptr)
+        i = newCount;
     for (; i < newCount; ++i) {
         Adapter* dst = base + i;
-        if (!dst) continue;
         const Adapter* src = (i < oldCount) ? (oldBase + i) : proto;
         ::new (static_cast<void*>(dst)) Adapter(*src);   // 0x18000cc70
     }
@@ -1597,8 +1649,8 @@ void AdapterArraySetLength(GraphicsInterface* gi, int newCount,
 //   * On the probe-device path the original does NOT check the ID3D11Device
 //     out-pointer for null before calling through it.
 // ============================================================
-// The adapter/output/mode walk, factored out of DeviceData_EnumerateInterfaces
-// so the cutover-only DX9 placeholder (dx9_placeholder.cpp, through
+// The adapter/output/mode walk, factored out of DeviceData::EnumerateInterfaces
+// so the DX9 placeholder (dx9_placeholder.cpp, through
 // Dx11EnumerateDxgiInterfaces at the end of this file) can list the SAME adapters under
 // its own name (on a retail machine the DX9 plugin enumerates the same GPUs and
 // modes through d3d9). Byte-for-byte the shipped walk; only `dev` and the
@@ -1676,16 +1728,13 @@ static bool EnumerateDxgiInterfaceInto(::Video::Device* dev, const char* interfa
             // The name is read from the DXGI_OUTPUT_DESC GetDesc just filled
             // instead: on Windows, Microsoft's DXGI fills DeviceName with the
             // same GDI name MONITORINFOEXW::szDevice carries ("\\.\DISPLAYn"
-            // for the same HMONITOR), and DXVK fills it from
-            // wsi::getDisplayName, which the Linux build (dxvk-native) has
-            // and GetMonitorInfoW does not. The one retail path this drops: a
+            // for the same HMONITOR). The one retail path this drops: a
             // failed GetMonitorInfoW left szDevice zeroed, so StrLength was 0
             // and the suffix read szDevice[-1] (the tail of mi.rcWork).
             // GetDesc always fills DeviceName.
             // ABI hook (RENDER §C.4, Phase D.4 LINUX-1): DeviceName is WCHAR[32];
-            // under dxvk-native WCHAR is a 4-byte wchar_t, so this read and
-            // adapterDesc.Description above go through DxgiWideText (a no-op
-            // cast on Windows, a 4 -> 2 narrowing on Linux).
+            // this read and adapterDesc.Description above go through
+            // DxgiWideText (a no-op cast to char16_t).
 
             // rec.name += " (Display " + last-char-of(DeviceName) + ")"
             // Temporary construction and destruction order is the shipped one
@@ -1728,8 +1777,12 @@ static bool EnumerateDxgiInterfaceInto(::Video::Device* dev, const char* interfa
                     modes = static_cast<DXGI_MODE_DESC*>(
                         System::MemoryAllocator::MemAlloc(static_cast<size_t>(modeCount) * sizeof(DXGI_MODE_DESC), 4));
 
+                // NOT RETAIL (UB, null dereference): with a first count of 0 `modes` stays
+                // null, the second call is then a count query, and a mode list that grew in
+                // between (hot-plug, a mode change) returns n > 0 with S_OK; retail then reads
+                // modes[0] through null. The loop runs only over a buffer; the call is as retail.
                 if (output->GetDisplayModeList(static_cast<DXGI_FORMAT>(28), 0,
-                                               &modeCount, modes) == 0) {
+                                               &modeCount, modes) == 0 && modes != nullptr) {
                     for (UINT i = 0; i < modeCount; ++i) {
                         const DXGI_MODE_DESC& m = modes[i];
                         if (m.Width < 800) continue;
@@ -1961,7 +2014,8 @@ bool DeviceData::EnumerateInterfaces() {
     return new RenderBufferData(owner);
 }
 
-// The one function in this lane with a caller outside it. 0x180004340 is a near
+// One of this file's two free functions with a caller in another file (the other:
+// Dx11EnumerateDxgiInterfaces, below). 0x180004340 is a near
 // CALL from ContextData::BeginCommands, not a vtable slot, so it needs a
 // declaration with external linkage — ContextData names it directly, and it can only do
 // that through a declaration with external linkage. (B5 DEV-A: the slots are

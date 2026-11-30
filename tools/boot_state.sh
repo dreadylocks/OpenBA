@@ -13,12 +13,14 @@
 # loop's FRAME COUNTER and how long it has been stuck (`frame=` / `stale=`), and the
 # watchdog publishes STATE=HUNG once that exceeds the phase budget. On an unattended run
 # the exe then writes standalone_hang.log (all-thread stacks) and terminates itself with
-# EXIT CODE 3, so a hang costs ~30s instead of the caller's whole timeout.
+# EXIT CODE 4, so a hang costs ~30s instead of the caller's whole timeout.
 #
 # USAGE
 #   tools/boot_state.sh              # print one status line
 #   tools/boot_state.sh --run-dir DIR # poll a launcher --run-dir DIR test run
 #   tools/boot_state.sh --wait 300   # block until RUNNING, or fail fast if blocked/hung
+#   tools/boot_state.sh --android [--wait N]  # the app on the attached Android device, over adb
+#                                    # (docs/android/README.md; tools/android.sh boot-state)
 #
 # EXIT CODES (so a script can branch without parsing)
 #   0  RUNNING         normal operation
@@ -37,6 +39,10 @@
 #                     (exit 4) moments after publishing this, so seeing HUNG at all
 #                     usually means an ATTENDED run, where a human may simply be
 #                     sitting in a dialog.
+#   6  NO_GAME_DATA    the game directory's WinData/ is missing, holds no *.pkg, or has
+#                     no data0.pkg (src/app/game_data_check.h, issue #72). The exe showed
+#                     one box naming the folder (none on an unattended run) and exits with
+#                     code 6. detail= is "<verdict> <folder>". Never clears by waiting.
 #
 # (b) IS THE ONE THIS SCRIPT USED TO MISS, AND IT COST A 24-MINUTE OUTAGE.
 # The old script checked pid liveness and NEVER file freshness, so a crashed run
@@ -52,7 +58,7 @@
 # staleness threshold is DERIVED from that publisher's own Sleep() below rather
 # than picked, and is printed beside every verdict -- a hard-coded number here
 # would go stale the moment the watchdog's interval changed, with nothing to
-# notice (reference_a_check_is_unaimable_only_without_a_free_parameter.md).
+# notice.
 
 set -u
 
@@ -119,9 +125,41 @@ fi
 STALE_FACTOR="${BANISHED_BOOTSTATE_STALE_FACTOR:-10}"
 STALE_SECS=$(( PUBLISH_SECS * STALE_FACTOR ))
 
+# --android: the state file is the app's, in its data folder on the attached device
+# (src/diag/android/boot_state_watchdog_android.cpp writes it there); every probe goes over adb.
+ANDROID=0
+ANDROID_PKG=""
+ADB_BIN=""
+adb_sh() {
+    MSYS_NO_PATHCONV=1 "$ADB_BIN" shell "$@" 2>/dev/null | tr -d '\r'
+}
+
+state_exists() {
+    if [ "$ANDROID" = 1 ]; then
+        [ "$(adb_sh "[ -f '$STATE_FILE' ] && echo yes")" = yes ]
+    else
+        [ -f "$STATE_FILE" ]
+    fi
+}
+
+state_read() {
+    if [ "$ANDROID" = 1 ]; then
+        adb_sh cat "$STATE_FILE"
+    else
+        cat "$STATE_FILE" 2>/dev/null
+    fi
+}
+
 # Age of the state file in seconds, or "" if it cannot be determined.
 file_age() {
     local mtime now
+    if [ "$ANDROID" = 1 ]; then
+        mtime="$(adb_sh stat -c %Y "$STATE_FILE")"
+        now="$(adb_sh date +%s)"
+        [ -n "$mtime" ] && [ -n "$now" ] || return 1
+        if [ "$mtime" -gt "$now" ]; then echo 0; else echo $(( now - mtime )); fi
+        return 0
+    fi
     if [ "$(uname -s)" = Darwin ]; then
         mtime="$(stat -f %m "$STATE_FILE" 2>/dev/null)" || return 1
     else
@@ -145,6 +183,10 @@ while [ $# -gt 0 ]; do
             shift
             [ $# -eq 0 ] || shift
             ;;
+        --android)
+            ANDROID=1
+            shift
+            ;;
         --run-dir)
             if [ $# -lt 2 ] || [ -z "$2" ]; then
                 echo "--run-dir requires a directory" >&2
@@ -160,9 +202,26 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ "$ANDROID" = 1 ]; then
+    ANDROID_PKG="$(sed -n 's/^openba.applicationId=//p' "$SCRIPT_DIR/../android/gradle.properties" | tr -d '\r' | head -1)"
+    ADB_BIN="${ADB:-}"
+    if [ -z "$ADB_BIN" ]; then
+        for cand in "${ANDROID_HOME:-/nonexistent}/platform-tools/adb.exe" "${ANDROID_HOME:-/nonexistent}/platform-tools/adb" \
+                    "C:/code/platform-tools/adb.exe"; do
+            if [ -x "$cand" ]; then ADB_BIN="$cand"; break; fi
+        done
+        ADB_BIN="${ADB_BIN:-adb}"
+    fi
+    STATE_FILE="/sdcard/Android/data/$ANDROID_PKG/files/standalone_boot_state.txt"
+fi
+
 # Is an OpenBA.exe alive at all? tasklist is authoritative here; the state file is not,
-# because a killed process leaves its last line behind.
+# because a killed process leaves its last line behind. On Android: the package's process.
 proc_alive() {
+    if [ "$ANDROID" = 1 ]; then
+        [ -n "$(adb_sh pidof "$ANDROID_PKG")" ]
+        return
+    fi
     if [ "$(uname -s)" = Darwin ]; then
         pgrep -x 'OpenBA(-engine)?' >/dev/null
     else
@@ -171,6 +230,10 @@ proc_alive() {
 }
 
 state_pid_alive() {
+    if [ "$ANDROID" = 1 ]; then
+        adb_sh pidof "$ANDROID_PKG" | tr ' ' '\n' | grep -qx "$1"
+        return
+    fi
     if [ "$(uname -s)" = Darwin ]; then
         kill -0 "$1" 2>/dev/null
     else
@@ -179,7 +242,7 @@ state_pid_alive() {
 }
 
 probe_once() {
-    if [ ! -f "$STATE_FILE" ]; then
+    if ! state_exists; then
         if proc_alive; then
             # Running but nothing published yet: either a pre-watchdog build or the
             # first second of boot. Report BOOTING rather than inventing a failure.
@@ -191,7 +254,7 @@ probe_once() {
     fi
 
     local line state pid detail age fresh frame stale beat hb
-    line="$(cat "$STATE_FILE" 2>/dev/null)"
+    line="$(state_read)"
     state="$(printf '%s' "$line" | sed -n 's/.*STATE=\([A-Z_]*\).*/\1/p')"
     pid="$(printf '%s' "$line" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
     detail="$(printf '%s' "$line" | sed -n 's/.*detail=\(.*\)$/\1/p')"
@@ -202,25 +265,24 @@ probe_once() {
     stale="$(printf '%s' "$line" | sed -n 's/.* stale=\([0-9]*\).*/\1/p')"
 
     # A file whose pid is gone describes a previous run. Never report its state as live.
-    if [ -n "$pid" ] && ! state_pid_alive "$pid"; then
+    # EXITED is the one state written by a process on its way out (Stop()): its pid is
+    # gone by design, so it goes on to the NOT_RUNNING arm below.
+    # NO_GAME_DATA is the other one: written once, before the exe exits on purpose.
+    if [ -n "$pid" ] && [ "$state" != "EXITED" ] && [ "$state" != "NO_GAME_DATA" ] && ! state_pid_alive "$pid"; then
         echo "STALE  (state file says $state from pid $pid, which is no longer running)"
         return 4
     fi
 
     # ---- FRESHNESS -- the check this script was missing -------------------
-    # APPLICABLE ONLY to the three states a LIVE watchdog republishes every
+    # APPLICABLE ONLY to the five states a LIVE watchdog republishes every
     # tick. EXITED is written once by Stop() and is SUPPOSED to sit frozen, so
     # ageing it would turn every clean shutdown into a false STALE.
     #
-    # MEASURED WHILE WRITING THIS, and it makes the freshness check MORE
-    # load-bearing rather than less: `BootState::Stop()` HAS NO CALLER anywhere
-    # in the tree (only `Start()` at main.cpp:1639 and `MarkStartupComplete()`
-    # at game_main.cpp:478). So STATE=EXITED is never actually written, and
-    # EVERY run -- including a clean self-quit, verified twice today -- leaves
-    # STATE=RUNNING behind with a dead pid. The pid check catches that today;
-    # freshness catches it even if the pid were recycled. The EXITED arm below
-    # is kept because it is the correct rule for the state the header
-    # documents, but nothing in the shipped exe currently produces it.
+    # Every platform's Platform::App::Shutdown calls `BootState::Stop()` before
+    # SDL_Quit (Windows and Linux since P8, 2026-10-25; Darwin and Android before),
+    # so a clean exit writes STATE=EXITED. A crash, a kill or a hang leaves the
+    # last live tick behind with a dead pid: the pid check above catches that, and
+    # freshness catches it even if the pid were recycled.
     case "$state" in
         BOOTING|RUNNING|QUITTING|HUNG|BLOCKED_DIALOG)
             age="$(file_age)"
@@ -266,6 +328,10 @@ probe_once() {
                         echo "                Click it, or relaunch -- an unattended run will never clear it."
                         return 2 ;;
         BOOTING)        echo "BOOTING  [$fresh $beat] ($line)"; return 3 ;;
+        NO_GAME_DATA)   echo "NO_GAME_DATA  the game data is not where the exe looked; it exits with code 6."
+                        echo "              verdict + folder: $detail"
+                        echo "              Copy the retail WinData/*.pkg there (src/app/game_data_check.h)."
+                        return 6 ;;
         EXITED)         echo "NOT_RUNNING  (clean shutdown: $line)"; return 1 ;;
         *)              echo "NOT_RUNNING  (unrecognised state file: $line)"; return 1 ;;
     esac
@@ -276,7 +342,7 @@ if [ "$WAIT_SECS" -le 0 ]; then
     exit $?
 fi
 
-# --wait: poll until RUNNING, but bail immediately on BLOCKED_DIALOG, STALE or HUNG.
+# --wait: poll until RUNNING (or QUITTING), but bail immediately on BLOCKED_DIALOG, STALE, HUNG or NO_GAME_DATA.
 # Waiting out a modal dialog -- or a frozen main loop -- is exactly the wasted timeout
 # this script exists to prevent. HUNG never clears on its own either: an unattended run
 # is already killing itself, and an attended one needs a human.
@@ -288,6 +354,7 @@ while :; do
         2) echo "$out"; exit 2 ;;
         4) echo "$out"; exit 4 ;;
         5) echo "$out"; exit 5 ;;
+        6) echo "$out"; exit 6 ;;
     esac
     if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "TIMEOUT after ${WAIT_SECS}s -- last: $out"

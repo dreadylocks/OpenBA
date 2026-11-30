@@ -35,6 +35,28 @@
 // overlaps the tail too; it never reads the context's frame index while a tail
 // may run -- fix 2 takes it from the held packet). A tail that lost the device
 // discards the packet gathered meanwhile, as the hand-off does.
+//
+// P13_OVERLAP (docs/android/P13_OVERLAP.md): a packet whose items point at frozen
+// copies (Packet::overlap, snapshot.h) is not waited for at THE FENCE when its
+// emit has not reached its Gate (packet.h): the fence claims the gate instead
+// (Handoff::ClaimSteps), the emit runs on beside the steps and parks there. THE
+// FENCE then moves to the Frame tail: the main thread opens the gate and waits
+// for the release there, before the main half -- so the main half runs with
+// nothing pending exactly as after a fence before the steps (fixes 4 and 5: the
+// sun and the camera are written; the emit's tail may still run). Handoff::WaitIdle
+// opens the gate too. An emit already past its gate is fenced as before. Before MainLoop::Update ends the loop
+// (kExtBeforeTransition) the render thread is joined, so no step frees what the
+// emit still reads; so it is before the pump dispatches a WM_ACTIVATE (kExtBeforeActivate),
+// whose handlers rebuild the swap chain and reset the context the emit uses.
+//
+// The snapshot is taken only when it pays (overlap_governor.h, P13_OVERLAP section
+// 10): every Frame tail feeds the governor the fence wait the snapshot removes (the
+// wait THE FENCE had, or after claimed steps the emit's run beside them) and the main
+// thread's other waits (the hand-off's, and the frame cap's sleep the main half
+// reports in Packet::idleUs); the next main half is asked for copies only while it is
+// on (Packet::snapshot). The pose seam is installed per packet, with the render thread
+// idle just before the publish (Host::BeforePublish): set while a packet with copies is
+// in flight, null otherwise (the lookups cost what retail's do).
 // ============================================================================
 #pragma once
 
@@ -42,6 +64,7 @@
 #include <cstdint>
 
 #include "ext/render_pipe/handoff.h"
+#include "ext/render_pipe/overlap_governor.h"
 #include "ext/render_pipe/packet.h"
 #include "ext/render_pipe/pipe_state.h"
 #include "ext/render_pipe/render_pipe.h"   // Counters
@@ -58,6 +81,10 @@ struct EmitResult {
     int64_t presentUs = 0;       // NowUs() after Finish (the packet latency)
 };
 
+// SMOOTHREPLAY: the shortest steps worth a replayed frame, us (one costs about 2.5 ms and up:
+// a present, a begin and pass 2).
+constexpr int64_t kReplayStepUs = 4000;
+
 inline int64_t NowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -70,6 +97,8 @@ inline int64_t NowUs() {
 //                                                              threaded, the emit calls h->Release()) or main
 //   void       Recover(const EmitResult& r);                   the device-lost recovery half (threaded only)
 //   void       AfterJoin(const Packet& next);                  render idle, a skipping frame kept: the camera shadow
+//   void       BeforePublish(const Packet& next);              threaded, render idle: the packet goes next
+//   void       OverlapSwitch(const OverlapGovernor& g);        the governor switched
 //   void       FaithfulTail();                                 MainLoop::Frame's own two tail statements
 template <class Host>
 class Driver {
@@ -85,33 +114,155 @@ public:
         _result    = EmitResult{};
         _publishUs = 0;
         _tail      = false;
+        _overlapping = false;
+        _governor  = OverlapGovernor{};
+        _claimUs   = 0;
+        _removableUs = 0;
+        _idleUs    = 0;
+        _stepped   = false;
+        _stepsUs   = 0;
+        _stepSpanUs = 0;
+        _replay    = false;
+        _replaySnapshot = false;
+        _tlTailUs  = 0;
+        _tlPeriodUs = 0;
+        _tlStepped = false;
     }
 
     Counters TakeWindow() {
-        const Counters c = _counters;
+        Counters c = _counters;
         _counters = Counters{};
+        if (_handoff != nullptr) {   // OVERLAP: the render thread's side of the timeline
+            const HandoffTimeline t = _handoff->TakeTimeline();
+            c.tlJobs    = t.jobs;
+            c.tlWakeUs  = t.wakeUs;
+            c.tlJobUs   = t.jobUs;
+            c.tlBeginUs = t.beginUs;
+            c.tlTailUs  = t.tailUs;
+            c.tlIdleUs  = t.idleUs;
+        }
+        c.governorOn            = _governor.On();
+        c.governorRemovableUs   = _governor.RemovableUs();
+        c.governorIdleUs        = _governor.IdleUs();
+        c.governorIdleWithoutUs = _governor.IdleWithout();
         return c;
     }
 
     // kExtBeforeSteps: THE FENCE. The sim never runs with a packet in flight
-    // up to its post-draw callbacks (threaded: its tail may still run).
+    // up to its post-draw callbacks (threaded: its tail may still run) --
+    // P13_OVERLAP: except one whose emit reads frozen copies, parked at its gate.
     void BeforeSteps(Host& host) {
-        if (_state.DrainBeforeSteps(true)) {
-            ++_counters.drainStep;
-            if (_handoff != nullptr)
-                FenceReleased(host);
-            else
-                Join(host, false);
-        }
+        Fence(host);
+        _stepsUs = NowUs();   // SMOOTHREPLAY: the steps start here (the fence's wait is not theirs)
     }
 
     // True between a fence that let the steps overlap an emit's tail and the
     // settle of that tail (the unit test reads it).
     bool TailInFlight() const { return _tail; }
 
+    // True while the steps run beside an emit that has not reached its gate (the unit test reads it).
+    bool Overlapping() const { return _overlapping; }
+
+    // SMOOTHREPLAY: the next main half is asked for the copies whatever the governor says (the unit
+    // test reads it).
+    bool ReplaySnapshot() const { return _replaySnapshot; }
+
+private:
+    void Fence(Host& host) {
+        _stepped = true;
+        if (_state.DrainBeforeSteps(true)) {
+            // P13_OVERLAP: a packet with a snapshot runs on during the steps, up to its gate --
+            // from its BeginCommands on (review F-158): the claim's wait for it is the GPU's /
+            // display's pace, idle as the fence's is (FenceForGovernor).
+            if (_handoff != nullptr && _held.overlap) {
+                const int64_t askedUs = NowUs();
+                const bool claimed = _handoff->ClaimSteps();
+                const int64_t claimUs = NowUs();
+                _idleUs += Span(askedUs, claimUs);
+                if (claimed) {
+                    _overlapping = true;
+                    _claimUs = claimUs;
+                    ++_counters.overlapped;
+                    return;
+                }
+            }
+            ++_counters.drainStep;
+            if (_handoff != nullptr)
+                FenceForGovernor(host);
+            else
+                Join(host, false);
+        }
+    }
+
+public:
+    // kExtBeforeTransition (P13_OVERLAP): MainLoop::Update is about to shut down and
+    // delete the current loop. Nothing of the emit may be in flight then: the render
+    // thread is joined here (its gate opened by the wait). The Frame's tail then sees
+    // the new loop and runs unpipelined.
+    void BeforeTransition(Host& host) {
+        if (_handoff == nullptr) return;
+        _overlapping = false;
+        SettleTail(host, false);
+        if (_state.Pending()) {
+            ++_counters.drainOther;
+            Join(host, false);
+        }
+    }
+
+    // A step is about to write what the overlapped emit's pass 2 reads (review F-225, S-028: a
+    // class-A toggle's seam pointers, the sun map's descriptors): join the emit first, as a loop
+    // transition does. Nothing to do when the steps do not run beside an emit (the fence waited).
+    void SettleOverlap(Host& host) {
+        if (!_overlapping) return;
+        BeforeTransition(host);
+    }
+
+    // kExtBeforeActivate (review S-002 / S-010): the pump inside the steps is about to dispatch a
+    // WM_ACTIVATE. Its handlers write what the emit uses with no lock: the FSE refocus
+    // Context::Reset (src/app/main.cpp) and DeviceData_OnActivate's swap-chain Resize (ClearState,
+    // the colour buffer's release, ResizeBuffers). An overlapped emit (P13_OVERLAP) or a fenced
+    // tail may be running beside the steps: join the render thread first, as a transition does.
+    void BeforeActivate(Host& host) { BeforeTransition(host); }
+
     // kExtFrameTail. True: the extension was switched off -- uninstall now (the
     // render thread is idle and joined).
     bool Tail(Host& host, const TailInputs& in) {
+        // OVERLAP: this tail closes one period of the timeline (counted when it pipelines).
+        const int64_t tailUs = NowUs();
+        _tlStepped = _stepped;
+        _tlPeriodUs = _tlTailUs != 0 ? tailUs - _tlTailUs : 0;
+        _tlTailUs = tailUs;
+        // SMOOTHREPLAY: replayed frames need a packet with copies in flight when a long step starts,
+        // and the governor turns the copies off where they do not shorten the frame (a GPU-bound
+        // town). So while the row's replay is asked for and the last steps ran at least
+        // kReplayStepUs, every main half takes them.
+        if (_stepped) _stepSpanUs = NowUs() - _stepsUs;
+        _replay = in.replay && _handoff != nullptr;
+        _replaySnapshot = _replay && _stepSpanUs >= kReplayStepUs;
+        // P13_OVERLAP: the steps are over; the emit parked at its gate goes on, and THE FENCE
+        // the steps skipped is waited for here.
+        if (_overlapping) {
+            _overlapping = false;
+            const int64_t parkedUs = _handoff->OpenGate();
+            const int64_t openUs   = NowUs();
+            // The wait THE FENCE would have had before the steps less the part still waited
+            // here: the emit's run from the claim to its gate (the whole steps when it had
+            // not reached it), less its wait for the GPU / display at BeginCommands in that
+            // span (a snapshot only moves that wait).
+            const int64_t besideEnd = parkedUs != 0 ? parkedUs : openUs;
+            const int64_t besideUs  = besideEnd - _claimUs;
+            const int64_t blockedUs = Span(_claimUs, Earlier(_handoff->BegunUs(), besideEnd));
+            _removableUs += besideUs > blockedUs ? besideUs - blockedUs : 0;
+            // The fence moved here: its wait for an emit still short of BeginCommands is idle too
+            // (at 1x the emit waits there for the display; the steps take less than that).
+            const int64_t waitUs = FenceReleased(host);
+            _idleUs += Span(openUs, Earlier(_handoff->BegunUs(), openUs + waitUs));
+        }
+        if (_handoff != nullptr && _governor.Frame(_stepped ? _removableUs : 0, _idleUs))
+            host.OverlapSwitch(_governor);
+        _removableUs = 0;
+        _idleUs      = 0;
+        _stepped     = false;
         const TailPlan plan = _state.PlanTail(in);
         if (!plan.pipelined) SettleTail(host, false);   // the faithful tail needs the render thread idle
         if (plan.drain) {
@@ -155,14 +306,26 @@ private:
         return !res.failed && !res.lost;
     }
 
-    // Threaded: block until the render thread is idle, counted.
+    // Threaded: block until the render thread is idle, counted (a hand-off's wait is idle
+    // time for the governor).
     void WaitIdle(bool handoff) {
         const int64_t t0 = NowUs();
         const bool waited = _handoff->WaitIdle();
         if (waited) {
+            const int64_t t1 = NowUs();
+            const int64_t us = t1 - t0;
             ++_counters.waits;
             if (!handoff) ++_counters.waitsFence;
-            _counters.waitUs += static_cast<uint64_t>(NowUs() - t0);
+            if (handoff) _idleUs += us;
+            _counters.waitUs += static_cast<uint64_t>(us);
+            // OVERLAP: the hand-off's wait, the part the emit spent before BeginCommands returned,
+            // and the main thread's wake latency after the render thread's Done.
+            if (handoff) {
+                _counters.tlHandoffUs += static_cast<uint64_t>(us);
+                _counters.tlHandoffBeginUs += static_cast<uint64_t>(Span(t0, Earlier(_handoff->BegunUs(), t1)));
+                ++_counters.tlHandoffN;
+            }
+            NoteMainWake(t0, _handoff->DoneUs(), t1);
         }
     }
 
@@ -183,25 +346,51 @@ private:
         }
     }
 
+    // THE FENCE before the steps, split for the governor: the part of its wait the emit spent
+    // before its BeginCommands returned (the GPU's / display's pace) is idle, the rest (its
+    // own work) is what a snapshot would remove.
+    void FenceForGovernor(Host& host) {
+        const int64_t t0 = NowUs();
+        const int64_t waitUs = FenceReleased(host);
+        if (waitUs == 0) return;
+        const int64_t t1 = t0 + waitUs;
+        const int64_t blockedUs = Span(t0, Earlier(_handoff->BegunUs(), t1));
+        _removableUs += waitUs - blockedUs;
+        _idleUs += blockedUs;
+        _counters.tlFenceUs += static_cast<uint64_t>(waitUs);        // OVERLAP
+        _counters.tlFenceBeginUs += static_cast<uint64_t>(blockedUs);
+    }
+
+    // `until` when the job had not begun yet (0), else the earlier of the two.
+    static int64_t Earlier(int64_t begun, int64_t until) {
+        return begun == 0 || begun > until ? until : begun;
+    }
+    static int64_t Span(int64_t from, int64_t to) { return to > from ? to - from : 0; }
+
     // THE FENCE, threaded: wait until the pending emit released itself. When
     // its tail is done already (or it never released: a failed BeginCommands,
     // released by Done with busy cleared first) this is the full join; else
-    // the tail is left in flight and settled at the next Frame tail.
-    void FenceReleased(Host& host) {
+    // the tail is left in flight and settled at the next Frame tail. Returns
+    // the time it waited, us.
+    int64_t FenceReleased(Host& host) {
         const int64_t t0 = NowUs();
         const bool waited = _handoff->WaitReleased();   // ACQUIRE: the emit's writes up to PostDraw
+        const int64_t t1 = NowUs();
+        const int64_t waitUs = waited ? t1 - t0 : 0;
         if (waited) {
+            NoteMainWake(t0, _handoff->ReleasedUs(), t1);   // OVERLAP (a job that never released: Done's)
             ++_counters.waits;
             ++_counters.waitsFence;
-            _counters.waitUs += static_cast<uint64_t>(NowUs() - t0);
+            _counters.waitUs += static_cast<uint64_t>(waitUs);
         }
         _state.Drained();
         ++_counters.emits;
         if (_handoff->Busy()) {
             _tail = true;
-            return;
+            return waitUs;
         }
         Recover(host, Collect());
+        return waitUs;
     }
 
     // The tail a fence left in flight: wait idle, read its result, recover a
@@ -216,6 +405,30 @@ private:
         return !res.failed && !res.lost;
     }
 
+    // OVERLAP: one pipelined tail's period, steps and main half into the timeline.
+    void NoteTimeline(int64_t halfUs) {
+        const uint64_t half = halfUs > 0 ? static_cast<uint64_t>(halfUs) : 0;
+        const uint64_t period = _tlPeriodUs > 0 ? static_cast<uint64_t>(_tlPeriodUs) : 0;
+        if (_tlStepped) {
+            ++_counters.tlStepFrames;
+            _counters.tlStepPeriodUs += period;
+            _counters.tlStepsUs += _stepSpanUs > 0 ? static_cast<uint64_t>(_stepSpanUs) : 0;
+            _counters.tlHalfStepUs += half;
+        } else {
+            ++_counters.tlPlainFrames;
+            _counters.tlPlainPeriodUs += period;
+            _counters.tlHalfPlainUs += half;
+        }
+    }
+
+    // OVERLAP: the main thread's wake latency after a wait that returned at `stampUs` (the render
+    // thread's Release / Done; ignored when it is from before the wait began).
+    void NoteMainWake(int64_t waitStartUs, int64_t stampUs, int64_t returnedUs) {
+        if (stampUs < waitStartUs || returnedUs < stampUs) return;
+        _counters.tlMainWakeUs += static_cast<uint64_t>(returnedUs - stampUs);
+        ++_counters.tlMainWakeN;
+    }
+
     void Pipelined(Host& host, const TailPlan& plan) {
         const bool pending = _state.Pending();
         Packet next;
@@ -228,8 +441,14 @@ private:
         const bool inFlight = pending || _tail;
         next.frameIndex = inFlight ? _held.frameIndex + 1 : host.ContextFrameIndex();
         next.modelIndex = inFlight ? _held.modelIndex + 1 : host.ContextFrameIndex();
+        next.snapshot   = _handoff != nullptr && (_governor.On() || _replaySnapshot);
+        next.replay     = _replay;
 
+        const int64_t halfUs = NowUs();   // OVERLAP
         host.MainHalf(next, plan);   // threaded: concurrent with the emit of _held (or its tail)
+        NoteTimeline(NowUs() - halfUs);
+        if (next.overlap) _governor.Copy(next.copyUs);
+        _idleUs += next.idleUs;
         ++_counters.pipelined;
         if (plan.renderIdle) ++_counters.idleWrites; else ++_counters.idleSkips;
 
@@ -244,6 +463,7 @@ private:
         _held = next;
         _state.Hold(next.slot);
         if (_handoff != nullptr) {
+            host.BeforePublish(next);   // the render thread is idle (joined above, or nothing was pending)
             _publishUs = NowUs();
             _handoff->Publish();   // RELEASE: _held is written before
         }
@@ -252,10 +472,24 @@ private:
     PipeState  _state;
     Packet     _held;              // the pending packet (the render thread reads it while busy)
     bool       _tail      = false; // RENDERPIPE_FENCE: a fence released the emit, its tail may run
+    bool       _overlapping = false; // P13_OVERLAP: the steps run beside an emit short of its gate
+    OverlapGovernor _governor;     // P13_OVERLAP: whether the next main half takes the copies
+    int64_t    _claimUs   = 0;     // when the steps claimed the gate (NowUs)
+    int64_t    _removableUs = 0;   // this Frame's fence wait the snapshot removes, us
+    int64_t    _idleUs    = 0;     // the main thread's other waits since the last Frame tail, us
+    bool       _stepped   = false; // this Frame reached THE FENCE (it steps)
+    int64_t    _stepsUs   = 0;     // SMOOTHREPLAY: when this Frame's steps started (after the fence)
+    int64_t    _stepSpanUs = 0;    // SMOOTHREPLAY: the last stepping Frame's steps, us
+    bool       _replay    = false; // SMOOTHREPLAY: the replayed frames are asked for and a render thread is up
+    bool       _replaySnapshot = false;   // SMOOTHREPLAY: the main half takes the copies for the replayed frames
     EmitResult _result;            // written by the emitting thread before Done
     Handoff*   _handoff   = nullptr;
     int64_t    _publishUs = 0;
     Counters   _counters;          // main thread only
+    // OVERLAP: the timeline (main thread only)
+    int64_t    _tlTailUs   = 0;    // the last Frame tail (NowUs; 0: none yet)
+    int64_t    _tlPeriodUs = 0;    // this tail's period (0: the first)
+    bool       _tlStepped  = false; // this tail's Frame stepped
 };
 
 }  // namespace RenderPipe

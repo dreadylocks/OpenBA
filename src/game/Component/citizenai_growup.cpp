@@ -4,11 +4,10 @@
 // handlers plus one private find-helper:
 //
 //   0x14010c890  CitizenAI_State_GrowUp        (state id 4)
-//   0x140115e60  CitizenAI_State_LongTermPlan  (state id 13)  — SHARED: also reached by
-//                Gather/Gather2/GrowUp via ResolveAddr(0x140115e60).
-//   0x14008f230  Entity_impl_f230 (private GrowUp helper; ported here, not registered
-//                separately as a reused symbol — but DOES get a RegisterExeAddr so the
-//                handler's `ResolveAddr(0x14008f230)` resolves to it).
+//   0x140115e60  CitizenAI_State_LongTermPlan  (state id 13)  — SHARED: also called by
+//                Gather/Gather2/GrowUp (CitizenComponent::LongTermPlan).
+//   0x14008f230  Entity_impl_f230 (private GrowUp helper, CitizenAI_Entity_impl_f230; ported
+//                here and called by name from State_GrowUp).
 //
 // ─────────────────────────────────────────────────────────────────────────────
 // SELF / CHAIN (verified against the Ghidra decompile + disassembly):
@@ -23,51 +22,47 @@
 //   g_pGameWorldSingleton (DAT_1401c3dd8): +0xf0 = entity-list pair, +0xf8 = map-grid
 //     (int* dim at [0]), +0xd8 = Random.
 //
-//   GrowUp success epilogue (both branches): *self → +0x30=-1, +0x54|=4, +0xb0=0,
+//   GrowUp success epilogue (both branches): *self → +0x30=-1, +0x54|=4, +0xb0=0 (lastErrand None),
 //     stamp Time(DAT_1401721fc * desc_walktime) into citizen+0x60, return 1.
-//   GrowUp early/adult branch (age > _maxAge 15.0): tail-call LongTermPlan, set
+//   GrowUp carrying branch (own StorageComponent QueryCount > 0): call LongTermPlan, set
 //     param_1+0x2c = 4 (next-state), return 1.
 //   GrowUp food-shortage branch (QueryCount < 1): Time(DAT_1401721fc) → citizen+0x60,
 //     run dd30 find-best-food-source, scan its storage occupants for the right slot,
 //     and if found push a PerformWork(Ctor11) chain (eat) → return 1, else return 0.
 //
 // ─────────────────────────────────────────────────────────────────────────────
-// Registered exe sub-callees (resolved via ResolveAddr; bodies NOT duplicated):
-//   0x140006270  Entity_FindComponent_Storage  (reg_work_base WorkBase_FindComponent_6270)
-//   0x14012cf10  StorageComponent_QueryCount    (reg_component_people)
-//   0x14008dd30  CitizenAI_State_sub_dd30       (reg_citizenai_findtarget)
-//   0x140087fb0  Entity_impl_7fb0               (reg_pf_road Pf_EntityAnchorCell_7fb0)
-//   0x1400bc790  PerformWork_Action_Ctor11      (reg_citizenai_actionctors)
-//   0x14008d590  FUN_14008d590  (find-storage-with-resource)   (reg elsewhere)
-//   0x1400c1070  PerformWork_Action_Ctor4       (reg_citizenai_actionctors)
-//   0x14012cd80  StorageComponent_impl_cd80     (reg elsewhere)
-//   0x1400c4c50  CitizenAI_ActionExecutor_c4c50 (reg_citizenai_executor)
-//   --- f230 closure (all registered) ---
-//   0x14009f3e0  CharacterComponent_impl_f3e0 == fn_MapGetTerrainPos (mapquery)
-//   0x140002ed0  Entity_FindComponent_Position  (reg_work_base WorkBase_FindComponent_2ed0)
-//   0x140122e20  Entity_impl_2e20               (reg_pf_road Pf_EntityResolvePos_2e20)
-//   0x140008830  FUN_140008830 (cell distance)  (reg_work_base WorkBase_CalcDistance_8830)
-//   0x1400a00f0  FUN_1400a00f0 (cell validate)  (reg_work_base WorkBase_ValidateCell_a00f0)
+// Exe sub-callees (called by name; bodies NOT duplicated):
+//   0x140006270  Entity_FindComponent_Storage  (ComponentEntity::FindComponent<StorageComponent>)
+//   0x14012cf10  StorageComponent_QueryCount    (StorageComponent::QueryCount)
+//   0x14008dd30  CitizenAI_State_sub_dd30       (CitizenBehavior::FindBestTarget)
+//   0x140087fb0  Entity_impl_7fb0               (EntityAnchorCell)
+//   0x1400bc790  PerformWork_Action_Ctor11      (CitizenAI_PerformWorkCtor11_bc790)
+//   0x14008d590  FUN_14008d590  (find-storage-with-resource)   (CitizenBehavior::PickBestDropTarget)
+//   0x1400c1070  PerformWork_Action_Ctor4       (CitizenAI_PerformWorkCtor4_c1070)
+//   0x14012cd80  StorageComponent_impl_cd80     (StorageComponent::CanAdd)
+//   0x1400c4c50  CitizenAI_ActionExecutor_c4c50 (ActionStack::Execute)
+//   --- f230 closure ---
+//   0x14009f3e0  CharacterComponent_impl_f3e0 == fn_MapGetTerrainPos (Map::GetTerrainPos)
+//   0x140002ed0  Entity_FindComponent_Position  (ComponentEntity::FindComponent<InteractComponent>)
+//   0x140122e20  Entity_impl_2e20               (InteractComponent::NodePosition)
+//   0x140008830  FUN_140008830 (cell distance)  (Map::CalcDistance)
+//   0x1400a00f0  FUN_1400a00f0 (cell validate)  (Map::ValidateCell)
 //
-// Engine dispatch slots used (all already wired by their owning reimpl batches; resolved
-//   here via ResolveSlot for portability):
+// Engine import slots retail uses (their ports are called by name):
 //   [0x140152ab0] fn_InternalBasePtr_CheckPtr   [0x140152a90] fn_InternalBasePtr_Ctor
 //   [0x140152a98] fn_IsDerivedFrom              [0x140152b60] MemAlloc  [0x140152b68] MemFree
 //   [0x140152b00] System::Time::Time(Time*,float)  [0x140151320] Math::Vector3::Vector3(Scalar&)
-//   (All of the above are also exposed as engine_funcs.h externs; this file uses those
-//    externs where they exist and ResolveSlot for the Vector3-from-Scalar ctor.)
 //
-// SELF-CONTAINED-BRICK type-ids (the DAT_1401c7xxx globals are UNFILLED 0xFFFFFFFF in the
-//   standalone build → resolved here via Object::GetTypeIdByName, derived from each global's
-//   *_Register/_RegisterType [DATA] writer; scan-result derefs are null-guarded):
+// Type ids (each class's TypeId(), cached by EnsureInit; the global-to-name mapping comes from
+//   each global's *_Register/_RegisterType [DATA] writer):
 //     DWORD_1401c7cb8 -> "RawMaterialDescription"  (RawMaterialDescription_Register@14014f7b5;
 //                        it is a *Description*, used by GrowUp's storage-slot scan + cd80 + d590)
 //     DWORD_1401c7e78 -> "StorageComponent"        (LongTermPlan's component-type scan filter)
 //     DWORD_1401c80e0 -> "WorkPlaceComponent"      (WorkPlaceComponent_RegisterType@14014feb5;
 //                        f230's nearest-workplace scan filter)
 //
-// .rdata float const: DAT_1401721fc (GrowUp food-cooldown / walk-time scale). Read from the
-//   exe via ResolveAddr; null-guarded fallback 0.0f.
+// .rdata float const: DAT_1401721fc (GrowUp food-cooldown / walk-time scale) = kRdata_1401721fc
+//   (75.0, Game/exe_constants.h).
 //
 
 
@@ -75,6 +70,9 @@
 #include "math/Math.h"
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMPRIO.md):
+// ext.item_priority (class C), the item pick and the finder tiers
+#include "ext/item_priority/item_priority.h"
 #include "Component/WorkPlaceComponent.h"   // B.3.8 CB1a (TypeId)
 #include "Component/StorageComponent.h"   // B.3.8 CB1a (TypeId)
 #include "Component/RawMaterialDescription.h"   // B.3.8 CB1a (TypeId)
@@ -100,11 +98,11 @@
 #include "Work/exe_bodies.h"
 #include "Game/exe_bodies.h"
 #include "Game/exe_constants.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 namespace {
 
-// --- registered exe sub-callees (incl. the f230 closure): called by name ---
+// --- exe sub-callees (incl. the f230 closure): called by name ---
 // --- Math::Vector3::Vector3(const Scalar&) (import slot 0x140151320): Math::Vector3's own ---
 
 static uint32_t s_tid_RawMaterialDescription = 0;  // DWORD_1401c7cb8
@@ -152,7 +150,7 @@ static inline Description* ElemObj(Description* e) { return e; }
 //   +0x30 array / +0x38 count  — a component ENTITY, e.g. inside 0x140115e60:
 //       if (0 < *(int *)(lVar4 + 0x38)) {                            // count = +0x38
 //         puVar1 = (undefined8*)(*(longlong*)(lVar4 + 0x30) + i*8);  // array = +0x30
-//     (the ENT_COMP_ARR/ENT_COMP_CNT pair starttown.cpp names.)
+//     (ComponentEntity::_components / _components._size.)
 //
 //   +0x28 array / +0x30 count  — a storage ROW node, e.g. inside 0x14010c890:
 //       if (0 < *(int *)(lVar4 + 0x30)) {                            // count = +0x30
@@ -271,7 +269,7 @@ extern "C" void* CitizenAI_Entity_impl_f230(const CitizenBehavior* param_1, Comp
             if (ix < 0) ix = 0; if (dim <= ix) ix = dim - 1;
             if (iy < 0) iy = 0; if (dim <= iy) iy = dim - 1;
             uint32_t cell = static_cast<uint32_t>(dim * iy + ix);
-            uint64_t reachable = mapGrid->ValidateCell(0xe1f, param_3, cell);
+            uint64_t reachable = mapGrid->ValidateCell(PathBits::Walk, param_3, cell);
             if (static_cast<char>(reachable) != '\0') {
                 int cost = mapGrid->CalcDistance(param_3, cell);
                 if (cost < bestCost) {
@@ -426,9 +424,9 @@ void CitizenComponent::LongTermPlan() {
         }
 
         // commit the action-state flags on the citizen and run the executor.
-        field_0x30 = -1;
-        statusFlags |= 4;
-        field_0xB0 = 0;
+        lastWorkId = -1;
+        statusFlags |= Bits(CitizenStatus::TaskDone);
+        lastErrand = CitizenErrand::None;
 
         System::Time timeStamp{};
         RtSystem_Time_Ctor(&timeStamp, 0.0f);
@@ -471,7 +469,7 @@ uint64_t CitizenAIComponent::State_GrowUp() {
         // Citizen's own storage is non-empty (QueryCount >= 1) → defer to LongTermPlan
         // (the haul-to-storage leg) and queue next state 4. (decompile `else`).
         citizen->LongTermPlan();
-        queuedState = 4;
+        queuedState = CitizenAIState::GetHealthItem;
         return 1;  // low byte 1
     }
 
@@ -479,7 +477,7 @@ uint64_t CitizenAIComponent::State_GrowUp() {
     // find the best food source via dd30, then scan its storage for an eatable item.
     System::Time cd{};
     RtSystem_Time_Ctor(&cd, s_walkScale);
-    timers[4] = cd;
+    timers[static_cast<int32_t>(CitizenAIState::GetHealthItem)] = cd;
 
     ComponentEntity* resEntity = citizen->home.Get();
     uint32_t bGoal;
@@ -492,7 +490,15 @@ uint64_t CitizenAIComponent::State_GrowUp() {
 
     ComponentEntity* found = nullptr;          // local_b0
     ComponentDescription* outComp = nullptr;   // local_res18
-    listPair->FindBestTarget(&found, homeCell, bGoal, &outComp, destA, 3);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMPRIO.md):
+    // with item priority active for Health (category 3) the finder runs once per rank, best first, so a
+    // better-ranked item in a farther storage wins over a worse one in the nearest (otherwise one search).
+    Ext::ItemPriority::FindTiered(Ext::ItemPriority::kHealth, [&]() -> bool {
+        found = nullptr;
+        outComp = nullptr;
+        listPair->FindBestTarget(&found, homeCell, bGoal, &outComp, destA, 3);
+        return found != nullptr;
+    });
     if (found == nullptr) {
         return 0;   // no source → low byte 0
     }
@@ -505,13 +511,35 @@ uint64_t CitizenAIComponent::State_GrowUp() {
         return 0;
     }
 
-    // scan the source storage's occupant rows for an eatable RawMaterialDescription item
+    // scan the source storage's occupant rows for a health RawMaterialDescription item
     // that still has stock (count[+8] - reserved[+0xc] > 0 and the RawMaterialDescription's
-    // +0x5c bit13 "edible" flag is set), picking one (random if multiple, biased by +0x58).
+    // +0x5c bit13 Health flag is set), picking one (random if multiple, biased by +0x58).
     int rowCount = tStorNode->storageSlots._size;
     int eligible = 0;          // (uint)local_res18
     int preferred = -1;        // uVar21 (the +0x58-flagged candidate index, or random)
     const StorageComponent::Item* rowArrBase = tStorNode->storageSlots._data;   // local_b8+0x28
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMPRIO.md):
+    // this fetch picks the item itself (the finder only named the storage), so item priority narrows it here:
+    // only the rows of the best rank among the Health items the storage holds stay eligible. Tested once,
+    // above the loops.
+    const bool prio = Ext::ItemPriority::Active(Ext::ItemPriority::kHealth);
+    int bestRank = 0x7fffffff;
+    if (prio) {
+        for (int row = 0; row < rowCount; ++row) {
+            const Description* d = ScanForType(rowArrBase[row]._resource, s_tid_RawMaterialDescription);
+            if (!d) {
+                continue;
+            }
+            const RawMaterialDescription* rm = static_cast<const RawMaterialDescription*>(d);
+            if (((rm->_flags >> 0xd) & 1) == 0 || rowArrBase[row]._count - rowArrBase[row]._reserve <= 0) {
+                continue;
+            }
+            const int r = Ext::ItemPriority::RankOfMat(Ext::ItemPriority::kHealth, rm);
+            if (r < bestRank) {
+                bestRank = r;
+            }
+        }
+    }
     for (int row = 0; row < rowCount; ++row) {
         const ComponentDescription* rowEnt = rowArrBase[row]._resource;
         // storage ROW node: the item's ComponentDescription, sub-descriptions +0x28 / count
@@ -523,7 +551,11 @@ uint64_t CitizenAIComponent::State_GrowUp() {
         if ((flag & 1) == 0) continue;
         int stock = rowArrBase[row]._count - rowArrBase[row]._reserve;
         if (stock <= 0) continue;
-        if (rm->_unknown58 != '\0') {
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMPRIO.md): only the best rank
+        if (prio && !Ext::ItemPriority::Eligible(Ext::ItemPriority::kHealth, rm, bestRank)) {
+            continue;
+        }
+        if (rm->_preferred != '\0') {
             preferred = eligible;   // remember the flagged candidate's ordinal
         }
         ++eligible;
@@ -551,6 +583,10 @@ uint64_t CitizenAIComponent::State_GrowUp() {
         if ((flag & 1) == 0) continue;
         int stock = rowArrBase[row]._count - rowArrBase[row]._reserve;
         if (stock <= 0) continue;
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMPRIO.md): the same test as pass 1
+        if (prio && !Ext::ItemPriority::Eligible(Ext::ItemPriority::kHealth, rm, bestRank)) {
+            continue;
+        }
         if (ordinal == chosen) {
             ComponentDescription* resCountObj = rowArrBase[row]._resource;
             if (resCountObj != nullptr) {
@@ -567,9 +603,9 @@ uint64_t CitizenAIComponent::State_GrowUp() {
 
                     // success epilogue: flag triplet on the citizen.
                     CitizenComponent* cz = citizen.Get();
-                    cz->statusFlags |= 4;
-                    cz->field_0x30 = -1;
-                    cz->field_0xB0 = 0;
+                    cz->statusFlags |= Bits(CitizenStatus::TaskDone);
+                    cz->lastWorkId = -1;
+                    cz->lastErrand = CitizenErrand::None;
 
                     // walk-time-scaled cooldown: desc = cz->_description, require
                     // CitizenDescription (DWORD_1401c7190); wt = foodInterval * DAT_1401721fc.
@@ -581,7 +617,7 @@ uint64_t CitizenAIComponent::State_GrowUp() {
                     }
                     System::Time cd2{};
                     RtSystem_Time_Ctor(&cd2, wt * s_walkScale);
-                    timers[4] = cd2;
+                    timers[static_cast<int32_t>(CitizenAIState::GetHealthItem)] = cd2;
 
                     return 1;  // low byte 1
                 }

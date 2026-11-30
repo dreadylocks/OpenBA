@@ -4,9 +4,10 @@
 // MultiObjectComponent (0x60 bytes) extends ControllerComponent.
 // Manages multi-part objects (multi-tile buildings spanning several entities).
 //
-// Vtable at 0x140163cf0. Two non-trivial overrides:
+// Vtable at 0x140163cf0. Three non-trivial overrides:
 //   Persist   (0x140125880) — Serialize entity ref array + multiCount
 //   OnRemove  (0x1401257c0) — Mark child entities for removal
+//   OnEvent   (0x140125490) — Relay the event to every component of every child entity
 //
 
 #include "Component/MultiObjectComponent.h"
@@ -14,7 +15,7 @@
 #include "object/TypeInfo.h"
 #include "Component/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"   // ActHunt_MarkEntityRemoval_c2ea0 (0x1400c2ea0)
+#include "Action/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch A
 #include "io/Stream.h"      // ENDGAME B.3.4 callers batch H: IO::Stream::GetDirection
 #include <cstdio>
@@ -37,7 +38,7 @@ void MultiObjectComponent::OnRemove() {
         ComponentEntity* entityPtr = children[i].Get();
         EntityList* entityList = GameUpdateLoop::_singleton->m_entityList;   // +0xE8
 
-        if (entityPtr != nullptr && ((entityPtr->_entityFlags >> 10) & 1) == 0) {
+        if (entityPtr != nullptr && (entityPtr->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
             entityPtr->MarkForRemoval();   // 0x1400c2ea0
 
             if (entityList) {
@@ -102,9 +103,9 @@ static void MultiObjectComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = MultiObjectCtrlDispatch::table;
     if (t.count != 0) return;                      // idempotent
-    TableRegisterState(t, 2, &MultiObjectEnterState2,
+    TableRegisterState(t, BuildingState::Built, &MultiObjectEnterState2,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
 }
 static const bool s_multiObjectStateTableBuilt = (MultiObjectComponent_PopulateStateTable(), true);
 
@@ -175,10 +176,11 @@ void MultiObjectComponent::Persist(IO::Stream& stream) {
             // ComponentEntity::TypeId() (Persist 0x140125880, at 0x140125936). The tree read 0x1401c72e8 instead -- the NAME
             // field (+8) of Description's record, whose only retail reader is Description's
             // TypeName slot 0x140031c60 -- which is unregistered, so the check never ran.
-            ComponentEntity* ptr = ibp.Get();
-            if (ptr != nullptr) {
+            // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+            // downcast to ComponentEntity*; the answer is the same.
+            if (!ibp.IsNull()) {
                 // slot 0x140152a98 = ?IsDerivedFrom@Base@Object@@QEBA_NI@Z
-                if (!ptr->IsDerivedFrom(ComponentEntity::TypeId())) {
+                if (!::Object::IsDerivedFromNullSafe(ibp, ComponentEntity::TypeId())) {
                     ibp = nullptr;
                 }
             }

@@ -37,7 +37,7 @@ public:
     void OnClosed() override;                                      // [5] 0x14006d0c0 RET
     // [6] / [7]: DialogInstance's bodies (import thunks), inherited (B38 D3.1).
     void OnElementEvent(Object::InternalPtr<UI::Element>* element,
-                        int32_t a, int32_t b, int32_t c,
+                        UI::EventId a, int32_t b, int32_t c,
                         int32_t d, int32_t e, void* userData) override;  // [8] 0x14006d070
     virtual void OnOk();                                           // [10] 0x14006cff0
     virtual void OnCancel();                                       // [11] 0x14006d030
@@ -45,9 +45,9 @@ public:
     virtual void OnNo();                                           // [13] 0x14006cf70
 
 public:
-    uint64_t dataB8;                                               // +0xb8 never written
+    uint64_t _padB8;                                               // +0xb8 never written
 };
 
-static_assert(offsetof(MessageDialog, dataB8) == 0xb8, "MessageDialog +0xb8");
+static_assert(offsetof(MessageDialog, _padB8) == 0xb8, "MessageDialog +0xb8");
 static_assert(sizeof(MessageDialog) == 0xc0, "MessageDialog is 0xc0 (create 0x1400125d0 MemAlloc(0xc0))");
 static_assert(alignof(MessageDialog) == 8, "MessageDialog is qword-aligned");

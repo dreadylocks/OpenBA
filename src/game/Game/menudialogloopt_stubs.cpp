@@ -1,9 +1,9 @@
 // src/game/Game/menudialogloopt_stubs.cpp
-// Standalone-only stub vtable for MenuDialogLoopT (exe vtable @ 0x14015ed00).
+// Member bodies of MenuDialogLoopT (exe vtable @ 0x14015ed00).
 //
 // MenuDialogLoopT is the exe-internal subclass of Engine::DialogLoopT that drives
 // the main menu (Dialog\MainMenu.rsc). Its 13-slot vtable lives at 0x14015ed00 in
-// the original exe; in standalone mode we provide our own vtable here.
+// the original exe; here the class's compiler vtable serves.
 //
 // Slot layout (13 entries — UpdateLoop's 12 + DialogLoopT's CreateDialog at +0x60):
 //   +0x00  Destroy(self, flags)           — exe 0x14001A2E0 (scalar deleting dtor)
@@ -43,7 +43,6 @@
 #include "Game/uifade.h"
 #include "Game/MenuDialogLoopT.h"   // ENDGAME B.3.8 LOOP
 #include "Game/WorldGeometry.h"     // _sceneGeometry's class (the device-lost pair)
-#include "Object/exe_type.h"      // DEFINE_EXE_VTABLE
 #include "autostart.h"
 #include "ext/auto_update/auto_update.h"   // EXT SEAM (NOT RETAIL): AutoUpdate::MenuTick
 #include "drive_harness.h"     // NOT RETAIL: BANISHED_DRIVE front-end screenshots
@@ -108,19 +107,18 @@ MenuDialogLoopT::~MenuDialogLoopT() {
     printf("[MenuDLT::Destroy] self=%p\n", (void*)this);
     // After this body the compiler frees _sceneIdArray (+0xbf0), _instanceArray
     // (+0xbe0), _particleArray (+0xbd0) and runs ~Audio::Scene on +0xb30, reverse
-    // declaration order, as retail's 0x14001a310 does. (The _loadBit store below
-    // now precedes them; neither destructor reads it.)
-
-    // retail 0x14001a310 : no `_loadBit` store -- ruled: kept (known_port_issues row
-    // 1295). Handing ~UpdateLoop a -1 bit stops ExternalFactory::Clean for the menu's
-    // bit 0. Retail's container resources are found by the INNER LoaderLoop's Load
-    // (0x140001120 -> GameContainer_Init 0x140099db0), which drops that loop's bit so
-    // they stay resident; the tree does the same since SLOTS2B, and the boot-time
-    // container copies under bit 0 are gone (D.4 RESIDUE). What bit 0 still owns that
-    // retail never loads there: the two splash dialogs game_main.cpp preloads on the
-    // main thread before MainLoop::Run (Dialog/ShiningRock.rsc, Dialog/Loading.rsc).
-    // Remove this store once those preloads go or a run shows bit 0 can be cleaned.
-    _loadBit = -1;
+    // declaration order, as retail's 0x14001a310 does.
+    //
+    // No `_loadBit` store, as retail 0x14001a310 has none: ~UpdateLoop hands the
+    // menu's bit back, publishes it as the factory's _cleanBitIndex and runs
+    // ExternalFactory::Clean for it (known_port_issues rows 1295, 1333). That index is
+    // still published when the next loop's Loader::Load remounts the mods, so what the
+    // remount's in-place reloads newly load carries the freed menu bit, which the next
+    // MenuDialogLoopT takes again (the lowest free bit). The store this replaced kept
+    // bit 0 for the process: the stale index was then an earlier loop's bit that the
+    // GameUpdateLoop had taken, and quitting to the menu freed those loads under a
+    // resident model (row 1333). The splash dialogs game_main.cpp preloads under bit 0
+    // are unused by then: both splash loops are deleted before the menu is.
 }
 
 void MenuDialogLoopT::Startup() {
@@ -163,7 +161,7 @@ void MenuDialogLoopT::Startup() {
 
     // Phase A: by the time MenuDLT activates, the Loading splash's
     // ChunkedSceneLoader has already run LoadSceneA1 + chunked PhaseB +
-    // LoadSceneA3 (driven from GameLoadDialogLoopT::Startup / ::Update
+    // LoadSceneA3 (driven from GameLoadDialogLoopT::Update
     // across the splash's display period). MenuDLT::Startup
     // just confirms the work was done and falls back to synchronous
     // LoadScene_PhaseA recovery if some boot path skipped the splash chain
@@ -190,6 +188,11 @@ void MenuDialogLoopT::Startup() {
     }
     printf("[MenuDLT::Startup] DialogLoopT::Startup returned, m_dialogInstance=%p\n",
            _dialogInstance);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SHARP_SPRITES.md): ext.sharp_ui builds the magnified
+    // sheets the menu draws (the Extensions sheet exists from here) before its first frame.
+    if (Ext::Ext().sharp_ui)
+        Ext::SharpUI::PrewarmAndWait();
 
     // The container's cursors, sprite sheet and UI sounds were filled at boot by
     // GameContainer_Init 0x140099db0 (InnerLoaderLoop::Load), as in retail; the tree's
@@ -393,7 +396,7 @@ bool MenuDialogLoopT::Update(const System::Time& timeRef) {
     // GameLoadDialogLoopT -> Engine::Loader thread -> GameUpdateLoop::Load).
     // Mirrors retail
     // MenuDialogLoopT::Update (exe 0x14009b6e0) and our own GameUpdateLoop::Update
-    // transition (gameupdateloop.cpp:886). Without this the menu loop never
+    // transition (gameupdateloop.cpp, Update step 17). Without this the menu loop never
     // advances and we never reach the in-game world build. Done BEFORE the
     // DialogLoopT::Update tail-call, matching retail ordering (reads the fade
     // state the prior tick's UI::Update settled).
@@ -417,8 +420,8 @@ bool MenuDialogLoopT::Update(const System::Time& timeRef) {
     }
 
     // Wave 10D lane MOUSE: the menu half of the cursor route. The menu UI is
-    // MenuDLT+0x38 (DialogInstance) -> +0x10 (UserInterface), the same walk
-    // ModalDriver::RunSelfTest uses above. No-op unless BANISHED_MOUSE_INJECT.
+    // MenuDLT+0x38 (DialogInstance) -> +0x10 (UserInterface). No-op unless
+    // BANISHED_MOUSE_INJECT.
     UI::UserInterface* menuUI = nullptr;
     if (MouseInject::Enabled()) {
         UI::DialogInstance* menuDlg = _dialogInstance;
@@ -438,8 +441,8 @@ void MenuDialogLoopT::Draw(float alpha) {
     // it only SwitchToThread()s, so the menu otherwise spins one core to 100%.
     // Tick() at frame start paces us to (display refresh + headroom) FPS; it's a
     // no-op whenever an external limiter (vsync/G-Sync/RTSS) already holds the
-    // rate at or below refresh. This is the per-frame chokepoint we own, since
-    // the outer Frame loop lives in the Runtime DLL.
+    // rate at or below refresh. This is the menu's per-frame chokepoint; the
+    // outer Frame loop is MainLoop::Frame (src/engine/engine/mainloop_frame.cpp).
     FrameLimiter::Tick();
     // Mirror original MenuDLT::Draw (exe 0x14009B440):
     //   ctx = engine_singleton->m_context   (engine+0x10)
@@ -516,12 +519,12 @@ void MenuDialogLoopT::Load() {
     // the Loading splash's Startup, as in retail). Only thread-safe work
     // goes here:
     // DialogLoopT::Load is safe (it's a single-call resource load with internal
-    // refcounting). MenuDialogLoopT_LoadScene_PhaseA is NOT — it iterates 15K+
-    // calls to Graphics_Scene_AddGlobalObject which mutates global scene state in
+    // refcounting). LoadScene_PhaseA is NOT — its PhaseB makes 12K-15K
+    // Graphics::Scene::AddObject calls, which mutate global scene state in
     // a way that produced corrupted vtable reads on first Update tick when run on
-    // a worker thread. The PhaseA scene allocation has been moved to Startup
-    // (main thread, runs while screen is fully faded to black so the freeze is
-    // invisible to the user — see Startup above).
+    // a worker thread. The PhaseA scene load runs on the main thread: the Loading
+    // splash's ChunkedSceneLoader drives it from GameLoadDialogLoopT::Update, and
+    // Startup above falls back to a synchronous LoadScene_PhaseA.
     const void* dialogExtBefore = _dialogExternal;
     printf("[MenuDLT::Load] self=%p m_dialogExternal(before)=%p\n", (void*)this, dialogExtBefore);
     // QUALIFIED (slot 6 is VIRTUAL on the base; this is the class's own Load,
@@ -576,7 +579,7 @@ Object::InternalPtr<UI::DialogInstance>* MenuDialogLoopT::CreateLoopDialog(
     // (_dialogExternal) is populated with Dialog/MainMenu.rsc by the time
     // DialogLoopT::Startup invokes this slot. Delegate to the standalone
     // MainMenuDialog factory which mirrors the exe ctor at 0x14009BA30:
-    // builds the DialogInstance + patches our 20-slot vtable + writes the
+    // builds the MainMenuDialog and writes the
     // resulting IBP into retPtr.
     // The body (mainmenudialog.cpp, B4 FORWARD) returns its second argument on
     // every path; the slot returns that same pointer.
@@ -584,6 +587,3 @@ Object::InternalPtr<UI::DialogInstance>* MenuDialogLoopT::CreateLoopDialog(
     return retPtr;
 }
 
-// B38_RULES D5: `Vtable()` is the COMPILER's table. ENDGAME B.3.9 EXA: the
-// 0x14015ed00 registration went with the inline door-then-stamp builder.
-DEFINE_EXE_VTABLE(MenuDialogLoopT, "_ZTV15MenuDialogLoopT")

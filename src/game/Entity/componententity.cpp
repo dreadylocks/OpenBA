@@ -236,7 +236,7 @@ ComponentEntity::~ComponentEntity() {
 // If entityFlags bit 8 (0x100) is set, iterates components and calls
 // vtable+0x28 (Shutdown) on each component whose Component+0x20 bit 8 is set.
 void ComponentEntity::ShutdownComponents() {
-    if ((_entityFlags & 0x100) == 0) return;
+    if ((_entityFlags & Bits(ComponentFlags::Shutdown)) == 0) return;
 
     int count = _components._size;
     if (count <= 0) return;
@@ -245,7 +245,7 @@ void ComponentEntity::ShutdownComponents() {
         Component* compPtr = _components[i].Get();
         // Component+0x20 is uint32 containing capability flags
         uint32_t compFlags = compPtr->_flags;
-        if (((compFlags >> 8) & 1) != 0) {
+        if ((compFlags & Bits(ComponentFlags::Shutdown)) != 0) {
             // Re-check after potential lazy resolve
             compPtr = _components[i].Get();
             // Virtual slot 5 (+0x28, the shutdown slot)
@@ -260,7 +260,7 @@ void ComponentEntity::ShutdownComponents() {
 // If entityFlags bit 7 (0x80) is set, iterates components and calls
 // vtable+0x20 (Startup) on each component whose Component+0x20 bit 7 is set.
 void ComponentEntity::StartupComponents() {
-    if ((_entityFlags & 0x80) == 0) return;
+    if ((_entityFlags & Bits(ComponentFlags::Startup)) == 0) return;
 
     int count = _components._size;
     if (count <= 0) return;
@@ -269,7 +269,7 @@ void ComponentEntity::StartupComponents() {
         Component* compPtr = _components[i].Get();
         if (!compPtr) continue;   // defensive: skip null component (standalone factory miss)
         uint32_t compFlags = compPtr->_flags;
-        if (((compFlags >> 7) & 1) != 0) {
+        if ((compFlags & Bits(ComponentFlags::Startup)) != 0) {
             compPtr = _components[i].Get();
             // Virtual slot 4 (+0x20): Startup
             compPtr->Startup();
@@ -286,8 +286,7 @@ void ComponentEntity::StartupComponents() {
 // Read in B6 (row 46), 0x1400c3470-0x1400c3541: the count is read once (0x1400c3486), +0x40 zeroed
 // (0x1400c348d), and every slot is CheckPtr'd and its +0x20 word OR'd in (0x1400c34a0-0x1400c34c1)
 // with no null test; the two appends go through 0x140003110. This member is THE body of
-// 0x1400c3470 (the tree's second copy, NotifyEntityChanged in action_base_hunt.cpp, is to become a
-// call to it).
+// 0x1400c3470.
 void ComponentEntity::RefreshEntityFlags() {
     // [PerfX WALKCACHE -- NON-RETAIL] a component's flags changed: the update walk's
     // cached list of this entity's slot-8 components is stale (entitylist.cpp).
@@ -312,7 +311,7 @@ void ComponentEntity::RefreshEntityFlags() {
         EntityList* entityList = _entityList;
 
         // If update bit (bit 2) changed, register in update bucket
-        if (((oldFlags ^ _entityFlags) & 4) != 0) {
+        if (((oldFlags ^ _entityFlags) & Bits(ComponentFlags::Tick)) != 0) {
             // EntityList +0x88 = update entity array, +0x90 = update count
             int updateCount = entityList->stagingUpdate._size + 1;
             ComponentEntity* ibp = this;   // the InternalBasePtr onto this entity
@@ -323,7 +322,7 @@ void ComponentEntity::RefreshEntityFlags() {
         }
 
         // If draw bit (bit 4) changed, register in draw bucket
-        if (((oldFlags ^ _entityFlags) & 0x10) != 0) {
+        if (((oldFlags ^ _entityFlags) & Bits(ComponentFlags::PostUpdate)) != 0) {
             // EntityList +0x98 = draw entity array, +0xa0 = draw count
             int drawCount = entityList->stagingPostUpdate._size + 1;
             ComponentEntity* ibp = this;   // the InternalBasePtr onto this entity
@@ -391,26 +390,28 @@ void ComponentEntity::Persist(IO::Stream& stream) {
             if (trace) {
                 fprintf(stderr, "[CompEnt::Ser] ent=%p comp %lld/%u begin raw=%p\n",
                         (void*)this, (long long)i, static_cast<uint32_t>(compCount),
-                        static_cast<void*>(slot->Get()));
+                        static_cast<void*>(slot->InternalBasePtr::Get()));
                 fflush(stderr);
             }
             // Serialize the InternalBasePtr
             slot->Object::InternalBasePtr::Serialize(ser);   // the base body: the Component check follows by hand
-            Component* rawAfterSer = slot->Get();   // before our IsDerivedFrom filter
-            if (trace && !rawAfterSer) {
+            // NOT RETAIL (F-143): the trace reads the held Internal* (no downcast to
+            // Component*), since the type test below has not run yet.
+            const bool rawNullAfterSer = slot->IsNull();   // before our IsDerivedFrom filter
+            if (trace && rawNullAfterSer) {
                 fprintf(stderr, "[CompEnt::Ser] ent=%p comp %lld RAW NULL from "
                         "IBP::Serialize (create failed -> stream desync!)\n",
                         (void*)this, (long long)i);
                 fflush(stderr);
             }
             if (trace) {
-                Component* c = slot->Get();
+                const ::Object::Internal* c = slot->InternalBasePtr::Get();
                 uint32_t tid = 0;
                 if (c) {
                     tid = c->Type();
                 }
                 // Stream cursor (CompressedMemoryStream + 0x8C — see
-                // engine/types/io_serializer.h). Logged on BOTH save and load:
+                // engine/io/Stream.h). Logged on BOTH save and load:
                 // diffing the two traces per component finds an ASYMMETRIC
                 // serializer (read size != write size — a silent desync that
                 // corrupts every later component without crashing).
@@ -490,16 +491,17 @@ void ComponentEntity::Persist(IO::Stream& stream) {
                     }
                 }
                 fprintf(stderr, "[CompEnt::Ser] ent=%p comp %lld -> %p tid=%08x (%s) pos8C=%u pos24=%u\n",
-                        (void*)this, (long long)i, static_cast<void*>(c), tid,
+                        (void*)this, (long long)i, static_cast<const void*>(c), tid,
                         c ? (::Object::GetTypeNameById(tid) ? ::Object::GetTypeNameById(tid) : "?") : "null",
                         pos, pos24);
                 fflush(stderr);
             }
             // Verify component is derived from Component base; null out if not
-            Component* comp = slot->Get();
-            if (comp != nullptr) {
+            // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+            // downcast to Component*; the answer is the same.
+            if (!slot->IsNull()) {
                 {
-                    bool isDerived = ::Object::IsDerivedFromNullSafe(comp, Component::TypeId());   // cell 0x1401c72a8
+                    bool isDerived = ::Object::IsDerivedFromNullSafe(*slot, Component::TypeId());   // cell 0x1401c72a8
                     if (!isDerived) {
                         *slot = Object::InternalPtr<Component>();
                     }
@@ -564,7 +566,6 @@ void ComponentEntity::Persist(IO::Stream& stream) {
                 ::Object::InternalPtr<Component> newIBP(newComp);
 
                 // Get description template ptr for this component
-                // LEFT: ComponentDescription::_subDescs is void** (COMP-c's header, running).
                 Description* descTemplate = static_cast<Description*>(desc->_subDescs[descIdx]);
 
                 // Set component fields: +0x10 = owner IBP (this entity), +0x18 = description template
@@ -603,9 +604,8 @@ void ComponentEntity::Persist(IO::Stream& stream) {
 // ============================================================
 // EntityList registration (FUN_1400c48a0 + helpers) — Foundation B
 // ============================================================
-// In standalone these exe primitives resolve to NULL until registered, so they
-// are reimplemented here in clean C++ and registered at their Ghidra addresses
-// (address_registry.cpp). Used by the start-town ECS spawn.
+// These exe primitives are reimplemented here in clean C++ and called by name.
+// Used by the start-town ECS spawn.
 
 // FUN_1400c33e0 — register an entity in its owner's update/draw buckets when the
 // update(bit2)/draw(bit4) capability changed vs oldFlags. This is the same tail
@@ -616,14 +616,14 @@ void ComponentEntity::RegisterUpdateDraw(uint32_t oldFlags) {
     if (_entityList == nullptr) return;
     EntityList* el = _entityList;
     uint32_t changed = oldFlags ^ _entityFlags;
-    if ((changed & 4) != 0) {
+    if ((changed & Bits(ComponentFlags::Tick)) != 0) {
         int updateCount = el->stagingUpdate._size + 1;
         ComponentEntity* ibp = this;   // the InternalBasePtr onto this entity
         // B.3.2: Collection::Array<T>::SetSize(n, fill) — retail 0x140003110,
         // stride 8 align 8. Element is the 8-byte entity InternalBasePtr.
         el->stagingUpdate.SetSize(updateCount, ibp);
     }
-    if ((changed & 0x10) != 0) {
+    if ((changed & Bits(ComponentFlags::PostUpdate)) != 0) {
         int drawCount = el->stagingPostUpdate._size + 1;
         ComponentEntity* ibp = this;   // the InternalBasePtr onto this entity
         // B.3.2: Collection::Array<T>::SetSize(n, fill) — retail 0x140003110,
@@ -637,12 +637,12 @@ void ComponentEntity::RegisterUpdateDraw(uint32_t oldFlags) {
 // Component+0x20 bit 0 is set.
 void ComponentEntity::OnAddedPass() {
 
-    if ((_entityFlags & 1) == 0) return;
+    if ((_entityFlags & Bits(ComponentFlags::OnAdded)) == 0) return;
     int count = _components._size;
     for (int i = 0; i < count; i++) {
         Component* compPtr = _components[i].Get();
         if (!compPtr) continue;   // defensive: skip null component (standalone factory miss)
-        const bool armed = (compPtr->_flags & 1) != 0;   // retail tests the low BYTE
+        const bool armed = (compPtr->_flags & Bits(ComponentFlags::OnAdded)) != 0;   // retail tests the low BYTE
         if (armed) {
             compPtr = _components[i].Get();
             compPtr->OnAdded();   // slot 6, +0x30
@@ -656,7 +656,7 @@ void ComponentEntity::OnAddedPass() {
 //   entityList+0xE0 (byte) : "closed" flag — if set, drop (delete) the entity.
 //   entityList+0x08        : main entity array header {ptr@+0x08,count@+0x10,cap@+0x14}.
 //                            entity id = the pre-insert main count.
-//   entityList[0]          : copied to entity+0x20 (externals).
+//   entityList[0]          : copied to entity+0x20 (the last-update time).
 //   per-category C: bucket header at entityList+0x18+C*0x10 (count at +0x20+C*0x10).
 //   entity+0x1C low-24     = bucket index (pre-insert bucket count); +0x1F = category.
 //   category 6 = no bucket (entity+0x1C low-24 set to 0xFFFFFF sentinel).

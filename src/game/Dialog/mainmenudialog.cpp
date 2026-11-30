@@ -26,6 +26,11 @@
 #include "Game/GameLoaderLoop.h"
 #include "Dialog/ModDialog.h"
 #include "Dialog/ExtensionsDialog.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTSCAFFOLD.md): the Extensions button
+#include "ext/phone_menu/phone_menu.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): the menu safe area
+#include "platform/common/platform_app.h"   // EXT SEAM (NOT RETAIL, issue #96): Platform::App::OpenGameFilesScreen
+#include "ext/update_check/update_check.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/UPDATECHECK.md): the build line's notice
+#include "ext/registry.h"                // Ext::Fix().mods_persist
+#include "ext/mods_persist/mods_in_game_warning.h"   // fix.mods_persist: the in-game Mods warning
 #include "ext/neighbour/lobby_panel.h"    // EXT SEAM (NOT RETAIL, docs/fork/NEIGHBOUR_TOWNS.md): ext.neighbour's Multiplayer button
 #include "ext/auto_update/auto_update.h"  // EXT SEAM (NOT RETAIL, docs/fork/AUTO_UPDATE.md): Restart to update, the build line's note
 #include "Dialog/NewGameDialog.h"
@@ -42,7 +47,7 @@
 #include "Dialog/SaveLoadDialog.h"      // SaveLoadDialog's constructor 0x1400b8270
 #include "Dialog/OptionsDialog.h"       // OptionsDialog's constructor 0x140075150
 #include "system/Configuration.h"      // B3R: System::Configuration, RtSystem_Configuration_CurrentBuildId
-#include "openba_build_info.h"         // OPENBA_GIT_HASH / OPENBA_BUILD_DATE (generated into build/<flavour>/gen)
+#include "openba_build_info.h"         // OPENBA_GIT_HASH / OPENBA_BUILD_DATE (generated into <build dir>/gen)
 #include "save/SaveLoad.h"             // B3R: RtSave_SaveLoad_Dtor
 #include "Dialog/dialog_exe_helpers.h"
 #include "system/String.h"
@@ -54,7 +59,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "object/TypeInfo.h"   // ENDGAME B.3.3 step 6C
 #include "Dialog/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 
 // ============================================================
 // Button element IDs (assigned in OnOpened, dispatched in OnElementEvent)
@@ -84,7 +89,6 @@ enum MainMenuButtonId {
 
 static UI::Dialog* LoadDialogResource(const char* rscPath) {
     System::Filename filenameBuf(rscPath);
-    // The dialog doors of the other blocks take the resource as a non-const void*.
     ::Object::External* resource =
         ::Object::ExternalFactory::_singleton->FindOrLoadAs<::Object::External>(filenameBuf);
     printf("[LoadDialogResource] '%s' -> FindOrLoad=%p\n", rscPath, (const void*)resource);
@@ -248,13 +252,13 @@ void MainMenuDialog::ReturnToMenu() {
     // Step 4: Set next loop on the appropriate target
     if (gameWorld == nullptr) {
         // No game: fade the menu loop's UI and queue the chain
-        menuLoop->_ui.SetFullscreenFade(true, 0xFF000000, false);
+        menuLoop->_ui.SetFullscreenFade(true, System::kColorBlack, false);
         menuLoop->_pendingLoop = outerLoop;
     } else {
         // Game active: set cursor, fade, store as the game's next loop
         UI::UserInterface* ui = gameWorld->m_userInterface;
         ui->SetCursor(g_gameContainer->cursorHourglass);
-        ui->SetFullscreenFade(true, 0xFF000000, false);
+        ui->SetFullscreenFade(true, System::kColorBlack, false);
         gameWorld->m_nextLoop = outerLoop;
     }
 }
@@ -477,14 +481,17 @@ void MainMenuDialog::OnOpened() {
 
         // A scenario game (index >= 0) hides Map; a free game hides Goal.
         if (GameUpdateLoop::_singleton->m_scenarioIndex < 0) {
-            if (buttonGoal) buttonGoal->SetFlagsOnOff(1, 0);
+            if (buttonGoal) buttonGoal->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         } else if (buttonMap) {
-            buttonMap->SetFlagsOnOff(1, 0);
+            buttonMap->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         }
 
         // Game flag bit 10 disables Save and Mod (retail re-reads it per button).
         if (((game->m_gameFlags >> 10) & 1) != 0 && buttonSave) buttonSave->Enable(false);
         if (((game->m_gameFlags >> 10) & 1) != 0 && buttonMod)  buttonMod->Enable(false);
+        // FIX mods_persist (docs/retail_bugs.md section 23): Mods stays usable in a game. The button
+        // asks first (OnCommand, kButton_Mod), and ModDialog::Apply keeps the change where retail
+        // dropped it at the next menu.
     }
 
     // --- 4. the BuildId child dialog (version + build id overlay) ---
@@ -536,7 +543,14 @@ void MainMenuDialog::OnOpened() {
         // CMake project VERSION; the commit and date come from the header the
         // openba-build-info target regenerates on every build.
         buildIdStr += "  OpenBA v" OPENBA_VERSION " " OPENBA_GIT_HASH " " OPENBA_BUILD_DATE;
-        buildIdStr += AutoUpdate::BuildLineNote().c_str();   // EXT SEAM (NOT RETAIL): "" unless a build is ready
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/UPDATECHECK.md): ext.update_check's
+        // " - v1.0.5 available" when a newer release is known; "" with the row off (the gate).
+        // MenuNotice is called every time: it is where the worker's answer is recorded.
+        const std::string checkNote = Ext::UpdateCheck::MenuNotice();
+        // EXT SEAM (NOT RETAIL, docs/fork/AUTO_UPDATE.md): ext.auto_update's note, "" unless a build is
+        // ready. This fork shows one notice: the downloaded build's when there is one, else the check's.
+        const std::string updateNote = AutoUpdate::BuildLineNote();
+        buildIdStr += (updateNote.empty() ? checkNote : updateNote).c_str();
         printf("[BuildId] build text \"%s\"\n", buildIdStr._data);
         textBuildNotice->SetParameter(1, buildIdStr);
     }
@@ -545,6 +559,14 @@ void MainMenuDialog::OnOpened() {
     // Extensions button beside Mods. Retail's steps above are untouched; under
     // the gate's command-line faithful profile this adds nothing.
     ExtensionsDialog_AttachMenuButton(this);
+    // EXT SEAM (NOT RETAIL, docs/android/README.md "Installing the game files", issue #96):
+    // ext.phone_menu's "Game files" button, on a platform with that screen (Android).
+    ExtensionsDialog_AttachGameFilesButton(this);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): ext.phone_menu learns which
+    // dialogs are the menu's (this one and the version line) for its layouts and backdrop fit;
+    // `game` set means the pause menu.
+    Ext::PhoneMenu::MenuOpened(_dialog, buildIdRsc, game != nullptr);
     Neighbour::Lobby_AttachMenuButton(this);   // EXT SEAM: Multiplayer, front end only (NOT RETAIL)
     AutoUpdate::AttachMenuButton(this);        // EXT SEAM: Restart to update, while a build is ready (NOT RETAIL)
 }
@@ -571,9 +593,9 @@ void MainMenuDialog::OnClosed() {
 static void StandaloneOpenMapParams_UI(UI::UserInterface* ui);  // defined below (map dialog bring-up)
 
 void MainMenuDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/,
-                                    int32_t msg, int32_t id, int32_t /*c*/,
+                                    UI::EventId msg, int32_t id, int32_t /*c*/,
                                     int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (msg != 0x12) return;
+    if (msg != UI::EventId::Activated) return;
     printf("[MainMenuDialog::OnCommand] self=%p msg=0x%x id=%d\n", (void*)this, msg, id);
 
     switch (id) {
@@ -620,9 +642,7 @@ void MainMenuDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*
         OpenOptions();
         break;
     case kButton_Load:
-        // Save/load wave 2026-08-27: SaveLoadDialog ctor + vtable are now
-        // registered, the menu-side Save::SaveLoad exists (+0xb70) and is
-        // ticked — the retail load-from-save path is standalone-ready.
+        // The menu-side Save::SaveLoad is MenuDialogLoopT::_saveLoad (+0xb70).
         printf("[MainMenuDialog::OnCommand] -> OpenLoad (SaveLoadDialog)\n");
         OpenLoad();
         break;
@@ -635,8 +655,8 @@ void MainMenuDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*
         StandaloneOpenMapParams_UI(_ui);
         break;
     case kButton_Tutorial:
-        // The main menu .rsc has NO buttonScenario - the [Setup] log prints it
-        // "NOT FOUND". Scenarios live behind the Tutorial button, which opens the same
+        // The main menu .rsc has NO buttonScenario - the [MainMenu] OnOpened line prints a
+        // null scenario= pointer. Scenarios live behind the Tutorial button, which opens the same
         // ScenarioDialog with difficulty=1.
         printf("[MainMenuDialog::OnCommand] -> OpenTutorial (ScenarioDialog, difficulty=1)\n");
         OpenTutorial();
@@ -656,7 +676,9 @@ void MainMenuDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*
         break;
     case kButton_Mod:
         // ModDialog/ModDetailsDialog live in src/game/Dialog/mod_dialog_vtables.cpp.
-        // Default-on since 2026-09-05 (BANISHED_LIVE_MODDIALOG=0 is the kill-switch).
+        // FIX mods_persist (docs/retail_bugs.md section 23), NOT RETAIL: in a game, a Yes / No
+        // warning first (a change reloads the town; turning off a mod it uses can damage it).
+        if (game != nullptr && Ext::Fix().mods_persist && !Ext::ModsInGameWarning::Confirm(_ui)) break;
         printf("[MainMenuDialog::OnCommand] -> OpenMods (ModDialog)\n");
         ModDialog_OpenFromMainMenu(this);
         break;
@@ -666,13 +688,20 @@ void MainMenuDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*
         printf("[MainMenuDialog::OnCommand] -> OpenExtensions (ExtensionsDialog)\n");
         ExtensionsDialog_OpenFromMainMenu(this);
         break;
+    case kGameFilesMenuButtonId:
+        // EXT SEAM (NOT RETAIL, issue #96): ext.phone_menu's "Game files" button
+        // (ExtensionsDialog_AttachGameFilesButton). The platform's own screen opens over the game;
+        // the menu stays as it is underneath.
+        printf("[MainMenuDialog::OnCommand] -> OpenGameFilesScreen\n");
+        Platform::App::OpenGameFilesScreen();
+        break;
     case Neighbour::kMultiplayerMenuButtonId:
-        // EXT SEAM (NOT RETAIL): ext.neighbour's Multiplayer button (lobby_panel.cpp). Retail has no id 14.
+        // EXT SEAM (NOT RETAIL): ext.neighbour's Multiplayer button (lobby_panel.cpp). Retail has no id 15.
         printf("[MainMenuDialog::OnCommand] -> Multiplayer lobby\n");
         Neighbour::Lobby_Open(this, std::string());
         break;
     case AutoUpdate::kRestartMenuButtonId:
-        // EXT SEAM (NOT RETAIL): ext.auto_update's Restart to update button (auto_update_ui.cpp). Retail has no id 15.
+        // EXT SEAM (NOT RETAIL): ext.auto_update's Restart to update button (auto_update_ui.cpp). Retail has no id 16.
         printf("[MainMenuDialog::OnCommand] -> Restart to update\n");
         AutoUpdate::OnRestartButton(this);
         break;
@@ -747,7 +776,7 @@ MainMenuDialog::MainMenuDialog(UI::UserInterface* ui, const UI::Dialog* dialog,
 }
 
 
-// Public entry called from MenuDLT::CreateDialog (standalone/menudialogloopt_stubs.cpp).
+// Public entry called from MenuDLT::CreateDialog (src/game/Game/menudialogloopt_stubs.cpp).
 // The loop's dialog resource is always loaded by then; a loop without one
 // keeps the tree's bare-bones fallback (a default-constructed dialog, no element
 // tree) instead of the Runtime ctor faulting on a null Dialog — a standalone-only

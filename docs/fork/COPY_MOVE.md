@@ -54,7 +54,7 @@ game's key table).
   ClearArea flattened has its region heights refreshed at both places. Roads are map-cell state: a
   finished road is laid finished at the new cell, a planned one is planned again. A road over a road as
   good is a no-op, as for the road tool. A planned road in a game loaded from a save is missing from the
-  map's pending-road set (`docs/known_port_issues.md` row 1334, suspected port gap); the move puts it back
+  map's pending-road set (`docs/known_port_issues.md` row 1434, suspected port gap); the move puts it back
   in the set before `Map::RemovePendingRoad`, which otherwise leaves the old cell planned.
 - **ext.neighbour**: pastes go through the same seams as the retail tools (`NoteStructure`, `NoteRoadCell`);
   a move sends `NoteRemoved` then `NoteStructure`.
@@ -81,7 +81,7 @@ box and click selection with outlines; a four-house copy pasted where it fit and
 house; a turned paste; copies built by builders; a house moved with its three residents; the storage barn
 moved and turned with its whole inventory (19 coats, 38 tools, 2,400 potatoes); a planned road moved and
 turned, then laid by builders at its new cells; planned roads moved again after a save and a load (the
-row 1334 case: the old cells are clear); a stockpile and a turned pasture pasted through the retail area
+row 1434 case: the old cells are clear); a stockpile and a turned pasture pasted through the retail area
 tools; the town saved and loaded with everything where it was moved to. Unit: `tests/unit/ext_copy_move_test.cpp` (the turn agrees with
 `Map::FootprintValidity`'s cell by cell). Not run here: Windows and Linux (CI builds both), the faithful
 gate on Windows, a finished road moved, a turned pasture's shelter side once built, and an orchard paste

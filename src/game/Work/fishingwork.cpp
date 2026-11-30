@@ -11,24 +11,25 @@
 //   +0x20: Slot4      (0x1400e9f20) — fishing work assignment
 //   +0x30: Slot6      (0x1400e9eb0) — clear citizen slot + mark spot done
 //   +0x38: Slot7      (0x1400e9e80) — delegates to Slot6 via vtable +0x30
-//   +0x40: Slot8      (0x1400ea830) — cancel all: clear citizens + cancel actions
+//   +0x40: Slot8      (0x1400ea830) — cancel all: cancel each citizen's actions
 //   +0x48: Slot9      (0x1400e9c30) — validate work assignments
-//   +0x50: Slot10     (0x1400ea8b0) — get target entity position IBP
+//   +0x50: Slot10     (0x1400ea8b0) — get the workplace's profession
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Work/FishingWork.h"
+#include "Work/work_rules.h"   // review F-199..F-206: the shared Execute decisions
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Game/exe_constants.h"   // kRdata_* (B3R Leftovers: the .rdata constants)
 #include "system/MemoryAllocator.h"
 #include "Work/exe_bodies.h"
-#include "Action/exe_bodies.h"      // B3R (Pf_EntityResolvePos_2e20 went in B6: InteractNodePosition is called typed)
-#include "Component/exe_bodies.h"   // B3R: CitizenComp_FUN_14012c3f0, AttendanceComponent_GetJobHostComponent
+#include "Action/exe_bodies.h"      // B3R (Pf_EntityResolvePos_2e20 went in B6: InteractComponent::NodePosition is called typed)
+#include "Component/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include "system/Value.h"      // ENDGAME B.3.4b System callers
 #include "redzone_alloc.h"   // RedzoneAlloc_PrintBacktrace (wild-write diagnostic)
-#include "Object/factory_registration.h"   // GetTypeIdByName (drop-spot occupancy dump)
+#include "Object/factory_registration.h"   // GetTypeNameById (drop-spot occupancy dump)
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -54,18 +55,18 @@
 // ============================================================
 // Sub-functions, called by name (B3R; Work/Action/Component exe_bodies.h)
 // ============================================================
-//   0x140002f90 Entity_FindComponent_MeshInstance   WorkBase_FindComponent_2f90
-//   0x140002ed0 Entity_FindComponent_Position       WorkBase_FindComponent_2ed0
-//   0x140122e20 Entity_impl_2e20 spot position      Pf_EntityResolvePos_2e20
-//   0x14012c3f0 MeshInstance visibility toggle      CitizenComp_FUN_14012c3f0
+//   0x140002f90 Entity_FindComponent_MeshInstance   ComponentEntity::FindComponent<StatusIconComponent>
+//   0x140002ed0 Entity_FindComponent_Position       ComponentEntity::FindComponent<InteractComponent>
+//   0x140122e20 Entity_impl_2e20 spot position      InteractComponent::NodePosition
+//   0x14012c3f0 MeshInstance visibility toggle      StatusIconComponent::SetFlag
 //   0x1400beae0 Fishing action ctor                 WorkAct_FishWorkCtor_beae0
 //   0x1400c2490 PlayAnimation_Action_Ctor           WorkAct_PlayAnimationCtor_c2490
-//   0x1400f8620 TryAssignToFishingSpot              WorkGrid_TryAssignWorkplace_f8620
-//   0x140002e10 find PositionComponent (GetTarget)  AttendanceComponent_GetJobHostComponent
-//   0x1400c5400 cancel pending actions              WorkBase_TaskListCleanup_c5400
-//   0x1400a00f0 Map_CheckPassable                   WorkBase_ValidateCell_a00f0
-//   0x1400f7100 Work::CanStartWork                  WorkBase_ValidateTask_f7100
-//   0x140115e60 CitizenAI_State_LongTermPlan        CitizenAI_State_LongTermPlan
+//   0x1400f8620 TryAssignToFishingSpot              WorkScheduler::TryAssignWorkplace
+//   0x140002e10 find WorkPlaceComponent (GetTarget) ComponentEntity::FindComponent<WorkPlaceComponent>
+//   0x1400c5400 cancel pending actions              ActionStack::Clear
+//   0x1400a00f0 Map_CheckPassable                   Map::ValidateCell
+//   0x1400f7100 Work::CanStartWork                  Work::ValidateTask
+//   0x140115e60 CitizenAI_State_LongTermPlan        CitizenComponent::LongTermPlan
 // 0x1400032e0 (Array<InternalPtr>::SetSize) and 0x1400021d0 (Array<int32>::SetSize) are
 // the citizenRefs / spotStates members' SetSize.
 
@@ -112,7 +113,7 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
     GameUpdateLoop* gameWorld = GameUpdateLoop::_singleton;
 
     // Find FishingComponent (DAT_1401c7660) on the building entity (+0x10)
-    FishingComponent* fishing = field_10->FindComponent<FishingComponent>();
+    FishingComponent* fishing = _entity->FindComponent<FishingComponent>();
 
     // Get fishing description via IsDerivedFrom check on component+0x18
     Description* compBase = fishing->_description;
@@ -123,14 +124,14 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
 
     // Check if fishing season is valid
     // The town's resource entry for fishingDesc+0x28 (CitizenBehavior +0x170, 0x20 stride)
-    int spotMapIdx = (int)fishingDesc->_u28;
+    int spotMapIdx = (int)fishingDesc->_resourceLimit;
     ProfessionResourceEntry* mapEntries = gameWorld->m_citizenList->professionResources._data;
     ProfessionResourceEntry& entry = mapEntries[spotMapIdx];
     // atCapacity = (limit <= current) — true when resource count is at/above limit
     bool atCapacity = entry.maxCount <= entry.currentCount;   // +0x08 / +0x00
 
     // Toggle status icon visibility based on capacity (visGroup 2)
-    StatusIconComponent* statusIcon = field_10->FindComponent<StatusIconComponent>();
+    StatusIconComponent* statusIcon = _entity->FindComponent<StatusIconComponent>();
     statusIcon->SetFlag(2, atCapacity ? 1 : 0);   // 0x14012c3f0
 
     if (atCapacity) {
@@ -138,7 +139,7 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
     }
 
     // Find InteractComponent (the spot positions) on building entity
-    InteractComponent* posComp = field_10->FindComponent<InteractComponent>();
+    InteractComponent* posComp = _entity->FindComponent<InteractComponent>();
 
     int citizenCount = citizenRefs._size;  // +0x50
 
@@ -159,8 +160,8 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
         return 1;
     }
 
-    // Find first available fishing spot (state == 0)
-    // Also reset spots that were marked as state 2 if the map cell is now empty
+    // Find first available fishing spot (WorkSpotState::Available)
+    // Also reset spots that were marked as state 2 (NeedsReset) if the map cell is now empty
     int spotCount = spotStates._size;    // +0x60
     int32_t* spotStates = this->spotStates._data;  // +0x58
     // The world map
@@ -180,18 +181,18 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
             int cy = ClampToMap((int)(spotPos.v.y + (float)half), mapSize);
             int cellIdx = mapSize * cy + cx;
 
-            // If spot state is 2 (waiting for reset) and map cell is empty, reset to 0
+            // If the spot is NeedsReset and its map cell is empty, return it to Available
             int* spotState = &spotStates[i];
-            if (*spotState == 2) {
+            if (static_cast<WorkSpotState>(*spotState) == WorkSpotState::NeedsReset) {
                 MapCell* mapEntryBase = map->cells.GetData();
                 const ComponentEntity* occupant = mapEntryBase[cellIdx].occupant.Get();   // +0x08
                 if (occupant == nullptr) {
-                    *spotState = 0;
+                    *spotState = static_cast<int32_t>(WorkSpotState::Available);
                 }
             }
 
             // Pick first free spot
-            if (freeSpot < 0 && *spotState == 0) {
+            if (freeSpot < 0 && static_cast<WorkSpotState>(*spotState) == WorkSpotState::Available) {
                 freeSpot = i;
                 freeSpotMapCell = cellIdx;
             }
@@ -230,10 +231,8 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
             // Check passability. This is NOT an A*: 0x1400a00f0 is the region-equivalence
             // test (both cells' region word at cell+0x26 non-zero and EQUAL). A dock on
             // the far bank of a river is therefore unreachable no matter how good its
-            // fishable-tile score, and this branch used to return silently — a working
-            // dock and a stranded one logged exactly the same nothing. Count it and print
-            // the two region ids, which name the cause outright.
-            uint64_t passResult = map->ValidateCell(0xe1f, (uint32_t)citizenCell, spotCell);
+            // fishable-tile score.
+            uint64_t passResult = map->ValidateCell(PathBits::Walk, (uint32_t)citizenCell, spotCell);
             if ((char)passResult == '\0') {
                 return 1;
             }
@@ -242,14 +241,14 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
             // DAT_1401c4870 = RadiusDescription (ENDGAME B.3.9 D5: by cell, not by the
             // legacy variable name "RadiusComponent").
             RadiusDescription* radiusComp = static_cast<RadiusDescription*>(
-                FindComponentOnSubObject(field_10->_description, RadiusDescription::TypeId()));
+                FindComponentOnSubObject(_entity->_description, RadiusDescription::TypeId()));
 
             int radius = radiusComp->_radius;
             int radiusSq = radius * radius;
 
             // The work's target cell (+0x28) as grid coordinates for the random offset
-            int citizenGridX = field_28 / cMapSize;
-            int citizenGridY = field_28 % cMapSize;
+            int citizenGridX = _cell / cMapSize;
+            int citizenGridY = _cell % cMapSize;
 
             // Get random source from game world
             System::Random* randPtr = gameWorld->m_random;
@@ -268,11 +267,12 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
                         targetX = citizenGridY + rx;
                         targetY = citizenGridX + ry;
                     } while (radiusSq < ry * ry + rx * rx);
-                } while (targetY < 0 || targetY >= cMapSize);
-                // Note: X bounds not checked matches original (negative X fails terrain check)
+                } while (WorkRules::SampleOffMap(targetX, targetY, cMapSize));   // Y only (0x1400ea39a)
 
-                // Clamp X for safety when accessing grid data
-                if (targetX < 0 || targetX >= cMapSize) {
+                // NOT RETAIL: an X off the map reads the wrapped-row cell, as retail does; only
+                // the cell before cell 0 / past the last one, retail's out-of-bounds read (UB),
+                // is rejected as a failed attempt.
+                if (WorkRules::SampleCellOutsideMap(targetX, targetY, cMapSize)) {
                     attemptCount++;
                     continue;
                 }
@@ -281,8 +281,8 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
                 // Check map cell for valid water terrain
                 int64_t mapCellIdx = (int64_t)(cMapSize * targetY + targetX);
                 MapCell* mapData = map->cells.GetData();
-                uint8_t terrainType = mapData[mapCellIdx].field_0x1C[8];   // +0x24 (field_0x1C[8])
-                uint8_t terrainBit = mapData[mapCellIdx].terrainType;      // +0x29
+                uint8_t terrainType = mapData[mapCellIdx].influenceCounts[8];   // +0x24 (influenceCounts[8])
+                uint8_t terrainBit = static_cast<uint8_t>(mapData[mapCellIdx].terrainType);   // +0x29
 
                 // Check fishing description allows this terrain and terrain is nonzero
                 uint32_t fishingTerrainMask = fishingDesc->_terrainMask;   // COMP-c named FishingDescription +0x2c
@@ -298,33 +298,33 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
                 // Valid spot found — create fishing action
 
                 // Build action parameters
-                ComponentEntity* entityRef = field_10.Get();
+                ComponentEntity* entityRef = _entity.Get();
                 CitizenComponent* citizenRef = *citizenIBP;
                 float uvScale = (kRdata_14017214c / (float)terrainType) * fishing->fishingRate;
                 uint32_t spotInfo = ((freeSpot | 0x800) << 4) | emptySlot;
 
                 WorkAct_FishWorkCtor_beae0(
-                    &citizenRef, field_20, &entityRef,
+                    &citizenRef, _workId, &entityRef,
                     &citizenPos.v.x, citizenHeading,
                     fishingDesc->_fish,
                     uvScale, freeSpotMapCell, spotInfo);
 
-                // Mark spot as in-use (state = 1)
-                spotStates[freeSpot] = 1;
+                // Mark spot as InUse
+                spotStates[freeSpot] = static_cast<int32_t>(WorkSpotState::InUse);
 
                 // Finalize: push action, set citizen slot
-                int priority = field_20;  // +0x20
+                int priority = _workId;  // +0x20
                 CitizenComponent* ce = *citizenIBP;
 
                 Profession* targetBuf;   // retail: slot 10 writes into the reused entityRef stack slot
                 Profession* actionVal = *GetTarget(&targetBuf);
 
-                ce->statusFlags |= 4;
-                ce->field_0x30 = priority;
-                ce->field_0xB0 = 0;
+                ce->statusFlags |= Bits(CitizenStatus::TaskDone);
+                ce->lastWorkId = priority;
+                ce->lastErrand = CitizenErrand::None;
 
                 if (actionVal == ce->profession && priority >= 0) {
-                    ce->happinessFlags |= 0x20000;
+                    ce->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                 }
 
                 // Store citizen ref in slot
@@ -337,20 +337,20 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
             // All 10 random attempts failed — retry with animation if under limit
             if (retryCount < 0xb) {  // retry count < 11
                 CitizenComponent* citizenRef2 = *citizenIBP;
-                WorkAct_PlayAnimationCtor_c2490(&citizenRef2, field_20, emptySlot);
+                WorkAct_PlayAnimationCtor_c2490(&citizenRef2, _workId, emptySlot);
 
-                int priority = field_20;
+                int priority = _workId;
                 CitizenComponent* ce = *citizenIBP;
 
                 Profession* targetBuf;   // retail: slot 10 writes into the reused citizenRef2 stack slot
                 Profession* actionVal = *GetTarget(&targetBuf);
 
-                ce->statusFlags |= 4;
-                ce->field_0x30 = priority;
-                ce->field_0xB0 = 0;
+                ce->statusFlags |= Bits(CitizenStatus::TaskDone);
+                ce->lastWorkId = priority;
+                ce->lastErrand = CitizenErrand::None;
 
                 if (actionVal == ce->profession && priority >= 0) {
-                    ce->happinessFlags |= 0x20000;
+                    ce->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                 }
 
                 citizenRefs[emptySlot] = *citizenIBP;
@@ -411,11 +411,11 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
             //
             // UPSTREAM CAUSE FOUND 2026-08-15 and fixed: the dock's own footprint claim
             // (dc20) was taking cell+8 on its '_' walkway cells, which are exactly where
-            // its four mode-2 drop spots sit. BANISHED_LIVE_WALKWAY_DROPCELLS (default on)
-            // leaves those cells unowned, so this branch should now be unreachable. It
+            // its four mode-2 drop spots sit. dc20 (keystone_a_map.cpp) leaves those cells
+            // unowned unconditionally, so this branch should be unreachable. It
             // stays as a tripwire: if it ever fires again the claim is back, and the
             // dock's 4-catch cap is back with it.
-            if (cellEntity == field_10.Get()) {
+            if (cellEntity == _entity.Get()) {
                 static bool s_warned = false;
                 if (!s_warned) {
                     s_warned = true;
@@ -444,9 +444,9 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
             //
             //  1. Retail's footprint claim (dc20) writes the owner entity into cell+8 for
             //     '#' AND '_' cells alike — `CMP CL,0x2e ; SETNZ BL`, only '.' is free.
-            //     BANISHED_LIVE_WALKWAY_DROPCELLS (default ON, keystone_a_map.cpp:411)
-            //     deliberately treats '_' as '.' so the dock's drop cells read cell+8 == 0.
-            //     That flag is what lifted the dock's 4-catch cap.
+            //     Our dc20 (keystone_a_map.cpp, the walkway drop-cells deviation)
+            //     deliberately leaves '_' cells unclaimed like '.', so the dock's drop
+            //     cells read cell+8 == 0. That deviation is what lifted the dock's 4-catch cap.
             //  2. SpawnComponent's DoSpawn gate TileFree (0x140120c30) tests cell+8 —
             //     `mov 0x8(%rax,%rcx,8),%rax ; test ; je reject`. An unclaimed drop cell
             //     therefore reads as free ground. The other gate, CanPlace (0x14009f5d0),
@@ -477,7 +477,7 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
                         "[FishWork] +0x28 NULL: spot[%d] cell=%d tile=(%d,%d) "
                         "cellEntity=%p dock=%p wanted tid=0x%x (%s) — entity carries "
                         "%d component(s):\n", i, cellIdx, cx, cy, static_cast<void*>(cellEnt),
-                        static_cast<void*>(field_10.Get()), want,
+                        static_cast<void*>(_entity.Get()), want,
                         wantName ? wantName : "UNREGISTERED", compCount);
                     for (int k = 0; k < compCount; ++k) {
                         Component* c2 = cellEnt->_components[k].Get();
@@ -511,7 +511,7 @@ int FishingWork::Execute(CitizenComponent** citizenIBP, System::Time* /*time*/) 
 // Slot9/Validate (0x1400e9c30)
 // Validates all fishing work assignments. Iterates citizen slots,
 // checks each via Work::CanStartWork. Invalid citizens are cleared,
-// orphaned spots are marked for reset (state 1 -> 2).
+// orphaned spots are marked for reset (state 1 InUse -> 2 NeedsReset).
 //
 // Returns: 1 = all valid (or no citizens), 0 = some invalid
 // ============================================================
@@ -603,10 +603,10 @@ int FishingWork::Validate() {
             }
 
             if (!spotOccupied) {
-                // If spot was in-use (state 1), mark for reset (state 2)
+                // If spot was InUse, mark it NeedsReset
                 int* state = &spotStates[s];
-                if (*state == 1) {
-                    *state = 2;
+                if (static_cast<WorkSpotState>(*state) == WorkSpotState::InUse) {
+                    *state = static_cast<int32_t>(WorkSpotState::NeedsReset);
                 }
             }
         }
@@ -654,9 +654,10 @@ void FishingWork::Persist(IO::Stream& stream) {
             ibpPtr->InternalBasePtr::Serialize(serializer);
 
             // Validate: if the ptr is non-null and not derived from expected type, null it
-            CitizenComponent* ptrVal = ibpPtr->Get();
-            if (ptrVal != nullptr) {
-                if (!Object::IsDerivedFromNullSafe(ptrVal, CitizenComponent::TypeId())) {
+            // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+            // downcast to CitizenComponent*; the answer is the same.
+            if (!ibpPtr->IsNull()) {
+                if (!Object::IsDerivedFromNullSafe(*ibpPtr, CitizenComponent::TypeId())) {
                     *ibpPtr = nullptr;
                 }
             }
@@ -690,7 +691,7 @@ void FishingWork::Persist(IO::Stream& stream) {
 // ============================================================
 // Slot6 (0x1400e9eb0)
 // Called when a citizen completes fishing work at a spot.
-// Clears the citizen IBP slot and marks the spot state as 2 (done)
+// Clears the citizen IBP slot and marks the spot state as 2 (NeedsReset, done)
 // if the high bit flag is set in param_4.
 //
 // param_4 encoding: bits[3:0] = citizen slot index,
@@ -707,7 +708,7 @@ int FishingWork::OnComplete(CitizenComponent** param2, ComponentEntity** param3,
     uint32_t citizenSlot = param4 & 0xf;
     citizenRefs[citizenSlot] = nullptr;
 
-    // If bit 15 is set, mark the spot state as 2 (done/needs reset)
+    // If bit 15 is set, mark the spot state as 2 (NeedsReset)
     if ((param4 >> 15) & 1) {
         uint32_t spotIdx = (param4 >> 4) & 0xf;
         // TEARDOWN_WILD_WRITE.md: same unbounded retail store (0x1400e9eb0) as
@@ -716,12 +717,12 @@ int FishingWork::OnComplete(CitizenComponent** param2, ComponentEntity** param3,
             std::fprintf(stderr,
                 "[WILDWRITE] FishingWork::Slot6 OUT OF RANGE: work=%p entity=%p workId=%d "
                 "param4=0x%x -> spotIdx=%u (count %d, cap %d, array %p) citizenSlot=%u (count %d)\n",
-                (void*)this, static_cast<void*>(field_10.Get()), field_20, param4,
+                (void*)this, static_cast<void*>(_entity.Get()), _workId, param4,
                 spotIdx, spotStates._size, spotStates._capacity, static_cast<void*>(spotStates._data),
                 citizenSlot, citizenRefs._size);
             RedzoneAlloc_PrintBacktrace("FishingWork::Slot6");
         }
-        spotStates[spotIdx] = 2;
+        spotStates[spotIdx] = static_cast<int32_t>(WorkSpotState::NeedsReset);
     }
 
     return 0;
@@ -744,7 +745,7 @@ int FishingWork::OnComplete(CitizenComponent** param2, ComponentEntity** param3,
 // `spotStates[(R9 >> 4) & 0xf] = 2` and `citizenRefs[R9 & 0xf] = 0` landed up to
 // 60 bytes past two 4-entry arrays on every cancelled fishing action. The 4-byte
 // `2` that hit a neighbouring boundary tag was the crash in EntityList::Shutdown.
-// See [[feedback_ghidra_dropped_args]]: an indirect call's register args are not
+// An indirect call's register args are not
 // in the decompile; read the disassembly for every slot that forwards.
 int FishingWork::OnCancel(CitizenComponent** param2, ComponentEntity** param3, int arg3) {
     const uint32_t param4 = static_cast<uint32_t>(arg3);
@@ -762,7 +763,6 @@ int FishingWork::OnCancel(CitizenComponent** param2, ComponentEntity** param3, i
 // Cancels all active fishing work:
 //   - Iterates citizen slots, for each non-null citizen:
 //     calls CancelPendingActions on their state machine action list
-//   - Then clears the citizen IBP slot
 // ============================================================
 int FishingWork::Cleanup() {
     if (citizenRefs._size <= 0) return 0;
@@ -784,15 +784,15 @@ int FishingWork::Cleanup() {
 
 // ============================================================
 // Slot10/GetTarget (0x1400ea8b0)
-// Returns the target entity's position IBP (entity+0x48) via
+// Returns the building's WorkPlaceComponent profession (+0x48) via
 // the building entity reference at self+0x10.
-// Uses FUN_140002e10 to find PositionComponent on building entity.
+// Uses FUN_140002e10 to find the WorkPlaceComponent on the building entity.
 // Returns param2 (hidden return pointer pattern).
 // ============================================================
 Profession** FishingWork::GetTarget(Profession** param2) {
     // CheckPtr on building entity IBP (at self+0x10); its WorkPlaceComponent
     // (FUN_140002e10)
-    WorkPlaceComponent* workPlace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workPlace = _entity->FindComponent<WorkPlaceComponent>();
 
     // CheckPtr on the returned IBP
 

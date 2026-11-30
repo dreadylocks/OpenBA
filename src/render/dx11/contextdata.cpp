@@ -115,7 +115,7 @@
 //                                mask 0xfffff9fe).
 //   +0x0020 _transformCount      slot 8: payload size is `[0x20] << 6`
 //                                (0x180001c67, 64-byte matrices).
-//   +0x0024 _unknown0024         slot 8 binds the bone buffer only when > 0.
+//   +0x0024 _boneCount           slot 8 binds the bone buffer only when > 0.
 //   +0x0028 _renderBuffer        ?GetRenderBuffer@ = `MOV RAX,[RCX+0x28]; RET`.
 //   +0x0030 _imageBuffers[16]    slot 5 walks i in [0,0x10) stride 8 from 0x30
 //                                (0x180001ae4 seeds RDI with 0x30, 0x180001b18
@@ -136,14 +136,14 @@
 //   +0x20e8 _dynamicVertexStride bytes per vertex (AddVertex advances by it)
 //   +0x20f0 _dynamicIndexCursor  moving write pointer
 //   +0x20f8 _dynamicVertexBuffer Video::VertexBuffer*
-//   +0x2100 _unknown2100         int, the byte offset VertexBuffer::Lock returns
-//   +0x2104 _unknown2104         int, the vertex count (Draw's count, slot 15)
-//   +0x2108 _unknown2108         void*, a copy of the vertex Lock result
+//   +0x2100 _dynamicVertexOffset int, the byte offset VertexBuffer::Lock returns
+//   +0x2104 _dynamicVertexCount  int, the vertex count (Draw's count, slot 15)
+//   +0x2108 _dynamicVertexBase   void*, a copy of the vertex Lock result
 //   +0x2110 _instanceCount       int
 //   +0x2118 _dynamicIndexBuffer  Video::IndexBuffer*
-//   +0x2120 _unknown2120         int, the byte offset IndexBuffer::Lock returns
-//   +0x2124 _unknown2124         int, the index count
-//   +0x2128 _unknown2128         void*, a copy of the index Lock result
+//   +0x2120 _dynamicIndexOffset  int, the byte offset IndexBuffer::Lock returns
+//   +0x2124 _dynamicIndexCount   int, the index count
+//   +0x2128 _dynamicIndexBase    void*, a copy of the index Lock result
 //   +0x2138 _defaultRenderBuffer ?GetDefaultRenderBuffer@ = `MOV RAX,[RCX+0x2138]`.
 //   +0x2150.. the four per-frame counters, each named by its one-instruction
 //             Runtime getter (0x18001ae60 / 70 / 80 / 90).
@@ -217,8 +217,13 @@
 
 #include "device_lost_drive.h"   // BANISHED_FORCE_DEVICE_LOST=bgsave (src/diag)
 #include "options.h"
+#include "d3d_debug.h"
+#include "clamped_atoi.h"     // review F-087: atoi on BANISHED_* text
 #include "dx11_backend_access.h"
+#include "depth_copy/depth_copy.h"   // NOT RETAIL: THE SHARED DEPTH COPY counts the main-depth writes
 #include "async_gpu_create/async_create.h"   // NOT RETAIL: ext.async_gpu_create
+#include "boot_device_lost/boot_device_lost.h"   // NOT RETAIL: fix.boot_device_lost
+#include "platform_window.h"   // NOT RETAIL: IsIconic, fix.boot_device_lost's minimised-window wait
 #include "system/Error.h"   // ENDGAME B.3.4b System callers: System::Error (-Iruntime/types)
 // ENDGAME B.3.5 block VC: `Video::Viewport` and `Video::Context`.
 #include "video/Context.h"
@@ -227,7 +232,7 @@
 // `Video::{Vertex,Index}Buffer::Lock/Unlock` (block VC's members).
 #include "video/Buffers.h"
 #if BANISHED_TWEAK_OVERLAY
-#include "tweak_overlay.h"   // the debug tweak overlay (debug flavour only, src/diag)
+#include "tweak_overlay_dx11.h"   // the debug tweak overlay's renderer (debug flavour only)
 #endif
 
 #include <windows.h>
@@ -343,30 +348,33 @@ const GUID kIID_ID3D11Texture2D =
 // drives the NOTIFY-AND-RECREATE half of the path, which is the half PLAN 5.5
 // is about and the half MainLoop::OnVideoError / OnVideoRestart live on.
 //
-// Off unless the env var is set, and `getenv` is process-cached
-// (src/app/options.h), so the read costs nothing per frame.
+// Off unless the env var is set. It is read once at boot into Options (src/app/options.h,
+// Opt().forceDeviceLost) and cached here on the first call, so the read costs nothing per frame.
 // ============================================================
 
-// Returns true exactly once, on the Nth ContextData::Finish call.
+// Returns true exactly once: on the Nth ContextData::Finish call, or (bgsave) on the first one after a request.
 bool ForceDeviceLostThisFrame() {
-    static int  wanted = -2;      // -2 = not yet read, -1 = disabled, -3 = on request (`bgsave`)
+    // A DeviceLostDrive::Wanted mode, or > 0: the Present # to inject on.
+    static int  wanted = static_cast<int>(DeviceLostDrive::Wanted::NotRead);
     static long frame  = 0;
     static bool fired  = false;
-    if (wanted == -2) {
+    if (wanted == static_cast<int>(DeviceLostDrive::Wanted::NotRead)) {
         const char* v = Opt().forceDeviceLost;
-        wanted = DeviceLostDrive::Armed() ? -3 : (v && *v) ? std::atoi(v) : -1;
+        wanted = DeviceLostDrive::Armed() ? static_cast<int>(DeviceLostDrive::Wanted::OnRequest)
+                 : (v && *v)               ? ClampedAtoi(v)
+                                           : static_cast<int>(DeviceLostDrive::Wanted::Disabled);
         if (wanted > 0)
             std::fprintf(stderr,
                 "[DeviceLost] ARMED: a synthetic DXGI_ERROR_DEVICE_RESET will be "
                 "injected on Present #%d (PLAN 5.5 forced device-lost drive)\n",
                 wanted);
-        if (wanted == -3)
+        if (wanted == static_cast<int>(DeviceLostDrive::Wanted::OnRequest))
             std::fprintf(stderr, "[DeviceLost] ARMED: a synthetic DXGI_ERROR_DEVICE_RESET will be "
                                  "injected on the first Present after a background save starts\n");
     }
     ++frame;
     // BANISHED_FORCE_DEVICE_LOST=bgsave (src/diag/device_lost_drive.h): once, on request.
-    if (wanted == -3) {
+    if (wanted == static_cast<int>(DeviceLostDrive::Wanted::OnRequest)) {
         if (fired || !DeviceLostDrive::TakeRequest()) return false;
         fired = true;
         return true;
@@ -424,6 +432,10 @@ ContextData::~ContextData() {
 // ENDGAME B.3.5 block J: the `if (!GetImports())` forward-to-original readiness
 // guard is GONE with the four imports this slot used (and B5 D9 deleted the
 // forwarding template itself: it was never instantiated).
+// Finish's device-lost recovery (below Finish's neighbour EndCommands).
+static void RecoverLostDevice(::Video::Device* device, DeviceData* dd,
+                              ID3D11Device* d3dDevice, HRESULT hr);
+
 bool ContextData::BeginCommands() {
     ::Video::Context* const ctx = _owner;
     ctx->_trianglesSubmitted = 0;
@@ -432,11 +444,40 @@ bool ContextData::BeginCommands() {
     ctx->_objectsSubmitted   = 0;
 
     ::Video::Device* const device = ctx->_device;
+    // EXT SEAM (NOT RETAIL, Device.h _extReplayBegin): a replayed frame's begin never resizes.
+    if (::Video::Device::_extReplayBegin && device->settingsChanged != 0) return false;
     if (device->settingsChanged != 0) {
         // 0x180004340 — DeviceData swap-chain resize/recreate. Lane L6's
-        // function; its result is discarded exactly as the original discards
-        // it (`XOR AL,AL`).
-        Dx11_DeviceData_Resize(Dx11DeviceDataOf(device));   // B5 DEV-A: typed
+        // function; retail discards its result (`XOR AL,AL`).
+        DeviceData* const dd = Dx11DeviceDataOf(device);   // B5 DEV-A: typed
+        const int resized = Dx11_DeviceData_Resize(dd);
+
+        // FIX SEAM (NOT RETAIL, docs/retail_bugs.md section 10, known_port_issues row
+        // 1334): with fix.boot_device_lost on, a reset that failed on a REMOVED
+        // device enters Finish's device-lost recovery here. Retail reaches that
+        // recovery only from Present, which a failed reset never gets to: once the
+        // device is gone ResizeBuffers answers DXGI_ERROR_DEVICE_REMOVED on every
+        // retry, so the frame loop spun in the reset forever, or the first read-back
+        // (the cursor's staging Map) crashed on the dead device. A reset refused for
+        // any other reason (SetFullscreenState without the foreground, a hidden or
+        // minimised window) leaves the device alive and is retried as retail retries.
+        // Row off (and under the faithful profile): retail's retry, spin or crash.
+        // A minimised window waits for its restore (review S-019): the recovery's
+        // CreateDevice / AdjustDisplay would latch its 0x0 client rect, the 0x0 colour
+        // buffer fails, and the recovery ends in the fatal D3D11 Error box. Resize keeps
+        // settingsChanged set, so the first frame after the restore fails the reset again
+        // and recovers with the real client size.
+        if (resized == 0 && BootDeviceLost::On() && !Platform::Window::IsIconic(device->windowHandle)) {
+            ID3D11Device* const d3dDevice = dd->d3dDevice;
+            const HRESULT removed = d3dDevice->GetDeviceRemovedReason();
+            if (removed != 0) {
+                std::fprintf(stderr, "[DeviceLost] reset failed on a removed device "
+                                     "(reason 0x%08lx): device-lost recovery\n",
+                             static_cast<unsigned long>(removed));
+                std::fflush(stderr);
+                RecoverLostDevice(device, dd, d3dDevice, removed);
+            }
+        }
         return false;
     }
 
@@ -507,72 +548,12 @@ static_assert(static_cast<int>(DXGI_FORMAT_B8G8R8A8_UNORM) == 0x57,
               "the literal 0x57 stored at 0x180001778");
 
 // ============================================================
-// Slot 3 — void Finish()  (0x1800017c0)
-//
-// Present, then the whole device-lost recovery path.
-//
-//   1. Present(Configuration+0x41 ? 1 : 0, 0) and drop the device lock
-//      (this port drops it first and presents under Dx11PresentMutex; see below).
-//   2. Success -> done.
-//   3. If the failure is not already DEVICE_REMOVED / DEVICE_RESET, ask
-//      ID3D11Device::GetDeviceRemovedReason() for the real one. The original
-//      writes this as `(hr + 0x7785fffb) & 0xfffffffd`, which is zero for
-//      exactly hr == 0x887a0005 and hr == 0x887a0007 and nothing else; the two
-//      explicit comparisons below are the same predicate.
-//   4. A zero reason means the Present error was transient -> done.
-//   5. Otherwise: notify (Device+0x50), Video::Device::ReleaseDynamic, NULL the
-//      ID3D11Device, run DeviceData slot 3 (shutdown) and slot 2 (create).
-//      On success: RecreateDynamic + notify (Device+0x58), tail-called.
-//      On failure: System::Error::SetText(msg, true) then ::Display().
-//
-// The `dd->d3dDevice = nullptr` at step 5 happens BEFORE shutdown
-// (0x180001857), i.e. it deliberately stops the shutdown path from Releasing a
-// device that is already gone. That ordering is load-bearing, not incidental.
-//
-// The DeviceData slots are invoked VIRTUALLY, as the original dispatches them.
+// Finish's device-lost recovery from step 5 on (0x18000184f..), unchanged. NOT RETAIL
+// (structure only): lifted out of Finish so BeginCommands can run it too (see there);
+// Finish calls it exactly where these lines used to be.
 // ============================================================
-void ContextData::Finish() {
-    ::Video::Device*     const device = _owner->_device;
-    DeviceData*          const dd     = OwnerDeviceData(_owner);
-
-    const UINT sync = ::Video::Configuration::_singleton->vsync != 0 ? 1u : 0u;
-
-#if BANISHED_TWEAK_OVERLAY
-    // The debug tweak overlay draws into the back buffer EndCommands resolved (one atomic test closed).
-    Diag::TweakOverlay::BeforePresent(dd->d3dDevice, d3dContext, dd->swapChain);
-#endif
-    // NOT RETAIL (lock scope only): retail presents, then drops the device lock.
-    // Here the device lock goes first and the Present runs under the Present
-    // mutex, which every off-frame immediate-context user also takes (the note
-    // above Dx11PresentMutex, dx11_backend_access.h). A loader thread linking a
-    // new buffer into the engine's resource lists no longer waits out the
-    // Present; nothing else can touch the immediate context while it runs.
-    device->Unlock();
-    HRESULT hr;
-    {
-        std::lock_guard<std::recursive_mutex> presentLock(Dx11PresentMutex());
-        hr = dd->swapChain->Present(sync, 0);
-    }
-
-    // The PLAN 5.5 drive. Substitutes the Present result and nothing else; see
-    // the block comment above ForceDeviceLostThisFrame.
-    if (ForceDeviceLostThisFrame()) {
-        std::fprintf(stderr, "[DeviceLost] INJECTING DXGI_ERROR_DEVICE_RESET "
-                             "(real Present returned 0x%08lx)\n",
-                     static_cast<unsigned long>(hr));
-        std::fflush(stderr);
-        hr = DXGI_ERROR_DEVICE_RESET;
-    }
-
-    if (hr == 0) return;
-
-    // DeviceData+0x20 (typed by B5 DEV-A, D4). Nothing above writes it, so one
-    // read serves both queries below.
-    ID3D11Device* const d3dDevice = dd->d3dDevice;
-    if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET)
-        hr = d3dDevice->GetDeviceRemovedReason();
-    if (hr == 0) return;
-
+static void RecoverLostDevice(::Video::Device* device, DeviceData* dd,
+                              ID3D11Device* d3dDevice, HRESULT hr) {
     // B5 W0: the ONLY place dx11 read its own hand table by INDEX. Retail
     // (0x18000184f / 0x18000185c) dispatches slots 3 and 2 of the DeviceData;
     // the abstract base `Video::DeviceData` declares those slots by name in
@@ -632,6 +613,77 @@ void ContextData::Finish() {
     std::fprintf(stderr, "[DeviceLost] device-lost round trip COMPLETE\n");
     std::fflush(stderr);
 }
+
+// ============================================================
+// Slot 3 — void Finish()  (0x1800017c0)
+//
+// Present, then the whole device-lost recovery path.
+//
+//   1. Present(Configuration+0x41 ? 1 : 0, 0) and drop the device lock
+//      (this port drops it first and presents under Dx11PresentMutex; see below).
+//   2. Success -> done.
+//   3. If the failure is not already DEVICE_REMOVED / DEVICE_RESET, ask
+//      ID3D11Device::GetDeviceRemovedReason() for the real one. The original
+//      writes this as `(hr + 0x7785fffb) & 0xfffffffd`, which is zero for
+//      exactly hr == 0x887a0005 and hr == 0x887a0007 and nothing else; the two
+//      explicit comparisons below are the same predicate.
+//   4. A zero reason means the Present error was transient -> done.
+//   5. Otherwise: notify (Device+0x50), Video::Device::ReleaseDynamic, NULL the
+//      ID3D11Device, run DeviceData slot 3 (shutdown) and slot 2 (create).
+//      On success: RecreateDynamic + notify (Device+0x58), tail-called.
+//      On failure: System::Error::SetText(msg, true) then ::Display().
+//
+// The `dd->d3dDevice = nullptr` at step 5 happens BEFORE shutdown
+// (0x180001857), i.e. it deliberately stops the shutdown path from Releasing a
+// device that is already gone. That ordering is load-bearing, not incidental.
+//
+// The DeviceData slots are invoked VIRTUALLY, as the original dispatches them.
+// ============================================================
+void ContextData::Finish() {
+    ::Video::Device*     const device = _owner->_device;
+    DeviceData*          const dd     = OwnerDeviceData(_owner);
+
+    const UINT sync = ::Video::Configuration::_singleton->vsync != 0 ? 1u : 0u;
+
+#if BANISHED_TWEAK_OVERLAY
+    // The debug tweak overlay draws into the back buffer EndCommands resolved (one atomic test closed).
+    Dx11TweakOverlay::BeforePresent(dd->d3dDevice, d3dContext, dd->swapChain);
+#endif
+    // NOT RETAIL (lock scope only): retail presents, then drops the device lock.
+    // Here the device lock goes first and the Present runs under the Present
+    // mutex, which every off-frame immediate-context user also takes (the note
+    // above Dx11PresentMutex, dx11_backend_access.h). A loader thread linking a
+    // new buffer into the engine's resource lists no longer waits out the
+    // Present; nothing else can touch the immediate context while it runs.
+    device->Unlock();
+    HRESULT hr;
+    {
+        std::lock_guard<std::recursive_mutex> presentLock(Dx11PresentMutex());
+        hr = dd->swapChain->Present(sync, 0);
+    }
+    D3dDebug::Drain();   // NOT RETAIL: BANISHED_D3D_DEBUG's info queue (no-op without it)
+
+    // The PLAN 5.5 drive. Substitutes the Present result and nothing else; see
+    // the block comment above ForceDeviceLostThisFrame.
+    if (ForceDeviceLostThisFrame()) {
+        std::fprintf(stderr, "[DeviceLost] INJECTING DXGI_ERROR_DEVICE_RESET "
+                             "(real Present returned 0x%08lx)\n",
+                     static_cast<unsigned long>(hr));
+        std::fflush(stderr);
+        hr = DXGI_ERROR_DEVICE_RESET;
+    }
+
+    if (hr == 0) return;
+
+    // DeviceData+0x20 (typed by B5 DEV-A, D4). Nothing above writes it, so one
+    // read serves both queries below.
+    ID3D11Device* const d3dDevice = dd->d3dDevice;
+    if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET)
+        hr = d3dDevice->GetDeviceRemovedReason();
+    if (hr == 0) return;
+
+    RecoverLostDevice(device, dd, d3dDevice, hr);
+}
 static_assert(static_cast<unsigned>(DXGI_ERROR_DEVICE_REMOVED) == 0x887a0005u, "hr constant");
 static_assert(static_cast<unsigned>(DXGI_ERROR_DEVICE_RESET)   == 0x887a0007u, "hr constant");
 static_assert(static_cast<unsigned>(DXGI_ERROR_INVALID_CALL)   == 0x887a0001u, "hr constant");
@@ -681,21 +733,21 @@ void ContextData::SetScissorFromContext() {
 // onto D3D11_CLEAR_DEPTH / D3D11_CLEAR_STENCIL; ClearDepthStencilView is
 // skipped entirely when neither is asked for.
 // ============================================================
-void ContextData::Clear(unsigned flags, unsigned color, float depth, int stencil) {
+void ContextData::Clear(::Video::ClearFlags flags, unsigned color, float depth, int stencil) {
     // The original tests bit 0x01 with a BYTE load of the dirty word; the low
     // byte's bit 0 is the word's bit 0.
-    if (static_cast<uint8_t>(_owner->_dirty) & 0x01)
+    if (static_cast<uint8_t>(_owner->_dirty) & RtVideo::kDirtyRenderBuffer)
         ContextData::BindRenderBuffer();
 
-    if (_owner->_dirty & 0x200)
+    if (_owner->_dirty & RtVideo::kDirtyViewport)
         ContextData::BindViewport();
 
-    if (_owner->_dirty & 0x400)
+    if (_owner->_dirty & RtVideo::kDirtyScissor)
         SetScissorFromContext();
 
-    _owner->_dirty &= 0xfffff9feu;
+    _owner->_dirty &= ~(RtVideo::kDirtyRenderBuffer | RtVideo::kDirtyViewport | RtVideo::kDirtyScissor);
 
-    if (flags & 1) {
+    if (static_cast<uint32_t>(flags) & static_cast<uint32_t>(::Video::ClearFlags::Color)) {
         const float rgba[4] = {
             static_cast<float>((color >> 16) & 0xff) / 255.0f,
             static_cast<float>((color >>  8) & 0xff) / 255.0f,
@@ -706,10 +758,16 @@ void ContextData::Clear(unsigned flags, unsigned color, float depth, int stencil
         d3dContext->ClearRenderTargetView(Dx11ImageRtv(rb->colorBuffer), rgba);
     }
 
-    UINT clearFlags = (flags & 2) ? D3D11_CLEAR_DEPTH : 0;
-    if (flags & 4) clearFlags |= D3D11_CLEAR_STENCIL;
+    // Plain casts, not the ClearFlags operators: on a variable an operator is an
+    // inline call that changes this function's instruction selection.
+    UINT clearFlags = (static_cast<uint32_t>(flags) & static_cast<uint32_t>(::Video::ClearFlags::Depth))
+                          ? D3D11_CLEAR_DEPTH
+                          : 0;
+    if (static_cast<uint32_t>(flags) & static_cast<uint32_t>(::Video::ClearFlags::Stencil))
+        clearFlags |= D3D11_CLEAR_STENCIL;
 
     if (clearFlags) {
+        DepthCopy::NoteDepthClear();   // NOT RETAIL: THE SHARED DEPTH COPY (depth_copy/depth_copy.h)
         const RenderBufferOwner* rb = _owner->_renderBuffer;
         d3dContext->ClearDepthStencilView(Dx11ImageDsv(rb->depthBuffer),
                                           clearFlags, depth, static_cast<UINT8>(stencil));
@@ -749,9 +807,9 @@ void ContextData::BindRenderBuffer() {
     }
 
     // A byte test in the original, as in slot 4.
-    if (static_cast<uint8_t>(_owner->_dirty) & 0x02) {
+    if (static_cast<uint8_t>(_owner->_dirty) & RtVideo::kDirtyImageBuffers) {
         _owner->BindTextures();
-        _owner->_dirty &= 0xfffffffdu;
+        _owner->_dirty &= ~RtVideo::kDirtyImageBuffers;
     }
 
     _owner->_renderBuffer->Bind(*_owner);
@@ -811,7 +869,7 @@ void ContextData::BindScissor() {
 // ============================================================
 void ContextData::BindTransforms() {
     ::Video::Context* ctx = _owner;
-    if (ctx->_dirty & 0x4000) {
+    if (ctx->_dirty & RtVideo::kDirtyTransformConstants) {
         ctx->_transformConstants.Bind(*ctx,
                                       ctx->_transforms,
                                       0,
@@ -819,7 +877,7 @@ void ContextData::BindTransforms() {
     }
 
     ctx = _owner;
-    if (ctx->_unknown0024 > 0) {
+    if (ctx->_boneCount > 0) {
         ctx->_boneConstants.Bind(*ctx,
                                  ctx->_boneAndProjectionStaging,
                                  0,
@@ -913,6 +971,7 @@ void ContextData::DrawIndexed(int primitiveType, int baseVertex, int vertexCount
     _owner->_objectsSubmitted   += instanceCount;
 
     _owner->BindResources();
+    DepthCopy::NoteDraw();   // NOT RETAIL: THE SHARED DEPTH COPY (depth_copy/depth_copy.h)
 
     if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
         topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -973,14 +1032,14 @@ bool ContextData::BeginVertices(int vertexCount, int vertexStride) {
         return false;
 
     _owner->_dynamicVertexStride = vertexStride;
-    _owner->_unknown2104         = vertexCount;            // +0x2104 vertex count
+    _owner->_dynamicVertexCount         = vertexCount;            // +0x2104 vertex count
 
     ctx = _owner;
     void* mapped = ctx->_dynamicVertexBuffer->Lock(vertexCount * vertexStride,
-                                                   ctx->_unknown2100);   // +0x2100 byte offset
+                                                   ctx->_dynamicVertexOffset);   // +0x2100 byte offset
 
     _owner->_dynamicVertexCursor = static_cast<uint8_t*>(mapped);   // CAST-OK: gpu_map (the Lock result)
-    _owner->_unknown2108         = _owner->_dynamicVertexCursor;          // +0x2108 Lock result
+    _owner->_dynamicVertexBase         = _owner->_dynamicVertexCursor;          // +0x2108 Lock result
 
     return _owner->_dynamicVertexCursor != nullptr;
 }
@@ -1027,21 +1086,22 @@ void ContextData::EndVertices(int primitiveType) {
     ::Video::Context* ctx = _owner;
     ctx->SetVertexBuffer(ctx->_dynamicVertexBuffer,
                          0,
-                         ctx->_unknown2100,
+                         ctx->_dynamicVertexOffset,
                          ctx->_dynamicVertexStride);
 
     ctx = _owner;
-    const int vertexCount = ctx->_unknown2104;
+    const int vertexCount = ctx->_dynamicVertexCount;
     ctx->_trianglesSubmitted += vertexCount / 3;
-    _owner->_verticesSubmitted += _owner->_unknown2104;
+    _owner->_verticesSubmitted += _owner->_dynamicVertexCount;
     _owner->_drawsSubmitted    += 1;
     _owner->_objectsSubmitted  += 1;
 
     _owner->BindResources();
 
     ApplyPrimitiveType(primitiveType);
+    DepthCopy::NoteDraw();   // NOT RETAIL: THE SHARED DEPTH COPY (depth_copy/depth_copy.h)
 
-    d3dContext->Draw(static_cast<UINT>(_owner->_unknown2104), 0);
+    d3dContext->Draw(static_cast<UINT>(_owner->_dynamicVertexCount), 0);
 }
 
 // ============================================================
@@ -1091,26 +1151,26 @@ bool ContextData::BeginInstancedIndexedVertices(int vertexCount, int vertexStrid
     if (indexCount * 2 >= vertexCapacity) return false;   // sic — see above
 
     ctx->_dynamicVertexStride = vertexStride;
-    _owner->_unknown2104      = vertexCount;               // +0x2104 vertex count
+    _owner->_dynamicVertexCount      = vertexCount;               // +0x2104 vertex count
     _owner->_instanceCount    = instanceCount;
 
     ctx = _owner;
     void* mappedVertices = ctx->_dynamicVertexBuffer->Lock(vertexCount * vertexStride,
-                                                           ctx->_unknown2100);   // +0x2100
+                                                           ctx->_dynamicVertexOffset);   // +0x2100
 
     _owner->_dynamicVertexCursor = static_cast<uint8_t*>(mappedVertices);   // CAST-OK: gpu_map
-    _owner->_unknown2108         = _owner->_dynamicVertexCursor;
+    _owner->_dynamicVertexBase         = _owner->_dynamicVertexCursor;
 
     if (_owner->_dynamicVertexCursor == nullptr) return false;
 
-    _owner->_unknown2124 = indexCount;                     // +0x2124 index count
+    _owner->_dynamicIndexCount = indexCount;                     // +0x2124 index count
 
     ctx = _owner;
     void* mappedIndices = ctx->_dynamicIndexBuffer->Lock(indexCount * 2,
-                                                         ctx->_unknown2120);     // +0x2120
+                                                         ctx->_dynamicIndexOffset);     // +0x2120
 
     _owner->_dynamicIndexCursor = static_cast<uint16_t*>(mappedIndices);   // CAST-OK: gpu_map
-    _owner->_unknown2128        = _owner->_dynamicIndexCursor;                   // +0x2128
+    _owner->_dynamicIndexBase        = _owner->_dynamicIndexCursor;                   // +0x2128
 
     return _owner->_dynamicIndexCursor != nullptr;
 }
@@ -1159,26 +1219,26 @@ void ContextData::EndInstancedIndexedVertices(int primitiveType) {
     ::Video::Context* ctx = _owner;
     ctx->SetVertexBuffer(ctx->_dynamicVertexBuffer,
                          0,
-                         ctx->_unknown2100,
+                         ctx->_dynamicVertexOffset,
                          ctx->_dynamicVertexStride);
 
     ctx = _owner;
     ::Video::IndexBuffer* const dynIb     = ctx->_dynamicIndexBuffer;
-    const int32_t               dynOffset = ctx->_unknown2120;
+    const int32_t               dynOffset = ctx->_dynamicIndexOffset;
     if (dynIb     != ctx->_indexBuffer ||
         dynOffset != ctx->_indexOffset) {
-        ctx->_dirty       |= 0x10u;
+        ctx->_dirty       |= RtVideo::kDirtyIndexBuffer;
         ctx->_indexBuffer  = dynIb;
         ctx->_indexOffset  = dynOffset;
     }
 
     ctx = _owner;
-    const int indexCount    = ctx->_unknown2124;
+    const int indexCount    = ctx->_dynamicIndexCount;
     const int instanceCount = ctx->_instanceCount;
     ctx->_trianglesSubmitted += (indexCount / 3) * instanceCount;
 
     ctx = _owner;
-    ctx->_verticesSubmitted += ctx->_instanceCount * ctx->_unknown2104;
+    ctx->_verticesSubmitted += ctx->_instanceCount * ctx->_dynamicVertexCount;
     _owner->_drawsSubmitted   += 1;
     _owner->_objectsSubmitted += _owner->_instanceCount;
 
@@ -1188,12 +1248,13 @@ void ContextData::EndInstancedIndexedVertices(int primitiveType) {
 
     ctx = _owner;
     const UINT startIndex = static_cast<UINT>(
-        static_cast<uint64_t>(static_cast<int64_t>(ctx->_unknown2120)) >> 1);
+        static_cast<uint64_t>(static_cast<int64_t>(ctx->_dynamicIndexOffset)) >> 1);
+    DepthCopy::NoteDraw();   // NOT RETAIL: THE SHARED DEPTH COPY (depth_copy/depth_copy.h)
 
     if (ctx->_instanceCount == 1) {
-        d3dContext->DrawIndexed(static_cast<UINT>(ctx->_unknown2124), startIndex, 0);
+        d3dContext->DrawIndexed(static_cast<UINT>(ctx->_dynamicIndexCount), startIndex, 0);
     } else {
-        d3dContext->DrawIndexedInstanced(static_cast<UINT>(ctx->_unknown2124),
+        d3dContext->DrawIndexedInstanced(static_cast<UINT>(ctx->_dynamicIndexCount),
                                          static_cast<UINT>(ctx->_instanceCount),
                                          startIndex, 0, 0);
     }

@@ -58,11 +58,11 @@ inline Map* MapGrid() {
     return gameWorld->m_game;
 }
 inline uint32_t TerrainBit(const MapCell* cell) {
-    return 1u << (cell->terrainType & 0x1f);
+    return Bits(PathBitOf(cell->terrainType));
 }
 // Pending/queued-cell BST at Map +0xE8 (AvlNode28: key +0x00, left +0x10, right +0x18).
 bool PendingContains(const Map* mapGrid, int cellIdx) {
-    const AvlNode28* node = mapGrid->field_0xE8.root;
+    const AvlNode28* node = mapGrid->pendingRoadCells.root;
     while (node != nullptr) {
         if (cellIdx < node->key) {
             node = node->left;
@@ -104,7 +104,7 @@ void BridgeTool::Draw(Video::Context* context, char skip) {
 
     // ---- 1. Resolve the span being previewed -------------------------------
     int startCell, endCell;
-    if (dragState == '\0') {
+    if (dragState == DragState::Idle) {
         // Not dragging: preview the single cell under the cursor.
         startCell = PlayerRay_ScreenToCell_101270(this);
         endCell   = startCell;
@@ -123,11 +123,11 @@ void BridgeTool::Draw(Video::Context* context, char skip) {
 
     const CreateBridgeDescription* desc = bridgeDesc;
 
-    const uint32_t maskBody      = desc->_u20;
-    const uint32_t maskApproach  = desc->_u24;
-    const uint32_t maskBodyExtra = desc->_u28;
-    const uint32_t maskNeighbor  = desc->_u30;
-    const int      radius        = desc->_i34;
+    const uint32_t maskBody      = desc->_placeBits;
+    const uint32_t maskApproach  = desc->_invalidBits;
+    const uint32_t maskBodyExtra = desc->_startEndBits;
+    const uint32_t maskNeighbor  = desc->_edgeBits;
+    const int      radius        = desc->_edgeWidth;
     const uint32_t maskSpan      = maskBody | maskBodyExtra;
 
     // ---- 2. Bounding rect of the span --------------------------------------
@@ -197,9 +197,9 @@ void BridgeTool::Draw(Video::Context* context, char skip) {
                 const uint32_t  rBit  = TerrainBit(rCell);
 
                 const bool free = (rCell->blocker == nullptr)
-                               && ((rBit & 2) == 0)
-                               && ((rBit & 1) == 0)
-                               && (static_cast<int8_t>(rCell->field_0x2A) == -1);
+                               && ((rBit & Bits(PathBits::Fast)) == 0)
+                               && ((rBit & Bits(PathBits::Faster)) == 0)
+                               && (rCell->roadType == MapCell::kNoRoadBatch);
                 if (!free || PendingContains(mapGrid, idx)) color = kRed;
 
                 if (color != kRed)

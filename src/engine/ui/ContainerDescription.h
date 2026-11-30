@@ -7,15 +7,14 @@
 // PARENT `UI::ElementDescription` — READ, not inferred:
 //     ?_ParentTypeName@ContainerDescription@UI@@CAPEBDXZ @0x1800398a0 -> "ElementDescription"
 //
-// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, RECORDED, NOT USED (no
-// `DEFINE_TYPE` in step 6; slots 1/2 keep reading the minted
-// `?_typeInfo@ContainerDescription@UI@@0VBaseTypeInfo@Object@@A`, 0x1801f9da0):
+// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, which the class's DEFINE_TYPE
+// (containerdescription.cpp) carries:
 //     ?_TypeName@ContainerDescription@UI@@CAPEBDXZ       @0x180039890 -> "ContainerDescription"
 //     ?_ParentTypeName@ContainerDescription@UI@@CAPEBDXZ @0x1800398a0 -> "ElementDescription"
 //
 // `??_7ContainerDescription@UI@@6B@` @ 0x180156510, TEN slots (B36_SLOTS.md
 // section 1; sizeof from `MOV EDX,0x90` in slot 0):
-//   [0] 0x180039c00  vector deleting dtor  (deleting_dtor.cpp row)
+//   [0] 0x180039c00  vector deleting dtor  (the class's own)
 //   [1] 0x1800398d0  TypeName        [2] 0x1800398b0  Type
 //   [3] 0x1800ccfe0  GetFileVersion  [4] 0x1800066e0  External::Compile INHERITED
 //   [5] 0x1800cced0  Serialize       [6] 0x180039a50  Reconstruct
@@ -27,17 +26,13 @@
 // ctor (retail's 0x1800cd060 stores), its own slot 0 and the factory pair as
 // the class's own statics: every live description wears the COMPILER's table.
 // The minted `??_7ContainerDescription@UI@@6B@`, its RT_DELDTOR row 0x180039c00,
-// the FACTUI1 row, the ??0 / ??1 doors and the slot doors are retired
-// (tools/rt_mint_retired/ui-b.txt).
+// the FACTUI1 row, the ??0 / ??1 doors and the slot doors are retired.
 //
-// LAYOUT — the layout was already documented by the POD
-// `RtUI::ContainerDescription` in DescriptionsBatch1.h (0x90, agrees with
-// B36_SLOTS). That header is shared by four clusters and is NOT edited here
-// (RULE B6-4.4): this class repeats the tail under names taken from what
+// LAYOUT — `RtUI::ContainerDescription` in DescriptionsBatch1.h is an alias of
+// this class (0x90, agrees with B36_SLOTS). The tail is named after what
 // `CreateInstance` (0x1800ccb90) copies each field INTO on the ContainerElement
-// (src/engine/ui/ContainerElement.h), and cross-asserts every offset against
-// the POD. The base already owns `_width`/`_height`/`_childDesc`, so the POD's
-// tail names cannot be reused without hiding them.
+// (src/engine/ui/ContainerElement.h). The base already owns
+// `_width`/`_height`/`_childDesc`, so those names are not reused for the tail.
 //
 // Stores of `??0ContainerDescription@UI@@QEAA@XZ` (0x1800cd060), tail:
 //   MOV dword [RCX+0x68],0x64 ; MOV dword [RCX+0x6c],0x64 ; MOV word [RCX+0x70],DX
@@ -49,7 +44,7 @@
 #include <cstdint>
 
 #include "ElementDescription.h"
-#include "DescriptionsBatch1.h"   // kVtbl* names; RtUI::ContainerDescription aliases this class
+#include "DescriptionsBatch1.h"   // RtUI::ContainerDescription aliases this class
 
 namespace UI {
 
@@ -62,14 +57,14 @@ public:
     // ElementDescription's (inlined in retail) then the tail stores listed in
     // the banner. The vptrs are the compiler's.
     ContainerDescription() : ElementDescription() {
-        _requestedWidth  = 0x64;
-        _requestedHeight = 0x64;
-        _clampWidth      = 0;          // one WORD store with +0x71
-        _clampHeight     = 0;
-        _barSize         = 0;
-        _partDescs[0]    = nullptr;
-        _partDescs[1]    = nullptr;
-        _partDescs[2]    = nullptr;
+        _requestedWidth    = 0x64;
+        _requestedHeight   = 0x64;
+        _allowShrinkWidth  = 0;          // one WORD store with +0x71
+        _allowShrinkHeight = 0;
+        _barSize           = 0;
+        _partDescs[0]      = nullptr;
+        _partDescs[1]      = nullptr;
+        _partDescs[2]      = nullptr;
     }
 
     // ---- the ten slots, in measured order ----------------------------------
@@ -98,7 +93,7 @@ public:
     // ---- exported, not ported: declared, deliberately undefined ------------
     ContainerDescription(const ContainerDescription& src);        // 0x180039a90
     ContainerDescription& operator=(const ContainerDescription&); // 0x180039b10
-    // 0x1800398c0 -- over the minted `?_typeInfo@` record until the W3 fold.
+    // 0x1800398c0 -- TypeId (DECLARE_TYPE).
     // Retail's factory pair (B39_RULES D2), containerdescription.cpp.
 
 private:
@@ -109,8 +104,8 @@ public:
     // then +0x70/+0x71 — see containerdescription.cpp.
     int32_t  _requestedWidth;     // +0x68  ctor 0x64; -> ContainerElement::_requestedWidth (+0xc0)
     int32_t  _requestedHeight;    // +0x6c  ctor 0x64; -> ContainerElement::_requestedHeight (+0xc4)
-    bool     _clampWidth;         // +0x70  kScalarBool (B4: retail's type); -> ContainerElement +0xcc (BYTE)
-    bool     _clampHeight;        // +0x71  kScalarBool; -> ContainerElement +0xcd (BYTE)
+    bool     _allowShrinkWidth;   // +0x70  kScalarBool (B4: retail's type); -> ContainerElement +0xcc (BYTE)
+    bool     _allowShrinkHeight;  // +0x71  kScalarBool; -> ContainerElement +0xcd (BYTE)
     uint8_t  _pad72[2];           // +0x72  written by nothing
     int32_t  _barSize;            // +0x74  kScalarInt; -> ContainerElement::_barSize (+0xc8)
     // ExternalPtr<UI::ElementDescription> x3 (0x180038f90 each). CreateInstance
@@ -124,12 +119,12 @@ static_assert(sizeof(ContainerDescription) == 0x90,
               "vector deleting destructor 0x180039c00)");
 static_assert(alignof(ContainerDescription) == 8, "UI::ContainerDescription aligns to 8");
 static_assert(offsetof(ContainerDescription, _requestedWidth) == sizeof(ElementDescription), "");
-static_assert(offsetof(ContainerDescription, _requestedWidth)  == 0x68, "");
-static_assert(offsetof(ContainerDescription, _requestedHeight) == 0x6c, "");
-static_assert(offsetof(ContainerDescription, _clampWidth)      == 0x70, "");
-static_assert(offsetof(ContainerDescription, _clampHeight)     == 0x71, "");
-static_assert(offsetof(ContainerDescription, _barSize)         == 0x74, "");
-static_assert(offsetof(ContainerDescription, _partDescs)       == 0x78, "");
+static_assert(offsetof(ContainerDescription, _requestedWidth)    == 0x68, "");
+static_assert(offsetof(ContainerDescription, _requestedHeight)   == 0x6c, "");
+static_assert(offsetof(ContainerDescription, _allowShrinkWidth)  == 0x70, "");
+static_assert(offsetof(ContainerDescription, _allowShrinkHeight) == 0x71, "");
+static_assert(offsetof(ContainerDescription, _barSize)           == 0x74, "");
+static_assert(offsetof(ContainerDescription, _partDescs)         == 0x78, "");
 
 // RtUI::ContainerDescription is an ALIAS of this class since fragment pass F2; the
 // POD's offsets are the absolute asserts above.

@@ -13,12 +13,12 @@
 // copy keeps its own (it fires on the Nth PACKET Present -- the render thread's
 // -- and only once; with the row on from boot, the faithful counter, which then
 // counts only the sequential frames, stays far below a run's N). This file
-// lives in src/render/dx11 because only the dx11 TUs see the D3D headers (MinGW's
-// on Windows, dxvk-native's on Linux).
+// lives in src/render/dx11 because only the dx11 TUs see the D3D headers (MinGW-w64's).
 // ============================================================================
 #include "ext/render_pipe/finish_split.h"
 
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: atoi on BANISHED_* text
 #include "device_lost_drive.h"   // BANISHED_FORCE_DEVICE_LOST=bgsave (src/diag)
 #include "dx11_backend_access.h"
 #include "async_gpu_create/async_create.h"   // NOT RETAIL: ext.async_gpu_create
@@ -27,7 +27,7 @@
 #include "video/CompanionData.h"
 #include "video/Device.h"
 #if BANISHED_TWEAK_OVERLAY
-#include "tweak_overlay.h"   // the debug tweak overlay (debug flavour only, src/diag)
+#include "tweak_overlay_dx11.h"   // the debug tweak overlay's renderer (debug flavour only)
 #endif
 
 #include <windows.h>
@@ -40,16 +40,20 @@
 
 namespace Ext {
 namespace RenderPipe {
+BANISHED_RENDER_IMPL_BEGIN
 namespace {
 
 // contextdata.cpp's ForceDeviceLostThisFrame, with this file's own count (see the banner).
 bool ForceDeviceLostThisPacket() {
-    static int  wanted = -2;      // -2 = not yet read, -1 = disabled, -3 = on request (`bgsave`)
+    // A DeviceLostDrive::Wanted mode, or > 0: the packet Present # to inject on.
+    static int  wanted = static_cast<int>(DeviceLostDrive::Wanted::NotRead);
     static long frame  = 0;
     static bool fired  = false;
-    if (wanted == -2) {
+    if (wanted == static_cast<int>(DeviceLostDrive::Wanted::NotRead)) {
         const char* v = Opt().forceDeviceLost;
-        wanted = DeviceLostDrive::Armed() ? -3 : (v && *v) ? std::atoi(v) : -1;
+        wanted = DeviceLostDrive::Armed() ? static_cast<int>(DeviceLostDrive::Wanted::OnRequest)
+                 : (v && *v)               ? ClampedAtoi(v)
+                                           : static_cast<int>(DeviceLostDrive::Wanted::Disabled);
         if (wanted > 0)
             std::fprintf(stderr,
                 "[DeviceLost] ARMED (render thread): a synthetic DXGI_ERROR_DEVICE_RESET will be "
@@ -57,7 +61,7 @@ bool ForceDeviceLostThisPacket() {
     }
     ++frame;
     // BANISHED_FORCE_DEVICE_LOST=bgsave (src/diag/device_lost_drive.h): once, on request.
-    if (wanted == -3) {
+    if (wanted == static_cast<int>(DeviceLostDrive::Wanted::OnRequest)) {
         if (fired || !DeviceLostDrive::TakeRequest()) return false;
         fired = true;
         return true;
@@ -79,7 +83,7 @@ int32_t FinishPresent(Video::Context& ctx) {
 
 #if BANISHED_TWEAK_OVERLAY
     // The debug tweak overlay, on the thread that presents (the render thread here).
-    Diag::TweakOverlay::BeforePresent(dd->d3dDevice, dd->d3dContext, dd->swapChain);
+    Dx11TweakOverlay::BeforePresent(dd->d3dDevice, dd->d3dContext, dd->swapChain);
 #endif
     HRESULT hr = dd->swapChain->Present(sync, 0);
     device->Unlock();
@@ -153,5 +157,15 @@ void FinishRecover(Video::Device& device, int32_t hrIn) {
     std::fflush(stderr);
 }
 
+// Not supported. D3D11 timestamp queries run when they are issued, so a frame's two stamps span its
+// recording on this thread as well as the GPU's work: measured 2026-11-15 (stress town, 50x) they read
+// 2 to 3.8 ms where Vulkan's GPU-side stamps read 1.9, and planning with them took the replayed frames
+// from 4.5 a step to under 0.5. The replayed frames are planned by their submission time here.
+bool GpuFrameUs(int64_t* us) {
+    (void)us;
+    return false;
+}
+
+BANISHED_RENDER_IMPL_END
 }  // namespace RenderPipe
 }  // namespace Ext

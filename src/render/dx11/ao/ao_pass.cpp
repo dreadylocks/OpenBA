@@ -10,7 +10,7 @@
 //   2. Graphics::ExtAoAfterOpaque (renderer_ext_ao.h): the pass Renderer::Draw
 //      runs between the Opaque and Blended lists of the game's main entry:
 //        save every D3D binding the pass touches
-//        resolve the main depth (MSAA or 1x) -> R32F raw depth   ao_depth_resolve
+//        resolve the main depth (MSAA or 1x) -> R32F raw depth   THE SHARED DEPTH COPY (depth_copy/depth_copy.h)
 //        rebind the main colour + depth, run the AO stage        ao_stage_assao
 //          (ASSAO multiplies into the bound colour: blend ZERO / SRC_COLOR,
 //           its own depth state = test and write off)
@@ -26,10 +26,11 @@
 //      dynamic_resources.cpp RecreateDynamic).
 // ============================================================================
 #include "ao/ao_backend.h"
-#include "ao/ao_depth_resolve.h"
 #include "ao/ao_depth_views.h"
 #include "ao/ao_stage.h"
+#include "ao/ao_state_backup.h"
 
+#include "depth_copy/depth_copy.h"
 #include "dx11_backend_access.h"
 #include "ext/ambient_occlusion/ao_math.h"
 #include "graphics/Camera.h"
@@ -42,6 +43,7 @@
 #include <cstdio>
 
 namespace AoBackend {
+BANISHED_RENDER_IMPL_BEGIN
 namespace {
 
 std::atomic<bool> g_readableRequested{false};   // the extension's (main thread)
@@ -62,6 +64,8 @@ bool Supported() {
 
 void RequestReadableDepth(bool on) {
     g_readableRequested.store(on);
+    // THE SHARED DEPTH COPY (depth_copy/depth_copy.h): the pass's raw depth is that copy.
+    VideoDX11::DepthCopy::Request(VideoDX11::DepthCopy::kReaderAo, on);
     ::Video::Device* const dev = ::Video::Device::_singleton;
     if (dev == nullptr || LiveDevice() == nullptr) return;   // the first CreateDepthBuffer reads it
     if (g_depthReadable.load() != on) {
@@ -104,6 +108,7 @@ void CreateMainDepthViews(ID3D11Device* device, ID3D11Texture2D* depth,
                  static_cast<unsigned long>(h2));
 }
 
+BANISHED_RENDER_IMPL_END
 }  // namespace AoBackend
 
 namespace {
@@ -113,14 +118,12 @@ namespace {
 // ---------------------------------------------------------------------------
 struct PassObjects {
     ID3D11Device*         device = nullptr;   // the device they belong to (not AddRef'd)
-    AoStage::DepthResolve resolve;
     AoStage::Stage*       stage  = nullptr;
     bool                  failed = false;     // creation failed on this device: skip until it changes
 
     void Drop() {
         delete stage;
         stage = nullptr;
-        resolve.Release();
         failed = false;
         device = nullptr;
     }
@@ -129,107 +132,19 @@ struct PassObjects {
         if (device != nullptr) std::fprintf(stderr, "[AmbientOcclusion] device changed: the AO stage is rebuilt\n");
         Drop();
         device = dev;
-        failed = !resolve.Create(dev);
-        if (!failed) {
-            stage  = AoStage::CreateAssao(dev);
-            failed = stage == nullptr;
-        }
+        stage  = AoStage::CreateAssao(dev);
+        failed = stage == nullptr;
         return !failed;
     }
 };
 PassObjects g_pass;
 
-// ---------------------------------------------------------------------------
-// Every binding the resolve and ASSAO touch, saved and restored exactly.
-// ---------------------------------------------------------------------------
-constexpr UINT kPsSrvs     = 8;   // ASSAO: t0..t5; the resolve: t0
-constexpr UINT kPsSamplers = 4;   // ASSAO: s0..s3
-constexpr UINT kPsCbs      = 1;   // ASSAO: b0
-
-class StateBackup {
-public:
-    explicit StateBackup(ID3D11DeviceContext* dc) : _dc(dc) {
-        dc->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, _rtvs, &_dsv);
-        dc->OMGetBlendState(&_bs, _blendFactor, &_sampleMask);
-        dc->OMGetDepthStencilState(&_dss, &_stencilRef);
-        _numVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        dc->RSGetViewports(&_numVp, _vps);
-        _numSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        dc->RSGetScissorRects(&_numSc, _scs);
-        dc->RSGetState(&_rs);
-        dc->IAGetInputLayout(&_il);
-        dc->IAGetPrimitiveTopology(&_topo);
-        dc->IAGetVertexBuffers(0, 1, &_vb, &_vbStride, &_vbOffset);
-        dc->IAGetIndexBuffer(&_ib, &_ibFormat, &_ibOffset);
-        dc->VSGetShader(&_vs, nullptr, nullptr);
-        dc->PSGetShader(&_ps, nullptr, nullptr);
-        dc->PSGetShaderResources(0, kPsSrvs, _srvs);
-        dc->PSGetSamplers(0, kPsSamplers, _samplers);
-        dc->PSGetConstantBuffers(0, kPsCbs, _cbs);
-    }
-    // The main colour + depth, for the stage (it multiplies into OM slot 0).
-    void RebindTargets() const { _dc->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, _rtvs, _dsv); }
-    ID3D11RenderTargetView* Colour() const { return _rtvs[0]; }
-
-    ~StateBackup() {
-        ID3D11DeviceContext* const dc = _dc;
-        // SRVs first: the main depth must not sit on an input while it is rebound as the DSV.
-        dc->PSSetShaderResources(0, kPsSrvs, _srvs);
-        dc->PSSetSamplers(0, kPsSamplers, _samplers);
-        dc->PSSetConstantBuffers(0, kPsCbs, _cbs);
-        dc->VSSetShader(_vs, nullptr, 0);
-        dc->PSSetShader(_ps, nullptr, 0);
-        dc->IASetInputLayout(_il);
-        dc->IASetPrimitiveTopology(_topo);
-        dc->IASetVertexBuffers(0, 1, &_vb, &_vbStride, &_vbOffset);
-        dc->IASetIndexBuffer(_ib, _ibFormat, _ibOffset);
-        dc->RSSetState(_rs);
-        dc->RSSetViewports(_numVp, _vps);
-        dc->RSSetScissorRects(_numSc, _scs);
-        dc->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, _rtvs, _dsv);
-        dc->OMSetBlendState(_bs, _blendFactor, _sampleMask);
-        dc->OMSetDepthStencilState(_dss, _stencilRef);
-        for (auto*& p : _rtvs) Rel(p);
-        for (auto*& p : _srvs) Rel(p);
-        for (auto*& p : _samplers) Rel(p);
-        for (auto*& p : _cbs) Rel(p);
-        Rel(_dsv); Rel(_bs); Rel(_dss); Rel(_rs); Rel(_il); Rel(_vb); Rel(_ib); Rel(_vs); Rel(_ps);
-    }
-
-private:
-    template <class T> static void Rel(T*& p) {
-        if (p) { p->Release(); p = nullptr; }
-    }
-    ID3D11DeviceContext*      _dc;
-    ID3D11RenderTargetView*   _rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    ID3D11DepthStencilView*   _dsv = nullptr;
-    ID3D11BlendState*         _bs  = nullptr;
-    FLOAT                     _blendFactor[4] = {};
-    UINT                      _sampleMask = 0;
-    ID3D11DepthStencilState*  _dss = nullptr;
-    UINT                      _stencilRef = 0;
-    UINT                      _numVp = 0;
-    D3D11_VIEWPORT            _vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
-    UINT                      _numSc = 0;
-    D3D11_RECT                _scs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
-    ID3D11RasterizerState*    _rs  = nullptr;
-    ID3D11InputLayout*        _il  = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY  _topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11Buffer*             _vb  = nullptr;
-    UINT                      _vbStride = 0, _vbOffset = 0;
-    ID3D11Buffer*             _ib  = nullptr;
-    DXGI_FORMAT               _ibFormat = DXGI_FORMAT_UNKNOWN;
-    UINT                      _ibOffset = 0;
-    ID3D11VertexShader*       _vs  = nullptr;
-    ID3D11PixelShader*        _ps  = nullptr;
-    ID3D11ShaderResourceView* _srvs[kPsSrvs] = {};
-    ID3D11SamplerState*       _samplers[kPsSamplers] = {};
-    ID3D11Buffer*             _cbs[kPsCbs] = {};
-};
+using AoStage::StateBackup;   // ao_state_backup.h
 
 }  // namespace
 
 namespace Graphics {
+BANISHED_RENDER_IMPL_BEGIN
 
 void ExtAoAfterOpaque(Video::Context& context, const ExtAoFrame& frame,
                       const RendererSceneEntry& entry) {
@@ -249,7 +164,6 @@ void ExtAoAfterOpaque(Video::Context& context, const ExtAoFrame& frame,
 
     D3D11_TEXTURE2D_DESC td;
     depth->texture->GetDesc(&td);
-    if (!g_pass.resolve.Resize(dev, td.Width, td.Height)) return;
     g_pass.stage->Resize(dev, td.Width, td.Height);
 
     float lh[16];
@@ -257,8 +171,11 @@ void ExtAoAfterOpaque(Video::Context& context, const ExtAoFrame& frame,
 
     StateBackup saved(dc);
     if (saved.Colour() == nullptr) return;   // nothing bound to darken (never seen; restored by `saved`)
-    ID3D11ShaderResourceView* const raw = g_pass.resolve.Run(dc, depthSrv, td.SampleDesc.Count);
-    saved.RebindTargets();
+    // The main depth -> 1x R32F raw depth: THE SHARED DEPTH COPY, made here (the first reader of the
+    // frame) from the readable depth's SRV; it puts back every binding it touches.
+    ID3D11ShaderResourceView* const raw =
+        VideoDX11::DepthCopy::Acquire(context, VideoDX11::DepthCopy::Source::Main);
+    if (raw == nullptr) return;
     // The fade follows this frame's fog (Weather::DrawUpdate -> Context::SetFog ran
     // before Renderer::Draw): the materials fogged their pixels already, so AO must be
     // gone where the fog is (ao_math.h FadeFromFog; the user's look 2026-10-14).
@@ -267,4 +184,5 @@ void ExtAoAfterOpaque(Video::Context& context, const ExtAoFrame& frame,
     g_pass.stage->Draw(dc, raw, lh, fogged);
 }
 
+BANISHED_RENDER_IMPL_END
 }  // namespace Graphics

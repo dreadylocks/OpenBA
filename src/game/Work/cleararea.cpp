@@ -10,7 +10,7 @@
 //   +0x50: int treeCount    -- number of entries in +0x48 tree
 //   +0x58: WorkCellSetNode*   -- set of cell -> citizen (ground cells to clear)
 //   +0x60: int cellCount    -- number of entries in +0x58 tree
-//   +0x68: void* mapEntity  -- InternalBasePtr to map component entity
+//   +0x68: ComponentDescription* _targetFilter -- ExternalPtr<ComponentDescription> filter
 //   +0x70: bool clearTrees  -- whether to clear trees/resources
 //   +0x71: bool clearGround -- whether to clear ground (v1+)
 //   +0x72: bool clearBuildings -- whether to clear buildings (v1+)
@@ -49,18 +49,18 @@
 #include "Entity/ComponentEntity.h"
 #include "Game/ProfessionList.h"
 #include "Game/Map.h"
+#include "ext/registry.h"                    // Ext::Fix().foundation_piles
+#include "ext/foundation_piles/foundation_piles.h"
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL): Cleanup's cancel order
 #include "Component/ComponentDescription.h"   // B8 RT2: ::Object::SerializeExternal<ComponentDescription> (the downcast needs it complete)
-
-// Diagnostic trace for the harvest-completion investigation. Gated by
-// BANISHED_CLEAR_TRACE (shared with clearareacomponent_states.cpp); default off.
 
 // ============================================================
 // Sub-functions, called by name (B3R; the module exe_bodies.h headers)
 // ============================================================
 //   0x140029c10 WorkLeaf_BstSerializeIBPpair_29c10   0x140029de0 WorkCellBST_Serialize_9de0
-//   0x140002340 Reimpl_ExternalPtr_Serialize_StringTable
+//   0x140002340 ::Object::SerializeExternal<ComponentDescription>
 //   0x1400298a0 WorkLeaf_BstRemoveByIBP_298a0        0x14001ca60 WorkCellBST_Remove_ca60
-//   0x14000e320 WorkBase_TreeNodeFree_e320           0x1400c5400 WorkBase_TaskListCleanup_c5400
+//   0x14000e320 the members' ~Set (node free)        0x1400c5400 ActionStack::Clear
 
 // ============================================================
 // ClearArea::Ctor (0x1400e68d0)
@@ -69,7 +69,7 @@
 // class's table).
 ClearArea::ClearArea()
     : Work(),
-      field_68(nullptr) { // map entity IBP
+      _targetFilter(nullptr) { // +0x68: the ExternalPtr<ComponentDescription> filter
 }
 
 // ============================================================
@@ -81,10 +81,10 @@ ClearArea::ClearArea()
 ClearArea::ClearArea(ComponentEntity* const* pEntityIBP, ComponentDescription* descRef, bool clearTrees,
                      bool clearGround, bool clearBuildings)
     : Work(pEntityIBP),
-      field_68(descRef),
-      field_70(clearTrees),
-      field_71(clearGround),
-      field_72(clearBuildings) {}
+      _targetFilter(descRef),
+      _clearTrees(clearTrees),
+      _clearGround(clearGround),
+      _clearPiles(clearBuildings) {}
 
 // ============================================================
 // ClearArea::BaseDtor (0x1400e6810)
@@ -112,10 +112,10 @@ void ClearArea::Persist(IO::Stream& stream) {
     WorkLeaf_BstSerializeIBPpair_29c10(&_entities, &serializer);
 
     // Serialize the description ExternalPtr at +0x68
-    ::Object::SerializeExternal<ComponentDescription>(serializer, field_68);
+    ::Object::SerializeExternal<ComponentDescription>(serializer, _targetFilter);
 
-    // Serialize clearTrees bool at +0x70 (the field is uint8_t storage)
-    serializer.Serialize(field_70, nullptr);
+    // Serialize clearTrees bool at +0x70
+    serializer.Serialize(_clearTrees, nullptr);
 
     // Version >= 1: serialize additional fields
     int version = serializer.GetVersion();
@@ -124,17 +124,17 @@ void ClearArea::Persist(IO::Stream& stream) {
         WorkCellBST_Serialize_9de0(&_cells, &serializer);
 
         // Serialize clearGround bool at +0x71
-        serializer.Serialize(field_71, nullptr);
+        serializer.Serialize(_clearGround, nullptr);
 
         // Serialize clearBuildings bool at +0x72
-        serializer.Serialize(field_72, nullptr);
+        serializer.Serialize(_clearPiles, nullptr);
     }
 }
 
 // ============================================================
 // ClearArea::OnComplete (0x1400e5e30)
 // ============================================================
-// Called when a work task completes. Inserts completed entry into
+// Called when a work task completes. Removes the entry from
 // the entity tree (+0x48) if entry is non-null, then searches
 // the cell tree (+0x58) for the given cellIndex and removes it.
 //
@@ -199,14 +199,14 @@ int ClearArea::OnCancel(CitizenComponent** citizen, ComponentEntity** treeEntry,
 // ClearArea::Cleanup (0x1400e6650)
 // ============================================================
 // Iterates entity tree (+0x48): while count > 0, finds the
-// rightmost (last) tree node, gets its entity's state machine
-// component (+0x278), and removes the pending action (+0x48).
+// leftmost tree node, gets its citizen's CharacterComponent
+// (+0x278), and clears its action stack (+0x48).
 // Then does the same for cell tree (+0x58).
 int ClearArea::Cleanup() {
 
     // Clean up entity tree (+0x48)
     while (_entities._count > 0) {
-        // Find rightmost (last) node in BST
+        // Find leftmost node in BST
         WorkEntitySetNode* node = _entities._root;
         WorkEntitySetNode* prev = node;
         while (node != nullptr) {
@@ -217,6 +217,14 @@ int ClearArea::Cleanup() {
         // prev is the leftmost node; its value (+0x08) is the citizen's
         // InternalPtr<CitizenComponent>
         CitizenComponent* citizen = prev->element.citizen.Get();
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the set is keyed by the entity being cleared (a pointer), so retail (0x1400e6650) cancels
+        // the lowest ADDRESS first. With the row on, the entry whose entity has the lowest id.
+        if (Ext::Fix().stable_order) {
+            WorkEntitySetNode* first = Ext::StableOrder::MinNodeById(
+                _entities._root, [](const WorkEntitySetNode* n) { return n->element.entity.Get()->_entityId; });
+            citizen = first->element.citizen.Get();
+        }
 
         // Remove the pending action from the citizen's CharacterComponent action list (+0x48)
         citizen->character->actionStack.Clear();
@@ -248,7 +256,7 @@ int ClearArea::Cleanup() {
 // Returns the profession list's +0x30 profession (GameUpdateLoop::m_professionList).
 // Uses hidden return pointer ABI (member function returning non-trivial).
 Profession** ClearArea::GetTarget(Profession** retbuf) {
-    *retbuf = GameUpdateLoop::_singleton->m_professionList->field_0x30;
+    *retbuf = GameUpdateLoop::_singleton->m_professionList->laborerProfession;
     return retbuf;
 }
 
@@ -263,15 +271,15 @@ int ClearArea::GetPriority() {
 // ============================================================
 // Execute's sub-functions, called by name (B3R)
 // ============================================================
-//   0x14012e5c0 WorkComponent::CalcMaxWorkers   0x14009fc00 WorkLeaf_GetTilesInArea_9fc00
-//   0x14009d7c0 WorkLeaf_SortTilesByDistance_9d7c0  0x1400052c0 WorkBase_FindComponent_52c0
-//   0x14009ccf0 WorkGrid_FindCell_9ccf0        0x1400a00f0 WorkBase_ValidateCell_a00f0
-//   0x1400f6ef0 WorkImpl_BuildStructureStep_6ef0  0x14009f3e0 Reimpl_MapGetTerrainPos
+//   0x14012e5c0 WorkComponent::CalcMaxWorkers   0x14009fc00 Map::GetTilesInArea
+//   0x14009d7c0 Map::SortTilesByDistance        0x1400052c0 ComponentEntity::FindComponent<T>
+//   0x14009ccf0 Map::FindCell                   0x1400a00f0 Map::ValidateCell
+//   0x1400f6ef0 Work::StepProgress              0x14009f3e0 Map::GetTerrainPos
 //   0x1400c1eb0 WorkAct_PerformWorkCtor_c1eb0  0x1400bffd0 WorkAct_PerformWorkCtor_bffd0
 //   0x140029920 WorkLeaf_BstInsertByIBP_29920  0x140029a40 WorkCellBST_Insert_9a40
-//   0x1400f8620 WorkGrid_TryAssignWorkplace_f8620
+//   0x1400f8620 WorkScheduler::TryAssignWorkplace
 //   slot 0x140152b68 System::MemoryAllocator::MemFree; DAT_140172114 kRdata_140172114
-// (0x140002e10 / 0x140004680 are fn_FindComponent_WorkPlace / _Build, engine_funcs.h.)
+// (0x140002e10 / 0x140004680 are FindComponent<WorkPlaceComponent> / FindComponent<MapComponent>.)
 // RawMaterialComponent (DAT_1401c7c80) and WorkComponent (DAT_1401c8070) are read
 // through their classes' TypeId().
 
@@ -288,8 +296,8 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
 
 
     // --- Check if work entity is valid ---
-    // CheckPtr on field_18 (the WorkComponent InternalPtr at +0x18)
-    WorkComponent* workEntity = field_18.Get();
+    // CheckPtr on _workComponent (the WorkComponent InternalPtr at +0x18)
+    WorkComponent* workEntity = _workComponent.Get();
 
     // Get total slot count for the entity
     if (workEntity->workState == 0) {
@@ -304,12 +312,12 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
     }
 
     // --- Check the work entity's WorkPlaceComponent is accepting ---
-    // (fn_FindComponent_WorkPlace, 0x140002e10)
-    WorkPlaceComponent* workPlace = field_10.Get()->FindComponent<WorkPlaceComponent>();
+    // (FindComponent<WorkPlaceComponent>, 0x140002e10)
+    WorkPlaceComponent* workPlace = _entity.Get()->FindComponent<WorkPlaceComponent>();
 
     if (workPlace != nullptr) {
         // Re-find and check if component is active (byte at +0x50)
-        WorkPlaceComponent* workPlace2 = field_10.Get()->FindComponent<WorkPlaceComponent>();
+        WorkPlaceComponent* workPlace2 = _entity.Get()->FindComponent<WorkPlaceComponent>();
         if (workPlace2->isAccepting == 0) {
             return 1;  // component not active
         }
@@ -337,10 +345,10 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
     // safe because a clearGround=false query returns occupied tiles only.
     // Passing +0x70 instead let empty tiles into the array and phase 3
     // faulted on READ of 0x38.
-    char includeEmptyTiles = field_71;  // +0x71 = clearGround flag
+    char includeEmptyTiles = _clearGround;  // +0x71 = clearGround flag
 
-    // Find MapComponent on the work entity (fn_FindComponent_Build: the cell is MapComponent)
-    MapComponent* area = field_10.Get()->FindComponent<MapComponent>();
+    // Find MapComponent on the work entity (FindComponent<MapComponent>)
+    MapComponent* area = _entity.Get()->FindComponent<MapComponent>();
 
     // Read area bounds (shorts at +0x28, +0x2a, +0x2c, +0x2e)
     int16_t x1 = area->tileX0;
@@ -388,9 +396,9 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
         map->SortTilesByDistance(&tileArray, refTileIdx);
 
         // ============================================================
-        // Phase 1: Clear trees (field_70)
+        // Phase 1: Clear trees (_clearTrees)
         // ============================================================
-        if (field_70 != 0 && tileCount > 0) {
+        if (_clearTrees != 0 && tileCount > 0) {
             GridTile* tiles = tileArray.data;
             for (int i = 0; i < tileCount; i++) {
                 GridTile* tile = &tiles[i];
@@ -420,9 +428,9 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                     continue;
                 }
 
-                // Check filter: if field_68 is set, the tree's description (+0x28) must match
-                if (field_68 != nullptr) {
-                    if (treeEntity->_description != field_68) {
+                // Check filter: if _targetFilter is set, the tree's description (+0x28) must match
+                if (_targetFilter != nullptr) {
+                    if (treeEntity->_description != _targetFilter) {
                         continue;  // doesn't match filter
                     }
                 }
@@ -435,13 +443,13 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                 }
 
                 // Find valid cell near this tile
-                int cellIdx = map->FindCell(tile->cell, refTileIdx, 0xe07);
+                int cellIdx = map->FindCell(tile->cell, refTileIdx, PathBits::Access);
                 if (cellIdx < 0) {
                     continue;
                 }
 
                 // Validate cell is passable
-                int valid = static_cast<int>(map->ValidateCell(0xe1f, (int)(uint32_t)cellIdx, refTileIdx));   // the door read EAX
+                int valid = static_cast<int>(map->ValidateCell(PathBits::Walk, (int)(uint32_t)cellIdx, refTileIdx));   // the door read EAX
                 if (!(valid & 0xFF)) {
                     continue;
                 }
@@ -451,7 +459,7 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                 int buildResult = static_cast<int>(StepProgress(&actionStackPtr,
                                                           (uint32_t)cellIdx, refTileIdx, time));   // the door read EAX
                 if (!(buildResult & 0xFF)) {
-                    // BuildStructure_impl returned false → result = 0 (no work assigned)
+                    // StepProgress returned false → result = 0 (no work assigned)
                     result = 0;
                     goto cleanup;
                 }
@@ -481,24 +489,24 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                 CitizenComponent* citizenRef = *citizenIBP;
 
                 // PerformWork_Action_Ctor3(citizenIBP, workId, targetIBP, worldPos, 0, 0)
-                WorkAct_PerformWorkCtor_c1eb0(&citizenRef, field_20, &targetIBP, walkPos, 0, 0);
+                WorkAct_PerformWorkCtor_c1eb0(&citizenRef, _workId, &targetIBP, walkPos, 0, 0);
 
                 // Post-work setup on citizen
-                int workId = field_20;
+                int workId = _workId;
                 CitizenComponent* citizenObj = *citizenIBP;
 
                 // Call vtable[10] (+0x50) on this — Work::GetTarget(this, &workIBP)
                 Profession* workIBP = nullptr;
                 Profession* workEntity2 = *GetTarget(&workIBP);
 
-                // Set fields on citizen: +0x30 = workId, +0x54 |= 4, +0xb0 = 0
-                citizenObj->field_0x30 = workId;
-                citizenObj->statusFlags |= 4;
-                citizenObj->field_0xB0 = 0;
+                // Set fields on citizen: +0x30 = workId, +0x54 |= 4, +0xb0 lastErrand = None
+                citizenObj->lastWorkId = workId;
+                citizenObj->statusFlags |= Bits(CitizenStatus::TaskDone);
+                citizenObj->lastErrand = CitizenErrand::None;
 
                 // If the work's profession matches the citizen's (+0x1f0) and workId >= 0, set flag
                 if (workEntity2 == citizenObj->profession && workId >= 0) {
-                    citizenObj->happinessFlags |= 0x20000;
+                    citizenObj->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                 }
 
                 // Insert tree entity into tracking BST
@@ -516,9 +524,9 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
         }
 
         // ============================================================
-        // Phase 2: Clear ground tiles (field_71)
+        // Phase 2: Clear ground tiles (_clearGround)
         // ============================================================
-        if (field_71 != 0 && tileCount > 0) {
+        if (_clearGround != 0 && tileCount > 0) {
             GridTile* tiles = tileArray.data;
             for (int i = 0; i < tileCount; i++) {
                 GridTile* tile = &tiles[i];
@@ -547,7 +555,7 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                 }
 
                 // Validate cell passability
-                int passable = static_cast<int>(map->ValidateCell(0xe1f, (int)tileIdx, refTileIdx));   // the door read EAX
+                int passable = static_cast<int>(map->ValidateCell(PathBits::Walk, (int)tileIdx, refTileIdx));   // the door read EAX
                 if (!(passable & 0xFF)) {
                     tileCount = tileArray.size;
                     continue;
@@ -572,7 +580,7 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
 
                 // Create PerformWork action for ground clearing
                 CitizenComponent* citizenRef = *citizenIBP;
-                int workId = field_20;
+                int workId = _workId;
 
                 WorkAct_PerformWorkCtor_bffd0(&citizenRef, workId, walkPos,
                                      static_cast<int>(tileIdx),   // the door passed (uint64_t)tileIdx; the body reads R9D
@@ -580,19 +588,19 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                                      clearInfo, &nullIBP);
 
                 // Post-work setup on citizen
-                int workIdSaved = field_20;
+                int workIdSaved = _workId;
                 CitizenComponent* citizenObj = *citizenIBP;
 
                 // Call vtable[10] (+0x50) — Work::GetTarget
                 Profession* workIBP = nullptr;
                 Profession* workEntity2 = *GetTarget(&workIBP);
 
-                citizenObj->field_0x30 = workIdSaved;
-                citizenObj->statusFlags |= 4;
-                citizenObj->field_0xB0 = 0;
+                citizenObj->lastWorkId = workIdSaved;
+                citizenObj->statusFlags |= Bits(CitizenStatus::TaskDone);
+                citizenObj->lastErrand = CitizenErrand::None;
 
                 if (workEntity2 == citizenObj->profession && workIdSaved >= 0) {
-                    citizenObj->happinessFlags |= 0x20000;
+                    citizenObj->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                 }
 
                 // Insert tile into ground tracking BST
@@ -602,16 +610,27 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                 groundPair.citizen = *citizenIBP;
                 WorkCellBST_Insert_9a40(&_cells, &workIBP, &groundPair);
 
-                result = 0;
+                // 2 = work dispatched, as phases 1 and 3: retail loads ESI = 2 at
+                // 0x1400e640b (it is the PerformWork ctor's +0x20 argument) and returns
+                // it, JMP 0x1400e6621 -> MOV EAX,ESI at 0x1400e6633. A 0 told the
+                // scheduler (TryAssignWorkplace 0x1400f8620 / the walk 0x1400f7b60) the
+                // citizen was still free, and the next work's PerformWork ctor cleared
+                // the ground task this one had just pushed.
+                result = 2;
                 goto cleanup;
             }
         }
 
         // ============================================================
-        // Phase 3: Clear natural resources (field_72)
+        // Phase 3: Clear raw-material piles (_clearPiles)
         // ============================================================
-        if (field_72 != 0 && tileCount > 0) {
+        if (_clearPiles != 0 && tileCount > 0) {
             GridTile* tiles = tileArray.data;
+            // EXT SEAM (NOT RETAIL, docs/extensions/handins/FOUNDATIONPILES.md): with
+            // fix.foundation_piles on, a site whose footprint holds only piles carries a pile
+            // no storage takes to free ground outside it, where retail leaves it there.
+            const bool relocatePiles = Ext::Fix().foundation_piles &&
+                                       Ext::FoundationPiles::WaitsOnPilesOnly(_entity.Get(), tiles, tileCount);
             for (int i = 0; i < tileCount; i++) {
                 GridTile* tile = &tiles[i];
 
@@ -636,6 +655,10 @@ int ClearArea::Execute(CitizenComponent** citizenIBP, System::Time* time) {
                 int gatherResult = static_cast<int>(gatherSys->TryAssignWorkplace(&citizenRef,
                                                           resourceTypeId, 0));   // the door read EAX
                 if (gatherResult & 0xFF) {
+                    result = 2;
+                    goto cleanup;
+                }
+                if (relocatePiles && Ext::FoundationPiles::Relocate(_entity.Get(), tile->entity, citizenIBP) == 2) {
                     result = 2;
                     goto cleanup;
                 }
@@ -665,12 +688,10 @@ cleanup:
 // Invalid entries are collected and removed from the entity tree.
 // Then checks the cell tree at +0x58: if any entry is invalid,
 // returns 0 immediately (early exit).
-// Returns: 1 if all entries valid (or both BSTs empty), 0 otherwise.
-//
-// NOT HOOKED — bug class 3 (RSP capture), standalone exe only.
+// Returns: 0 if a cell-tree entry is invalid, else 1 (invalid entity-tree entries are removed).
 // ============================================================
 
-// Sub-functions, called by name (B3R): 0x1400f7100 WorkBase_ValidateTask_f7100,
+// Sub-functions, called by name (B3R): 0x1400f7100 Work::ValidateTask,
 // 0x14001ca60 WorkCellBST_Remove_ca60.
 
 int ClearArea::Validate() {

@@ -34,7 +34,7 @@
 //       the TABLE's owner is this nested struct (a finding of block B4).
 //       ENDGAME B.3.9 ENG: it is a REAL polymorphic class now -- its seven
 //       virtuals are the IXAudio2VoiceCallback slots (bodies in
-//       audio_voice_callback.cpp), the Device ctor door placement-news all
+//       audio_voice_callback.cpp), `Ctor_AudioDevice` placement-news all
 //       64 records, and the minted unnamed row 0x180157c60 is retired.
 //
 // HOLDS THE POLYMORPHIC STREAM BY VALUE: `_stream` is the `Audio::Stream`
@@ -66,6 +66,7 @@
 #include "../object/External.h"   // Object::ExternalPtr
 #include "platform_audio.h"       // Platform::AudioEngine / AudioMaster / AudioVoice / AudioVoiceCallback
 #include "platform_sync.h"        // Platform::EventHandle
+#include "../system/EnumFlags.h"  // OPENBA_ENUM_FLAGS (ChannelFlags)
 
 namespace System { class Time; }
 
@@ -74,8 +75,20 @@ namespace Audio {
 class SoundBuffer;
 class Stream;
 
+// Device::AudioChannel::flags (+0x00): the channel's state word. Reaping clears
+// both bits (AND 0xfffffffc). The atomic helpers keep uint32_t (an __atomic_*
+// needs the integer): a site passes Bits(ChannelFlags::X).
+enum class ChannelFlags : uint32_t {
+    Live     = 0x1,   // the slot is allocated / playing (Scene::Update's free-slot scan)
+    Finished = 0x2,   // the stream-end callback raised it: Update reaps the channel
+};
+OPENBA_ENUM_FLAGS(ChannelFlags)
+
 class Device {
 public:
+    // The AudioChannel / PlatformChannel count (_channels[64], `CMP EDI,0x40`).
+    static constexpr int32_t kChannelCount = 64;
+
     // ------------------------------------------------------------------------
     // Audio::Device::AudioChannel — 0x28 bytes, 64 at +0x000. Pinned by three
     // functions independently: Update's loop, Stop's pointer-to-index division
@@ -97,6 +110,17 @@ public:
         uint32_t     userValue;   // +0x18  3rd callback argument (a handle tag)
         uint32_t     _pad1c;      // +0x1c  never written
         Callback     onComplete;  // +0x20  fired by the reap epilogue
+
+        // NOT RETAIL (review F-138): every access to `flags` goes through these.
+        // The backend's audio thread sets bit 1 (PlatformChannel::OnStreamEnd)
+        // while the main thread tests, sets and clears bits in Update, Stop,
+        // StopPlatform, OnSoundBufferDeleted and Scene::Update. Retail uses plain
+        // `TEST` / `OR` / `AND` with no lock: a data race, and a plain `|= 1` racing
+        // the callback's `|= 2` could lose a bit. Same values and the same order;
+        // the RMWs are atomic and the test is an acquire load.
+        uint32_t LoadFlags() const { return __atomic_load_n(&flags, __ATOMIC_ACQUIRE); }
+        void OrFlags(uint32_t bits) { __atomic_fetch_or(&flags, bits, __ATOMIC_ACQ_REL); }
+        void AndFlags(uint32_t mask) { __atomic_fetch_and(&flags, mask, __ATOMIC_ACQ_REL); }
     };
 
     // ------------------------------------------------------------------------
@@ -164,6 +188,11 @@ public:
     // Its minted storage row is RETIRED (ENDGAME B.3.9 ENG W2: no reader was
     // left but the redirect). PUBLIC: foreign files read it directly.
     static Device* _singleton;
+    // FIX SEAM (fix.stream_free_wait, NOT RETAIL; DESIGN.md hook rule 5): null by default, the
+    // game side points it at the fix's bool. While it reads true, OnSoundBufferDeleted waits for
+    // the stream worker's pass over a streamed buffer before the buffer is freed (review S-027).
+    // src/engine never includes src/ext. Defined in audio_device_buffer_deleted.cpp.
+    static const bool* _extFixStreamFreeWait;
     void SetChannelVolume(AudioChannel* channel, float volume);                    // 0x1800de1b0
     AudioChannel* Play(Object::ExternalPtr<SoundBuffer> buffer, const System::Time& start,
                        float volume, float pitch, float unused, Callback onComplete,
@@ -172,7 +201,7 @@ public:
     void Shutdown();                                                               // 0x1800de490
     // `??1Device@Audio@@QEAA@XZ` 0x1800de4f0 — not ported; `Engine::Shutdown`
     // (engine_lifecycle.cpp) faithfully does not call it and tears the Stream
-    // down through the `??1Stream` door instead.
+    // down through `_stream.~Stream()` instead.
     ~Device();
 
 private:
@@ -182,10 +211,10 @@ private:
     void PlatformDestruct();                                                       // 0x1800de5f0
 
 public:
-    // `??0Device@Audio@@QEAA@XZ` 0x1800de3a0 is the DOOR `Ctor_AudioDevice`
+    // `??0Device@Audio@@QEAA@XZ` 0x1800de3a0 is `rtengine::Ctor_AudioDevice`
     // (singleton_ctors.cpp); no C++ constructor is declared (B7-12).
 
-    // ---- the 0x1298 bytes, at retail's offsets (public: the doors reach them)
+    // ---- the 0x1298 bytes, at retail's offsets (public: code outside the class reaches them)
     AudioChannel     _channels[64];          // +0x000
     Audio::Stream    _stream;                // +0xa00  by value (`LEA RCX,[RBX+0xa00]; CALL ??0Stream`)
     Platform::AudioEngine _xaudio2;          // +0xa88  0 => no platform

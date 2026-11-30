@@ -9,8 +9,8 @@
 //   slot  method                retail       where
 //   ----  --------------------  -----------  ---------------------------------
 //    0    vector deleting dtor  0x180046e10  GroupElement.h (the class's own)
-//    1    TypeName              0x180046bb0  here
-//    2    Type                  0x180046b90  here
+//    1    TypeName              0x180046bb0  GroupElement.h (DECLARE_TYPE)
+//    2    Type                  0x180046b90  GroupElement.h (DECLARE_TYPE)
 //    4    ComputeSize           0x180117f00  here
 //    5    ComputeLayout         0x180118050  here
 //    6    Draw                  0x1801181c0  here
@@ -20,16 +20,15 @@
 // door is retired).
 //
 // Slots 4/5/6 are ALSO PageElement's and RadioElement's — both repeat these
-// three addresses in their own tables. Registered once, here; in C++ the two
+// three addresses in their own tables. Defined once, here; in C++ the two
 // subclasses simply do not override them.
 //
 // LAYOUT: src/engine/ui/GroupElement.h — 0xc0 bytes, exactly
 // `sizeof(UI::Element)`.
 //
-// ENDGAME B.3.6 block C2: every slot body is a MEMBER of `UI::GroupElement`;
-// the registered doors are one-line QUALIFIED delegations. The raw slot reads
-// on the border and the children (`VSlot<…>(p, kSlot…)`) are VIRTUAL member
-// calls now — they must dispatch, since each child is its own class.
+// ENDGAME B.3.6 block C2: every slot body is a MEMBER of `UI::GroupElement`.
+// The calls on the border and the children are VIRTUAL member calls — they
+// must dispatch, since each child is its own class.
 //
 // ENDGAME B.3.9 block UI-A: the class is CONCRETE; the slot doors (4/5/6 were
 // also Page's and Radio's) and the three ctor/dtor doors, read only by the
@@ -53,7 +52,7 @@ namespace UI {
 // contribute nothing — this is the one sizing loop in the batch that tests the
 // flag, and it is why hiding a child in a group actually shrinks the group.
 void GroupElement::ComputeSize() {
-    if (((_flags >> 27) & 1u) == 0) return;
+    if ((_flags & kElementFlagNeedsSizeCalc) == 0) return;
 
     // +0x60 and +0x64 zeroed as ONE qword store (H7: two named stores).
     _layoutWidth  = 0;
@@ -106,12 +105,15 @@ void GroupElement::ComputeLayout(int32_t x, int32_t y, int32_t w, int32_t h) {
     const int availH = (h - _bottomPad) - cy;
 
     switch (align) {
-    case 2: case 5: case 8:
+    case ElementDescription::TopRight:
+    case ElementDescription::MidRight:
+    case ElementDescription::BottomRight:
         cx = (w - _rightPad) - availW;
         break;
     default: break;
     }
-    if (align > 2 && align > 5 && align < 9)
+    if (align > ElementDescription::TopRight && align > ElementDescription::MidRight &&
+        align <= ElementDescription::BottomRight)
         cy = (h - _bottomPad) - availH;
 
     _layoutLeft   = cx;

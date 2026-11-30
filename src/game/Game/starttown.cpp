@@ -1,8 +1,8 @@
 // src/game/Game/starttown.cpp
 // Start-town spawn-tile finder + camera placement — the CAMERA portion of
 // FUN_1400a3300 (steps 1-3). The ECS spawn steps (town center, initial
-// buildings, citizens, resource cull) are deferred to a later slice; see
-// project_starttown_a3300.
+// buildings, citizens, resource cull) are in this file too (StartTown_SpawnEntities,
+// below).
 //
 // Pipeline (all read the live tile grid built by maptilegrid.cpp):
 //   * FUN_1400a2720 — spiral search from the map center: rings of 4, 8, 16, ...
@@ -12,24 +12,28 @@
 //     termination guard; we cap the ring count defensively.)
 //   * FUN_1400a2880 — validity: every cell in the townSize-radius disk around
 //     the candidate must be in-bounds AND tile type 2 (buildable).
-//   * FUN_140002080 — tile -> world: idx -> world (x,z) -> fn_MapGetTerrainPos
+//   * FUN_140002080 — tile -> world: idx -> world (x,z) -> Map::GetTerrainPos
 //     -> camera position {worldX, worldZ, height}.
 //
 // Load then writes the result to PlayerController+0x1c/+0x20/+0x24 (verified at
 // the a3300 call site, 0x14009761d).
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Graphics::MeshInstance is a real
-// class. AHEAD of "resolve.h" — resolve.h pulls <windows.h>, whose <wingdi.h>
+// class. Kept ahead of any header that pulls <windows.h>, whose <wingdi.h>
 // declares a global `Rectangle` FUNCTION that hides `Volume::Rectangle`'s class
 // name inside Volume.h's own static_asserts (Mesh.h -> Geometry.h -> Volume.h).
 #include "graphics/Mesh.h"
+#include "graphics/Material.h"   // BANISHED_SHOWROOM trees: a mesh's material instance paths
 #include <new>
 #include "graphics/Camera.h"
 #include "Game/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "ext/registry.h"            // Ext::Fix().start_barn_height, Ext::Fix().rock_seat, Ext::Fix().terrain_resort
+#include "ext/custom_maps/custom_maps.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md)
+#include <unordered_map>
 #include "ext/rock_seat/rock_seat.h"   // fix.rock_seat (docs/extensions/handins/ROCKSEAT.md)
 #include "ext/terrain_resort/terrain_resort_rule.h"   // fix.terrain_resort (docs/extensions/handins/TERRAINRESORT.md)
+#include "Component/ClearResourceComponent.h"   // fix.terrain_resort: the Remove tool's marker
 #include "cell_trace.h"   // red square: BANISHED_CELL_TRACE (src/diag/cell_trace.h)
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "Game/worldgen_cells.h"     // [PERLINPRE] WgCells_PerlinTable (row-parallel scatter noise)
@@ -38,11 +42,12 @@
 #include "system/String.h"
 #include "collection/Collection.h"
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: atoi on BANISHED_* text
 #include "Game/terrain_sidecar.h"
 #include "object/External.h"   // ENDGAME B.3.3 step 6A
-#include "Component/pickingcomponent_funcs.h"   // PickingComponent_RegisterMesh (mesh-precise picking)
-#include "Component/spawncomponent_funcs.h"     // SpawnComponent_InitialSpawn (5cc0 seed)
-#include "stress_harness.h"                     // BANISHED_STRESS targets (standalone/)
+#include "Component/pickingcomponent_funcs.h"   // PickingComponent::RefreshMesh (mesh-precise picking)
+#include "Component/spawncomponent_funcs.h"     // SpawnComponent_ReportDoSpawnCensus
+#include "stress_harness.h"                     // BANISHED_STRESS targets (src/diag/)
 #include "showroom.h"                           // BANISHED_SHOWROOM list (src/diag/)
 #include <chrono>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
@@ -93,6 +98,7 @@
 
 #include "Component/SpawnComponent.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"   // BuildingState::Built (the +0x52 stamp)
 #include "Component/StorageComponent.h"
 #include "Component/StorageLocationComponent.h"
 #include "Component/WorkPlaceComponent.h"
@@ -104,9 +110,9 @@
 #include "utility/PerlinNoise.h"       // RtUtility_PerlinNoise_Ctor / _Generate (B3R)
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
-#include "Action/exe_bodies.h"         // ActRm_StorageAdd_d000, Pf_EntityAnchorCell_7fb0
-#include "Component/exe_bodies.h"      // ResidenceComponent_*, CitizenComp_*, RawMaterialComponent_RegisterRawMaterial
-#include "Work/exe_bodies.h"           // WorkGrid_FindCell_9ccf0, WorkBase_ValidateCell_a00f0, WorkBase_FindComponent_6270
+#include "Action/exe_bodies.h"         // EntityAnchorCell (0x140087fb0)
+#include "Component/exe_bodies.h"      // CitizenComp_*
+#include "Work/exe_bodies.h"
 #include "Game/exe_constants.h"        // kRdata_14017214c, kRdata_140172220
 extern "C" void MapComponent_ReportDc20Evictions(const char* tag);  // keystone_a_map.cpp
 #include <cstdint>
@@ -119,27 +125,28 @@ extern "C" void MapComponent_ReportDc20Evictions(const char* tag);  // keystone_
 #include <algorithm>
 #include <functional>
 #include "Game/cell_stamp.h"   // AMBMEMO: CellStamp::NoteWrite after a cell store
+#include "ext/registry.h"      // EXT SEAM: Ext::Fix().unresolved_seeds
+#include "Game/starttown_stress.h"   // BANISHED_STRESS: the stress town's siting (StressTown::Siting)
+#include <memory>
 #include "ext/neighbour/neighbour.h"   // EXT SEAM (NOT RETAIL, docs/fork/NEIGHBOUR_TOWNS.md): Neighbour::StartCentre
-#include "crt/msvc_libm.h"             // EXT SEAM (NOT RETAIL): MsvcLibm::Sinf / Cosf for ext.neighbour's shared map
-#include "ext/neighbour/world_maths.h"  // EXT SEAM (NOT RETAIL): Neighbour::PortableWorldMaths
 #include "ext/neighbour/shared_map.h"  // EXT SEAM (NOT RETAIL, docs/fork/NEIGHBOUR_TOWNS.md): Neighbour::SharedMap::NoteStructure
 
 // ============================================================================
-// Economy Brick M-D — live town storage (BANISHED_LIVE_STORAGE, default OFF).
+// Economy Brick M-D — live town storage.
 // Ports in src/game/Game/town_storage_seed.cpp (Ghidra 1:1, see that file):
-//   * TownRegistry_RegisterStorageLocation  = 0x14012d230 (townMgr+0x00 ADD;
-//     retail fires it from the StorageLocationComponent OnAdded vtable slot,
-//     which our inert components never run — so the spawn path calls it).
-//   * TownStorage_BuildCompleteInit_7ff0    = 0x140107ff0 (build-complete
+//   * Component::RegisterStorageLocation   = 0x14012d230 (townMgr+0x00 ADD;
+//     the StorageLocationComponent state-2 ENTER, run by its controller inside
+//     RegisterEntity — the spawn path does not call it).
+//   * Component::BuildCompleteStorageInit  = 0x140107ff0 (build-complete
 //     StorageComponent init: +0x38 = _volumeLimit * area, +0x3c = _storageFlags.
 //     Faithful for our start town because it spawns fully-BUILT buildings).
-//   * StartTown_SeedStartingResources       = 0x1400a1f00 (seven-mask seeding).
+//   * MapGenerator::SeedStartingResources  = 0x1400a1f00 (seven-mask seeding).
 // The raw-material TEMPLATE registration below mirrors the FUN_1400a3300 loop
 // at 0x1400a33b4 (pool startConfig+0xa0 / count +0xa8, stride 0x18 ExternalRef
 // -> FUN_140091e60 dedup-append into townMgr+0x110), which retail runs AFTER
 // the spawn passes and BEFORE Game_impl_1f00 — same order kept here.
 // ============================================================================
-// (declared in Game/exe_bodies.h, section town_storage_seed.cpp)
+// (declared in Component/Component.h and Game/MapGenerator.h)
 // Feature-path channel widths, captured by worldgen.cpp from the 0x1C-stride SOURCE
 // PathPoints (+0x14) before the copy into wg+0x1e0 narrows them to (x,y). Both return
 // -1.0f when there is no data for that path index. BankDistance = halfWidth + 2.0 =
@@ -151,9 +158,7 @@ extern "C" float WorldGen_GetPathBankDistance(int pathIndex);
 static constexpr int   CELL_STRIDE = 0x30;
 static constexpr int   CELL_TYPE   = 0x29;     // tile type byte
 static constexpr int   GAME_CELLS  = 0x80;     // Game+0x80 = {void* data, int count, int cap}
-static constexpr int   TILE_BUILDABLE = 2;
 static constexpr float kCenterBias = 0.5f;     // DAT_140172114
-static constexpr float kDeg2Rad    = 3.14159265358979323846f / 180.0f;
 
 // Force-work harness (env BANISHED_FORCE_WORK): the first spawned start-town
 // structure (a StorageBarn = a real workplace building entity) is captured here so
@@ -163,22 +168,15 @@ static constexpr float kDeg2Rad    = 3.14159265358979323846f / 180.0f;
 ComponentEntity* g_pForceWorkBuilding = nullptr;
 
 // AssignWorkplace port (brick 4-2) — sets citizen+0x238/+0x240 + rosters. 0x1401163d0.
-// (declared in Component/exe_bodies.h)
-
-// First resolved natural-resource (tree) TEMPLATE, captured in the resource-scatter spawn
-// loop (StartTown_SpawnResources). A resource template is a description container
-// ({sub-desc array @+0x28, count @+0x30}) carrying the produced material's
-// RawMaterialDescription — i.e. exactly the descEntity a CreateRawMaterial action clones.
-// The Phase B production harness (production_harness.cpp, BANISHED_LIVE_PRODUCTION) uses it
-// as a real produced-material description to drive the ported RegisterRawMaterial count.
+// (CitizenComponent::SetHome, declared in Component/CitizenComponent.h)
 
 // Owner-entity IBP values of the spawned residence (WoodHouse) buildings, captured by
-// StartTown_RunOnCreatePass when each house's ResidenceComponent::OnCreate fires. Used by
-// StartTown_AssignFoundingHousing to pair families to houses (townMgr+0x20 is never
-// populated in standalone — see the capture site). Cleared at the start of each spawn.
+// StartTown_RunOnCreatePass for each house's ResidenceComponent. Used by
+// StartTown_AssignFoundingHousing to pair families to houses (independent of
+// townMgr+0x20 — see the capture site). Cleared at the start of each spawn.
 static std::vector<ComponentEntity*> g_foundingHouseIBPs;
 // Phase 4: founding-family CitizenComponents captured during AssignFoundingHousing;
-// the deferred employ pass seats idle adults from this list at the lodge.
+// StartTown_RegisterTownCitizens registers them into the town citizen list (townMgr+0xa0).
 static std::vector<CitizenComponent*> g_foundingCitizens;
 
 // The start-town spawn tile of the CURRENT world (set by StartTown_SpawnEntities), for
@@ -257,17 +255,14 @@ static T* FindDescriptionOnTemplate(const ComponentDescription* tmpl, uint32_t t
 // and its bit pre-set are gone).
 
 // MESH-PRECISE BUILDING PICKING. Retail lets you click anywhere on a building because
-// picking ray-tests the 3D model mesh via Picking::Scene; in standalone that mesh is
-// never registered (PickingComponent::OnAdded/Startup — 0x140128f50/c30 — are inert),
-// so EditTool falls back to the coarse terrain-cell footprint pick (StartTown_Mark-
-// BuildingCells), which only hits when the ray lands on the ground footprint => the
-// "click-the-middle" pickiness. We drive the faithful registration here for each static
-// start-town building (PickingComponent_RegisterMesh).
+// picking ray-tests the 3D model mesh via Picking::Scene. PickingComponent::OnAdded
+// (it calls PickingComponent::RefreshMesh, 0x140128f50) registers that mesh; this
+// probe calls it for each static start-town building.
 static void StartTown_PickMeshProbe(ComponentEntity* entity) {
     if (!entity) return;
     PickingComponent* pc = FindComponentOnEntity<PickingComponent>(entity, PickingComponent::TypeId());
-    // Caller batch CB6: the member (slot 6), called QUALIFIED as the old delegate
-    // body was (PickingComponent::OnAdded is `PickingComponent_RegisterMesh(this)`).
+    // Caller batch CB6: the member (slot 6), called QUALIFIED
+    // (PickingComponent::OnAdded is `RefreshMesh()`).
     if (pc) pc->PickingComponent::OnAdded();
 }
 
@@ -301,11 +296,6 @@ extern "C" void StartTown_RegisterRuntimeBuilding(ComponentEntity* entity) {
 }
 
 
-// WorkPlaceComponent attach/detach roster-only mode (workplacecomponent.cpp). Set true for
-// the build-time founding-housing pass so the roster is populated WITHOUT the gameplay-time
-// Scene mesh-visual toggle (which deadlocks mid-build). See the flag's definition.
-extern bool g_wpcRosterOnly;
-
 // Apply the occupied end-state visual for a rostered house (ModelKick mode 2 + StatusIcon
 // toggle). MUST run at gameplay time (live scene). See its definition in workplacecomponent.cpp.
 
@@ -319,11 +309,10 @@ extern bool g_wpcRosterOnly;
 // skipped — the profession BST is the EMPLOYER list, houses live in townMgr+0x20).
 //
 // REGISTRATION into the townMgr+0x100 profession BST is the WPC controller's state-2
-// ENTER (edf0) and runs by itself on the first SM tick when the live controller is
-// enabled (start-town structures are stamped +0x52 = 2). When the controller is off —
-// or the caller must QUERY the BST before the first tick (the ForesterLodge employ
-// pass runs FindAvailableBuilding during StartTown) — register here too; the insert
-// (impl_95a0) dedups, so both paths running is harmless.
+// ENTER (edf0) and runs by itself on the first SM tick (start-town structures are
+// stamped +0x52 = 2). A caller that must QUERY the BST before the first tick passes
+// registerNow to register here too; the insert (impl_95a0) dedups, so both paths
+// running is harmless.
 // Returns the seated profession key (0 = not an employer, nothing done).
 static Profession* StartTown_ActivateWorkplace(ComponentEntity* entity, bool registerNow,
                                                const char* logTag) {
@@ -349,9 +338,9 @@ static Profession* StartTown_ActivateWorkplace(ComponentEntity* entity, bool reg
     return profKey;
 }
 
-// WorkPlaceComponent pointers of the founding houses rostered in roster-only mode, whose
-// occupied visual was deferred to gameplay time. Drained once by
-// StartTown_ApplyPendingOccupiedVisuals on an early GameUpdateLoop tick (scene live).
+// WorkPlaceComponent pointers queued for the deferred occupied-house visual. Nothing in
+// this file queues one, so StartTown_ApplyPendingOccupiedVisuals returns at its
+// empty-list test.
 static std::vector<WorkPlaceComponent*> g_pendingOccupiedVisuals;
 // One-shot guard for the deferred occupied-visual pass, reset per town spawn.
 static bool g_occupiedVisualsApplied = false;
@@ -367,7 +356,7 @@ static bool StartTown_DiskBuildable(const Map* game, int tileX, int tileY, int s
             if (ix * ix + iy * iy > sizeSq) continue;          // outside the disk
             const int cx = tileX + ix, cy = tileY + iy;
             if (cx < 0 || cy < 0 || cx >= dim || cy >= dim) return false;
-            if (cells[dim * cy + cx].terrainType != TILE_BUILDABLE)
+            if (cells[dim * cy + cx].terrainType != PathType::Normal)
                 return false;
         }
     }
@@ -386,19 +375,41 @@ static bool StartTown_FindSpawnTile(const Map* game, int size, int* outX, int* o
     const int step   = (size * 3) >> 2;        // floor(size*3/4); size > 0
     const float fullCircle = 360.0f;           // DAT_140172238
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a custom map's own start cell is
+    // used as is. Everything marked here runs only when a custom map is active (custom != nullptr); with
+    // none, this function is retail's body line for line.
+    const Ext::CustomMaps::Map* custom = ::Ext::Ext().custom_maps ? Ext::CustomMaps::Active() : nullptr;
+    if (custom != nullptr && custom->hasStart && custom->startX < dim && custom->startY < dim) {
+        *outX = custom->startX;
+        *outY = custom->startY;
+        return true;
+    }
+
     float radius = 0.0f;
     int   points = 4;
     const int kMaxRings = 4096;                // defensive cap (original loops forever)
-    // EXT SEAM (NOT RETAIL): a lobby room's shared map takes the ported MSVC sinf / cosf, so both towns'
-    // games find the same start sites on any platform (Neighbour::PortableWorldMaths).
-    const bool portable = Neighbour::PortableWorldMaths();
     for (int ring = 0; ring < kMaxRings; ++ring) {
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md), custom map only: no disk can fit once
+        // the ring is past the map, and the doubling point count grows without bound (a custom map with no
+        // buildable disk made this loop run for minutes). A generated map never runs these two lines.
+        if (custom != nullptr) {
+            if (radius > (float)dim) {
+                break;
+            }
+            if (points > (1 << 14)) {
+                points = 1 << 14;
+            }
+        }
         for (int i = 0; i < points; ++i) {
-            const float ang = (float)i * (fullCircle / (float)points) * kDeg2Rad;
-            const float c = portable ? MsvcLibm::Cosf(ang) : cosf(ang);
-            const float s = portable ? MsvcLibm::Sinf(ang) : sinf(ang);
-            const int tx = (int)(c * radius) + cx;   // local_res8 (cos) * r + dim/2
-            const int ty = (int)(s * radius) + cy;   // local_res10 (sin) * r + dim/2
+            // Math::Scalar::SinCos takes degrees and applies pi/180 itself (0x180078790). Its sin and cos are
+            // the ported MSVC bodies (RtLibm), the same bits on every platform, which is also what ext.neighbour's
+            // shared map needs: both towns' games find the same start sites.
+            const Math::Scalar ang((float)i * (fullCircle / (float)points));
+            Math::Scalar sinA;
+            Math::Scalar cosA;
+            ang.SinCos(sinA, cosA);
+            const int tx = (int)(cosA.v * radius) + cx;   // local_res8 (cos) * r + dim/2
+            const int ty = (int)(sinA.v * radius) + cy;   // local_res10 (sin) * r + dim/2
             // EXT SEAM (NOT RETAIL, ext.neighbour Continents): on a Continents room's map a town starts
             // on its own land; the spiral never crosses the sea. True everywhere else.
             if (!Neighbour::StartTileAllowed(dim, tx, ty)) continue;
@@ -429,7 +440,7 @@ static void StartTown_TileToWorld(Map* game, int tileX, int tileY, float out3[3]
 extern "C" void StartTown_ComputeCamera(MapGenerator* startConfig, Map* game, float camPosOut[3]) {
     camPosOut[0] = camPosOut[1] = camPosOut[2] = 0.0f;
     if (!startConfig || !game) return;
-    int size = startConfig->subdivisions;   // townSize (mapGen+0x3c, _startAreaSize)
+    int size = startConfig->startAreaSize;   // townSize (mapGen+0x3c, _startAreaSize)
     if (size <= 0) size = 1;
 
     int tileX = game->size >> 1, tileY = tileX;      // default = map center
@@ -530,10 +541,10 @@ static ComponentDescription* StartTown_ResolveTemplate(MapGenerator::ExternalRef
 // "the initial orchard resource" and omitted it as unrelated to tab greying. Both halves
 // of that were wrong: the pool is livestock, not orchards, and the call is the town's
 // STARTING HERD — the primary source of a new town's animals. It is ported as
-// StartTown_SpawnStartingHerd (src/game/Component/pasturecomponent_spawn.cpp) and is
-// now called below.
+// MapGenerator::SpawnStartingHerd (src/game/Component/pasturecomponent_spawn.cpp) and is
+// called below.
 
-// The starting-herd spawn (retail FUN_1400a0b10): Component/exe_bodies.h.
+// The starting-herd spawn (retail FUN_1400a0b10): MapGenerator::SpawnStartingHerd, Game/MapGenerator.h.
 
 // Seed one agri pool: pick `count` random entries from the `size`-entry pool and
 // dedup-append each resolved description into townMgr+0x120. Faithful to the retail
@@ -557,6 +568,16 @@ static int SeedAgriPool(MapGenerator* sc, CitizenBehavior* townMgr, System::Rand
         // 2026-10-11 the port resolved the pool entry in place and cached into it).
         MapGenerator::ExternalRef local = poolHdr._data[idx];
         ComponentDescription* tmpl = StartTown_ResolveTemplate(&local);
+        // EXT SEAM (NOT RETAIL, docs/retail_bugs.md section 21): fix.unresolved_seeds. Retail spawns
+        // from and appends the result untested, so a start-condition entry naming a resource that
+        // does not exist puts null in the +0x120 list (and hands null to the herd spawn); every
+        // crop field, orchard and pasture panel then faults reading it (0x140078830). The pick
+        // above has already drawn from the world RNG, as retail's does.
+        if (tmpl == nullptr && Ext::Fix().unresolved_seeds) {
+            fprintf(stderr, "[UnresolvedSeeds] start condition entry %s does not resolve: skipped\n",
+                    local.name._data != nullptr ? local.name._data : "(null)");
+            continue;
+        }
         // Retail order: spawn FIRST (0x1400a35dc), then the availability add
         // (0x1400a35e7). Both consume the same resolved template.
         if (spawnCentre) sc->SpawnStartingHerd(spawnCentre, tmpl);
@@ -583,9 +604,9 @@ static void StartTown_SeedAvailableAgriculture(MapGenerator* sc, Map* game,
     float centre[3] = { 0.0f, 0.0f, 0.0f };
     StartTown_TileToWorld(game, spawnX, spawnY, centre);
 
-    SeedAgriPool(sc, townMgr, rng, sc->refArray5, sc->paramE0, "plants");
-    SeedAgriPool(sc, townMgr, rng, sc->refArray6, sc->paramE4, "trees");
-    SeedAgriPool(sc, townMgr, rng, sc->refArray7, sc->paramE8, "livestock", centre);
+    SeedAgriPool(sc, townMgr, rng, sc->initialPlantList, sc->plantCount, "plants");
+    SeedAgriPool(sc, townMgr, rng, sc->initialTreeList, sc->treeCount, "trees");
+    SeedAgriPool(sc, townMgr, rng, sc->initialLivestockList, sc->livestockCount, "livestock", centre);
 }
 
 // [WGPAR] the start town's per-entity diagnostic lines (port-only; one unbuffered
@@ -602,17 +623,14 @@ static struct StartTownDiagTally {
     int familyKids = 0;
     int familiesHoused = 0;     // families rostered into a house
     int housesFull = 0;         // ... whose house is at its occupant cap (no children)
-    int foodSeedSufficient = 0; // houses whose seeded food meets the threshold
-    int foodClamped = 0;
-    int fuelClamped = 0;
 } g_stDiag;
 
 // ComponentEntity_impl_09e0 (0x1400a09e0): the simplest spawn pass. For each
 // entry in the pool at startConfig+0x90 (count at +0x98), resolve its template
 // and spawn+register a copy. No transforms, no terrain queries.
 static int StartTown_SpawnSimplePool(MapGenerator* startConfig, EntityList* entityList) {
-    const int count = startConfig->refArray3._size;
-    MapGenerator::ExternalRef* pool = startConfig->refArray3._data;
+    const int count = startConfig->populations._size;
+    MapGenerator::ExternalRef* pool = startConfig->populations._data;
     if (count <= 0 || !pool) return 0;
     int spawned = 0;
     for (int i = 0; i < count; ++i) {
@@ -641,11 +659,8 @@ static int StartTown_SpawnSimplePool(MapGenerator* startConfig, EntityList* enti
 //   * register the entity in the world list (category = template+0x20)
 //
 // The original then sets up the ModelComponent render transform + a random mesh
-// variant (Graphics::Geometry::SetTransform / MeshInstance::SetMesh). Those
-// dispatch on the component's Geometry sub-object, which is zeroed on our inert
-// components (Foundation D/E) — so the rendering block is guarded off until
-// ModelComponent graduates to a real renderable. The entity still exists in the
-// world at its correct grid footprint.
+// variant (Graphics::Geometry::SetTransform / MeshInstance::SetMesh); placeStructure
+// in StartTown_SpawnStructures ports both.
 // ============================================================================
 
 static constexpr int STRUCT_STRIDE   = 0x30;   // structure pool entry stride
@@ -659,30 +674,26 @@ static constexpr int ROT_FULL        = 0x168;  // 360 (rotation modulus)
 // (Caller batch CB6: the by-name `TypeId(const char*)` wrapper went with its last
 // use; every lookup is the class's `X::TypeId()`.)
 
-// Faithful 1:1 port of FUN_1400c2ea0 — the ComponentEntity OnCreate pass. The
-// original game runs this on each entity during a deferred world-activation phase
-// (NOT in the CopyCtor / EntityList::RegisterEntity spawn flow, and NOT in the
-// structures spawn pass ComponentEntity_impl_1fc0). In standalone that activation
-// phase is not wired, so the start-town structures spawn invokes this directly,
-// right after RegisterEntity — at which point the entity is fully registered, the
-// exact precondition OnCreate expects.
+// Borrows the component walk of FUN_1400c2ea0, the ComponentEntity removal pass that
+// calls each flagged component's slot 7 (vtable +0x38). Its retail callers are removal
+// paths (EntityList::QueueDestroy, DestroyComponent, resource depletion, migration, the
+// removal tool, deaths); none is the start-town spawn. The start-town structures spawn
+// invokes this variant directly, right after RegisterEntity, to reach the
+// ResidenceComponent's slot 7 (see below).
 //
 // Disassembly (0x1400c2ea0):
-//   if (entity+0x40 & 2):                       // entity has OnCreate-capable components
+//   if (entity+0x40 & 2):                       // entity has OnRemove components
 //     for each component IBP (count @ entity+0x38, array @ entity+0x30):
-//       CheckPtr; if (comp+0x20 >> 1 & 1):      // component flag bit 1
-//         CheckPtr; CALL [comp_vtable + 0x38]   // OnCreate
-//   entity+0x40 |= 0x400                         // "OnCreate done" sentinel (always set)
+//       CheckPtr; if (comp+0x20 >> 1 & 1):      // component flag bit 1 (OnRemove)
+//         CheckPtr; CALL [comp_vtable + 0x38]   // slot 7
+//   entity+0x40 |= 0x400                         // "removed" marker (always set)
 //
-// For a WoodHouse this calls ResidenceComponent::OnCreate (+0x38), which (once the
-// BANISHED_LIVE_RESIDENCE factory routes that slot) pushes the house into
-// townMgr+0x20. Gated on the env so the default build never runs it.
-// SURGICAL standalone variant: the faithful FUN_1400c2ea0 fires OnCreate(+0x38) on
+// SURGICAL standalone variant: the faithful FUN_1400c2ea0 fires slot 7 (+0x38) on
 // EVERY bit-1 component, but several of those are only partially live in standalone
 // (notably the renderable ModelComponent, whose OnCreate re-initialises the mesh and
 // wipes the completed-build variant we hand-set in StartTown_SpawnStructures → the
-// building goes invisible). So we run OnCreate ONLY on the ResidenceComponent — the
-// one component brought up for the townMgr+0x20 residence registration. The full
+// building goes invisible). So we visit ONLY the ResidenceComponent, and of its slot 7
+// run only the init half (EvictResidents; see the note in the loop). The full
 // faithful pass is restored once the other components' OnCreate are verified
 // standalone-safe.
 //
@@ -703,28 +714,26 @@ static void StartTown_RunOnCreatePass(ComponentEntity* ent) {
     const uint32_t s_tidResidence = ResidenceComponent::TypeId();   // caller batch CB6: was a lazy cache
 
     uint32_t* entFlags = &ent->_entityFlags;
-    if ((*entFlags & 2) != 0 && s_tidResidence != 0) {
+    if ((*entFlags & Bits(ComponentFlags::OnRemove)) != 0 && s_tidResidence != 0) {
         int count = ent->_components._size;
         Object::InternalPtr<Component>* arr = ent->_components._data;
         for (int i = 0; i < count; ++i) {
             Object::InternalPtr<Component>* slot = &arr[i];
             Component* comp = slot->Get();
             if (!comp) continue;
-            if ((comp->_flags >> 1 & 1) == 0) continue;  // flag bit 1
+            if ((comp->_flags & Bits(ComponentFlags::OnRemove)) == 0) continue;
             // Slot 2 on an entity component-array element.
             uint32_t tid = comp->Type();
             if (tid != s_tidResidence) continue;                 // ONLY ResidenceComponent
             comp = slot->Get();
             if (!comp) continue;
-            // BANISHED_LIVE_RESIDENCE_REGISTRY — GRADUATED to the default-on table 2026-08-15
-            // (`=0` is now the kill-switch). See the A/B in component_factory_base.cpp:
-            // this one erased list silently disabled every move-out, and therefore every
+            // This one erased list silently disabled every move-out, and therefore every
             // second-generation marriage, in the whole project.
             //
             // Slot 7 (vtable +0x38, "ResidenceComponent::OnCreate") does TWO things:
             //   1. ResidenceComponent_helper_9ef0 (0x140129ef0) — init/evict. Wanted.
             //   2. exe 0x140002cc0 on townMgr+0x20 — which is ERASE-BY-VALUE, not register
-            //      (the Ghidra OnCreate/OnRemove mislabel; workplacecomponent.cpp:61-66
+            //      (the Ghidra OnCreate/OnRemove mislabel; workplacecomponent.cpp:56-58
             //      already corrected the identical misnaming in its own copy). Unwanted.
             //
             // Measured 2026-07-31, seven houses, seven times: the residence controller's
@@ -736,9 +745,8 @@ static void StartTown_RunOnCreatePass(ComponentEntity* ent) {
             // standalone". That was TRUE WHEN WRITTEN — nothing populated the list, so the
             // erase was harmless. The state-2 enter landed 2026-07-26 and started populating
             // it, at which point this call silently became the thing that undoes it. Nobody
-            // re-read the comment because it still SOUNDED right. See
-            // reference_condition_shaped_comments — a comment stating a current condition
-            // rather than an invariant becomes a lie and disguises the gap it creates.
+            // re-read the comment because it still SOUNDED right. A comment stating a current
+            // condition rather than an invariant becomes a lie and disguises the gap it creates.
             //
             // Call the init half directly, skipping the erase.
             static_cast<ResidenceComponent*>(comp)->EvictResidents();   // 0x140129ef0
@@ -756,15 +764,6 @@ static void StartTown_RunOnCreatePass(ComponentEntity* ent) {
     (void)entFlags;
 }
 
-// TODO #2 gating diagnostic — does the workplace profession key resolve LIVE in
-// standalone? For each spawned building's WorkPlaceComponent: desc = comp+0x18
-// (WorkPlaceDescription), profKey = desc+0x20 (Profession*, the key the registry
-// node is keyed by). Also logs the world profession list (gameWorld+0xb0) and the
-// component's own +0x48 key (populated only by the inert OnCreate, so expected 0
-// here). If profKey is NULL, the registry port (TODO #2) would seed nodes with
-// garbage keys → ProfessionList/Profession.rsc must be wired first. Read-only,
-// never mutates. Gated on BANISHED_PROBE_WORKPLACE_KEY.
-
 // Economy Brick M-D — bring up the storage on a freshly spawned FULLY-BUILT
 // building (StorageBarn/StorageYard). Mirrors what retail does for the same
 // entity state:
@@ -777,8 +776,8 @@ static void StartTown_RunOnCreatePass(ComponentEntity* ent) {
 //      townMgr+0x00 so the citizen eat chain (CitizenAI_helper_e370) and
 //      Game_SpawnResources can find it. In retail d230 is the ENTER handler of
 //      StorageLocationComponent state 2 — not an OnAdded slot (verified
-//      2026-07-27: 0x14012d230 is in no vtable). Calling it here is a stand-in for
-//      an SM that never reaches state 2 in this build.
+//      2026-07-27: 0x14012d230 is in no vtable), so the controller registers the
+//      building and this function does not (see below).
 // Our CopyCtor already wires comp+0x10 (entity) and +0x18 (description).
 static void StartTown_WireStorage(ComponentEntity* entity, int /*entryIdx*/) {
     if (!entity) return;
@@ -805,7 +804,7 @@ static void StartTown_WireStorage(ComponentEntity* entity, int /*entryIdx*/) {
     // The StorageLocationComponent controller registers the building itself: its
     // state-2 ENTER *is* retail's d230, and that happens inside RegisterEntity's
     // OnAdded pass, i.e. still inside the spawn loop and before
-    // StartTown_SeedStartingResources runs. Nothing to stand in for here.
+    // MapGenerator::SeedStartingResources runs. Nothing to stand in for here.
     (void)slc;
 }
 
@@ -819,12 +818,11 @@ static void ApplyResourceModelVariant(ComponentEntity* entity, uint32_t tidModel
                                       int16_t variantIdx, int16_t modelVariant);
 
 
-// ── Construction-demo foundation (BANISHED_LIVE_BUILDCTRL) ────────────────────────
-// When the live BuildComponent state machine is on we leave exactly ONE start-town
-// building at its foundation mesh (skip the force-complete below) and record its
-// BuildComponent as g_pConstructionDemoSite. State1Enter then drives ONLY that site
-// through gather→build→complete, so no finished building's storage gets clobbered.
-// Index selectable via BANISHED_BUILD_DEMO_INDEX (default 0 = first structure).
+// ── Construction-demo foundation (BANISHED_BUILD_DEMO_INDEX / _HOUSE) ────────────
+// When one of them asks for it we leave exactly ONE start-town building at its
+// foundation mesh (skip the force-complete below) and record its BuildComponent as
+// g_pConstructionDemoSite, the site the construction force harness drives through
+// gather→build→complete. Both are off by default (BuildDemoIndex() is -1).
 extern "C" void* g_pConstructionDemoSite;
 extern "C" ComponentEntity* g_pConstructionDemoEntity;   // the demo foundation's OWNER entity (force-harness work-area)
 // The demo-foundation CAPABILITY is always available; the actual "leave a start-town
@@ -833,7 +831,7 @@ extern "C" ComponentEntity* g_pConstructionDemoEntity;   // the demo foundation'
 // every start-town building as before.
 static bool BuildDemoEnabled() { return true; }
 
-// Retail's insta-build spawn path (BANISHED_LIVE_SM_ONADDED, opt-in). When on, the
+// Retail's insta-build spawn path, always taken. The
 // founding buildings are spawned exactly as ComponentEntity_impl_1fc0 does it —
 // SetModel(variant, frame 0) inside the gw+0xd0 bit-0 bracket — and the state machine
 // finishes them during RegisterEntity's OnAdded pass (StateMachineComponent slot 6 ticks
@@ -841,19 +839,17 @@ static bool BuildDemoEnabled() { return true; }
 // branch snaps the meshes to their final frame, stamps delivered = target, requests
 // state 2). That retires three standalone stand-ins here: the subCount-1 model frame,
 // the +0x52 = 2 stamp, and the +0x48/+0x4c build-bookkeeping stamp.
-// The flag lives on StateMachineComponent because that is the component whose slots it
-// wires; this helper only asks whether the path is available.
+// This helper only asks whether the path is available (it always is).
 static bool StartTown_InstantBuildPath() { return true; }
 static int BuildDemoIndex() {
     static int idx = -2;
     if (idx == -2) {
         const char* e = Opt().buildDemoIndex;
-        // Default -1 = NO forced demo foundation: leaves g_pConstructionDemoSite null so
-        // BuildComponent_DemoGateSkip drives any player-placed foundation organically
-        // instead. A start-town building is force-completed into the demo only when an
+        // Default -1 = NO forced demo foundation: leaves g_pConstructionDemoSite null.
+        // A start-town building is force-completed into the demo only when an
         // explicit index (>=0) is requested. (Old default 0 seeded the StorageBarn, which
         // had no haul source anyway.)
-        idx = (e && e[0]) ? std::atoi(e) : -1;
+        idx = (e && e[0]) ? ClampedAtoi(e) : -1;
     }
     return idx;
 }
@@ -879,7 +875,6 @@ static const int kExtraHouseSearchRadius = 40;   // tiles from the cluster centr
 // Defined below (template-by-path resolver used by the demo-pasture block).
 static ComponentDescription* ResolveTemplateByPath(const char* path);
 
-// ComponentEntity_impl_1fc0 — spawn the initial buildings around (spawnX,spawnY).
 // Siting inputs of the demo gatherer hut, captured at placement so its
 // accepted-resource count can be retaken after the resource scatter (see the
 // ORDERING note at the capture site).
@@ -966,7 +961,7 @@ static std::function<ComponentEntity*(ComponentDescription* /*tmpl*/, int /*tile
 // 0x1400a00f0 WorkBase_ValidateCell_a00f0 returns uint64_t; every reader in this file
 // was typed `char (*)(int*, uint32_t, uint32_t, int)` and read AL only. B3R keeps
 // today's bits with the cast (a behaviour: candidate).
-static inline char ST_CanPathTo(Map* map, uint32_t mask, uint32_t destCell, int srcCell) {
+static inline char ST_CanPathTo(Map* map, PathBits mask, uint32_t destCell, int srcCell) {
     return static_cast<char>(map->ValidateCell(mask, destCell, srcCell));
 }
 
@@ -980,7 +975,7 @@ static bool ST_SiteIsWorkable(int tx, int ty, int fw, int fh) {
         for (int xx = 0; xx < fw; ++xx) {
             const int cell = (ty + yy) * mapW + (tx + xx);
             if (cell < 0 || cell >= mapW * mapW) return false;
-            if (grid->FindCell(cell, cell, 0xe0f) < 0) return false;   // 0x14009ccf0
+            if (grid->FindCell(cell, cell, PathBits::Walk & ~PathBits::Obstacle) < 0) return false;   // 0x14009ccf0
         }
     }
     return true;
@@ -1025,7 +1020,9 @@ static struct {
 // animal density for the hunter lodge) are NOT here — the harness turns their existing
 // BANISHED_BUILD_DEMO_* blocks on instead, one of each.
 // ============================================================================
-struct StressBuilding { const char* path; const char* tag; int fw, fh; };
+// The siting rules themselves are StressTown::Siting (starttown_stress.h, defined below
+// the tables), kept alive for the world so the harness housing pass sites by them too.
+using StressBuilding = StressTown::Building;
 static const StressBuilding kStressSet[] = {
     { "Template\\StorageBarn.rsc",     "storagebarn",     6,  5 },
     { "Template\\StorageYard.rsc",     "storageyard",     8,  8 },
@@ -1072,7 +1069,402 @@ static double StressNowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
+// ── StressTown::Siting (starttown_stress.h) ─────────────────────────────────────────
+// The stress town's siting state and rules, moved out of StartTown_StressSpawnStructures'
+// lambdas unchanged (the founding spawn calls them, so it sites exactly as before) and kept
+// for the life of the world, so the harness housing pass places by the same rules.
+static std::unique_ptr<StressTown::Siting> g_stressSiting;
+
+StressTown::Siting* StressTown::Current() {
+    return g_stressSiting.get();
+}
+
+StressTown::Siting::Siting(Map* game_, int cx_, int cy_)
+    : game(game_),
+      mapW(game_->size),
+      cells((size_t)game_->size * (size_t)game_->size),
+      cx(cx_),
+      cy(cy_),
+      townCell(cy_ * game_->size + cx_),
+      allowPockets([] { const char* e = Opt().stressAllowPockets;
+                        return e && e[0] && e[0] != '0'; }()),
+      occ(cells, 0),
+      workable(cells, -1),
+      reach(cells, 0),
+      reachB(cells, 0),
+      anchorX(cx_),
+      anchorY(cy_),
+      ringMax(game_->size / 2 - 4),
+      maxR(game_->size / 2 - 4),
+      houseAnchorX(cx_),
+      houseAnchorY(cy_),
+      houseRingMax(game_->size / 2 - 4) {
+    for (const STRect& r : g_stOccupied) Mark(r.x, r.y, r.w, r.h);
+    occSynced = g_stOccupied.size();
+    reachCount = FloodTown(reach, 0, 0, 0, 0, -1, -1);
+}
+
+void StressTown::Siting::Mark(int x, int y, int w, int h) {
+    for (int yy = y; yy < y + h; ++yy)
+        for (int xx = x; xx < x + w; ++xx)
+            if (xx >= 0 && yy >= 0 && xx < mapW && yy < mapW) occ[(size_t)yy * mapW + xx] = 1;
+}
+
+bool StressTown::Siting::CellWorkable(int cell) {
+    if (cell < 0 || (size_t)cell >= cells) return false;
+    if (workable[cell] < 0) {
+        // 0x14009ccf0
+        workable[cell] = (game->FindCell(cell, cell, PathBits::Walk & ~PathBits::Obstacle) >= 0) ? 1 : 0;
+    }
+    return workable[cell] == 1;
+}
+
+// Walkability for the flood = the cell's OWN stamped kind against the citizen walk
+// mask (0xe1f), NOT CellWorkable: that one asks nearestPassable(), which answers with
+// the nearest passable cell, so shoreline water counted as ground and houses were
+// sited with their door on the river bank (reachfix2-verify: 49 residual losses).
+bool StressTown::Siting::CellWalkable(int cell) {
+    const MapCell* const kindTiles = game->cells.GetData();
+    if (!kindTiles) return CellWorkable(cell);
+    const unsigned k = static_cast<uint8_t>(kindTiles[(size_t)cell].terrainType);
+    return ((1u << (k & 0x1f)) & Bits(PathBits::Walk)) != 0;
+}
+
+// WHOLE-MAP reachability from the town cell over free cells (not occupied by a
+// footprint, terrain walkable). The earlier version flooded an 8-cell window from its
+// own boundary and treated every cell on that boundary as connected to the world —
+// a strip along the river that ran out of the window was "reachable" even though it
+// was sealed further along, so houses kept getting sited with their doors in dead
+// strips (2026-09-04, doorfix-verify: 797 -> 604 housed). A full flood is ~0.5 ms and
+// only runs for candidates that passed every cheaper test.
+int StressTown::Siting::FloodTown(std::vector<uint8_t>& out, int ftx, int fty, int fw, int fh,
+                                  int doorDx, int doorDy) {
+    std::fill(out.begin(), out.end(), 0);
+    if (townCell < 0 || (size_t)townCell >= cells) return 0;
+    std::vector<int> stack; stack.reserve(4096);
+    int n = 0;
+    auto push = [&](int xx, int yy) {
+        if (xx < 0 || yy < 0 || xx >= mapW || yy >= mapW) return;
+        const int cell = yy * mapW + xx;
+        if (out[cell]) return;
+        if (fw > 0 && xx >= ftx && xx < ftx + fw && yy >= fty && yy < fty + fh &&
+            !(doorDx >= 0 && xx == ftx + doorDx && yy == fty + doorDy)) return;
+        if (occ[cell] || !CellWalkable(cell)) return;
+        out[cell] = 1; ++n; stack.push_back(cell);
+    };
+    // The town centre cell itself is usually inside a founding footprint: seed from
+    // every free cell in the smallest ring around it that has one.
+    for (int r = 0; r < 24 && stack.empty(); ++r)
+        for (int dy = -r; dy <= r; ++dy)
+            for (int dx = -r; dx <= r; ++dx)
+                if (dx == -r || dx == r || dy == -r || dy == r) push(cx + dx, cy + dy);
+    while (!stack.empty()) {
+        const int c = stack.back(); stack.pop_back();
+        const int xx = c % mapW, yy = c / mapW;
+        push(xx + 1, yy); push(xx - 1, yy); push(xx, yy + 1); push(xx, yy - 1);
+    }
+    return n;
+}
+
+// true = placing this footprint (its door cell excepted) would cut some currently
+// reachable cell off from the town, or leave its own door unreachable. w == 0 =
+// verify-only (footprint already in occ): just the door test.
+bool StressTown::Siting::CreatesPocket(int tx, int ty, int w, int h, int doorDx, int doorDy) {
+    // A door strictly inside the rectangle (yard, market, cemetery, field, orchard,
+    // quarry: open ground the citizens walk over) has no outside neighbour in this
+    // solid-rectangle model and can never test reachable; only test edge doors.
+    if (doorDx >= 0 && w > 0 && doorDx > 0 && doorDx < w - 1 && doorDy > 0 && doorDy < h - 1)
+        doorDx = doorDy = -1;
+    if (doorDx >= 0 && w > 0) {
+        // Cheap necessary condition before the full flood: the door's outside
+        // neighbour(s) must be reachable ground right now.
+        bool anyOut = false;
+        const int dxs[4] = {1, -1, 0, 0}, dys[4] = {0, 0, 1, -1};
+        for (int i = 0; i < 4 && !anyOut; ++i) {
+            const int nx = tx + doorDx + dxs[i], ny = ty + doorDy + dys[i];
+            if (nx >= tx && nx < tx + w && ny >= ty && ny < ty + h) continue;   // inside footprint
+            if (nx < 0 || ny < 0 || nx >= mapW || ny >= mapW) continue;
+            if (reach[(size_t)ny * mapW + nx]) anyOut = true;
+        }
+        if (!anyOut) { ++rejDoor; return true; }
+    }
+    const int after = FloodTown(reachB, tx, ty, w, h, doorDx, doorDy);
+    if (doorDx >= 0) {
+        const int d = (ty + doorDy) * mapW + (tx + doorDx);
+        if (d < 0 || (size_t)d >= cells || !reachB[d]) { ++rejDoor; return true; }
+    }
+    if (w == 0) return false;
+    int lost = 0;   // reachable-before cells inside the footprint (door excluded) — expected losses
+    for (int yy = ty; yy < ty + h; ++yy)
+        for (int xx = tx; xx < tx + w; ++xx) {
+            if (doorDx >= 0 && xx == tx + doorDx && yy == ty + doorDy) continue;
+            if (reach[(size_t)yy * mapW + xx]) ++lost;
+        }
+    if (after != reachCount - lost) {
+        ++rejPocket;
+        if (log && diagN < 12) { ++diagN;
+            fprintf(stderr, "[Stress::place] pocket reject at (%d,%d) %dx%d door(%d,%d): reachBefore=%d lost=%d after=%d\n",
+                    tx, ty, w, h, doorDx, doorDy, reachCount, lost, after);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool StressTown::Siting::Fits(int tx, int ty, int w, int h, int doorDx, int doorDy) {
+    const int edge = margin + 1;
+    if (tx < edge || ty < edge || tx + w > mapW - edge || ty + h > mapW - edge) return false;
+    for (int yy = ty - margin; yy < ty + h + margin; ++yy)
+        for (int xx = tx - margin; xx < tx + w + margin; ++xx)
+            if (occ[(size_t)yy * mapW + xx]) return false;
+    for (int yy = 0; yy < h; ++yy)
+        for (int xx = 0; xx < w; ++xx)
+            if (!CellWorkable((ty + yy) * mapW + (tx + xx))) { ++rejUnworkable; return false; }
+    // Housing pass only: the live world has trees, rocks, crops and walkers the founding
+    // ground did not. A footprint stamped over a resource leaves it standing under the
+    // building (placeStructure's residue note); one stamped over a walker walls it in.
+    if (checkLive) {
+        const MapCell* const mc = game->cells.GetData();
+        for (int yy = ty; yy < ty + h; ++yy) {
+            for (int xx = tx; xx < tx + w; ++xx) {
+                const size_t cell = (size_t)yy * mapW + xx;
+                if (live[cell] || (mc && (mc[cell].occupant || mc[cell].blocker))) {
+                    ++rejLive;
+                    return false;
+                }
+            }
+        }
+    }
+    if (!ST_CanPathTo(game, PathBits::Walk, (uint32_t)((ty + h / 2) * mapW + (tx + w / 2)), townCell)) {
+        ++reachRejects; return false;
+    }
+    if (!allowPockets && CreatesPocket(tx, ty, w, h, doorDx, doorDy)) { ++pocketRejects; return false; }
+    return true;
+}
+
+bool StressTown::Siting::DoorFor(const char* path, int* dx, int* dy) const {
+    for (const DoorOff& d : doorOffs) if (d.path == path) { *dx = d.dx; *dy = d.dy; return true; }
+    return false;
+}
+
+ComponentEntity* StressTown::Siting::Place(const Building& b) {
+    lastFail = Fail::None;
+    ComponentDescription* tmpl = ResolveTemplateByPath(b.path);
+    if (!tmpl) {
+        if (log) fprintf(stderr, "[Stress::place] %s did not resolve\n", b.path);
+        ++failed;
+        lastFail = Fail::Unresolved;
+        return nullptr;
+    }
+    int w = 0, h = 0;
+    if (const CreatePlacedDescription* cpd =
+            FindDescriptionOnTemplate<CreatePlacedDescription>(tmpl, CreatePlacedDescription::TypeId())) {
+        w = cpd->_width;
+        h = cpd->_height;
+    }
+    if (w <= 0 || h <= 0) { w = b.fw; h = b.fh; }
+
+    int doorDx = -1, doorDy = -1;
+    DoorFor(b.path, &doorDx, &doorDy);
+    int bestX = 0, bestY = 0; bool found = false;
+    for (int r = 1; r <= ringMax && !found; ++r) {
+        for (int dy = -r; dy <= r && !found; ++dy) {
+            for (int dx = -r; dx <= r && !found; ++dx) {
+                if (dx != -r && dx != r && dy != -r && dy != r) continue;
+                const int tx = anchorX + dx, ty = anchorY + dy;
+                if (!Fits(tx, ty, w, h, doorDx, doorDy)) continue;
+                bestX = tx; bestY = ty; found = true;
+                if (r > maxUsedR) maxUsedR = r;
+            }
+        }
+    }
+    if (!found) {
+        if (log)
+            fprintf(stderr, "[Stress::place] %s: no free workable reachable %dx%d footprint within r=%d\n",
+                    b.tag, w, h, ringMax);
+        ++failed;
+        lastFail = Fail::NoSite;
+        return nullptr;
+    }
+    lastX = bestX;
+    lastY = bestY;
+    lastW = w;
+    lastH = h;
+    ComponentEntity* ent = g_stPlaceStructure(tmpl, bestX, bestY, 0, w, h, /*isDemoFoundation=*/false, -1);
+    g_stOccupied.push_back({ bestX, bestY, w, h });
+    if (occSynced + 1 == g_stOccupied.size()) occSynced = g_stOccupied.size();
+    Mark(bestX, bestY, w, h);
+    lastEnt = ent;
+    if (!ent) {
+        ++failed;
+        lastFail = Fail::PlaceNull;
+        return nullptr;
+    }
+    reachCount = FloodTown(reach, 0, 0, 0, 0, -1, -1);
+    // Learn (first instance) or verify (later ones) the template's door cell, and keep
+    // the door notch walkable in occ so every later pocket test sees it as ground.
+    {
+        ComponentEntity* entIBP = ent;
+        const int cell = EntityAnchorCell(&entIBP, nullptr);   // 0x140087fb0
+        if (cell >= 0) {
+            const int ddx = cell % mapW - bestX, ddy = cell / mapW - bestY;
+            occ[(size_t)cell] = 0;
+            reachCount = FloodTown(reach, 0, 0, 0, 0, -1, -1);
+            if (doorDx < 0) {
+                doorOffs.push_back({ b.path, ddx, ddy });
+                if (log)
+                    fprintf(stderr, "[Stress::place] %s door offset learned: (%d,%d) in %dx%d\n",
+                            b.tag, ddx, ddy, w, h);
+                // The first instance was sited before its door offset was known.
+                const bool edgeDoor = ddx == 0 || ddx == w - 1 || ddy == 0 || ddy == h - 1;
+                if (!allowPockets && edgeDoor && CreatesPocket(bestX, bestY, 0, 0, ddx, ddy)) {
+                    ++doorWalled;
+                    if (log)
+                        fprintf(stderr, "[Stress::place] WARNING %s at (%d,%d): door (%d,%d) is walled in\n",
+                                b.tag, bestX, bestY, bestX + ddx, bestY + ddy);
+                }
+            } else if (ddx != doorDx || ddy != doorDy) {
+                if (log)
+                    fprintf(stderr, "[Stress::place] %s door offset CHANGED (%d,%d) -> (%d,%d)\n",
+                            b.tag, doorDx, doorDy, ddx, ddy);
+            }
+        }
+    }
+    return ent;
+}
+
+void StressTown::Siting::BeginPass() {
+    // Footprints recorded since (the deferred hunter lodge places through g_stPlaceStructure
+    // and records itself in g_stOccupied).
+    for (; occSynced < g_stOccupied.size(); ++occSynced) {
+        const STRect& r = g_stOccupied[occSynced];
+        Mark(r.x, r.y, r.w, r.h);
+    }
+    // The world changed under the memo (buildings, planted trees): ask again.
+    std::fill(workable.begin(), workable.end(), -1);
+    // The cells a character stands on now, from the character grid's own slot list (the
+    // array the deferred lodge's animal scan reads), tile = the model's translation + mapW/2
+    // as CitizenComponent::CanReach clamps it.
+    checkLive = true;
+    live.assign(cells, 0);
+    const CharacterGrid* grid = GameUpdateLoop::_singleton ? GameUpdateLoop::_singleton->m_characterGrid : nullptr;
+    const CharacterGridSlot* slots = grid ? grid->slots._data : nullptr;
+    const int slotCount = grid ? grid->slots._size : 0;
+    for (int i = 0; slots && i < slotCount; ++i) {
+        if (slots[i].cell < 0) continue;
+        const CharacterComponent* ch = slots[i].character.Get();
+        const ModelComponent* model = ch ? ch->modelComponent.Get() : nullptr;
+        if (!model) continue;
+        const int half = mapW >> 1;
+        const int tx = std::max(0, std::min(mapW - 1, static_cast<int>(model->transform.translation.x + half)));
+        const int ty = std::max(0, std::min(mapW - 1, static_cast<int>(model->transform.translation.y + half)));
+        live[(size_t)ty * mapW + tx] = 1;
+    }
+    reachCount = FloodTown(reach, 0, 0, 0, 0, -1, -1);
+}
+
+ComponentEntity* StressTown::Siting::PlaceHouse() {
+    const int ax = anchorX;
+    const int ay = anchorY;
+    const int rm = ringMax;
+    const int mg = margin;
+    anchorX = houseAnchorX;
+    anchorY = houseAnchorY;
+    ringMax = houseRingMax;
+    margin = 1;
+    ComponentEntity* ent = Place(kStressHouses[houseKind]);
+    houseKind = (houseKind + 1) % (int)(sizeof(kStressHouses) / sizeof(kStressHouses[0]));
+    anchorX = ax;
+    anchorY = ay;
+    ringMax = rm;
+    margin = mg;
+    return ent;
+}
+
+// Defined in the resource section below; the showroom's trees use them before it.
+static void StartTown_PlaceResourceCell(ComponentEntity* entity, int cellIdx, Map* game,
+                                        System::Random* rng,
+                                        uint32_t tidNR, uint32_t tidMap, uint32_t tidModel);
+
+// ---- BANISHED_SHOWROOM trees (HARNESS, not retail; src/diag/showroom.h) ----------------------
+
+// An External's path, lower case ("" when it has none).
+static std::string ShowroomLowerPath(const ::Object::External* object) {
+    if (!object) return std::string();
+    const System::Filename path = object->GetPath();
+    const char* text = path.AsString()._data;
+    std::string out = text ? text : "";
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+// The first mesh of `tmpl` whose path or one of its first skin's material instance paths names
+// `species` (models\naturalresource\tree\materialinstance\oaktree.rsc); `what` gets the paths.
+static bool ShowroomFindTreeMesh(ComponentDescription* tmpl, const std::string& species, int* group,
+                                 int* index, std::string* what) {
+    const ModelDescription* modelDesc =
+        FindDescriptionOnTemplate<ModelDescription>(tmpl, ModelDescription::TypeId());
+    if (!modelDesc || !modelDesc->_meshGroups) return false;
+    for (int g = 0; g < modelDesc->_meshGroupCount; ++g) {
+        const ModelMeshGroup& meshGroup = modelDesc->_meshGroups[g];
+        for (int i = 0; i < meshGroup.meshCount && meshGroup.meshes; ++i) {
+            const Graphics::GraphicsMesh* mesh = meshGroup.meshes[i];
+            if (!mesh) continue;
+            std::string text = ShowroomLowerPath(mesh);
+            if (mesh->_skinMaterials._size > 0) {
+                const auto& materials = mesh->GetMaterialList(0);
+                for (int m = 0; m < materials._size; ++m) {
+                    text += ' ';
+                    text += ShowroomLowerPath(materials._data[m].Get());
+                }
+            }
+            if (text.find(species) == std::string::npos) continue;
+            *group = g;
+            *index = i;
+            *what = text;
+            return true;
+        }
+    }
+    return false;
+}
+
+// "tree <species>": the template and mesh to plant. Forest trees (oak, birch, pine) share
+// Template\NaturalResourceTree.rsc and differ by mesh; the orchard trees come from the start
+// condition's tree pool (MapGenerator +0xC0) by name, else Template\NaturalResource<Species>Tree.rsc.
+static ComponentDescription* ShowroomResolveTree(MapGenerator* startConfig, const std::string& species,
+                                                 int* group, int* index, std::string* what) {
+    *group = 0;
+    *index = 0;
+    std::vector<ComponentDescription*> candidates;
+    if (species == "oak" || species == "birch" || species == "pine") {
+        candidates.push_back(ResolveTemplateByPath("Template\\NaturalResourceTree.rsc"));
+    } else {
+        if (startConfig) {
+            const MapGenerator::ExternalRefArray& pool = startConfig->initialTreeList;
+            for (int i = 0; i < pool._size; ++i) {
+                MapGenerator::ExternalRef local = pool._data[i];
+                ComponentDescription* tmpl = StartTown_ResolveTemplate(&local);
+                if (tmpl && ShowroomLowerPath(tmpl).find(species) != std::string::npos) candidates.push_back(tmpl);
+            }
+        }
+        std::string guess = species;
+        if (!guess.empty() && guess[0] >= 'a' && guess[0] <= 'z') guess[0] = static_cast<char>(guess[0] - 'a' + 'A');
+        candidates.push_back(ResolveTemplateByPath(("Template\\NaturalResource" + guess + "Tree.rsc").c_str()));
+    }
+    ComponentDescription* fallback = nullptr;
+    for (ComponentDescription* tmpl : candidates) {
+        if (!tmpl) continue;
+        if (ShowroomFindTreeMesh(tmpl, species, group, index, what)) return tmpl;
+        if (!fallback) fallback = tmpl;
+    }
+    // An orchard template may name its species only in the template path: its first mesh then.
+    if (fallback) *what = "(no mesh names the species: group 0 mesh 0)";
+    return fallback;
+}
+
+static int StartTown_StressSpawnStructures(MapGenerator* startConfig, Map* game, int cx, int cy) {
     const int target = StressHarness_TargetCitizens();
     const int sets   = StressHarness_Sets();
     // BANISHED_SHOWROOM (src/diag/showroom.h): the listed templates, spaced for the camera.
@@ -1084,29 +1476,19 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
     }
     const double t0 = StressNowMs();
 
-    Map* grid = game;
     const int mapW = game->size;
     if (mapW <= 0) return 0;
     const size_t cells = (size_t)mapW * (size_t)mapW;
 
-    std::vector<uint8_t> occ(cells, 0);
-    auto mark = [&](int x, int y, int w, int h) {
-        for (int yy = y; yy < y + h; ++yy)
-            for (int xx = x; xx < x + w; ++xx)
-                if (xx >= 0 && yy >= 0 && xx < mapW && yy < mapW) occ[(size_t)yy * mapW + xx] = 1;
-    };
-    for (const STRect& r : g_stOccupied) mark(r.x, r.y, r.w, r.h);
-
-    std::vector<int8_t> workable(cells, -1);
-    auto cellWorkable = [&](int cell) -> bool {
-        if (cell < 0 || (size_t)cell >= cells) return false;
-        if (workable[cell] < 0) {
-            workable[cell] = (grid->FindCell(cell, cell, 0xe0f) >= 0) ? 1 : 0;   // 0x14009ccf0
-        }
-        return workable[cell] == 1;
-    };
-    const int townCell = cy * mapW + cx;
-    int reachRejects = 0, pocketRejects = 0;
+    // The siting state (starttown_stress.h): the occupancy bitmap seeded from everything
+    // StartTown already placed (g_stOccupied), the workability memo, the town flood. Kept
+    // for the life of the world for the harness housing pass; the names below are the
+    // ones this function's showroom code has always used.
+    g_stressSiting = std::make_unique<StressTown::Siting>(game, cx, cy);
+    StressTown::Siting& st = *g_stressSiting;
+    std::vector<uint8_t>& occ = st.occ;
+    auto mark = [&](int x, int y, int w, int h) { st.Mark(x, y, w, h); };
+    auto cellWorkable = [&](int cell) -> bool { return st.CellWorkable(cell); };
 
     // POCKET TEST. Footprints sited 1 tile apart can wall a gap cell in on all four
     // sides. That gap cell is where a neighbour's ACCESS cell (Entity_impl_7fb0, the cell
@@ -1128,66 +1510,12 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
     // and the river). Offsets are per template at rotation 0, which is all we place.
     // BANISHED_STRESS_ALLOW_POCKETS=1 reproduces the old walled-in layout (the
     // population-collapse / teardown-corruption repro town).
-    static const bool allowPockets = [] { const char* e = Opt().stressAllowPockets;
-                                          return e && e[0] && e[0] != '0'; }();
-    struct DoorOff { const char* path; int dx, dy; };
-    std::vector<DoorOff> doorOffs;
-    auto doorFor = [&](const char* path, int* dx, int* dy) -> bool {
-        for (const DoorOff& d : doorOffs) if (std::strcmp(d.path, path) == 0) { *dx = d.dx; *dy = d.dy; return true; }
-        return false;
-    };
-
-    // doorDx/doorDy >= 0: the footprint cell that must stay reachable (blocked cells of the
-    // new footprint exclude it). w == 0: verify an ALREADY-placed footprint (marked in occ):
-    // only the door reachability test runs.
-    // WHOLE-MAP reachability from the town cell over free cells (not occupied by a
-    // footprint, terrain workable). The earlier version flooded an 8-cell window from its
-    // own boundary and treated every cell on that boundary as connected to the world —
-    // a strip along the river that ran out of the window was "reachable" even though it
-    // was sealed further along, so houses kept getting sited with their doors in dead
-    // strips (2026-09-04, doorfix-verify: 797 -> 604 housed). A full flood is ~0.5 ms and
-    // only runs for candidates that passed every cheaper test.
-    // Walkability for the flood = the cell's OWN stamped kind against the citizen walk
-    // mask (0xe1f), NOT cellWorkable: that one asks nearestPassable(), which answers with
-    // the nearest passable cell, so shoreline water counted as ground and houses were
-    // sited with their door on the river bank (reachfix2-verify: 49 residual losses).
+    // The door table, the whole-map town flood (CellWalkable / FloodTown) and the pocket test
+    // (CreatesPocket) are StressTown::Siting's (above StartTown_StressSpawnStructures).
     const MapCell* const kindTiles = game->cells.GetData();
-    auto cellWalkable = [&](int cell) -> bool {
-        if (!kindTiles) return cellWorkable(cell);
-        const unsigned k = kindTiles[(size_t)cell].terrainType;
-        return ((1u << (k & 0x1f)) & 0xe1fu) != 0;
-    };
-    std::vector<uint8_t> reach(cells, 0);
-    int reachCount = 0;
-    auto floodTown = [&](std::vector<uint8_t>& out, int ftx, int fty, int fw, int fh, int doorDx, int doorDy) -> int {
-        std::fill(out.begin(), out.end(), 0);
-        if (townCell < 0 || (size_t)townCell >= cells) return 0;
-        std::vector<int> stack; stack.reserve(4096);
-        int n = 0;
-        auto push = [&](int xx, int yy) {
-            if (xx < 0 || yy < 0 || xx >= mapW || yy >= mapW) return;
-            const int cell = yy * mapW + xx;
-            if (out[cell]) return;
-            if (fw > 0 && xx >= ftx && xx < ftx + fw && yy >= fty && yy < fty + fh &&
-                !(doorDx >= 0 && xx == ftx + doorDx && yy == fty + doorDy)) return;
-            if (occ[cell] || !cellWalkable(cell)) return;
-            out[cell] = 1; ++n; stack.push_back(cell);
-        };
-        // The town centre cell itself is usually inside a founding footprint: seed from
-        // every free cell in the smallest ring around it that has one.
-        for (int r = 0; r < 24 && stack.empty(); ++r)
-            for (int dy = -r; dy <= r; ++dy)
-                for (int dx = -r; dx <= r; ++dx)
-                    if (dx == -r || dx == r || dy == -r || dy == r) push(cx + dx, cy + dy);
-        while (!stack.empty()) {
-            const int c = stack.back(); stack.pop_back();
-            const int xx = c % mapW, yy = c / mapW;
-            push(xx + 1, yy); push(xx - 1, yy); push(xx, yy + 1); push(xx, yy - 1);
-        }
-        return n;
-    };
-    reachCount = floodTown(reach, 0, 0, 0, 0, -1, -1);
-    std::vector<uint8_t> reachB(cells, 0);
+    auto cellWalkable = [&](int cell) -> bool { return st.CellWalkable(cell); };
+    std::vector<uint8_t>& reach = st.reach;
+    const int reachCount = st.reachCount;
     // One-time kind-grid dump for offline layout analysis (standalone_kindmap.txt: one
     // row per y, one base-36 kind digit per cell; '#' = occupied by a footprint).
     static const bool dumpKinds = [] { const char* e = Opt().stressKindMap;
@@ -1198,7 +1526,7 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
             for (int yy = 0; yy < mapW; ++yy) {
                 for (int xx = 0; xx < mapW; ++xx) {
                     const size_t c = (size_t)yy * mapW + xx;
-                    const unsigned k = kindTiles[c].terrainType;
+                    const unsigned k = static_cast<uint8_t>(kindTiles[c].terrainType);
                     char ch = occ[c] ? '#' : (k < 10 ? (char)('0' + k) : (char)('a' + k - 10));
                     if (reach[c]) ch = (k < 10 ? (char)('0' + k) : (char)('a' + k - 10));
                     std::fputc(ch, km);
@@ -1209,158 +1537,38 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
         }
     }
 
-    // true = placing this footprint (its door cell excepted) would cut some currently
-    // reachable cell off from the town, or leave its own door unreachable. w == 0 =
-    // verify-only (footprint already in occ): just the door test.
-    int rejDoor = 0, rejPocket = 0, diagN = 0;
-    auto createsPocket = [&](int tx, int ty, int w, int h, int doorDx, int doorDy) -> bool {
-        // A door strictly inside the rectangle (yard, market, cemetery, field, orchard,
-        // quarry: open ground the citizens walk over) has no outside neighbour in this
-        // solid-rectangle model and can never test reachable; only test edge doors.
-        if (doorDx >= 0 && w > 0 && doorDx > 0 && doorDx < w - 1 && doorDy > 0 && doorDy < h - 1)
-            doorDx = doorDy = -1;
-        if (doorDx >= 0 && w > 0) {
-            // Cheap necessary condition before the full flood: the door's outside
-            // neighbour(s) must be reachable ground right now.
-            bool anyOut = false;
-            const int dxs[4] = {1, -1, 0, 0}, dys[4] = {0, 0, 1, -1};
-            for (int i = 0; i < 4 && !anyOut; ++i) {
-                const int nx = tx + doorDx + dxs[i], ny = ty + doorDy + dys[i];
-                if (nx >= tx && nx < tx + w && ny >= ty && ny < ty + h) continue;   // inside footprint
-                if (nx < 0 || ny < 0 || nx >= mapW || ny >= mapW) continue;
-                if (reach[(size_t)ny * mapW + nx]) anyOut = true;
-            }
-            if (!anyOut) { ++rejDoor; return true; }
-        }
-        const int after = floodTown(reachB, tx, ty, w, h, doorDx, doorDy);
-        if (doorDx >= 0) {
-            const int d = (ty + doorDy) * mapW + (tx + doorDx);
-            if (d < 0 || (size_t)d >= cells || !reachB[d]) { ++rejDoor; return true; }
-        }
-        if (w == 0) return false;
-        int lost = 0;   // reachable-before cells inside the footprint (door excluded) — expected losses
-        for (int yy = ty; yy < ty + h; ++yy)
-            for (int xx = tx; xx < tx + w; ++xx) {
-                if (doorDx >= 0 && xx == tx + doorDx && yy == ty + doorDy) continue;
-                if (reach[(size_t)yy * mapW + xx]) ++lost;
-            }
-        if (after != reachCount - lost) {
-            ++rejPocket;
-            if (diagN < 12) { ++diagN;
-                fprintf(stderr, "[Stress::place] pocket reject at (%d,%d) %dx%d door(%d,%d): reachBefore=%d lost=%d after=%d\n",
-                        tx, ty, w, h, doorDx, doorDy, reachCount, lost, after);
-            }
-            return true;
-        }
-        return false;
-    };
-    // Free ring kept around every footprint: the 1-tile walk lane, or a wider one in the
-    // showroom so each building is framed without its neighbours in the shot.
-    const int margin = showroom ? 4 : 1;
-    auto fits = [&](int tx, int ty, int w, int h, int doorDx, int doorDy) -> bool {
-        const int edge = margin + 1;
-        if (tx < edge || ty < edge || tx + w > mapW - edge || ty + h > mapW - edge) return false;
-        for (int yy = ty - margin; yy < ty + h + margin; ++yy)
-            for (int xx = tx - margin; xx < tx + w + margin; ++xx)
-                if (occ[(size_t)yy * mapW + xx]) return false;
-        for (int yy = 0; yy < h; ++yy)
-            for (int xx = 0; xx < w; ++xx)
-                if (!cellWorkable((ty + yy) * mapW + (tx + xx))) return false;
-        if (!ST_CanPathTo(game, 0xe1f, (uint32_t)((ty + h / 2) * mapW + (tx + w / 2)), townCell)) {
-            ++reachRejects; return false;
-        }
-        if (!allowPockets && createsPocket(tx, ty, w, h, doorDx, doorDy)) { ++pocketRejects; return false; }
-        return true;
-    };
-    int doorWalled = 0;
+    // Free ring kept around every footprint: the 1-tile walk lane, or a wider one for the
+    // showroom's buildings (set below, after the stress town is placed, so a stress town
+    // under the showroom keeps its own layout) so each is framed without its neighbours.
+    // The fit test itself (occupancy + margin, workable, path-reachable, pocket) is
+    // StressTown::Siting::Fits.
+    int& margin = st.margin;
 
-    const int maxR = mapW / 2 - 4;
-    int maxUsedR = 0;
+    const int maxR = st.maxR;
     // PFBENCH spread layout (BANISHED_STRESS_SETS < 0, stress_harness.h): the ring search
     // centres on an ANCHOR instead of the town centre. Compact (the default) keeps
     // anchor = town centre and ring limit = maxR, i.e. exactly the old siting. Spread puts
     // the sets' workplaces and storage around a point a quarter map WEST of the centre and
     // the houses a quarter map EAST, so every commute crosses about half the map.
     const bool spread = StressHarness_Spread();
-    int anchorX = cx, anchorY = cy, ringMax = maxR;
-    const uint32_t tidCPD = CreatePlacedDescription::TypeId();
+    int& anchorX = st.anchorX;
+    int& anchorY = st.anchorY;
+    int& ringMax = st.ringMax;
+    const uint32_t tidCPD = CreatePlacedDescription::TypeId();   // the showroom's footprint test
     const uint32_t tidRes = ResidenceComponent::TypeId();
     struct Tally { const char* tag; int n; };
     std::vector<Tally> tally;
-    int placed = 0, failed = 0, houses = 0;
-    int lastX = 0, lastY = 0, lastW = 0, lastH = 0;   // the footprint the last place() picked
-    ComponentEntity* lastEnt = nullptr;               // and the entity it placed there
+    int placed = 0, houses = 0;
 
+    // Resolve, size, site, place COMPLETED and learn the door: StressTown::Siting::Place.
     auto place = [&](const StressBuilding& b) -> bool {
-        ComponentDescription* tmpl = ResolveTemplateByPath(b.path);
-        if (!tmpl) {
-            fprintf(stderr, "[Stress::place] %s did not resolve\n", b.path);
-            ++failed; return false;
-        }
-        int w = 0, h = 0;
-        if (const CreatePlacedDescription* cpd =
-                FindDescriptionOnTemplate<CreatePlacedDescription>(tmpl, tidCPD)) {
-            w = cpd->_i44;
-            h = cpd->_i48;
-        }
-        if (w <= 0 || h <= 0) { w = b.fw; h = b.fh; }
-
-        int doorDx = -1, doorDy = -1;
-        doorFor(b.path, &doorDx, &doorDy);
-        int bestX = 0, bestY = 0; bool found = false;
-        for (int r = 1; r <= ringMax && !found; ++r) {
-            for (int dy = -r; dy <= r && !found; ++dy) {
-                for (int dx = -r; dx <= r && !found; ++dx) {
-                    if (dx != -r && dx != r && dy != -r && dy != r) continue;
-                    const int tx = anchorX + dx, ty = anchorY + dy;
-                    if (!fits(tx, ty, w, h, doorDx, doorDy)) continue;
-                    bestX = tx; bestY = ty; found = true;
-                    if (r > maxUsedR) maxUsedR = r;
-                }
-            }
-        }
-        if (!found) {
-            fprintf(stderr, "[Stress::place] %s: no free workable reachable %dx%d footprint within r=%d\n",
-                    b.tag, w, h, ringMax);
-            ++failed; return false;
-        }
-        lastX = bestX;
-        lastY = bestY;
-        lastW = w;
-        lastH = h;
-        ComponentEntity* ent = g_stPlaceStructure(tmpl, bestX, bestY, 0, w, h, /*isDemoFoundation=*/false, -1);
-        g_stOccupied.push_back({ bestX, bestY, w, h });
-        mark(bestX, bestY, w, h);
-        lastEnt = ent;
-        if (!ent) { ++failed; return false; }
+        ComponentEntity* ent = st.Place(b);
+        if (!ent) return false;
         ++placed;
-        reachCount = floodTown(reach, 0, 0, 0, 0, -1, -1);
-        // Learn (first instance) or verify (later ones) the template's door cell, and keep
-        // the door notch walkable in occ so every later pocket test sees it as ground.
-        {
-            ComponentEntity* entIBP = ent;
-            const int cell = EntityAnchorCell(&entIBP, nullptr);   // 0x140087fb0
-            if (cell >= 0) {
-                const int ddx = cell % mapW - bestX, ddy = cell / mapW - bestY;
-                occ[(size_t)cell] = 0;
-                reachCount = floodTown(reach, 0, 0, 0, 0, -1, -1);
-                if (doorDx < 0) {
-                    doorOffs.push_back({ b.path, ddx, ddy });
-                    fprintf(stderr, "[Stress::place] %s door offset learned: (%d,%d) in %dx%d\n",
-                            b.tag, ddx, ddy, w, h);
-                    // The first instance was sited before its door offset was known.
-                    const bool edgeDoor = ddx == 0 || ddx == w - 1 || ddy == 0 || ddy == h - 1;
-                    if (!allowPockets && edgeDoor && createsPocket(bestX, bestY, 0, 0, ddx, ddy)) {
-                        ++doorWalled;
-                        fprintf(stderr, "[Stress::place] WARNING %s at (%d,%d): door (%d,%d) is walled in\n",
-                                b.tag, bestX, bestY, bestX + ddx, bestY + ddy);
-                    }
-                } else if (ddx != doorDx || ddy != doorDy) {
-                    fprintf(stderr, "[Stress::place] %s door offset CHANGED (%d,%d) -> (%d,%d)\n",
-                            b.tag, doorDx, doorDy, ddx, ddy);
-                }
-            }
-        }
+        const int bestX = st.lastX;
+        const int bestY = st.lastY;
+        const int w = st.lastW;
+        const int h = st.lastH;
         bool isTallied = false;
         for (Tally& t : tally) if (std::strcmp(t.tag, b.tag) == 0) { ++t.n; isTallied = true; break; }
         if (!isTallied) tally.push_back({ b.tag, 1 });
@@ -1383,8 +1591,13 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
             mapW, cx, cy, sets, target, wantHouses, houseIdx0);
     fflush(stderr);
 
-    int housesQueued = 0, houseKind = 0;
+    int housesQueued = 0;
+    int& houseKind = st.houseKind;   // the housing pass continues the alternation
     auto placeHouses = [&](int n) {
+        // Where the houses go (the spread layout moves them): the housing pass sites there too.
+        st.houseAnchorX = anchorX;
+        st.houseAnchorY = anchorY;
+        st.houseRingMax = ringMax;
         for (int i = 0; i < n && housesQueued < wantHouses; ++i, ++housesQueued) {
             place(kStressHouses[houseKind]);
             houseKind = (houseKind + 1) % (int)(sizeof(kStressHouses) / sizeof(kStressHouses[0]));
@@ -1430,8 +1643,10 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
         // out of the shots (the spread layout's anchor rule).
         anchorX = std::max(12, std::min(mapW - 12, cx + mapW / 4));
         anchorY = cy;
+        margin = 4;
         const uint32_t tidModel = ModelComponent::TypeId();
         for (int i = 0; i < Showroom_Count(); ++i) {
+            if (Showroom_IsTree(i)) continue;   // planted in the grid below
             const char* path = Showroom_Path(i);
             ComponentDescription* tmpl = ResolveTemplateByPath(path);
             if (!tmpl) {
@@ -1439,12 +1654,12 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
                 continue;
             }
             const CreatePlacedDescription* cpd = FindDescriptionOnTemplate<CreatePlacedDescription>(tmpl, tidCPD);
-            if (!cpd || cpd->_i44 <= 0 || cpd->_i48 <= 0) {
+            if (!cpd || cpd->_width <= 0 || cpd->_height <= 0) {
                 // Say what the template carries instead, so the reason can be read off the log.
                 char cpdText[160] = "none";
                 if (cpd) {
                     std::snprintf(cpdText, sizeof(cpdText), "category=%u i40=%d i44=%d i48=%d placeArray=%d",
-                                  cpd->_category, cpd->_i40, cpd->_i44, cpd->_i48, cpd->_placeArray._size);
+                                  cpd->_category, cpd->_footprintRotation, cpd->_width, cpd->_height, cpd->_placeArray._size);
                 }
                 std::string why = std::string("no CreatePlacedDescription footprint (") + cpdText + "); descriptions:";
                 for (int d = 0; d < tmpl->_subDescCount; ++d) {
@@ -1463,9 +1678,298 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
             }
             // The model's world bounds frame the camera; Scene::Clean fills them in later
             // frames, so the showroom keeps the address and reads it at shot time.
-            const ModelComponent* model = FindComponentOnEntity<ModelComponent>(lastEnt, tidModel);
+            const ModelComponent* model = FindComponentOnEntity<ModelComponent>(st.lastEnt, tidModel);
             const float* bounds = model ? &model->meshInstance._worldBounds.min.x : nullptr;
-            Showroom_NotePlaced(i, true, lastX, lastY, lastW, lastH, mapW, bounds, nullptr);
+            Showroom_NotePlaced(i, true, st.lastX, st.lastY, st.lastW, st.lastH, mapW, bounds, nullptr);
+        }
+
+        // The trees ("tree <species>"), in list order, in rows of kTreeCols at kTreeStep tiles,
+        // on the first grid origin outward from the anchor where every tree cell and its
+        // kTreeRing ring is free, dry, workable ground. Each is planted the way the terrain
+        // brush's PlantAt does (src/ext/terrain_edit/brush_tool.cpp): fully grown, the chosen
+        // mesh, registered; no jitter and yaw 0, and no world rng draw for the placement.
+        std::vector<int> trees;
+        for (int i = 0; i < Showroom_Count(); ++i) {
+            if (Showroom_IsTree(i)) trees.push_back(i);
+        }
+        if (!trees.empty()) {
+            constexpr int kTreeCols = 6;
+            constexpr int kTreeStep = 6;
+            constexpr int kTreeRing = 2;
+            const int n = static_cast<int>(trees.size());
+            const int cols = std::min(n, kTreeCols);
+            const int rows = (n + kTreeCols - 1) / kTreeCols;
+            const MapCell* mapCells = game->cells.GetData();
+            auto treeCellFree = [&](int x, int y) -> bool {
+                if (x < kTreeRing || y < kTreeRing || x >= mapW - kTreeRing || y >= mapW - kTreeRing) return false;
+                for (int yy = y - kTreeRing; yy <= y + kTreeRing; ++yy) {
+                    for (int xx = x - kTreeRing; xx <= x + kTreeRing; ++xx) {
+                        const int cell = yy * mapW + xx;
+                        if (occ[(size_t)cell]) return false;
+                        if (mapCells[cell].occupant || mapCells[cell].blocker) return false;
+                        if (!cellWorkable(cell)) return false;
+                    }
+                }
+                return true;
+            };
+            auto gridFree = [&](int ox, int oy) -> bool {
+                for (int k = 0; k < n; ++k) {
+                    if (!treeCellFree(ox + (k % cols) * kTreeStep, oy + (k / cols) * kTreeStep)) return false;
+                }
+                return true;
+            };
+            const int baseX = anchorX - (cols - 1) * kTreeStep / 2;
+            const int baseY = anchorY - (rows - 1) * kTreeStep / 2;
+            bool found = false;
+            int originX = 0;
+            int originY = 0;
+            for (int r = 0; r <= mapW / 2 && !found; ++r) {
+                for (int dy = -r; dy <= r && !found; ++dy) {
+                    for (int dx = -r; dx <= r && !found; ++dx) {
+                        if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                        if (gridFree(baseX + dx, baseY + dy)) {
+                            found = true;
+                            originX = baseX + dx;
+                            originY = baseY + dy;
+                        }
+                    }
+                }
+            }
+            GameUpdateLoop* gul = GameUpdateLoop::_singleton;
+            const uint32_t tidNR = NaturalResourceComponent::TypeId();
+            const uint32_t tidMap = MapComponent::TypeId();
+            for (int k = 0; k < n; ++k) {
+                const int i = trees[k];
+                if (!found) {
+                    Showroom_NotePlaced(i, false, 0, 0, 0, 0, mapW, nullptr, "no free ground for the tree grid");
+                    continue;
+                }
+                const std::string species = Showroom_Path(i);
+                int meshGroup = 0;
+                int meshIndex = 0;
+                std::string meshText;
+                ComponentDescription* tmpl = ShowroomResolveTree(startConfig, species, &meshGroup, &meshIndex,
+                                                                 &meshText);
+                if (!tmpl) {
+                    Showroom_NotePlaced(i, false, 0, 0, 0, 0, mapW, nullptr, "no template names the species");
+                    continue;
+                }
+                const int x = originX + (k % cols) * kTreeStep;
+                const int y = originY + (k / cols) * kTreeStep;
+                const int cell = y * mapW + x;
+                void* mem = System::MemoryAllocator::MemAlloc(ENTITY_SIZE, 8);
+                ComponentEntity* ent = mem ? ::new (mem) ComponentEntity(tmpl) : nullptr;
+                if (!ent) {
+                    Showroom_NotePlaced(i, false, 0, 0, 0, 0, mapW, nullptr, "entity allocation failed");
+                    continue;
+                }
+                ::Object::InternalPtr<ComponentEntity> ref(ent);
+                StartTown_PlaceResourceCell(ent, cell, game, nullptr, tidNR, tidMap, tidModel);
+                GrowthComponent* growth = ent->FindComponent<GrowthComponent>();
+                const bool grown = growth && growth->resource.Get() && growth->model.Get() && growth->config &&
+                                   growth->growthScale != 0.0f;
+                if (grown) growth->SetProgress(1.0f / growth->growthScale);
+                ApplyResourceModelVariant(ent, tidModel, static_cast<int16_t>(meshGroup),
+                                          static_cast<int16_t>(meshIndex));
+                gul->m_entityList->RegisterEntity(&ref, static_cast<int>(tmpl->_category));
+                mark(x, y, 1, 1);
+                fprintf(stderr, "[Showroom] tree %d %s -> %s mesh=(%d,%d)%s %s\n", i, species.c_str(),
+                        ShowroomLowerPath(tmpl).c_str(), meshGroup, meshIndex, grown ? "" : " (NOT grown)",
+                        meshText.c_str());
+                const ModelComponent* model = FindComponentOnEntity<ModelComponent>(ent, tidModel);
+                const float* bounds = model ? &model->meshInstance._worldBounds.min.x : nullptr;
+                Showroom_NotePlaced(i, true, x, y, 1, 1, mapW, bounds, nullptr);
+            }
+        }
+
+        // The forest ("forest <species|mixed> <columns> <rows> <spacing>", issue #253's bench
+        // view): a grid of fully grown trees planted as the "tree" lines are, but with the world-gen
+        // jitter and yaw from a harness-local rng (seeded, so a run repeats; the world rng is not
+        // drawn). Sited on the origin with the fewest unusable tree cells (water, unworkable, a
+        // building or its kForestRing ring; the nearest to the anchor on a tie), at most 1 in
+        // kForestHoleDiv; unusable cells stay bare, as clearings and streams do in a real forest.
+        // When no origin passes, the grid shrinks by a tenth a side and the search runs again.
+        const char* forestSpecies = nullptr;
+        int forestCols = 0;
+        int forestRows = 0;
+        int forestStep = 0;
+        if (Showroom_Forest(&forestSpecies, &forestCols, &forestRows, &forestStep)) {
+            const double forestT0 = StressNowMs();
+            constexpr int kForestRing = 2;         // tiles kept clear of buildings and their claims
+            constexpr int kForestEdge = 4;         // tiles kept off the map edge
+            constexpr int kForestSearchStep = 4;   // origin search stride, tiles
+            constexpr int kForestHoleDiv = 4;      // at most 1 in kForestHoleDiv tree cells may be unusable
+            constexpr uint32_t kForestSeed = 0x253u;
+            const std::string wanted = forestSpecies;
+            std::vector<std::string> kinds;
+            if (wanted == "mixed") {
+                kinds = { "oak", "birch", "pine" };
+            } else {
+                kinds = { wanted };
+            }
+            struct ForestKind {
+                std::string species;
+                ComponentDescription* tmpl;
+                int group;
+                int index;
+                int planted;
+            };
+            std::vector<ForestKind> resolved;
+            for (const std::string& species : kinds) {
+                ForestKind kind = { species, nullptr, 0, 0, 0 };
+                std::string meshText;
+                kind.tmpl = ShowroomResolveTree(startConfig, species, &kind.group, &kind.index, &meshText);
+                if (kind.tmpl) {
+                    resolved.push_back(kind);
+                    fprintf(stderr, "[Showroom] forest species %s -> %s mesh=(%d,%d) %s\n", species.c_str(),
+                            ShowroomLowerPath(kind.tmpl).c_str(), kind.group, kind.index, meshText.c_str());
+                }
+            }
+            const MapCell* mapCells = game->cells.GetData();
+            // Cells within kForestRing of a footprint or a cell already claimed (founding town,
+            // stress town, showroom buildings and trees).
+            std::vector<uint8_t> nearStructure(cells, 0);
+            for (int y = 0; y < mapW; ++y) {
+                for (int x = 0; x < mapW; ++x) {
+                    const size_t cell = (size_t)y * mapW + x;
+                    if (!occ[cell] && !mapCells[cell].occupant && !mapCells[cell].blocker) continue;
+                    const int yy0 = std::max(0, y - kForestRing);
+                    const int yy1 = std::min(mapW - 1, y + kForestRing);
+                    const int xx0 = std::max(0, x - kForestRing);
+                    const int xx1 = std::min(mapW - 1, x + kForestRing);
+                    for (int yy = yy0; yy <= yy1; ++yy) {
+                        for (int xx = xx0; xx <= xx1; ++xx) {
+                            nearStructure[(size_t)yy * mapW + xx] = 1;
+                        }
+                    }
+                }
+            }
+            auto forestCellFree = [&](int x, int y) -> bool {
+                const int cell = y * mapW + x;
+                if (nearStructure[(size_t)cell]) return false;
+                if (!cellWalkable(cell)) return false;   // the cell's own kind: water is refused
+                return cellWorkable(cell);
+            };
+            int cols = forestCols;
+            int rows = forestRows;
+            bool found = false;
+            int originX = 0;
+            int originY = 0;
+            while (!resolved.empty() && !found) {
+                const int spanX = (cols - 1) * forestStep + 1;
+                const int spanY = (rows - 1) * forestStep + 1;
+                const int budget = cols * rows / kForestHoleDiv;
+                const int baseX = anchorX - spanX / 2;
+                const int baseY = anchorY - spanY / 2;
+                // Unusable tree cells at an origin, counted until they pass `limit` (-1: off the
+                // map edge).
+                auto originBad = [&](int ox, int oy, int limit) -> int {
+                    if (ox < kForestEdge || oy < kForestEdge) return -1;
+                    if (ox + spanX > mapW - kForestEdge || oy + spanY > mapW - kForestEdge) return -1;
+                    int bad = 0;
+                    for (int r = 0; r < rows; ++r) {
+                        for (int c = 0; c < cols; ++c) {
+                            if (forestCellFree(ox + c * forestStep, oy + r * forestStep)) continue;
+                            ++bad;
+                            if (bad > limit) return bad;
+                        }
+                    }
+                    return bad;
+                };
+                // Every origin on the search stride, in rings outward from the anchor; the one with
+                // the fewest unusable cells wins, the nearest ring on a tie.
+                int bestBad = budget;
+                for (int ring = 0; ring <= mapW / kForestSearchStep && bestBad > 0; ++ring) {
+                    for (int dy = -ring; dy <= ring && bestBad > 0; ++dy) {
+                        for (int dx = -ring; dx <= ring && bestBad > 0; ++dx) {
+                            if (std::max(std::abs(dx), std::abs(dy)) != ring) continue;
+                            const int ox = baseX + dx * kForestSearchStep;
+                            const int oy = baseY + dy * kForestSearchStep;
+                            const int bad = originBad(ox, oy, found ? bestBad - 1 : bestBad);
+                            if (bad < 0 || bad > bestBad || (found && bad == bestBad)) continue;
+                            found = true;
+                            bestBad = bad;
+                            originX = ox;
+                            originY = oy;
+                        }
+                    }
+                }
+                if (found) break;
+                if (cols == 1 && rows == 1) break;
+                cols = std::max(1, std::min(cols - 1, cols * 9 / 10));
+                rows = std::max(1, std::min(rows - 1, rows * 9 / 10));
+            }
+            if (resolved.empty() || !found) {
+                const char* why = resolved.empty() ? "no template names the species" : "no free ground";
+                Showroom_NoteForest(0, 0, 0, 0, mapW, 0, 0, 0, why, nullptr);
+            } else {
+                System::Random forestRng(kForestSeed);
+                GameUpdateLoop* gul = GameUpdateLoop::_singleton;
+                const uint32_t tidNR = NaturalResourceComponent::TypeId();
+                const uint32_t tidMap = MapComponent::TypeId();
+                const int centreC = cols / 2;
+                const int centreR = rows / 2;
+                int bestCentre = cols + rows + 1;   // more than any grid distance
+                const float* centreBounds = nullptr;
+                int planted = 0;
+                int skipped = 0;
+                int notGrown = 0;
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < cols; ++c) {
+                        const int x = originX + c * forestStep;
+                        const int y = originY + r * forestStep;
+                        if (!forestCellFree(x, y)) {
+                            ++skipped;
+                            continue;
+                        }
+                        // Species per cell: a fixed hash of the grid position, so neighbours mix.
+                        const uint32_t hash = ((uint32_t)c * 73856093u) ^ ((uint32_t)r * 19349663u);
+                        ForestKind& kind = resolved[(hash >> 4) % resolved.size()];
+                        void* mem = System::MemoryAllocator::MemAlloc(ENTITY_SIZE, 8);
+                        ComponentEntity* ent = mem ? ::new (mem) ComponentEntity(kind.tmpl) : nullptr;
+                        if (!ent) {
+                            ++skipped;
+                            continue;
+                        }
+                        ::Object::InternalPtr<ComponentEntity> ref(ent);
+                        StartTown_PlaceResourceCell(ent, y * mapW + x, game, &forestRng, tidNR, tidMap, tidModel);
+                        GrowthComponent* growth = ent->FindComponent<GrowthComponent>();
+                        const bool grown = growth && growth->resource.Get() && growth->model.Get() &&
+                                           growth->config && growth->growthScale != 0.0f;
+                        if (grown) {
+                            growth->SetProgress(1.0f / growth->growthScale);
+                        } else {
+                            ++notGrown;
+                        }
+                        ApplyResourceModelVariant(ent, tidModel, static_cast<int16_t>(kind.group),
+                                                  static_cast<int16_t>(kind.index));
+                        gul->m_entityList->RegisterEntity(&ref, static_cast<int>(kind.tmpl->_category));
+                        mark(x, y, 1, 1);
+                        ++kind.planted;
+                        ++planted;
+                        const int centreDist = std::abs(c - centreC) + std::abs(r - centreR);
+                        if (centreDist < bestCentre) {
+                            const ModelComponent* model = FindComponentOnEntity<ModelComponent>(ent, tidModel);
+                            if (model) {
+                                bestCentre = centreDist;
+                                centreBounds = &model->meshInstance._worldBounds.min.x;
+                            }
+                        }
+                    }
+                }
+                std::string tally;
+                for (const ForestKind& kind : resolved) {
+                    tally += kind.species + "=" + std::to_string(kind.planted) + " ";
+                }
+                tally += "skipped=" + std::to_string(skipped) + " notGrown=" + std::to_string(notGrown);
+                char msText[32];
+                std::snprintf(msText, sizeof(msText), " in %.0f ms", StressNowMs() - forestT0);
+                tally += msText;
+                const int x1 = originX + (cols - 1) * forestStep;
+                const int y1 = originY + (rows - 1) * forestStep;
+                Showroom_NoteForest(originX, originY, x1, y1, mapW, cols, rows, planted, tally.c_str(),
+                                    centreBounds);
+            }
         }
     }
 
@@ -1473,9 +1977,9 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
     // houses for the family pairing — g_stressHouseTiles is filled from the component
     // test above, not from the house list, so the pairing stays index-exact.
     fprintf(stderr, "[Stress::place] DONE placed=%d failed=%d houses(residences)=%d maxRing=%d "
-            "reachRejects=%d pocketRejects=%d doorWalled=%d in %.0f ms\n", placed, failed, houses, maxUsedR,
-            reachRejects, pocketRejects, doorWalled, StressNowMs() - t0);
-    fprintf(stderr, "[Stress::place] reject reasons: door=%d pocket=%d\n", rejDoor, rejPocket);
+            "reachRejects=%d pocketRejects=%d doorWalled=%d in %.0f ms\n", placed, st.failed, houses, st.maxUsedR,
+            st.reachRejects, st.pocketRejects, st.doorWalled, StressNowMs() - t0);
+    fprintf(stderr, "[Stress::place] reject reasons: door=%d pocket=%d\n", st.rejDoor, st.rejPocket);
     for (const Tally& t : tally) fprintf(stderr, "[Stress::place]   %-14s x%d\n", t.tag, t.n);
     fflush(stderr);
     return placed;
@@ -1483,8 +1987,8 @@ static int StartTown_StressSpawnStructures(Map* game, int cx, int cy) {
 
 static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* entityList,
                                      Map* game, int spawnX, int spawnY) {
-    const int count = startConfig->refArray2._size;
-    MapGenerator::InitialStructure* pool = startConfig->refArray2._data;
+    const int count = startConfig->structures._size;
+    MapGenerator::InitialStructure* pool = startConfig->structures._data;
     if (count <= 0 || !pool) return 0;
     const uint32_t tidCreatePlaced  = CreatePlacedDescription::TypeId();
     const uint32_t tidMapComponent  = MapComponent::TypeId();
@@ -1495,7 +1999,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     // Place ONE structure from `tmpl` at (tileX,tileY): create the entity, position its
     // MapComponent + ModelComponent world transform, show the completed model (or leave it
     // at the foundation mesh when isDemoFoundation), register it, then run the OnCreate /
-    // region-cell-mark / storage-wire passes. Returns the entity (or null). Factored out of
+    // pick-mesh / storage-wire passes. Returns the entity (or null). Factored out of
     // the per-entry loop (as a faithful 1:1 lambda — same file-scope helpers/globals) so the
     // construction-demo foundation can be spawned as a FRESH extra building AFTER the loop
     // (follow-up #7) instead of cannibalising a real start house.
@@ -1574,8 +2078,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
         //     FUN_1400c48a0(entityList, &ibp, category);          // RegisterEntity
         //     *(uint*)(g_pGameWorldSingleton + 0xd0) &= 0xfffffffe;
         //
-        // That bit is the instant-build flag (buildcomponent_state1.cpp:320,
-        // buildcomponent_state8.cpp:298 — a build with it set skips the staged
+        // That bit is the instant-build flag (buildcomponent_state1.cpp:142,
+        // buildcomponent_state8.cpp:250 — a build with it set skips the staged
         // gather/ramp and completes immediately). Crucially it is ALSO the first test in
         // BuildComponent's OnAdded (0x140108d40): with the bit set that slot returns
         // before its Stage 3 can hide the model and stamp modelVariant = -1.
@@ -1615,13 +2119,13 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
         //   corner1  = dim*tileY + tileX                (footprint origin)
         //   corner2  = (tileY+fpH)*dim + tileX + fpW    (footprint far corner)
         //   worldXY  = f3e0(mapGrid, {idx%dim - (dim>>1), idx/dim - (dim>>1), 0})
-        //              == Reimpl_MapGetTerrainPos(0x14009f3e0, verified identical)
+        //              == Map::GetTerrainPos (0x14009f3e0, verified identical)
         //   centre   = (world1 + world2) * DAT_140172114  (=0.5f, kCenterBias)
         //   yaw      = (float)orient   (raw entry+0x28, pre-normalisation); pitch = 0
         // Retail then: FromYawPitchOffset(tmp,&yaw,&pitch,&centre) ->
         //   Transform::operator=(model+0x148,tmp) -> model+0x168 = yaw ->
         //   Graphics::Geometry::SetTransform(model+0x28, model+0x148)  (0x1400a250f).
-        // `game` is the already-deref'd mapGrid (caller: game = *(gw+0xf8), line ~2790),
+        // `game` is the already-deref'd mapGrid (caller StartTown_SpawnEntities: game = *(gw+0xf8)),
         // so dim = *(int*)game and f3e0's first arg is `game`, exactly retail's *local_b0.
         if (game) {
             ModelComponent* modelComp = FindComponentOnEntity<ModelComponent>(entity, tidModelComponent);
@@ -1669,10 +2173,9 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
         // A building MeshGroup encodes its construction stages as the sub-mesh list
         // [Build01, Build02, ..., complete]; ModelComponent::Startup leaves it at the
         // foundation (modelVariant 0) and the real game advances it to the last
-        // sub-mesh when its BuildComponent finishes — but that component is inert in
-        // standalone, so InitialStructure buildings would sit at the foundation mesh.
-        // Mirror ComponentEntity_impl_1fc0: pick a random visual style (variantIdx via
-        // the world RNG, like 1fc0) but force the LAST sub-mesh = the finished build.
+        // sub-mesh when its BuildComponent finishes. Mirror ComponentEntity_impl_1fc0:
+        // pick a random visual style (variantIdx via the world RNG, like 1fc0) at
+        // construction frame 0 and let the instant-build path finish the building.
         //
         // Construction-demo exception: the demo foundation is left at its foundation mesh
         // so the BuildComponent state machine can drive it through the real build stages.
@@ -1695,10 +2198,9 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                     // Retail passes construction frame 0 here (XOR R8D,R8D at 0x1400a2677,
                     // disassembly-verified) and lets the instant-build path inside the
                     // bracket finish the building: State1Enter -> state 8 -> State8Enter's
-                    // INSTANT branch snaps every mesh to frameCount-1. Our subCount-1 is the
-                    // stand-in for that path; with BANISHED_LIVE_SM_ONADDED on, the path is
-                    // live (SM chain linked at Startup + slot-6 tick at register time), so
-                    // use retail's 0 and let it do the work.
+                    // INSTANT branch snaps every mesh to frameCount-1. That path is live (SM
+                    // chain linked at Startup + slot-6 tick at register time), so use retail's 0
+                    // and let it do the work; subCount-1 is the arm for when it is not.
                     const bool instantPath = StartTown_InstantBuildPath();
                     int modelVariant = instantPath ? 0
                                      : ((subCount > 0) ? subCount - 1 : 0);  // last sub-mesh = complete
@@ -1718,13 +2220,10 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             // state (2) so the panel routes to the operational page instead. (Demo
             // foundations are excluded — the live build sim drives their real state.)
             //
-            // Resolve by NAME via FindComponentOnEntity: the exe-.rdata type-id global
-            // TypeId_StateMachineComponent_FC is still null during world-build (raw .rdata is
-            // unresolvable in SA; it's lazily filled post-Engine::Startup), so the IBP finder
-            // fn_FindComponent_BuildState returns null here. The name-based lookup matches on
-            // the live vtable GetTypeId, exactly like the modelComp lookup just above.
+            // Found with FindComponentOnEntity (exact type-id match on slot 2), exactly like
+            // the modelComp lookup just above.
             //
-            // MOSTLY RETIRED by the instant-build path (BANISHED_LIVE_SM_ONADDED): with the
+            // MOSTLY RETIRED by the instant-build path (StartTown_InstantBuildPath): with the
             // SM chain linked at Startup and its slot-6 tick live, RegisterEntity below runs
             // the real 1 -> 8 -> 2 chain inside the instant-build bracket, so +0x52 ends
             // up 2 because the state machine ENTERED state 2 — which also fires every
@@ -1741,7 +2240,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             if (StartTown_InstantBuildPath()) {
                 /* deferred: see the post-RegisterEntity fallback */
             } else if (bsComp) {
-                bsComp->stateMachine.pendingState = 2;  // built/complete (build state graph state 2)
+                bsComp->stateMachine.pendingState = StateByte(BuildingState::Built);  // build state graph state 2
                 fprintf(stderr, "[startTown::struct] [%d] stamped StateMachineComponent+0x52=2 (built)\n",
                         logIndex);
                 fflush(stderr);
@@ -1754,9 +2253,9 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             // ── Activate a pre-built EMPLOYER: seat WPC+0x48 = desc+0x20 (the key retail
             // seats at data load and f670 re-seats at build completion) + SetAccepting.
             // Registration into townMgr+0x100 is the WPC controller's state-2 enter
-            // (edf0), which the +0x52 = 2 stamp above makes fire on the first SM tick
-            // when BANISHED_LIVE_WPC_CONTROLLER is on; with it off, the helper registers
-            // inline (the pre-controller stand-in). See StartTown_ActivateWorkplace.
+            // (edf0), which fires when the state machine enters state 2, so the helper is
+            // called with registerNow=false and does not register. See
+            // StartTown_ActivateWorkplace.
             {
                 Profession* profKeyS = StartTown_ActivateWorkplace(
                     entity, /*registerNow=*/false, "startTown::struct");
@@ -1774,7 +2273,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
 
         // Close the instant-build bracket opened above — retail clears the bit on the
         // very next instruction after RegisterEntity, so everything from here on (the
-        // OnCreate pass, cell marking, storage wiring) sees it clear, and so does every
+        // OnCreate pass, pick-mesh registration, storage wiring) sees it clear, and so does every
         // later per-frame BuildComponent tick.
         if (gwFlags) *gwFlags &= ~1u;
 
@@ -1788,7 +2287,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
         // AbsorbResource's retail GetDefaultState (0x140003730) genuinely returns 0. Retail
         // stamps 0 here too, so no linker change can produce state 2 — some other retail
         // path posts it, and until that path is found this stamp is a real deviation, not a
-        // gap-filler. See the LINK-DECIDE block in statemachinecomponent.cpp.
+        // gap-filler. See StateMachineComponent::Startup in statemachinecomponent.cpp.
         // Those entities keep the pre-existing stand-in stamp. Logging both outcomes is the
         // measurement: a line
         // per entity that still needs the fallback, and silence for the ones the real
@@ -1801,14 +2300,14 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                 FindComponentOnEntity<BuildComponent>(postEnt, BuildComponent::TypeId());
             // +0x50 is the CURRENT state, +0x52 the PENDING one (0xff = nothing pending) —
             // the pair EntityUI's page router reads as `pending < 0 ? current : pending`
-            // (entityui.cpp:588). The old stand-in wrote the PENDING byte so that the first
+            // (entityui.cpp:403). The old stand-in wrote the PENDING byte so that the first
             // tick would enter state 2; when the real chain has already run, pending is
             // back to 0xff and current is 2, so "did it work?" is a +0x50 test.
             int cur = smPost ? smPost->stateMachine.currentInput : -1;
             int pend = smPost ? smPost->stateMachine.pendingState : -1;
             int delivered = bcPost ? bcPost->laborProgress : -1;
-            if (smPost && cur != 2 && pend != 2) {
-                smPost->stateMachine.pendingState = 2;
+            if (smPost && cur != SmId(BuildingState::Built) && pend != SmId(BuildingState::Built)) {
+                smPost->stateMachine.pendingState = StateByte(BuildingState::Built);
                 fprintf(stderr, "[startTown::struct] [%d] instant-path FALLBACK: state(+0x50)=%d "
                         "pending(+0x52)=%d -> stamped pending 2 (buildComp=%p)\n",
                         logIndex, cur, pend, bcPost);
@@ -1822,7 +2321,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                 if ((int32_t)mult <= 0) mult = 1;
                 const Description* linked = bc->_description;
                 const BuildDescription* bDesc = static_cast<const BuildDescription*>(linked);
-                int required = bDesc ? bDesc->_i30 * (int)mult : 0;
+                int required = bDesc ? bDesc->_workRequired * (int)mult : 0;
                 bc->costMultiplier = (int32_t)mult;
                 bc->laborProgress = required;
                 fprintf(stderr, "[startTown::struct] [%d] instant-path FALLBACK: delivered was 0 "
@@ -1836,8 +2335,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
         }
 
         // Run the OnCreate pass on the freshly-registered entity (deferred-activation
-        // equivalent — see StartTown_RunOnCreatePass). For a WoodHouse this fires
-        // ResidenceComponent::OnCreate → registers the house into townMgr+0x20.
+        // equivalent — see StartTown_RunOnCreatePass). For a WoodHouse this runs
+        // ResidenceComponent::EvictResidents and captures the house for founding housing.
         // The entity IBP was re-resolved above (entity = (void*)entIBP); re-resolve
         // once more in case any intervening CheckPtr moved it.
         StartTown_RunOnCreatePass(entIBP.Get());
@@ -1860,10 +2359,9 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                     logIndex, entity, bc, tileX, tileY);
             fflush(stderr);
         } else {
-            // Brick M-D (BANISHED_LIVE_STORAGE): run the build-complete storage init
-            // + town storage-location registration for this fully-built building —
-            // retail's StorageLocationComponent OnAdded fires during RegisterEntity,
-            // so this sits right after it.
+            // Brick M-D: run the build-complete storage init for this fully-built
+            // building; its town storage-location registration is the
+            // StorageLocationComponent controller's state-2 enter inside RegisterEntity.
             StartTown_WireStorage(entity, logIndex);
         }
 
@@ -1877,8 +2375,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     // start-town residence itself into the demo foundation, leaving the player one home
     // short. Instead capture the first residence's template + footprint during the loop and
     // spawn a COPY as the foundation AFTER the loop, clear of the whole cluster — every real
-    // start house stays complete. Only the house-demo path (default) does this; an explicit
-    // BANISHED_BUILD_DEMO_INDEX still marks that in-place building as the foundation.
+    // start house stays complete. Only the house-demo path (BANISHED_BUILD_DEMO_HOUSE) does this;
+    // an explicit BANISHED_BUILD_DEMO_INDEX still marks that in-place building as the foundation.
     ComponentDescription* demoTmpl = nullptr;
     int demoW0 = 0, demoH0 = 0;
     int clusterMaxEdgeX = spawnX;
@@ -1911,8 +2409,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
         CreatePlacedDescription* placed =
             FindDescriptionOnTemplate<CreatePlacedDescription>(tmpl, tidCreatePlaced);
         if (placed) {
-            w0 = placed->_i44;
-            h0 = placed->_i48;
+            w0 = placed->_width;
+            h0 = placed->_height;
         } else {
             w0 = entry->width;
             h0 = entry->height;
@@ -1974,8 +2472,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     // ── BANISHED_BUILD_DEMO_PASTURE — one COMPLETED pasture (test scaffolding) ──────
     // CORRECTED 2026-09-06 (lane B closeout): "the fenced-area tool is still unported"
     // is FALSE and has been since fencedtool_calcpath.cpp landed -- FencedTool's vtable
-    // (fencedtool.cpp), its drag-commit (fencedtool_calcpath.cpp) and its tool-mode-tree
-    // node (tool_activation_standalone.cpp, CreateFencedDescription -> FencedTool) are
+    // (fencedtool.cpp), its drag-commit (fencedtool_calcpath.cpp) and its tool-registry
+    // entry (PlayerToolManager::Startup in entityui.cpp, CreateFencedDescription -> FencedTool) are
     // all in the tree, so a toolbar pasture click really does place a pasture. This flag
     // survives only as the INSTANT-BUILD shortcut (a completed pasture, no build wait);
     // for the real acquisition path use BANISHED_TOOL_HARNESS=pasture or =pasturefull.
@@ -2002,7 +2500,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             ComponentDescription* ptmpl = ResolveTemplateByPath("Template\\Pasture.rsc");
             int pw = 0, ph = 0;
             if (const char* xpos = std::strchr(pe, 'x')) {   // "WxH" size override
-                pw = std::atoi(pe); ph = std::atoi(xpos + 1);
+                pw = ClampedAtoi(pe);
+                ph = ClampedAtoi(xpos + 1);
             }
             if (ptmpl && (pw <= 0 || ph <= 0)) {
                 // Template-default footprint from CreatePlacedDescription (+0x44/+0x48);
@@ -2011,8 +2510,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                 const CreatePlacedDescription* cpd =
                     FindDescriptionOnTemplate<CreatePlacedDescription>(ptmpl, CreatePlacedDescription::TypeId());
                 if (cpd) {
-                    pw = cpd->_i44;
-                    ph = cpd->_i48;
+                    pw = cpd->_width;
+                    ph = cpd->_height;
                 }
                 if (pw <= 0 || ph <= 0) { pw = 8; ph = 8; }
             }
@@ -2073,14 +2572,15 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             ComponentDescription* otmpl = ResolveTemplateByPath("Template\\Orchard.rsc");
             int ow = 0, oh = 0;
             if (const char* xpos = std::strchr(oe, 'x')) {   // "WxH" size override
-                ow = std::atoi(oe); oh = std::atoi(xpos + 1);
+                ow = ClampedAtoi(oe);
+                oh = ClampedAtoi(xpos + 1);
             }
             if (otmpl && (ow <= 0 || oh <= 0)) {
                 const CreatePlacedDescription* cpd =
                     FindDescriptionOnTemplate<CreatePlacedDescription>(otmpl, CreatePlacedDescription::TypeId());
                 if (cpd) {
-                    ow = cpd->_i44;
-                    oh = cpd->_i48;
+                    ow = cpd->_width;
+                    oh = cpd->_height;
                 }
                 // Variable-size like pastures, so the authored default may be 0.
                 if (ow <= 0 || oh <= 0) { ow = 8; oh = 8; }
@@ -2151,14 +2651,15 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             ComponentDescription* ttmpl = ResolveTemplateByPath("Template\\TradingPost.rsc");
             int tw = 0, th = 0;
             if (const char* xpos = std::strchr(te, 'x')) {      // "WxH" size override
-                tw = std::atoi(te); th = std::atoi(xpos + 1);
+                tw = ClampedAtoi(te);
+                th = ClampedAtoi(xpos + 1);
             }
             if (ttmpl && (tw <= 0 || th <= 0)) {
                 const CreatePlacedDescription* cpd =
                     FindDescriptionOnTemplate<CreatePlacedDescription>(ttmpl, CreatePlacedDescription::TypeId());
                 if (cpd) {
-                    tw = cpd->_i44;
-                    th = cpd->_i48;
+                    tw = cpd->_width;
+                    th = cpd->_height;
                 }
                 // Observed live via BANISHED_TRADE_PROBE: CreatePlacedDescription 12x11.
                 if (tw <= 0 || th <= 0) { tw = 12; th = 11; }
@@ -2309,10 +2810,10 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                             }
                         }
                         if (entryCell >= 0) {
-                            const uint32_t kBoatMask = 0x380u;
+                            const uint32_t kBoatMask = Bits(PathBits::Boat);
                             auto navigable = [&](int c) {
                                 const unsigned cls =
-                                    cellBase[c].terrainType & 0x1fu;
+                                    static_cast<uint8_t>(cellBase[c].terrainType) & 0x1fu;
                                 return ((1u << cls) & kBoatMask) != 0;
                             };
                             if (navigable(entryCell)) {
@@ -2342,8 +2843,9 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                         // InteractDescription -> +0x20 -> { +0x30 entries, +0x38 count },
                         // stride 0x18 = { String name @+0x00, Vector3 localPos @+0x08,
                         // float localYaw @+0x14 } — the same table retail's 0x140123880 walks.
-                        // Every demo post is placed with rotation 0, so the offset needs no
-                        // rotation; the entity origin is the footprint CENTRE, which is what
+                        // The offset is in the post's LOCAL frame; the candidate loop rotates it
+                        // with each orientation (kPierRot). The entity origin is the footprint
+                        // CENTRE, which is what
                         // makes the prediction below reproduce the measured attach point
                         // exactly (post tile (112,107) fp 12x11 + localPos (1.66,-6.53) ->
                         // world (-8.34,-22.03) -> tile (119,105), the value the route builder
@@ -2496,9 +2998,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                                         // dockable — but it always loses to a reachable one.
                                         if (!reach.empty() && havePier && !pierOk)
                                             dist += 1000000000000LL;
-                                        // With BANISHED_TRADINGPOST_PATH set, rank by SETBACK
-                                        // first and distance only as a tie-break. Nearest-to-
-                                        // town on its own picks the most INLAND fit, because
+                                        // Nearest-to-town on its own picks the most INLAND
+                                        // fit, because
                                         // stepping away from the water is stepping toward the
                                         // town — measured 2026-08-22: setback 17, dock 10 tiles
                                         // from the nearest water, and both A* legs correctly
@@ -2519,18 +3020,12 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                             }
                         }
 
-                        // FALLBACK — no usable river geometry. Measured 2026-07-30: the
-                        // worldGeom+0x1e0 array has 4 entries but every one is {pts=NULL, n=0},
-                        // at world-build time AND at frame 900. That is not a timing problem;
-                        // worldgen.cpp:598 only RESIZES detail-group-C (its own comment: "no-op
-                        // for first-light: hf detailCountA == 0 ... feature-record append loop
-                        // (empty -> skipped)"), so standalone never generates the polylines.
+                        // FALLBACK — no free footprint near any point of the worldGeom+0x1e0
+                        // river polylines.
                         //
-                        // Consequence well beyond this harness: retail's boat-route builder
-                        // (0x1400456e0) walks this same array, so until worldgen fills it a
-                        // merchant boat has no river to follow. Placing the post inland is
-                        // therefore no worse than placing it on a "river" that does not exist,
-                        // and it unblocks everything that does not need the boat: the TradeUI
+                        // Retail's boat-route builder (0x1400456e0) walks this same array, so a
+                        // post placed off the river is not dockable. Placing it inland still
+                        // unblocks everything that does not need the boat: the TradeUI
                         // panel and the post's WorkPlaceComponent accepting state.
                         // Ring-scan from the cluster centre exactly as BUILD_DEMO_PASTURE does,
                         // and say loudly that this post is NOT dockable.
@@ -2574,6 +3069,23 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                             // the axes itself; Occupy needs the POST-rotation extents.
                             void* tent = placeStructure(ttmpl, bestX, bestY, bestRot, tw, th,
                                                         /*isDemoFoundation=*/false, -1);
+                            // Ground the post at z = 0, the flattened level the player's
+                            // PlacementTool::GetPlacement (0x1400fda00) gives every placed
+                            // building. placeStructure is retail's FOUNDING placer
+                            // (0x1400a1fc0), which averages the pre-flatten corner heights
+                            // (docs/retail_bugs.md section 4, fix.start_barn_height) -- and
+                            // retail never founds a trading post. On a bank that average
+                            // floated this post 0.31 up, so its "boat" dock sat out of the
+                            // merchant's reach: the boat's z is fixed at 0 and it docks only
+                            // within 0.2 of the dock in 3D (0x140044ff0, 0x1401720fc).
+                            if (tent) {
+                                ModelComponent* tmc =
+                                    static_cast<ComponentEntity*>(tent)->FindComponent<ModelComponent>();
+                                if (tmc) {
+                                    tmc->transform.translation.z = 0.0f;
+                                    tmc->meshInstance.SetTransform(tmc->transform);
+                                }
+                            }
                             Occupy(bestX, bestY, bestFpW, bestFpH);
                             if (tent) ++spawned;
                             if (bestPath >= 0)
@@ -2622,15 +3134,14 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     // This block used to justify itself with "all three are acquired only through tools
     // that are still unported (drag-area for the crop field, placement for the two
     // lodges)". That is NO LONGER TRUE and was corrected 2026-09-06 (exe-closeout lane
-    // A). Both tools are fully ported and both are wired into the live tool-mode tree,
-    // which is default-on via BANISHED_LIVE_TOOLS:
+    // A). Both tools are fully ported and both are wired into the live tool-mode tree:
     //   CropField.rsc        declares `createdrag`  -> CreateDragDescription
     //                          -> DragPlacementTool   (src/game/Player/dragplacementtool.cpp)
     //   HunterLodge.rsc      declares a CreatePlacedDescription
     //   GathererShelter.rsc  declares a CreatePlacedDescription
     //                          -> PlacementTool       (src/game/Player/placementtool.cpp)
     // The nodes are inserted by PlayerToolManager::Startup (0x140101ee0,
-    // Game/gameupdateloop.cpp, D.4 DRAW), which Toolbar_ShowGroup_Impl
+    // Dialog/entityui.cpp, D.4 DRAW), which PlayerToolManager::SelectTool
     // walks to pick the tool for a clicked template. So the player CAN place all three
     // through the real tool path.
     //
@@ -2647,9 +3158,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     //
     // Crop field is a ControllerComponent area like the orchard; hunter lodge and
     // gatherer shelter are ResourceProduceComponent buildings sharing the state
-    // machine in resourceproducecomponent_states.cpp. Pair these with
-    // BANISHED_LIVE_HUNTING / BANISHED_LIVE_GATHERER (and BANISHED_LIVE_CROPFIELD)
-    // — spawning the building alone leaves the component inert.
+    // machine in resourceproducecomponent_states.cpp.
     //
     // Value: 1/on = template-default footprint, "WxH" (e.g. "10x8") overrides.
     // Test-only, opt-in, NOT in the default-on table; byte-unchanged when unset.
@@ -2666,14 +3175,15 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             ComponentDescription* tmpl = ResolveTemplateByPath(tmplPath);
             int w = 0, h = 0;
             if (const char* xpos = std::strchr(ev, 'x')) {      // "WxH" size override
-                w = std::atoi(ev); h = std::atoi(xpos + 1);
+                w = ClampedAtoi(ev);
+                h = ClampedAtoi(xpos + 1);
             }
             if (tmpl && (w <= 0 || h <= 0)) {
                 const CreatePlacedDescription* cpd =
                     FindDescriptionOnTemplate<CreatePlacedDescription>(tmpl, CreatePlacedDescription::TypeId());
                 if (cpd) {
-                    w = cpd->_i44;
-                    h = cpd->_i48;
+                    w = cpd->_width;
+                    h = cpd->_height;
                 }
                 // Drag-created areas (the crop field) carry a CreateDragDescription
                 // instead, so there is no authored footprint to read — hence the
@@ -2818,15 +3328,16 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                 ComponentDescription* htmpl = ResolveTemplateByPath("Template\\HunterLodge.rsc");
                 int hw = 0, hh = 0;
                 if (const char* xpos = std::strchr(he, 'x')) {   // "WxH" size override
-                    hw = std::atoi(he); hh = std::atoi(xpos + 1);
+                    hw = ClampedAtoi(he);
+                    hh = ClampedAtoi(xpos + 1);
                 }
                 int hRadius = 0;
                 if (htmpl) {
                     if (hw <= 0 || hh <= 0) {
                         if (const CreatePlacedDescription* cpd = FindDescriptionOnTemplate<CreatePlacedDescription>(
                                 htmpl, CreatePlacedDescription::TypeId())) {
-                            hw = cpd->_i44;
-                            hh = cpd->_i48;
+                            hw = cpd->_width;
+                            hh = cpd->_height;
                         }
                         if (hw <= 0 || hh <= 0) { hw = 8; hh = 8; }
                     }
@@ -2872,7 +3383,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                 ComponentDescription* gtmpl = ResolveTemplateByPath("Template\\GathererShelter.rsc");
                 int gw_ = 0, gh_ = 0;
                 if (const char* xpos = std::strchr(ge, 'x')) {
-                    gw_ = std::atoi(ge); gh_ = std::atoi(xpos + 1);
+                    gw_ = ClampedAtoi(ge);
+                    gh_ = ClampedAtoi(xpos + 1);
                 }
                 ComponentDescription** acceptList = nullptr;   // HerbalistDescription::_herbs
                 int acceptN = 0, gRadius = 0;
@@ -2881,8 +3393,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                         const CreatePlacedDescription* cpd = FindDescriptionOnTemplate<CreatePlacedDescription>(
                             gtmpl, CreatePlacedDescription::TypeId());
                         if (cpd) {
-                            gw_ = cpd->_i44;
-                            gh_ = cpd->_i48;
+                            gw_ = cpd->_width;
+                            gh_ = cpd->_height;
                         }
                         if (gw_ <= 0 || gh_ <= 0) { gw_ = 8; gh_ = 8; }
                     }
@@ -3050,10 +3562,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     // terrain mask (desc+0x2c). Drop it inland and the rate is 0 — a false negative
     // that says nothing about whether the port is right.
     //
-    // The trading-post block above seeds from the river POLYLINES, which is no use
-    // here: standalone worldgen never populates worldGeom+0x1e0 (measured — all
-    // entries {pts=NULL,n=0}), which is why that block has a cluster-centre fallback.
-    // So this searches the TERRAIN directly, scoring candidate tiles by exactly the
+    // The trading-post block above seeds from the river POLYLINES (worldGeom+0x1e0).
+    // This block searches the TERRAIN directly, scoring candidate tiles by exactly the
     // predicate slot 21 will later evaluate. That makes the harness agree with the
     // thing under test by construction instead of by luck.
     {
@@ -3062,7 +3572,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
             ComponentDescription* ftmpl = ResolveTemplateByPath("Template\\FishermansDock.rsc");
             int fw = 0, fh = 0;
             if (const char* xpos = std::strchr(fe, 'x')) {
-                fw = std::atoi(fe); fh = std::atoi(xpos + 1);
+                fw = ClampedAtoi(fe);
+                fh = ClampedAtoi(xpos + 1);
             }
             uint32_t mask = 0;
             int radius = 0;
@@ -3078,14 +3589,14 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                     FindDescriptionOnTemplate<CreatePlacedDescription>(ftmpl, CreatePlacedDescription::TypeId());
                 if (cpd) {
                     if (fw <= 0 || fh <= 0) {
-                        fw = cpd->_i44;
-                        fh = cpd->_i48;
+                        fw = cpd->_width;
+                        fh = cpd->_height;
                     }
                     // `_footprintRotation` sits at +0x40, immediately before _width
                     // (+0x44) and _height (+0x48) — measured from the live description
                     // (the retail exe carries no resource field names to look it up by).
                     // FishermansDock.rsc sets it to 180.
-                    const int rv = cpd->_i40;
+                    const int rv = cpd->_footprintRotation;
                     if (rv == 90 || rv == 180 || rv == 270) fdockRot = rv;
                 }
                 if (fw <= 0 || fh <= 0) { fw = 8; fh = 8; }
@@ -3157,14 +3668,15 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                         bool footprintDry = true;
                         for (int yy = ty; yy < ty + fh && footprintDry; ++yy)
                             for (int xx = tx; xx < tx + fw; ++xx) {
-                                const uint8_t t = grid[static_cast<size_t>(yy * width + xx)].terrainType;
+                                const uint8_t t =
+                                    static_cast<uint8_t>(grid[static_cast<size_t>(yy * width + xx)].terrainType);
                                 if ((mask >> (t & 0x1f)) & 1) { footprintDry = false; break; }
                             }
                         if (!footprintDry) continue;
                         ++candidates;
 
                         // Reachable from town, or the worker can never stand on it.
-                        if (!ST_CanPathTo(mapObj, 0xe1f,
+                        if (!ST_CanPathTo(mapObj, PathBits::Walk,
                                        (uint32_t)((ty + fh / 2) * width + (tx + fw / 2)),
                                        townCell)) {
                             ++unreachable;
@@ -3179,7 +3691,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
                                 if (dx * dx + dy * dy > radius * radius) continue;
                                 const int x = cx + dx, y = cy + dy;
                                 if (x < 0 || y < 0 || x >= width || y >= width) continue;
-                                const uint8_t t = grid[static_cast<size_t>(y * width + x)].terrainType;
+                                const uint8_t t =
+                                    static_cast<uint8_t>(grid[static_cast<size_t>(y * width + x)].terrainType);
                                 if ((mask >> (t & 0x1f)) & 1) ++score;
                             }
                         if (score == 0) continue;
@@ -3223,7 +3736,7 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
     // (BANISHED_SHOWROOM shares its siting.)
     if (StressHarness_Enabled() || Showroom_Enabled()) {
         const int cx = (bbX0 + bbX1) / 2, cy = (bbY0 + bbY1) / 2;
-        spawned += StartTown_StressSpawnStructures(game, cx, cy);
+        spawned += StartTown_StressSpawnStructures(startConfig, game, cx, cy);
     }
 
     return spawned;
@@ -3237,8 +3750,8 @@ static int StartTown_SpawnStructures(MapGenerator* startConfig, EntityList* enti
 // DEFERRED SPAWN note above StartTown_SpawnStructures for why this cannot run at
 // world-build time.
 //
-// The scorer is the [HuntScan] slot walk from huntanimal.cpp, reused verbatim: it
-// reads the SAME character spatial-hash manager the hunt's proximity query walks
+// The scorer reads the SAME character spatial-hash manager the hunt's proximity query
+// (CharacterGrid::QueryNearestCharacter, huntanimal.cpp) walks
 // (gw+0x88; +0x10 slot array, stride 0x18 of {IBP, next+prev, cellIdx}, +0x18 count),
 // resolves each slot's CharacterComponent, and applies the SAME component-type test
 // (owner at +0x10, component array +0x30 / count +0x38, identity via vtable slot
@@ -3391,7 +3904,7 @@ extern "C" void StartTown_DeferredSpawn_Tick(int frameNum) {
                 ++candidates;
 
                 const int cell = (ty + h / 2) * mapW + (tx + w / 2);
-                if (!ST_CanPathTo(game, 0xe1f,
+                if (!ST_CanPathTo(game, PathBits::Walk,
                                             (uint32_t)cell, townCell)) {
                     ++unreachable;
                     continue;
@@ -3449,7 +3962,7 @@ extern "C" void StartTown_DeferredSpawn_Tick(int frameNum) {
                     if (ST_ClashesWithStartTown(tx, ty, w, h)) continue;
                     if (!ST_SiteIsWorkable(tx, ty, w, h)) continue;
                     const int fcell = (ty + h / 2) * mapW + (tx + w / 2);
-                    if (!ST_CanPathTo(game, 0xe1f,
+                    if (!ST_CanPathTo(game, PathBits::Walk,
                                                 (uint32_t)fcell, townCell)) continue;
                     bestX = tx; bestY = ty; bestScore = 0; found = true;
                 }
@@ -3531,8 +4044,8 @@ extern "C" ComponentDescription* StartTown_ResolveTemplateByPath(const char* pat
 //
 // OnAdd is a plain append (no dedup), so the citizen pass keeps a once-guard.
 //
-// [2026-07-26] OnAdd is now ALSO reachable the retail way: CitizenComponent's vtable
-// slot 6 (+0x30) is wired under BANISHED_LIVE_CITIZEN_ONADD, so any citizen that goes
+// OnAdd is ALSO reachable the retail way: CitizenComponent's vtable
+// slot 6 (+0x30) is wired, so any citizen that goes
 // through EntityList::RegisterEntity registers itself. Since OnAdd is a plain append
 // with no dedup, this pass would double-count anyone the broadcast already added — so
 // it now checks the list first. 24 entries, once per run; the scan is free.
@@ -3568,10 +4081,10 @@ static void StartTown_RegisterTownCitizens() {
     fflush(stderr);
 }
 
-// Houses: registration into townMgr+0x20 is now RETAIL-DRIVEN. The stamped SM
-// pendingState=2 (see the +0x52 stamp in StartTown_SpawnStructures) makes the
-// first StateMachine::Tick run the ResidenceComponent state-2 Enter — the
-// helper_9de0 append (ResidenceComponent_EnterBuilt in residencecomponent.cpp).
+// Houses: registration into townMgr+0x20 is RETAIL-DRIVEN. The state machine entering
+// state 2 inside RegisterEntity's instant-build bracket (see StartTown_SpawnStructures)
+// runs the ResidenceComponent state-2 Enter — the
+// helper_9de0 append (ResidenceComponent::EnterBuilt in residencecomponent.cpp).
 // The former StartTown_RegisterTownResidences manual append was removed: with
 // the real state table wired it would double-register every founding house.
 
@@ -3581,20 +4094,17 @@ static void StartTown_RegisterTownCitizens() {
 //
 // Retail's per-citizen init FUN_140117080 sets CitizenComponent+0x1f0 =
 // ProfessionList(gw+0xb0)+0x30 (the default Laborer Profession*) for every adult
-// colonist. That initializer is guarded off in standalone, so +0x1f0 stays 0 and the
-// citizen info panel's Job line reads a null profession -> renders blank. This pass
-// reproduces just the laborer seed for the founding colonists WITHOUT the forester-
-// employment gating.
+// colonist; StartTown_SpawnColonistRetail (founding_spawn.cpp) runs it. This pass
+// seeds the Laborer on any adult in the live citizen list still at +0x1f0 == 0.
 // Children keep +0x1f0 == 0 (their panel branch uses ProfessionList+0x40 "Student").
-// Idempotent (sets only when +0x1f0 == 0), so it composes with EmployForesters' own
-// seed. Depends on the founding-housing pass having collected g_foundingCitizens and on
-// ProfessionList (gw+0xb0) being live (LoadProfessionList_Step2, default-on). Build-time
+// Idempotent (sets only when +0x1f0 == 0). Walks the live citizen list (see below) and
+// depends on ProfessionList (gw+0xb0) being live (LoadProfessionList_Step2). Build-time
 // pass that reproduces what retail runs at runtime in FUN_140117080.
 static void StartTown_SeedLaborerProfessions() {
     if (GameUpdateLoop::_singleton == nullptr) return;
     ProfessionList* profList = GameUpdateLoop::_singleton->m_professionList;
     if (!profList) return;
-    Profession* laborerKey = profList->field_0x30;
+    Profession* laborerKey = profList->laborerProfession;
     if (!laborerKey) {
         fprintf(stderr, "[startTown::laborer] ProfessionList+0x30 (default profession) null "
                 "— Profession.rsc not live; Job line stays blank\n"); fflush(stderr);
@@ -3656,17 +4166,9 @@ static void StartTown_SeedLaborerProfessions() {
 // model variant + world transform, education, housing assignment, movement
 // speed, AnimalComponent animation state.
 //
-// That init dereferences the CitizenComponent's real sub-objects (owner entity
-// IBP +0x10, AnimalComponent IBP +0x278, CitizenDescription +0x288, housing
-// +0x1f0/+0x248) — all ZEROED on our inert components (Foundation D/E) — and
-// calls a chain of exe helpers (Entity_ClearPathQueue, FUN_1401253d0,
-// FUN_140003870, FUN_1400a4c60, CitizenComponent_Setup{Young,Elder},
-// CitizenComponent_AssignHousing, AnimalComponent_impl_a1f0) that are NULL in
-// standalone. So the init block — and the spouse/child linking, which walks the
-// same CitizenComponent fields — is GUARDED OFF, exactly like the structures'
-// render transform. The citizen entities still exist in the world with their
-// full (inert) component sets; animating them needs a real CitizenComponent
-// (the "Foundation F"-class gate, shared with visible buildings).
+// The port of that spawn (sub_1040, which runs FUN_140117080) is
+// StartTown_SpawnColonistRetail in founding_spawn.cpp; the spouse / child linking is
+// done in StartTown_SpawnCitizens.
 //
 // Type ids confirmed via RegisterType DATA xrefs: CitizenComponent = 1401c7158,
 // CitizenDescription = 1401c7190 (the "CitizenAI" naming on the exe helpers is a
@@ -3678,23 +4180,15 @@ static constexpr int FAMILY_ARR     = 0x60;    // startConfig+0x60 = family arra
 static constexpr int FAMILY_CNT     = 0x68;    // startConfig+0x68 = family count
 static constexpr int FAMILY_STRIDE  = 8;       // {bool _educated@+0, int _maxChildCount@+4}
 
-// ---- Citizen carry-storage capacity init (BANISHED_LIVE_CITIZEN_CARRY) ----------
+// ---- Citizen carry-storage capacity check ---------------------------------------
 // A citizen's carry StorageComponent has a valid StorageDescription (maxPerSlot +0x24
-// = 100, not area-based) but its capacity (+0x38) stays 0 in standalone: the component's
-// OnAdded/Draw slot (StorageComponent_Draw 0x14012c640, which sets +0x38 = maxPerSlot *
-// tileArea) never runs for citizens (inert in SA). With capacity 0 a citizen can carry
-// nothing, so every haul aborts — GatherRawMaterials::Execute recomputes remaining=0 and
-// replans, and no construction (or general economy) hauling ever completes. Run the
-// faithful Draw setup once at spawn. The carry storage is located exactly as
-// GatherRawMaterials does (Entity_FindComponent_Storage 0x140006270 on entity+0x10).
-// Gated default-OFF (A/B); fold into SA_LIVE_ENV once verified.
-//
-// STANDS DOWN when BANISHED_LIVE_STORAGE_ONADDED wires StorageComponent's real slot 6
-// (storagecomponent.cpp): that runs for EVERY entity at RegisterEntity time, including
-// citizens born after world start, which these four founding-colonist call sites never
-// covered. It still runs as a VERIFIER in that mode — it reads the capacity the slot
-// left behind and logs it instead of calling Draw again, so "the slot ran" is an
-// observed outcome rather than an assumption.
+// = 100, not area-based); its capacity (+0x38) is set by StorageComponent's slot 6
+// (StorageComponent::OnAdded 0x14012c640, storagecomponent.cpp: +0x38 = maxPerSlot *
+// tileArea), which runs for every entity at RegisterEntity time. With capacity 0 a
+// citizen can carry nothing, so every haul aborts — GatherRawMaterials::Execute
+// recomputes remaining=0 and replans. This is a VERIFIER for the three founding-colonist
+// call sites: it reads the capacity the slot left behind and logs it when it is still 0,
+// so "the slot ran" is an observed outcome rather than an assumption.
 static void CitizenCarryStorageInit(ComponentEntity* ent) {
     if (!ent) return;
 
@@ -3736,7 +4230,7 @@ extern "C" ComponentEntity* StartTown_SpawnColonistRetail(MapGenerator* startCon
 // ring (host +0x260 head, member +0x268/+0x270 links, member +0x258 host back-ref).
 // Ported as CitizenComponent::AddChild (0x1401168a0), called by name.
 
-// ---- Founding-family housing (BANISHED_LIVE_HOUSING) ------------------------
+// ---- Founding-family housing ------------------------------------------------
 // Vanilla has NO dedicated founding-family→house placement: the founding spawner
 // (CitizenComponent_impl_0dd0) only spawns + spouse/child-links citizens, and houses
 // are assigned per-tick by CitizenComponent::Update via the townMgr+0x100
@@ -3747,8 +4241,8 @@ extern "C" ComponentEntity* StartTown_SpawnColonistRetail(MapGenerator* startCon
 // correctly return 0.
 //
 // As a self-contained founding placement we pair each founding family with one spawned
-// WoodHouse (captured at ResidenceComponent::OnCreate, see g_foundingHouseIBPs — townMgr+0x20
-// itself is never populated in standalone) and make each member a RESIDENT of that house.
+// WoodHouse (captured by StartTown_RunOnCreatePass, see g_foundingHouseIBPs; the pairing is
+// independent of townMgr+0x20) and make each member a RESIDENT of that house.
 //
 // CORRECTED field semantics (the two exe assigner names are INVERTED vs effect — verified
 // from the faithful citizen-panel button port + the retail housing solver FUN_1400d62a0):
@@ -3766,7 +4260,7 @@ extern "C" ComponentEntity* StartTown_SpawnColonistRetail(MapGenerator* startCon
 // sets +0x238 = home, rosters into c7cf0 slot[0], and leaves +0x248 = 0 so the Profession
 // button correctly greys out. The occupied-house mesh visual (residence a710 model-notify
 // 2b70 = an empty no-op even in retail; AmbientEmitter smoke = inert in standalone) is a
-// separate rendering follow-up. Requires BANISHED_LIVE_RESIDENCE (else no houses are captured).
+// separate rendering follow-up.
 
 // Ensure the house's ResidenceComponent (c7cf0) resident-roster array (+0x50/+0x58) is
 // allocated. Retail sizes it in ResidenceComponent::Serialize/Slot14 (0x14012a120):
@@ -3817,11 +4311,8 @@ static void StartTown_AssignFoundingHousing(const std::vector<std::vector<Compon
                 tidResidence); fflush(stderr); return;
     }
 
-    // Defensive: keep any incidental WorkPlaceComponent attach in roster-only mode during the
-    // build (the residence path AssignWorkplace->a710 does no Scene op, but a family member's
-    // stale +0x248 detach could route through the c80e0 path — see g_wpcRosterOnly).
-    bool prevRosterOnly = g_wpcRosterOnly;
-    g_wpcRosterOnly = true;
+    // No roster-only hold (review F-088): SetHome (0x1401163d0) touches only the residence
+    // rosters, never WorkPlaceComponent::Attach / Detach, so there is nothing to hold.
     for (size_t f = 0; f < families.size() && f < g_foundingHouseIBPs.size(); ++f) {
         ComponentEntity* houseIBP = g_foundingHouseIBPs[f];
         if (houseIBP == nullptr) continue;
@@ -3829,7 +4320,7 @@ static void StartTown_AssignFoundingHousing(const std::vector<std::vector<Compon
         // Locate the house's ResidenceComponent (c7cf0) — the RESIDENT roster the faithful
         // residence assigner (AssignWorkplace 0x1401163d0 -> a710) appends into. Its slot
         // array (+0x50) is sized to the residence capacity by ResidenceComponent::Serialize
-        // during spawn (BANISHED_LIVE_RESIDENCE). Guard against an un-serialized roster
+        // during spawn. Guard against an un-serialized roster
         // (null slot-array base / zero slots) so a710's Roster(+0x50)[0] can't deref null.
         ResidenceComponent* resComp =
             FindComponentOnEntity<ResidenceComponent>(houseIBP, tidResidence);
@@ -3856,7 +4347,7 @@ static void StartTown_AssignFoundingHousing(const std::vector<std::vector<Compon
         for (ComponentEntity* ent : families[f]) {
             CitizenComponent* citComp = FindComponentOnEntity<CitizenComponent>(ent, tidCitizen);
             if (!citComp) continue;
-            g_foundingCitizens.push_back(citComp);   // Phase 4: source for the employ pass
+            g_foundingCitizens.push_back(citComp);   // source for StartTown_RegisterTownCitizens
             // Faithful residence assignment — the retail housing solver FUN_1400d62a0 calls
             // AssignWorkplace(citizen, houseOwnerEntityIBP, 0). It (a) sets CitizenComponent
             // +0x238 = home and (b) rosters the citizen into the house's ResidenceComponent
@@ -3906,7 +4397,6 @@ static void StartTown_AssignFoundingHousing(const std::vector<std::vector<Compon
                     misfiled);
         }
     }
-    g_wpcRosterOnly = prevRosterOnly;   // restore
 }
 
 // Drive the deferred occupied-house visuals once the scene is live. Called every
@@ -3934,213 +4424,13 @@ extern "C" void StartTown_ApplyPendingOccupiedVisuals(int frameNum) {
     fflush(stderr);
 }
 
-// ---- Founding-house household food inventory (BANISHED_LIVE_HOUSING) -----------------------
-// Seed edible food into each founding WoodHouse's plain StorageComponent (c7e78), using
-// AddItem FUN_14012d000 (append/increment a storage slot at comp+0x28; no Scene op,
-// build-time safe). MUST run AFTER StartTown_SeedStartingResources so the town raw-material
-// TEMPLATE pool (townMgr+0x110) — the same edible templates the barn seeder uses — is
-// populated. Gated on BANISHED_LIVE_HOUSING.
-//
-// The StorageComponent is the ONE household container (exe-faithful): the eat loop,
-// Storage_GetResourceCount (0x14012a9d0 — walks owner→c7e78 via finder 0x140006270),
-// the residence heat tick's firewood burn, and CitizenComp_HasSufficientResources
-// (0x1401156e0, whose GetResourceCount sums the EDIBLE units here) all read it.
-// HasSufficientResources compares `occupiedRows * residentsInSlot * (int)(CitizenDesc+0xc4)`
-// against that sum, so we seed `residents * factor` + margin per house — otherwise it
-// returns "insufficient" and spams GatherResources(id6).
-//
-// [MISPORT FIX 2026-07-19] This used to ALSO AddItem into the ResidenceComponent's +0x28
-// ("home-food reserve") — a misreading: the exe residence has NO own storage; +0x28 is its
-// controller STATE NODE. That write only "worked" while the node was absent (inert
-// factory); with the real residence state table wired (heat-tick bring-up) AddItem would
-// grow/free the node vtable as if it were a slot array → Runtime FreeLocked crash.
-static void StartTown_SeedHouseInventory(int unitsPerHouse) {
-    if (g_foundingHouseIBPs.empty()) return;
-    CitizenBehavior* townMgr = nullptr;
-    if (GameUpdateLoop::_singleton != nullptr)
-        townMgr = GameUpdateLoop::_singleton->m_citizenList;
-    if (!townMgr) return;
-
-    // AddItem: StorageAdd (0x14012d000), called by name.
-
-    // Pick an edible raw-material template (RawMaterialDescription+0x5c & 0x20 = edible)
-    // from the town template pool (townMgr+0x110 base / +0x118 count).
-    uint32_t tidRawMat = RawMaterialDescription::TypeId();
-    int tmplCount = townMgr->field_0x110._size;
-    ComponentDescription** tmplArr = townMgr->field_0x110._data;
-    ComponentDescription* foodTmpl = nullptr;
-    uint32_t foodFlags = 0;
-    // [STAND-IN, NOT THE FIX] Firewood. The residence heat tick (0x140129970) pins the
-    // warmth need (+0x48) at 0 while the outdoor temperature is above desc+0xF4 and lets
-    // it climb once winter arrives, killing at 20 — and it can only hold it down by
-    // BURNING fuel out of the house's own StorageComponent. Standalone has no producer of
-    // any kind, so every soak ends the same way: the whole population dies within ~2000
-    // frames of the first winter (~frame 16000 at FORCE_SPEED=10, seed 12345), which caps
-    // every measurable rate at one pre-winter season. Seeding fuel next to the food seed
-    // buys the soak time to measure birth/marriage rates; it is NOT the winter fixed. The
-    // real fix is a woodcutter producing fuel plus the haul into house storage — the same
-    // "missing woodcutter economy" already noted against residence heating.
-    ComponentDescription* fuelTmpl = nullptr;
-    uint32_t fuelFlags = 0;
-    // Per-unit VOLUME of each material (RawMaterialDescription+0x48). A house's
-    // StorageComponent capacity (+0x38) is a single volume budget shared by every
-    // material, so the seeds below have to be measured in volume, not units — see the
-    // capacity clamp in the per-house loop.
-    int foodVol = 1, fuelVol = 1;
-    for (int t = 0; t < tmplCount && (foodTmpl == nullptr || fuelTmpl == nullptr); ++t) {
-        ComponentDescription* tmpl = tmplArr ? tmplArr[t] : nullptr;
-        const RawMaterialDescription* desc =
-            tmpl ? FindDescriptionOnTemplate<RawMaterialDescription>(tmpl, tidRawMat) : nullptr;
-        if (!desc) continue;
-        uint32_t flags = desc->_flags;
-        if (foodTmpl == nullptr && (flags & 0x20)) { foodTmpl = tmpl; foodFlags = flags; foodVol = desc->_weight; }   // edible  (bit 5)
-        if (fuelTmpl == nullptr && (flags & 0x40)) { fuelTmpl = tmpl; fuelFlags = flags; fuelVol = desc->_weight; }   // fuel    (bit 6)
-    }
-    if (foodTmpl == nullptr) {
-        fprintf(stderr, "[startTown::housing] no edible raw-material template (templates=%d) — no house food\n", tmplCount);
-        fflush(stderr); return;
-    }
-
-    uint32_t tidStorage = StorageComponent::TypeId();                 // 0x1401c7e78
-    uint32_t tidResidence = ResidenceComponent::TypeId();             // 0x1401c7cf0
-    // Storage_GetResourceCount (0x14012a9d0, CitizenComp_Storage_GetResourceCount) — for
-    // the home-food read-back verification.
-    // Firewood stand-in size. Deliberately generous: the point is to take the first
-    // winter OUT of the measurement, not to model a fuel economy.
-    const int kSeedFuelPerHouse = 400;
-    int seeded = 0, fuelSeeded = 0;
-    for (ComponentEntity* houseIBP : g_foundingHouseIBPs) {
-        if (!houseIBP) continue;
-
-        // Per-house need: `residents * (int)(CitizenDescription+0xc4)` + margin — the
-        // HasSufficientResources threshold. Resident slots at rescomp+0x50/+0x58 (the
-        // state node at +0x28 is NOT touched).
-        ResidenceComponent* rescomp = FindComponentOnEntity<ResidenceComponent>(houseIBP, tidResidence);
-        int residents = 0, reqInt = 0;
-        if (rescomp) {
-            const ResidenceComponent::Family* slotArr = rescomp->residentSlots._data;
-            residents = slotArr ? slotArr[0]._size : 0;   // slot[0].count
-            if (slotArr) {
-                const Object::InternalPtr<CitizenComponent>* slot0data = slotArr[0]._data;   // slot[0].data
-                const CitizenComponent* resident = slot0data ? slot0data[0].Get() : nullptr;      // data[0]
-                const CitizenDescription* cd = resident ? resident->description : nullptr;   // CitizenDescription
-                if (cd) reqInt = (int)cd->_fc4;
-            }
-        }
-        int threshold = residents * reqInt;
-        int seedN = threshold + (residents > 0 ? residents : 0);  // strictly exceed the threshold
-        if (seedN < unitsPerHouse) seedN = unitsPerHouse;
-        if (seedN < 8) seedN = 8;                                 // minimum visible reserve
-        // [SOAK KNOB] The default seed is deliberately "just above the HasSufficientResources
-        // threshold" so the citizens do not spam GatherResources(id6) — which is the right
-        // default, but it is also only ~130 units and a long run eats it. Once the firewood
-        // stand-in stopped the cold death, STARVATION became the new wall: a 2026-07-26 soak
-        // (seed 12345, FORCE_SPEED=40) held warmth at ~0 and still went 24 -> 3 citizens
-        // between frames 6000 and 9000 on hunger alone. Raise this floor to push the food
-        // economy out of the measurement window the same way the firewood stand-in does
-        // for fuel. Neither is a fix; both are missing producers.
-        if (seedN > 20000) seedN = 20000;                         // sanity clamp
-
-        // Seed the ONE household container (StorageComponent c7e78). Faithful accept gate
-        // (StorageComponent_helper_c560): the storage flag mask (+0x3c) must intersect the
-        // material's flags (+0x5c).
-        StorageComponent* sc = FindComponentOnEntity<StorageComponent>(houseIBP, tidStorage);
-        if (!sc) continue;
-        uint32_t mask = sc->rawMaterialFlags;
-        if ((mask & foodFlags) == 0) {
-            fprintf(stderr, "[startTown::housing] house storage=%p mask=0x%x rejects edible "
-                    "0x%x — no food seed\n", sc, mask, foodFlags);
-            fflush(stderr);
-            continue;
-        }
-        // ── Capacity clamp (2026-07-26) ────────────────────────────────────────────
-        // A house's StorageComponent has ONE volume budget (+0x38, 1000 on the start
-        // house) shared by every material, and AddItem does NOT enforce it — it only
-        // checks the accept mask. So a generous stand-in seed silently overfills the
-        // house, and then StorageComponent::CanAdd (0x14012cd80) refuses EVERY later
-        // delivery, because its test is `unitVol*qty + QueryCount <= capacity`.
-        //
-        // That is not a hypothetical: BANISHED_SEED_FOOD=8000 put 8000 volume into a
-        // 1000-volume house, so every firewood haul was refused at the door and bounced
-        // back to the barn it came from — a closed loop that looked exactly like "the
-        // haul never runs". Clamp the seed to the real budget, keep one carry-load of
-        // headroom free so a delivery can always land, and say so when we clamp.
-        const int cap = sc->capacity;
-        const int carryLoad = 100;   // Gather2's per-trip budget (townCap/citCap = 100)
-        // FOOD FIRST (verified 2026-07-31: food lands at the default fuel settings, zero
-        // CLAMPED lines, house packs 998/1000).
-        //
-        // Reservation-ordering defect (found 2026-07-31): this budget reserves the full
-        // REQUESTED fuel volume (kSeedFuelPerHouse * fuelVol = 400*4 = 1600), but the fuel
-        // clamp below then runs SECOND and reduces fuel to whatever food left. So food
-        // reserves against ~700 volume of fuel that never lands, and with the default fuel
-        // seed `cap - fuelVolume - carryLoad` goes negative => maxFoodUnits == 0. Every
-        // house starts with ZERO food, on pure defaults, and the town starves.
-        //
-        //
-        // Since the fuel clamp already takes the remainder, dropping the fuel-volume
-        // subtraction IS the fix.
-        int foodBudget = cap - carryLoad;
-        if (foodBudget < 0) foodBudget = 0;
-        const int maxFoodUnits = foodBudget / (foodVol > 0 ? foodVol : 1);
-        // [WGPAR] the per-house budget / clamp lines are folded into the summary.
-        if (seedN > maxFoodUnits) {
-            ++g_stDiag.foodClamped;
-            seedN = maxFoodUnits;
-        }
-
-        if (seedN > 0) sc->AddItem(foodTmpl, seedN);   // 0x14012d000
-        ++seeded;
-
-        // Firewood stand-in (see the note at the template pick). The heat tick burns one
-        // unit per burn interval per house, so this is a season count, not a per-resident
-        // one; the same storage accept gate applies (mask +0x3c vs material flags +0x5c).
-        if (fuelTmpl != nullptr && (mask & fuelFlags) != 0) {
-            // Same volume budget as the food seed above — clamp against what is left.
-            int fuelUnits = kSeedFuelPerHouse;
-            const int freeVol = cap - seedN * (foodVol > 0 ? foodVol : 1) - carryLoad;
-            const int maxFuelUnits = (freeVol > 0 ? freeVol : 0) / (fuelVol > 0 ? fuelVol : 1);
-            if (fuelUnits > maxFuelUnits) {
-                ++g_stDiag.fuelClamped;   // [WGPAR] folded into the summary line
-                fuelUnits = maxFuelUnits;
-            }
-            if (fuelUnits > 0) {
-                sc->AddItem(fuelTmpl, fuelUnits);   // 0x14012d000
-                ++fuelSeeded;
-            }
-        }
-        // Verify through the exe-faithful read path: GetResourceCount(rescomp) walks
-        // owner→StorageComponent and sums the edible units we just added.
-        int have = rescomp ? rescomp->GetFoodCount() : -1;
-        // [WGPAR] the per-house line prints only on the anomaly; the rest is tallied.
-        if (have >= threshold) {
-            ++g_stDiag.foodSeedSufficient;
-        } else {
-            fprintf(stderr, "[startTown::housing] house food(c7e78): storage=%p residents=%d "
-                    "reqPerResident=%d threshold=%d seeded=%d -> GetResourceCount(res)=%d "
-                    "(WARN: still insufficient)\n",
-                    sc, residents, reqInt, threshold, seedN, have);
-        }
-    }
-    fprintf(stderr, "[startTown::housing] seeded food into %d/%zu houses (%d units each, "
-            "edibleTmpl=%p flags=0x%x)\n",
-            seeded, g_foundingHouseIBPs.size(), unitsPerHouse,
-            static_cast<void*>(foodTmpl), foodFlags);
-    fprintf(stderr, "[startTown::housing] seeded FIREWOOD STAND-IN into %d/%zu houses "
-            "(%d units each, fuelTmpl=%p flags=0x%x)%s\n",
-            fuelSeeded, g_foundingHouseIBPs.size(), kSeedFuelPerHouse,
-            static_cast<void*>(fuelTmpl), fuelFlags,
-            fuelTmpl == nullptr ? "  <-- NO fuel raw-material template found (bit 6)" : "");
-    fflush(stderr);
-}
-
 // CitizenComponent_impl_0dd0 — spawn the founding families. `game` (Game+0x0 =
 // map dim) and the start-town spawn tile (spawnX, spawnY) give the town-centre
 // world position the colonists are jittered around (citizen Foundation-F).
 static int StartTown_SpawnCitizens(MapGenerator* startConfig, EntityList* entityList,
                                    Map* game, int spawnX, int spawnY) {
-    const int famCount  = startConfig->families._size;   // read as int32 (Serialize int&)
-    MapGenerator::InitialFamily* families = startConfig->families._data;
+    const int famCount  = startConfig->citizens._size;   // read as int32 (Serialize int&)
+    MapGenerator::InitialFamily* families = startConfig->citizens._data;
     if (famCount <= 0 || !families) return 0;
     // Town-centre world position (same tile->world mapping as the camera) +
     // founding-family spawn jitter radius (startConfig+0x40). FUN_1400a3300 found
@@ -4151,7 +4441,7 @@ static int StartTown_SpawnCitizens(MapGenerator* startConfig, EntityList* entity
 
     // Resolve the shared citizen template once (ExternalRef at startConfig+0x48,
     // same {name,gen,template} layout the pool entries use).
-    ComponentDescription* citizenTemplate = StartTown_ResolveTemplate(&startConfig->templateRef);
+    ComponentDescription* citizenTemplate = StartTown_ResolveTemplate(&startConfig->citizen);
     if (!citizenTemplate) {
         fprintf(stderr, "[startTown::citizen] citizen template unresolved\n");
         fflush(stderr);
@@ -4159,16 +4449,13 @@ static int StartTown_SpawnCitizens(MapGenerator* startConfig, EntityList* entity
     }
 
     // Child count uses the world RNG (g_pGameWorldSingleton+0xd8), as the original
-    // does. The exact sequence already diverges from vanilla (we skip the many
-    // RandFloat/RandFloatTol draws inside the deferred init), so this only needs
-    // to produce a plausible population.
+    // does.
     System::Random* rng = nullptr;
     if (GameUpdateLoop::_singleton != nullptr)
         rng = GameUpdateLoop::_singleton->m_random;
 
     // Collect each family's spawned citizen entities so the founding-housing pass
-    // (below) can pair family f with one registered WoodHouse. Only used when
-    // BANISHED_LIVE_HOUSING is set; otherwise the vector is simply discarded.
+    // (below) can pair family f with one registered WoodHouse.
     std::vector<std::vector<ComponentEntity*>> famEntities;
 
     // Kid gender alternates across the whole spawn (retail's `bVar12`), persisting
@@ -4236,7 +4523,7 @@ static int StartTown_SpawnCitizens(MapGenerator* startConfig, EntityList* entity
             if (ComponentEntity* a = StartTown_SpawnColonistRetail(startConfig, citizenTemplate, entityList,
                                                         base, ageA, '\0', (char)educated, &adultA)) {
                 ++spawned; fe.push_back(a);
-                CitizenCarryStorageInit(a);   // standalone-only: inert StorageComponent OnAdded
+                CitizenCarryStorageInit(a);   // verify-only: StorageComponent slot 6 sets the capacity
             }
             float ageB = StartTown_FoundingAdultAge(citizenTemplate);
             if (ComponentEntity* b = StartTown_SpawnColonistRetail(startConfig, citizenTemplate, entityList,
@@ -4290,7 +4577,7 @@ static int StartTown_SpawnCitizens(MapGenerator* startConfig, EntityList* entity
     }
 
     // Founding-family housing: roster each family into a registered WoodHouse via the
-    // faithful AssignHousing primitive (env BANISHED_LIVE_HOUSING; default no-op).
+    // faithful residence assigner (CitizenComponent::SetHome, 0x1401163d0).
     StartTown_AssignFoundingHousing(famEntities);
 
     return spawned;
@@ -4318,12 +4605,11 @@ static int StartTown_SpawnCitizens(MapGenerator* startConfig, EntityList* entity
 //
 // The original then sets the resource's grid cell + growth/age + model variant via
 // NaturalResourceComponent helpers (Entity_impl_6540, FUN_140120db0,
-// ComponentEntity_impl_5cc0) + a per-variant model selection (FUN_1401253d0). All
-// dispatch on real (non-inert) components, so that block is GUARDED OFF — the
-// resource entities exist + are registered but carry inert components and don't
-// render, same gate as structures/citizens. a12b0 also queries height/slope via a
-// Picking-ray variant of QuarryComponent_helper_aa20 (NULL in standalone); we use
-// the heightmap sampler (Reimpl_MapGetTerrainPos, which fills height + slope) instead.
+// ComponentEntity_impl_5cc0) + a per-variant model selection (FUN_1401253d0); here those
+// are StartTown_PlaceResourceCell, StartTown_GrowthInitResource, SeedInitialSpawn and
+// ApplyResourceModelVariant. a12b0 also queries height/slope via a Picking-ray variant
+// of QuarryComponent_helper_aa20; we use the heightmap sampler (Map::GetTerrainPos,
+// which fills height + slope) instead.
 // ============================================================================
 
 static constexpr int RES_ARR      = 0x70;     // startConfig+0x70 resource pool array
@@ -4336,7 +4622,7 @@ static constexpr int CELL_OCCUPANT = 0x08;    // cell +0x08 = occupant ptr (0 = 
 // with no resources at all. The old 16384 "safety" cap was sized from a
 // Mountains medium map (~10k trees) and clipped every Valleys map (a large
 // Valleys map wants well over 16k trees) -- seen 2026-09-13 as "no trees on the
-// top half of the map". BANISHED_RES_CAP=<n> (diagnostic) still bounds a pool.
+// top half of the map".
 static constexpr int RES_POOL_CAP = 0x7fffffff;
 
 // ---- Natural-resource model-variant selection (FUN_1401253d0 + the
@@ -4396,23 +4682,19 @@ static void ApplyResourceModelVariant(ComponentEntity* entity, uint32_t tidModel
 //   Entity_impl_6540(NRComp, cellIdx)  — grid placement + jittered model transform
 //   FUN_140120db0(GrowthComp, RandFloat) — growth/age + mesh scale init
 // (ComponentEntity_impl_5cc0/SpawnComponent — the initial sub-resource spawner —
-//  is DEFERRED: it recursively spawns more entities via ComponentEntity_impl_5780
-//  and reads GrowthComponent+0x28 which is only linked when GrowthComponent is LIVE.
-//  Not needed for grid placement / economy; left guarded off.)
+//  runs separately, after RegisterEntity: SeedInitialSpawn in StartTown_SpawnResources.)
 //
 // Standalone deviations from the disassembly (all documented project policies):
 //   * No IsDerivedFrom gate on the linked descriptions — IsDerivedFrom is
 //     unreliable in the partial standalone factory tree (returns false → null d →
 //     crash). We trust comp+0x18 (the copy-ctor stored the resource's own desc)
 //     and null-guard every deref (IsDerivedFromOrTrust policy).
-//   * Position jitter / random yaw use Random::RandFloatTol when its Runtime export
-//     is resolved (byte-faithful, matches Entity_impl_6540); if unresolved, fall back
-//     to the RandFloat∈[0,1] → [-1,1] remap (same draw count, approximate values).
+//   * Position jitter / random yaw use Random::RandFloatTol (byte-faithful, matches
+//     Entity_impl_6540); with no rng they are 0.
 //   * The 120db0 growth/scale block only runs when the GrowthComponent's sibling
 //     links (+0x28 MeshInstance host, +0x30 ModelComponent, +0x38 GrowthDescription)
-//     are populated — i.e. when GrowthComponent is LIVE (BANISHED_LIVE_GROWTH) and
-//     its Startup has run. Default-inert build → those are zero → growth is a
-//     no-op (never a null deref), exactly as the rest of the inert spawn path.
+//     are populated, i.e. once GrowthComponent::Startup has run; otherwise growth is
+//     a no-op (never a null deref).
 static float ResYawScale() {
     return kRdata_140172220;   // DAT_140172220 = 180.0
 }
@@ -4420,10 +4702,9 @@ static float ResYawScale() {
 // ---- CreateNaturalResource grid marking (impl_dee0 chain) ------------------
 // Faithful, standalone-safe port of CreateNaturalResource_impl_dee0 (0x14009dee0),
 // the cell-grid TERRAIN-TYPE writer that the real game runs from
-// MapComponent::OnCreate -> CreateNaturalResource_impl_4750 -> impl_dee0. In
-// standalone MapComponent is COMPONENT_INERT_FACTORY (OnCreate is a stub) and
-// impl_4750 is unregistered (ResolveAddr -> 0), so that chain never fires — we
-// invoke this directly from the resource spawn path instead.
+// MapComponent::OnCreate -> CreateNaturalResource_impl_4750 -> impl_dee0. The port
+// is StartTown_UnmarkResourceCellGrid below, called from MapComponent::RemoveFromMap
+// (mapcomponent.cpp).
 //
 // What it does, per the disassembly:
 //   for (iy=0..h) for (ix=0..w):
@@ -4444,9 +4725,7 @@ static float ResYawScale() {
 // "type-class changed" bit into Game+0xa2 (dirty flag), and — when the type's
 // walkable-class flips — fires two notify side effects: FUN_1400a8c90 (region/
 // minimap dirty-rect, via Game+0x70) and FUN_1400a6fe0 (a worker-thread message
-// queue, via Game+0x68). Both touch live subsystems that are inert/unbuilt in
-// standalone (Game+0x68/0x70 are zero); we port the core type-byte write + the
-// +0xa2 flag and GUARD OFF the two notify calls (null-guarded — a no-op).
+// queue, via Game+0x68). The port is Map::SetTerrainType, called as is (see below).
 //
 // dee0 sets the cell TERRAIN-TYPE/walkability (the real "a tree-type cell exists
 // here" marking that pathfinding + harvest-search read) and CLEARS cell+0x08; it
@@ -4468,10 +4747,11 @@ static int StartTown_ClassifyCell(Map* game, int dim, int idx) {
     float tri[4] = { 0, 0, 0, 0 };
     game->GetTerrainPos(out, in, 1, tri);   // flag=1 => height-only (matches e2c0)
     const float h = out[2], slope = tri[2];
-    if (h < kClassDeepWaterMax) return 8;
-    if (h < kClassShoreMax)     return 7;
-    if (h >= kClassShoreMax && h <= kClassBuildableMax && slope >= kClassSlopeMin) return 2;
-    return (h < kClassMountainMax) ? 10 : 6;
+    if (h < kClassDeepWaterMax) return static_cast<int>(PathType::DeepWater);
+    if (h < kClassShoreMax)     return static_cast<int>(PathType::Water);
+    if (h >= kClassShoreMax && h <= kClassBuildableMax && slope >= kClassSlopeMin)
+        return static_cast<int>(PathType::Normal);
+    return (h < kClassMountainMax) ? static_cast<int>(PathType::Walkable) : static_cast<int>(PathType::Unusable);
 }
 
 // f2f0 notify targets: RegionGraph::MarkCellDirty (0x1400a8c90) and
@@ -4530,16 +4810,22 @@ extern "C" void StartTown_UnmarkResourceCellGrid(Map* game, ComponentEntity* own
             if (occupied) {
                 uint8_t t = (uint8_t)StartTown_ClassifyCell(game, dim, cellIdx);
                 ComponentEntity* cellOwner = cell->blocker.Get();   // cell+0x00
-                if ((1u << (t & 0x1f) & 0x1e0u) && cellOwner && cellOwner != ownerEntity)
-                    t = 2;
+                if ((1u << (t & 0x1f) & Bits(PathBits::Zoneless)) && cellOwner && cellOwner != ownerEntity)
+                    t = static_cast<uint8_t>(PathType::Normal);
                 // FIX terrain_resort (NOT RETAIL, docs/extensions/handins/TERRAINRESORT.md): a lone
                 // occupant (a tree or ore on steep ground, a goods pile) leaves the cell buildable,
                 // as it was placeable while the occupant stood.
                 if (Ext::Fix().terrain_resort) {
-                    const bool zoned = cellOwner != nullptr && cellOwner != ownerEntity;
-                    t = static_cast<uint8_t>(Ext::TerrainResort::ClearedCellType(cell->terrainType, t, zoned));
+                    // The Remove tool's marker (the entity with a ClearResourceComponent) blocks the
+                    // cell while its resource is cleared and claims no ground.
+                    const bool blockedByOther = cellOwner != nullptr && cellOwner != ownerEntity;
+                    const bool marker = blockedByOther &&
+                                        cellOwner->FindComponent<ClearResourceComponent>() != nullptr;
+                    const bool zoned = Ext::TerrainResort::ZonedByOther(blockedByOther, marker);
+                    t = static_cast<uint8_t>(
+                        Ext::TerrainResort::ClearedCellType(static_cast<uint8_t>(cell->terrainType), t, zoned));
                 }
-                CellTrace::NoteResort(game, cellIdx, cell->terrainType, t);
+                CellTrace::NoteResort(game, cellIdx, static_cast<uint8_t>(cell->terrainType), t);
                 game->SetTerrainType(cellIdx, t);   // 0x14009f2f0
             }
             cell->occupant = nullptr;        // dee0: null the cell entity-link, ALWAYS
@@ -4590,7 +4876,7 @@ static void StartTown_PlaceResourceCell(ComponentEntity* entity, int cellIdx, Ma
         const Description* linked = nrComp->_description;
         const NaturalResourceDescription* desc =
             static_cast<const NaturalResourceDescription*>(linked);
-        if (desc) jitter = desc->_f60;
+        if (desc) jitter = desc->_positionTolerance;
     }
 
     // terrain position for the cell centre (matches StartTown_TileToWorld).
@@ -4600,10 +4886,7 @@ static void StartTown_PlaceResourceCell(ComponentEntity* entity, int cellIdx, Ma
     game->GetTerrainPos(pos, in, 0, nullptr);
 
     // Per-resource jitter/yaw tolerance — byte-faithful to Entity_impl_6540, which
-    // uses System::Random::RandFloatTol → [-1,1]. fn_Random_RandFloatTol is the
-    // worldgen_f390_shims link shim over the Runtime export (same Random family as the
-    // RandFloat/RandTol/Rand this function already requires); it returns 0 only if the
-    // export can't resolve, which never happens once the engine funcs are wired.
+    // uses System::Random::RandFloatTol → [-1,1]. A null rng gives 0 (no jitter, yaw 0).
     auto rtol = [&]() -> float { return rng ? rng->RandFloatTol() : 0.0f; };
     float worldX = rtol() * jitter + pos[0];
     float worldY = rtol() * jitter + pos[1];
@@ -4630,14 +4913,12 @@ static void StartTown_PlaceResourceCell(ComponentEntity* entity, int cellIdx, Ma
 }
 
 // FUN_140120db0 — growth/age + mesh-scale init on the GrowthComponent. Delegates to
-// the verified ActCNR_SetGrowthProgress_120db0 reimpl (src/game/Action/
-// action_base_cnr.cpp), which is a 1:1 port using the real Math::Vector4 / Time
-// ctors. We pre-check that the component's sibling links are populated (+0x28
+// GrowthComponent::SetProgress (defined in src/game/Action/action_base_cnr.cpp).
+// We pre-check that the component's sibling links are populated (+0x28
 // MeshInstance host, +0x30 ModelComponent, +0x38 GrowthDescription) so it is a
-// faithful no-op on a default-inert GrowthComponent (those are zero until
-// GrowthComponent::Startup runs, i.e. the LIVE build) rather than a null deref.
+// no-op, not a null deref, while they are zero (GrowthComponent::Startup sets them).
 // The original passes Random::RandFloat(rng) as the growth progress (staged trees).
-// (SetGrowthProgress: Action/exe_bodies.h)
+// (SetProgress: Component/GrowthComponent.h)
 
 static void StartTown_GrowthInitResource(ComponentEntity* entity, uint32_t tidGrowth,
                                          System::Random* rng) {
@@ -4647,46 +4928,16 @@ static void StartTown_GrowthInitResource(ComponentEntity* entity, uint32_t tidGr
     ::Object::InternalPtr<GrowthComponent> gIBP(gComp);
     GrowthComponent* s = gIBP.Get();
     if (!s) return;
-    // Sibling links populated only when GrowthComponent::Startup ran (LIVE build).
+    // Sibling links populated only when GrowthComponent::Startup ran.
     if (!s->resource.Get() || !s->model.Get() || !s->config)
         return;   // inert → faithful no-op (matches the rest of the inert spawn path)
     const float progress = rng ? rng->RandFloat() : 0.0f;
     s->SetProgress(progress);
 }
 
-// Mature the start-town forest so the forester can harvest it.
-//
-// ⚠️ CORRECTED 2026-07-01 (live-verified): the prior claim that "trees carry NO
-// GrowthComponent" is FALSE. The tree template (NaturalResourceFigTree.rsc etc.)
-// declares a `growth` component and the standalone entity factory DOES materialise it —
-// FindComponent(GrowthComponent) returns non-null on every tree, and with
-// BANISHED_LIVE_GROWTH its Startup links +0x28 (NaturalResourceComponent) and +0x38
-// (GrowthDescription). The one thing that was broken: +0x30 (the ModelComponent sibling)
-// never linked, because GrowthComponent::Startup finds it via ActCNR_FindComponent_3f60,
-// whose ModelComponent type-id (raw .rdata 0x1401c7a50) resolved NULL in standalone.
-// That is now FIXED (action_base_cnr.cpp GetTypeIdByName fallback) → all three siblings
-// link and StartTown_GrowthInitResource stages growth at random progress, exactly like
-// retail (Random::RandFloat → FUN_140120db0). So growth STAGING + per-tick ticking work.
-//
-// M-A UPDATE (2026-07-01): the "DoHarvestReset faults because resourceMgr+0x80 is
-// not built" claim was a MISDIAGNOSIS. `*(gameWorld+0xF8)` is the `Game` object and
-// its +0x80 per-tile grid IS built in standalone (MapTileGrid_Build = the faithful
-// front-half of CreateNaturalResource_impl_ef20 0x14009ef20: dim*dim records, stride
-// 0x30). The real fault was a stray extra deref in the DoHarvestReset reimpl (it read
-// `*(uintptr_t*)gridBase` and wrote near-null). That is FIXED (growthcomponent.cpp),
-// and BANISHED_LIVE_GROWTH now runs the growth sim through DoHarvestReset crash-free
-// (verified: 8 harvest-resets, valid gridBase + in-bounds resIdx, 0-byte crash log).
-// ⇒ MATURE_TREES is no longer needed to AVOID A CRASH — live growth is safe. It
-// remains a default-OFF CONVENIENCE that makes trees instantly forester-harvestable
-// (naturally reaching the growth threshold takes a long sim horizon).
-//
-// The forester's harvest gate reads the NaturalResourceComponent's growth field directly
-// (natResComp+0x28 >= threshold 1.0, foresterwork.cpp), so we set that field to a mature
-// value at spawn — the faithful END-STATE of a fully-grown tree (what 120db0 writes at
-// The 5cc0 initial sub-resource seed for one scattered resource, factored out so the
-// correct (post-register) call site and the BANISHED_SPAWN_INITIAL_PREREG A/B arm run
-// byte-identical code and differ ONLY in when they are called. See the ordering comment
-// at the call site and docs/history/notes/generation_deviations.md deviation #4.
+// The 5cc0 initial sub-resource seed for one scattered resource, called after
+// RegisterEntity. See the ordering comment at the call site and
+// docs/history/notes/generation_deviations.md deviation #4.
 static void SeedInitialSpawn(ComponentEntity* ent, uint32_t tidSpawnComp,
                              int& withSpawnComp, int& withSpawnEntries) {
     if (!ent) return;
@@ -4706,10 +4957,190 @@ static void SeedInitialSpawn(ComponentEntity* ent, uint32_t tidSpawnComp,
 }
 
 
+// ============================================================================
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a custom map's own resources. A map file that
+// lists resources (bmap.h) replaces the scatter below: each entry names a template, a play-area cell, a model
+// group and a growth value, and is placed the way the scatter places one (the cell's entity, the model's
+// group and sub-variant, the growth, the registration, and the tree's first sub-resources). An entry is
+// skipped, with a count in the log, when its cell is outside the play area, taken, claimed by a building or
+// under water, or when its template does not resolve or is not a natural resource. The template's height and
+// slope limits are NOT applied: the map's author chose the cell (the editor warns about them). The start
+// town's exclusion disk IS applied, as the scatter applies it (see StartTown_SpawnCustomResources): an entry
+// inside it is skipped and counted.
+// ============================================================================
+static void StartTown_GrowthSetProgress(ComponentEntity* entity, uint32_t tidGrowth, float progress) {
+    if (!entity) return;
+    GrowthComponent* gComp = FindComponentOnEntity<GrowthComponent>(entity, tidGrowth);
+    if (!gComp) return;
+    ::Object::InternalPtr<GrowthComponent> gIBP(gComp);
+    GrowthComponent* s = gIBP.Get();
+    // the same test as StartTown_GrowthInitResource
+    if (!s || !s->resource.Get() || !s->model.Get() || !s->config) return;
+    s->SetProgress(progress);
+}
+
+static int StartTown_SpawnCustomResources(const Ext::CustomMaps::Map& cm, GameUpdateLoop* world, int spawnX,
+                                          int spawnY, int sizeSq) {
+    Map* game = world->m_game;
+    if (!game) return 0;
+    const int dim = game->size;
+    MapCell* cells = game->cells.GetData();
+    System::Random* rng = world->m_random;
+    EntityList* entityList = world->m_entityList;
+    if (dim <= 0 || !cells || !rng || !entityList) return 0;
+    if (static_cast<int>(cm.mapSize) != dim) {
+        fprintf(stderr, "[CustomMaps] resources: the map is %u cells, the game %d: none placed\n",
+                static_cast<unsigned>(cm.mapSize), dim);
+        fflush(stderr);
+        return 0;
+    }
+
+    const uint32_t tidNatRes = NaturalResourceDescription::TypeId();
+    const uint32_t tidModel  = ModelComponent::TypeId();
+    const uint32_t tidNRComp = NaturalResourceComponent::TypeId();
+    const uint32_t tidMapComp = MapComponent::TypeId();
+    const uint32_t tidGrowth = GrowthComponent::TypeId();
+    const uint32_t tidSpawnComp = SpawnComponent::TypeId();
+    const float waterTop = Ext::CustomMaps::HeightOf(Ext::CustomMaps::kWaterLevel);
+    const float center = (float)(dim >> 1) - kCenterBias;
+
+    std::unordered_map<std::string, ComponentDescription*> templates;
+    int townCleared = 0;
+    int placed = 0;
+    int outside = 0;
+    int taken = 0;
+    int wet = 0;
+    int unresolved = 0;
+    int notNatural = 0;
+    int withSpawnComp = 0;
+    int withSpawnEntries = 0;
+    for (const Ext::CustomMaps::Resource& r : cm.resources) {
+        const int x = r.cellX;
+        const int y = r.cellY;
+        if (x >= dim || y >= dim) {
+            ++outside;
+            continue;
+        }
+        const int idx = dim * y + x;
+        if (cells[idx].occupant || cells[idx].blocker) {
+            ++taken;
+            continue;
+        }
+        // The scatter's town exclusion (StartTown_SpawnResources): the disk of the start area's radius around
+        // the start spot stays clear, so a custom start has the room the default one has, whatever the map's
+        // list holds there.
+        const int dy = y - spawnY;
+        const int dx = x - spawnX;
+        if (dy * dy + dx * dx < sizeSq) {
+            ++townCleared;
+            continue;
+        }
+
+        auto it = templates.find(r.templatePath);
+        if (it == templates.end()) {
+            std::string name = r.templatePath;
+            for (char& ch : name) {
+                if (ch == '/') {
+                    ch = '\\';
+                }
+            }
+            ::Object::ExternalFactory* efactory = ::Object::ExternalFactory::_singleton;
+            ComponentDescription* t = nullptr;
+            if (efactory != nullptr) {
+                t = efactory->FindOrLoadAs<ComponentDescription>(System::Filename(name.c_str()));
+            }
+            if (t == nullptr) {
+                fprintf(stderr, "[CustomMaps] resources: %s does not resolve (is the mod loaded?)\n",
+                        r.templatePath.c_str());
+            }
+            it = templates.emplace(r.templatePath, t).first;
+        }
+        ComponentDescription* tmpl = it->second;
+        if (!tmpl) {
+            ++unresolved;
+            continue;
+        }
+        NaturalResourceDescription* desc =
+            FindDescriptionOnTemplate<NaturalResourceDescription>(tmpl, tidNatRes);
+        if (!desc) {
+            ++notNatural;
+            continue;
+        }
+
+        float in[3] = { (float)(idx % dim) - center, (float)(idx / dim) - center, 0.0f };
+        float pos[3] = {0, 0, 0};
+        float tri[3] = {0, 0, 0};
+        game->GetTerrainPos(pos, in, 0, tri);
+        if (pos[2] <= waterTop) {
+            ++wet;
+            continue;
+        }
+
+        void* raw = System::MemoryAllocator::MemAlloc(ENTITY_SIZE, 8);
+        ComponentEntity* mem = static_cast<ComponentEntity*>(raw);
+        ComponentEntity* ent = mem ? ::new (mem) ComponentEntity(tmpl) : nullptr;
+        if (!ent) continue;
+        ::Object::InternalPtr<ComponentEntity> entIBP(ent);
+        StartTown_PlaceResourceCell(ent, idx, game, rng, tidNRComp, tidMapComp, tidModel);
+
+        // Model group: the map's, or (255) the game's own choice. The scatter picks a group by noise only for
+        // templates that group their models (_groupModels); a template that does not keeps its default model,
+        // unless the map names a group.
+        ModelDescription* modelDesc =
+            FindDescriptionOnTemplate<ModelDescription>(tmpl, ModelDescription::TypeId());
+        const int groupCount = modelDesc ? modelDesc->_meshGroupCount : 0;
+        if (modelDesc && groupCount > 0 && modelDesc->_meshGroups) {
+            int group = -1;
+            if (r.variant != 255) {
+                group = r.variant < groupCount ? r.variant : groupCount - 1;
+            } else if (desc->_groupModels != 0) {
+                group = (int)rng->Rand((uint32_t)groupCount);
+            }
+            if (group >= 0) {
+                const int subCount = modelDesc->_meshGroups[group].meshCount;
+                const int sub = subCount > 0 ? (int)rng->Rand((uint32_t)subCount) : 0;
+                ApplyResourceModelVariant(ent, tidModel, (int16_t)group, (int16_t)sub);
+            }
+        }
+
+        // Growth: the map's progress (value / 250, 250 and above is fully grown) or (255) a random one, as
+        // the scatter gives.
+        float progress = 1.0f;
+        if (r.growth == 255) {
+            progress = rng->RandFloat();
+        } else if (r.growth < 250) {
+            progress = (float)r.growth / 250.0f;
+        }
+        StartTown_GrowthSetProgress(ent, tidGrowth, progress);
+
+        entityList->RegisterEntity(&entIBP, static_cast<int32_t>(tmpl->_category));
+        // after RegisterEntity, as the scatter orders it
+        SeedInitialSpawn(ent, tidSpawnComp, withSpawnComp, withSpawnEntries);
+        ++placed;
+    }
+    fprintf(stderr,
+            "[CustomMaps] resources: %d of %zu placed (outside %d, taken %d, in the town's clear disk %d, "
+            "in water %d, template missing %d, not a natural resource %d); %d carry a SpawnComponent\n",
+            placed, cm.resources.size(), outside, taken, townCleared, wet, unresolved, notNatural,
+            withSpawnComp);
+    fflush(stderr);
+    SpawnComponent_ReportDoSpawnCensus("custom-map");
+    MapComponent_ReportDc20Evictions("custom-map");
+    return placed;
+}
+
 static int StartTown_SpawnResources(MapGenerator* startConfig, GameUpdateLoop* world,
                                     int spawnX, int spawnY, int sizeSq) {
-    const int count = startConfig->refArray1._size;
-    MapGenerator::ExternalRef* pool = startConfig->refArray1._data;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a custom map that lists resources
+    // replaces the scatter.
+    if (::Ext::Ext().custom_maps) {
+        const Ext::CustomMaps::Map* custom = Ext::CustomMaps::Active();
+        if (custom != nullptr && custom->hasResources) {
+            return StartTown_SpawnCustomResources(*custom, world, spawnX, spawnY, sizeSq);
+        }
+    }
+    const int count = startConfig->naturalResources._size;
+    MapGenerator::ExternalRef* pool = startConfig->naturalResources._data;
     if (count <= 0 || !pool) return 0;
     Map* game = world->m_game;
     if (!game) return 0;
@@ -4767,16 +5198,16 @@ static int StartTown_SpawnResources(MapGenerator* startConfig, GameUpdateLoop* w
             FindDescriptionOnTemplate<NaturalResourceDescription>(tmpl, tidNatRes);
         if (!desc) { fprintf(stderr, "[startTown::res] [%d] no NaturalResourceDescription\n", e); fflush(stderr); continue; }
 
-        const float persist  = desc->_f28;
-        const float octaves  = desc->_f2c;
-        float div            = desc->_f30;
+        const float persist  = desc->_noisePersistance;
+        const float octaves  = desc->_noiseOctaves;
+        float div            = desc->_noiseScale;
         if (div == 0.0f) div = 1.0f;
         const float scale    = uvScale / div;
-        const float threshold = desc->_f34;
-        const float density   = desc->_f38;
-        const float hMin      = desc->_f3c;
-        const float hMax      = desc->_f40;
-        const float slopeMin  = desc->_f44;
+        const float threshold = desc->_noiseCutoff;
+        const float density   = desc->_spawnChance;
+        const float hMin      = desc->_minHeight;
+        const float hMax      = desc->_maxHeight;
+        const float slopeMin  = desc->_maxAngle;
         const int category = static_cast<int32_t>(tmpl->_category);
 
         // Per-pool growth-variant setup (FUN_1400a12b0's NaturalResourceDescription
@@ -4789,17 +5220,17 @@ static int StartTown_SpawnResources(MapGenerator* startConfig, GameUpdateLoop* w
         // RNG, so the build order decides which seeds each field receives — it must run
         // variant-then-scatter or trees end up with a different distribution than vanilla
         // for a given map seed (and every later pool inherits the RNG offset).
-        const bool hasVariants = desc->_b48 != 0;
+        const bool hasVariants = desc->_groupModels != 0;
         ModelDescription* modelDesc = hasVariants
             ? FindDescriptionOnTemplate<ModelDescription>(tmpl, ModelDescription::TypeId()) : nullptr;
         int   variantCount = modelDesc ? modelDesc->_meshGroupCount : 0;
-        const float vFreqX = desc->_f4c;
-        const float vFreqY = desc->_f50;
-        float vDiv         = desc->_f54;
+        const float vFreqX = desc->_groupPersistance;
+        const float vFreqY = desc->_groupOctaves;
+        float vDiv         = desc->_groupScale;
         if (vDiv == 0.0f) vDiv = 1.0f;
         const float vScale  = uvScale / vDiv;
-        const float vThresh = desc->_f58;
-        int vOverrideDenom  = desc->_i5c;
+        const float vThresh = desc->_groupCutOff;
+        int vOverrideDenom  = desc->_groupRandom;
         if (vOverrideDenom <= 0) vOverrideDenom = 1;
         static constexpr int MAX_VARIANTS = 8;
         RtUtility::PerlinNoise vPerlin[MAX_VARIANTS];
@@ -4852,7 +5283,7 @@ static int StartTown_SpawnResources(MapGenerator* startConfig, GameUpdateLoop* w
                 // ENTITY raster (cell+8) is free. This pass runs AFTER the structures are
                 // placed (measured: dock at log line 381, scatter at 482), so it can drop
                 // a tree inside a finished building. cell+8 alone does not catch that,
-                // because BANISHED_LIVE_WALKWAY_DROPCELLS (default on) deliberately leaves
+                // because the port's dc20 (keystone_a_map.cpp) deliberately leaves
                 // a dock's '_' walkway cells at cell+8 == 0 — which is exactly where its
                 // mode-2 drop spots sit.
                 //
@@ -4914,8 +5345,8 @@ static int StartTown_SpawnResources(MapGenerator* startConfig, GameUpdateLoop* w
                 }
 
                 // FUN_140120db0 — growth/age + mesh-scale init on the GrowthComponent.
-                // No-op on the default-inert GrowthComponent (siblings unlinked); when
-                // BANISHED_LIVE_GROWTH is on it stages the tree at a random growth value.
+                // Stages the tree at a random growth value; a no-op when the component's
+                // sibling links are unset.
                 StartTown_GrowthInitResource(ent, tidGrowth, rng);
 
                 entityList->RegisterEntity(&entIBP, category);
@@ -4925,9 +5356,8 @@ static int StartTown_SpawnResources(MapGenerator* startConfig, GameUpdateLoop* w
                 // 0x1400a1cb2, guarded there on the same "does this entity carry a
                 // SpawnComponent" test). This is what puts the gatherer's four
                 // accepted resources on the map at t=0; it was deviation #4 in
-                // docs/history/notes/generation_deviations.md. Opt-in (BANISHED_SPAWN_INITIAL)
-                // until measured — it runs the full DoSpawn closure thousands of
-                // times during world build.
+                // docs/history/notes/generation_deviations.md. It runs the full DoSpawn
+                // closure thousands of times during world build.
                 //
                 // ORDERING IS LOAD-BEARING — it must run AFTER RegisterEntity.
                 // Verified in Ghidra 2026-08-13: a12b0 registers the parent at
@@ -5048,8 +5478,8 @@ static int StartTown_SpawnEnvironment(MapGenerator* startConfig, GameUpdateLoop*
     static constexpr int ENV_PASS_CAP = 2000;
 
     // Pass 1 — emitters along worldGeom polylines.
-    ComponentDescription* emitterTmpl = StartTown_ResolveTemplate(&startConfig->descRef1);
-    const float spacing = startConfig->terrainAmplitude;
+    ComponentDescription* emitterTmpl = StartTown_ResolveTemplate(&startConfig->riverAmbient);
+    const float spacing = startConfig->riverAmbientSpacing;
     if (emitterTmpl && worldGeom && spacing > 0.0f) {
         const int pathCount = worldGeom->_contourOutlines.size;
         RawArray<Math::Vector2>* pathArr = worldGeom->_contourOutlines.data;
@@ -5075,12 +5505,12 @@ static int StartTown_SpawnEnvironment(MapGenerator* startConfig, GameUpdateLoop*
         }
     }
 
-    // Pass 2 — ambient environment volumes on a chunk grid. When ambient audio is
-    // live, stamp each volume's biome-sample region + emitter position from its
+    // Pass 2 — ambient environment volumes on a chunk grid. Stamp each volume's
+    // biome-sample region + emitter position from its
     // tile (gridX=x, gridY=y, rw=rh=chunk) so biome sampling varies by location and
     // the emitters aren't all stuck at the world origin.
-    ComponentDescription* ambTmpl = StartTown_ResolveTemplate(&startConfig->descRef2);
-    const int chunk = startConfig->chunkSize;
+    ComponentDescription* ambTmpl = StartTown_ResolveTemplate(&startConfig->mapAmbient);
+    const int chunk = startConfig->mapAmbientSpacing;
     const int dim   = game ? game->size : 0;
     if (ambTmpl && chunk > 0 && dim > 0) {
         for (int y = 0; y < dim && n2 < ENV_PASS_CAP; y += chunk)
@@ -5095,7 +5525,7 @@ static int StartTown_SpawnEnvironment(MapGenerator* startConfig, GameUpdateLoop*
     // the AmbientEmitterDescription at comp+0x18, its sounds[0]->GetRadius() at +0x20,
     // both derefs unguarded). The template is spawned first so the description is read
     // from the real component, then positioned and registered as in retail.
-    ComponentDescription* envTmpl = StartTown_ResolveTemplate(&startConfig->descRef3);
+    ComponentDescription* envTmpl = StartTown_ResolveTemplate(&startConfig->windAmbient);
     if (envTmpl) {
         ComponentEntity* mem = static_cast<ComponentEntity*>(System::MemoryAllocator::MemAlloc(ENTITY_SIZE, 8));
         ComponentEntity* ent = mem ? ::new (mem) ComponentEntity(envTmpl) : nullptr;
@@ -5107,7 +5537,7 @@ static int StartTown_SpawnEnvironment(MapGenerator* startConfig, GameUpdateLoop*
                     ::Object::IsDerivedFromNullSafe(emitter->_description, AmbientEmitterDescription::TypeId())
                         ? static_cast<AmbientEmitterDescription*>(emitter->_description) : nullptr;
                 const float radius = desc->_emitters[0]->GetRadius();   // retail: unguarded, as here
-                emitter->MoveTo(Math::Vector3(0.0f, 0.0f, radius + startConfig->param170));
+                emitter->MoveTo(Math::Vector3(0.0f, 0.0f, radius + startConfig->windAmbientHeight));
             }
             ::Object::InternalPtr<ComponentEntity> ibp(ent);
             entityList->RegisterEntity(&ibp, static_cast<int32_t>(envTmpl->_category));
@@ -5160,6 +5590,7 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
     g_demoGatherer.acceptN    = 0;
     g_stressHouseTiles.clear();            // BANISHED_STRESS per-town state
     g_stressHouseFirstIdx     = 0;
+    g_stressSiting.reset();                // the stress town's siting (holds game one's Map*)
     g_stSpawnX = g_stSpawnY   = -1;
 
     MapGenerator* sc = startConfig;
@@ -5169,8 +5600,8 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
     // DIAG — dump every spawn pool's count so we know what's populated.
     fprintf(stderr, "[startTown::spawn] pools: simple(+0x98)=%d bldg(+0x88)=%d "
             "resource(+0x78)=%d citizenFam(+0x68)=%d\n",
-            sc->refArray3._size, sc->refArray2._size,
-            sc->refArray1._size, sc->families._size);
+            sc->populations._size, sc->structures._size,
+            sc->naturalResources._size, sc->citizens._size);
     fflush(stderr);
 
     // DIAG — fn-pointer state + per-pool first-entry resolution probe.
@@ -5186,11 +5617,11 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
     };
     // The first entry of each pool (the structure pool's entry starts with its ref).
     struct { const char* tag; MapGenerator::ExternalRef* first; int count; bool inlineRef; } probes[] = {
-        { "citizenRef(+0x48)", &sc->templateRef, 1, true },
-        { "resource(+0x70)", sc->refArray1._data, sc->refArray1._size, false },
-        { "structure(+0x80)", sc->refArray2._data ? &sc->refArray2._data->structure : nullptr,
-          sc->refArray2._size, false },
-        { "simple(+0x90)", sc->refArray3._data, sc->refArray3._size, false },
+        { "citizenRef(+0x48)", &sc->citizen, 1, true },
+        { "resource(+0x70)", sc->naturalResources._data, sc->naturalResources._size, false },
+        { "structure(+0x80)", sc->structures._data ? &sc->structures._data->structure : nullptr,
+          sc->structures._size, false },
+        { "simple(+0x90)", sc->populations._data, sc->populations._size, false },
     };
     for (auto& p : probes) {
         MapGenerator::ExternalRef* base = p.first;
@@ -5209,7 +5640,7 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
     Map* game = world->m_game;
     int spawnX = (game ? game->size : 0) >> 1, spawnY = spawnX;
     if (game) {
-        int size = sc->subdivisions;
+        int size = sc->startAreaSize;
         if (size <= 0) size = 1;
         StartTown_FindSpawnTile(game, size, &spawnX, &spawnY);
         Neighbour::NoteSpawnTiles(spawnX, spawnY, size, [&](int* x, int* y) { StartTown_FindSpawnTile(game, size, x, y); });   // EXT SEAM (NOT RETAIL, ext.neighbour M3)
@@ -5241,13 +5672,13 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
 
     // Town-manager registry (ungated) — register the founding citizens into
     // townMgr+0xa0 (the town-hall statistics list). Houses register into
-    // townMgr+0x20 via the ResidenceComponent state-2 Enter on the first SM tick
-    // (retail flow) — no manual append here anymore.
+    // townMgr+0x20 via the ResidenceComponent state-2 Enter, which the instant-build
+    // path runs inside RegisterEntity (retail flow) — no manual append here.
     StartTown_RegisterTownCitizens();
 
     // RESOURCES (impl_a12b0) — perlin scatter of trees/stone/iron across the map,
     // excluding the town site (radius = townSize, sizeSq = size*size).
-    int resSize = sc->subdivisions;
+    int resSize = sc->startAreaSize;
     if (resSize <= 0) resSize = 1;
     Neighbour::ScatterBegin(world);   // EXT SEAM (NOT RETAIL): the same scatter in both towns (ext.neighbour M3)
     int nr = StartTown_SpawnResources(sc, world, spawnX, spawnY, resSize * resSize);
@@ -5287,23 +5718,23 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
     StartTown_SeedAvailableAgriculture(sc, game, spawnX, spawnY);
 
     // ========================================================================
-    // Brick M-D (BANISHED_LIVE_STORAGE) — starting-resource seeding. Mirrors
+    // Brick M-D — starting-resource seeding. Mirrors
     // the tail of FUN_1400a3300 (after all spawn passes):
     //   1. 0x1400a33b4 loop: register the raw-material TEMPLATE pool
     //      (startConfig+0xa0, count +0xa8, stride 0x18 ExternalRef) into
-    //      townMgr+0x110 via FUN_140091e60 (dedup-append; already ported +
-    //      registered as RawMaterialComponent_RegisterRawMaterial).
+    //      townMgr+0x110 via FUN_140091e60 (dedup-append; ported as
+    //      CitizenBehavior::RegisterRawMaterial).
     //   2. 0x1400a342b: Game_impl_1f00(startConfig) — seed the seven start
-    //      resources (wood/stone/iron/fuel/FOOD/herb/tool) into the registered
-    //      storage locations (barn/yard, wired in StartTown_WireStorage above).
+    //      resources (wood/stone/iron/tool/FOOD/fuel/clothing) into the registered
+    //      storage locations (barn/yard, registered by their StorageLocationComponent).
     // ========================================================================
     {
         CitizenBehavior* townMgr = nullptr;
         if (GameUpdateLoop::_singleton != nullptr)
             townMgr = GameUpdateLoop::_singleton->m_citizenList;
 
-        const int rmCount = sc->refArray4._size;
-        MapGenerator::ExternalRef* rmPool = sc->refArray4._data;
+        const int rmCount = sc->initialVisibleList._size;
+        MapGenerator::ExternalRef* rmPool = sc->initialVisibleList._data;
         int registered = 0;
         if (townMgr && rmPool) {
             for (int i = 0; i < rmCount; ++i) {
@@ -5330,9 +5761,9 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
         int savedStock[7];
         // The seven start-stock counts (startConfig+0xfc..+0x114).
         int32_t MapGenerator::* const kStock[7] = {
-            &MapGenerator::paramFC, &MapGenerator::param100, &MapGenerator::param104,
-            &MapGenerator::param108, &MapGenerator::param10C, &MapGenerator::param110,
-            &MapGenerator::param114 };
+            &MapGenerator::initialWoodCount, &MapGenerator::initialStoneCount, &MapGenerator::initialIronCount,
+            &MapGenerator::initialToolCount, &MapGenerator::initialFoodCount, &MapGenerator::initialFuelCount,
+            &MapGenerator::initialClothingCount };
         if (foodMult > 1) {
             for (int k = 0; k < 7; ++k) {
                 int* slot = &(sc->*kStock[k]);
@@ -5342,37 +5773,28 @@ extern "C" void StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoo
             fprintf(stderr, "[Stress::food] start stock x%d: [0]%d->%d [1]%d->%d [2]%d->%d "
                             "[3]%d->%d [4]%d->%d [5]%d->%d [6]%d->%d\n",
                     foodMult,
-                    savedStock[0], sc->paramFC,
-                    savedStock[1], sc->param100,
-                    savedStock[2], sc->param104,
-                    savedStock[3], sc->param108,
-                    savedStock[4], sc->param10C,
-                    savedStock[5], sc->param110,
-                    savedStock[6], sc->param114);
+                    savedStock[0], sc->initialWoodCount,
+                    savedStock[1], sc->initialStoneCount,
+                    savedStock[2], sc->initialIronCount,
+                    savedStock[3], sc->initialToolCount,
+                    savedStock[4], sc->initialFoodCount,
+                    savedStock[5], sc->initialFuelCount,
+                    savedStock[6], sc->initialClothingCount);
             fflush(stderr);
         }
         sc->SeedStartingResources();
         if (foodMult > 1)
             for (int k = 0; k < 7; ++k) sc->*kStock[k] = savedStock[k];
-
-
-
-        // Founding-house household inventory (BANISHED_LIVE_HOUSING): now that the town
-        // raw-material TEMPLATE pool (townMgr+0x110) is populated, seed a small edible-food
-        // stock into each founding WoodHouse's StorageComponent so a clicked house shows a
-        // non-empty inventory. Must run here (post-seed), not in the housing pass (which runs
-        // before the template pool exists).
-        StartTown_SeedHouseInventory(8);
-
+        // Retail seeds the start stock into the storage locations only (0x140091944 is
+        // the one start-town caller of AddItem 0x14012d000): the founding houses start
+        // empty, and the families carry food and firewood home from the barn and yard.
     }
 
     // [WGPAR] the one summary of the folded per-entity lines (see StartTownDiagTally).
     fprintf(stderr, "[startTown::summary] houses captured=%d | structures placed=%d model=%d "
-            "instantOk=%d | families=%d kids=%d housed=%d full=%d | house food sufficient=%d "
-            "foodClamped=%d fuelClamped=%d\n",
+            "instantOk=%d | families=%d kids=%d housed=%d full=%d\n",
             g_stDiag.housesCaptured, g_stDiag.structPlaced, g_stDiag.structModel,
             g_stDiag.structInstantOk, g_stDiag.families, g_stDiag.familyKids,
-            g_stDiag.familiesHoused, g_stDiag.housesFull, g_stDiag.foodSeedSufficient,
-            g_stDiag.foodClamped, g_stDiag.fuelClamped);
+            g_stDiag.familiesHoused, g_stDiag.housesFull);
     g_stDiag = StartTownDiagTally{};
 }

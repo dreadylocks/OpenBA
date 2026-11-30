@@ -1,8 +1,8 @@
 // src/diag/alloc_stats.cpp
 // [ALLOCSTATS] engine-heap accounting (BANISHED_ALLOC_STATS=1, BANISHED_ALLOC_BIG=<bytes>).
 // Fed by the ported allocator's locked Allocate/Free entry points
-// (src/diag/alloc_cutover_arm.cpp): the composed ?Allocate@ stub, and since
-// B3R W0-A0 the allocator's instrument seat, which routes every
+// (src/diag/alloc_cutover_arm.cpp): since B3R W0-A0 the allocator's
+// instrument seat, which routes every
 // MemoryAllocator::MemAlloc AND MemFree through the composed pair — so frees
 // are counted too (before W0-A0 no free reached AllocStats_RecordFree and the
 // live-bytes figure only grew). Formerly the tail of allocator_lock.cpp,
@@ -29,6 +29,7 @@ void* MapTable(size_t bytes) {
 #include <cstdlib>
 
 #include "options.h"
+#include "alloc_stats_table.h"   // the block table (insert / find / backward-shift erase)
 
 namespace {
 
@@ -44,8 +45,8 @@ namespace {
 //   BANISHED_ALLOC_BIG=<bytes>    also log each single allocation >= this
 //
 // Not thread-safe by design beyond the allocator CS we already hold: every
-// update below happens inside EnterCriticalSection(self+0x640), which both
-// Allocate and Free take, so the counters are consistent without extra locking.
+// update below happens inside the allocator lock (self+0x640), which the composed
+// Allocate and Free pair takes, so the counters are consistent without extra locking.
 int      g_statsOn  = -1;         // -1 unresolved, 0 off, 1 on
 uint64_t g_bigThreshold = 0;      // 0 = don't log individual big allocations
 
@@ -57,13 +58,13 @@ uint64_t g_lastReportMs = 0;
 // Open-addressing table: ptr -> (size, caller). Sized for ~1M live blocks and
 // carved out of its own VirtualAlloc reservation, independent of both the engine
 // heap and the CRT heap.
-struct BlockRec { void* ptr; uint64_t size; void* caller; void* ctx; };
+using AllocStatsTable::BlockRec;
 }  // namespace
-// Set by callers (GenericArrayResize) right before MemAlloc so the block table can
-// remember WHICH array header owns a buffer; cleared after the call.
+// The owner tag each block record stores (BlockRec::ctx, AllocStats_Lookup's outCtx).
+// Nothing in the tree sets it, so it stays null.
 extern "C" { thread_local void* g_allocStatsCtx = nullptr; }
 namespace {
-const size_t kBlkSlots = 1u << 21;           // 2M slots, ~48 MB
+const size_t kBlkSlots = 1u << 21;           // 2M slots, ~64 MB
 BlockRec* g_blocks = nullptr;
 uint64_t  g_blkInserts = 0, g_blkEvicted = 0;
 
@@ -72,11 +73,7 @@ struct CallerRec { void* caller; uint64_t liveBytes; uint64_t liveCount; uint64_
 const size_t kCallerSlots = 4096;
 CallerRec* g_callers = nullptr;
 
-inline size_t HashPtr(void* p) {
-    uint64_t x = reinterpret_cast<uint64_t>(p) >> 4;  // CAST-OK: hash
-    x *= 0x9E3779B97F4A7C15ull; x ^= x >> 29;
-    return static_cast<size_t>(x);
-}
+inline size_t HashPtr(void* p) { return AllocStatsTable::HashPtr(p); }
 
 CallerRec* FindCaller(void* caller, bool create) {
     if (!g_callers) return nullptr;
@@ -103,10 +100,9 @@ void StatsRecordAlloc(void* p, uint64_t size, void* caller) {
         cr->liveBytes += size; cr->liveCount++; cr->totalCount++;
     }
     if (!g_blocks) return;
-    size_t i = HashPtr(p) & (kBlkSlots - 1);
-    for (size_t probe = 0; probe < 32; probe++) {
-        BlockRec& b = g_blocks[(i + probe) & (kBlkSlots - 1)];
-        if (!b.ptr) { b.ptr = p; b.size = size; b.caller = caller; b.ctx = g_allocStatsCtx; g_blkInserts++; return; }
+    if (AllocStatsTable::Insert(g_blocks, kBlkSlots - 1, BlockRec{p, size, caller, g_allocStatsCtx})) {
+        g_blkInserts++;
+        return;
     }
     g_blkEvicted++;   // table full at this bucket — this block won't be matched on free
 }
@@ -114,21 +110,20 @@ void StatsRecordAlloc(void* p, uint64_t size, void* caller) {
 void StatsRecordFree(void* p) {
     if (!p || !g_blocks) return;
     g_freeCount++;
-    size_t i = HashPtr(p) & (kBlkSlots - 1);
-    for (size_t probe = 0; probe < 32; probe++) {
-        BlockRec& b = g_blocks[(i + probe) & (kBlkSlots - 1)];
-        if (b.ptr == p) {
-            g_liveBytes -= (b.size <= g_liveBytes ? b.size : g_liveBytes);
-            if (CallerRec* cr = FindCaller(b.caller, false)) {
-                cr->liveBytes -= (b.size <= cr->liveBytes ? b.size : cr->liveBytes);
-                if (cr->liveCount) cr->liveCount--;
-            }
-            b.ptr = nullptr; b.size = 0; b.caller = nullptr; b.ctx = nullptr;
-            return;
-        }
-        if (!b.ptr) break;      // not tracked (allocated before stats armed)
+    const ptrdiff_t at = AllocStatsTable::Find(g_blocks, kBlkSlots - 1, p);
+    if (at < 0) {
+        g_freeUnknown++;        // not tracked (allocated before stats armed)
+        return;
     }
-    g_freeUnknown++;
+    const BlockRec& b = g_blocks[at];
+    g_liveBytes -= (b.size <= g_liveBytes ? b.size : g_liveBytes);
+    if (CallerRec* cr = FindCaller(b.caller, false)) {
+        cr->liveBytes -= (b.size <= cr->liveBytes ? b.size : cr->liveBytes);
+        if (cr->liveCount) cr->liveCount--;
+    }
+    // Backward-shift erase, not a plain clear: a cleared slot cut the probe chain and
+    // left the rest of it unreachable (review F-278).
+    AllocStatsTable::Erase(g_blocks, kBlkSlots - 1, static_cast<size_t>(at));
 }
 
 // Emit a report at most every ~2s. Called with the allocator CS held.
@@ -173,20 +168,19 @@ void StatsMaybeReport() {
 // overflowing block when the redzone shim is not installed (watch-only mode).
 extern "C" int AllocStats_Lookup(void* userPtr, uint64_t* outSize, void** outCaller, void** outCtx) {
     if (!g_blocks || !userPtr) return 0;
-    size_t i = HashPtr(userPtr) & (kBlkSlots - 1);
-    for (size_t probe = 0; probe < 32; probe++) {
-        BlockRec& b = g_blocks[(i + probe) & (kBlkSlots - 1)];
-        if (b.ptr == userPtr) { if (outSize) *outSize = b.size; if (outCaller) *outCaller = b.caller;
-                                if (outCtx) *outCtx = b.ctx; return 1; }
-        if (!b.ptr) break;
-    }
-    return 0;
+    const ptrdiff_t at = AllocStatsTable::Find(g_blocks, kBlkSlots - 1, userPtr);
+    if (at < 0) return 0;
+    const BlockRec& b = g_blocks[at];
+    if (outSize) *outSize = b.size;
+    if (outCaller) *outCaller = b.caller;
+    if (outCtx) *outCtx = b.ctx;
+    return 1;
 }
 
 // Record one allocation / one free in the ALLOCSTATS tables. Exported so the
-// ported allocator's composed swap stub (standalone/rt_alloc_swap.cpp) can keep
-// this accounting alive after the lock patches are retired, instead of
-// reimplementing it. No-ops unless BANISHED_ALLOC_STATS is set.
+// instrument seat's composed pair (src/diag/alloc_cutover_arm.cpp) can keep
+// this accounting instead of reimplementing it. No-ops unless
+// BANISHED_ALLOC_STATS is set.
 extern "C" void AllocStats_RecordAlloc(void* p, uint64_t size, void* caller);
 extern "C" void AllocStats_RecordFree(void* p);
 
@@ -217,7 +211,7 @@ bool StatsOn() {
 
 }  // namespace
 
-// See the declarations above AllocStats_Lookup.
+// See the declarations below AllocStats_Lookup.
 extern "C" void AllocStats_RecordAlloc(void* p, uint64_t size, void* caller) {
     if (!StatsOn()) return;
     StatsRecordAlloc(p, size, caller);

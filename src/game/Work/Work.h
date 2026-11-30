@@ -32,7 +32,7 @@
 // read, exactly as its C body did.
 //
 // LAYOUT: Object::Internal (0x10) + 0x38 = 0x48. The field names are the ones
-// the leaves' PODs used (engine/types/BuildActions.h); +0x10 and +0x18 are
+// the leaves' PODs used; +0x10 and +0x18 are
 // InternalPtrs (Persist post-validates +0x10 as a ComponentEntity and +0x18 as
 // a WorkComponent), +0x30/+0x38 are System::Time values (Persist v3+).
 // ============================================================================
@@ -44,15 +44,15 @@
 #include "system/Value.h"      // System::Time (+0x30 / +0x38; trivial, 8 bytes)
 #include "collection/Collection.h"   // Collection::Set<T>::Node (the leaves' worker sets)
 
-class ComponentEntity;   // B4 WORK-a: field_10 typed (H4)
-class WorkComponent;     // B4 WORK-c: field_18 typed (H4)
+class ComponentEntity;   // B4 WORK-a: _entity typed (H4)
+class WorkComponent;     // B4 WORK-c: _workComponent typed (H4)
 class CitizenComponent;
 class CompleteTask;
 class Profession;        // B4 P2 S2: slot 10's return buffer
 
 // The AVL sets the Work leaves keep their workers in are Collection::Set
-// instantiations the exe inlines (insert / erase / serialize: work_base_bst.cpp
-// and work_base_cellbst.cpp). Two element shapes:
+// instantiations the exe inlines (insert / erase / serialize: Work/KeyBst.h,
+// Work/CellBst.h and work_base_cellbst.cpp). Three element shapes:
 //   the citizens working the job, keyed on the citizen (0x28-byte node; 0x1400296b0
 //   validates each key against CitizenComponent);
 using WorkCitizenSetNode = Collection::Set<CitizenComponent*>::Node;
@@ -74,6 +74,19 @@ using WorkEntitySetNode = Collection::Set<WorkEntityAssignment>::Node;
 static_assert(sizeof(WorkCitizenSetNode) == 0x28, "citizen set node: MemAlloc(0x28) in 0x140021b40");
 static_assert(sizeof(WorkEntitySetNode) == 0x30, "entity set node: MemAlloc(0x30) in 0x140029b40");
 static_assert(sizeof(WorkCellSetNode) == 0x30, "cell set node: MemAlloc(0x30)");
+
+// The per-spot state of a work with fixed positions: one int32 per spot in
+// FishingWork::spotStates (+0x58) and ConsumeProduce::_spotStates (+0x68). Both arrays stay
+// Collection::Array<int32_t> (the 0x1400021d0 trait row, Persist's int-array overload);
+// the enum only names the values retail stores. The cycle: Execute claims an Available
+// spot (InUse); OnComplete, or Validate for a spot no citizen holds, marks it NeedsReset;
+// Execute returns it to Available once the spot's map cell has no occupant.
+enum class WorkSpotState : int32_t {
+    Available  = 0,   // free; the create path zero-fills every spot
+    InUse      = 1,   // claimed by the citizen sent there
+    NeedsReset = 2,   // done or abandoned, held until the map cell is clear
+};
+static_assert(sizeof(WorkSpotState) == sizeof(int32_t), "WorkSpotState is one spot-array element");
 
 
 class Work : public Object::Internal {
@@ -122,20 +135,20 @@ public:
 
     // ---- the 0x38 bytes Work adds, retail order ------------------------------
     // PUBLIC while unconverted bodies read them at raw offsets (decision 1).
-    Object::InternalPtr<ComponentEntity> field_10;   // +0x10 the owning entity (Persist 0x1400f7400 validates ComponentEntity)
-    Object::InternalPtr<WorkComponent>   field_18;   // +0x18 the entity's WorkComponent (Persist validates it)
-    int32_t  field_20;   // +0x20 work id (-1)
-    int32_t  field_24;   // +0x24 (Persist copies +0x20 into it before v1)
-    int32_t  field_28;   // +0x28 target map cell (-1)
-    int32_t  field_2c;   // +0x2c
-    System::Time field_30;   // +0x30 System::Time (Persist v3, ?Serialize@Time@System@@)
-    System::Time field_38;   // +0x38 System::Time (Persist v3)
-    int32_t  field_40;   // +0x40
+    Object::InternalPtr<ComponentEntity> _entity;   // +0x10 the owning entity (Persist 0x1400f7400 validates ComponentEntity)
+    Object::InternalPtr<WorkComponent>   _workComponent;   // +0x18 the entity's WorkComponent (Persist validates it)
+    int32_t  _workId;   // +0x20 work id (-1)
+    int32_t  _queueOrder;   // +0x24 (Persist copies +0x20 into it before v1)
+    int32_t  _cell;   // +0x28 target map cell (-1)
+    int32_t  _lastRejectStep;   // +0x2c
+    System::Time _waitTime;   // +0x30 System::Time (Persist v3, ?Serialize@Time@System@@)
+    System::Time _waitBaseTime;   // +0x38 System::Time (Persist v3)
+    int32_t  _tooFarCount;   // +0x40
     uint8_t  _pad44[4];  // +0x44 never written
 
     // The body of the shared base ctor 0x1400f72e0 MINUS its `??0Internal` call
-    // and vptr store. `Work(void*)` runs it after the compiler's stamps (its
-    // by-address door `Work_Ctor25_Impl` went at ENDGAME B.3.9 OBJ).
+    // and vptr store. `Work(ComponentEntity* const*)` runs it after the compiler's stamps
+    // (its by-address door `Work_Ctor25_Impl` went at ENDGAME B.3.9 OBJ).
     void InitFromEntity(ComponentEntity* const* pEntityIBP);
 
     // 0x1400f7100: is `citizen` still working this job? True when one of the
@@ -166,21 +179,18 @@ protected:
     explicit Work(ComponentEntity* const* pEntityIBP);
 
 public:
-    // Vtable() (DECLARE_EXE_TYPE) is the compiler's vtable (B38 D5): served at
-    // 0x140161a80 while by-address readers (the unconverted dtors that re-stamp
-    // the base) remain.
 };
 
 static_assert(sizeof(Work) == 0x48, "Work is 0x48 bytes (0x10 Internal + 0x38)");
 static_assert(offsetof(Work, _pad44) == 0x44, "Work::_pad44");
 static_assert(alignof(Work) == 8, "Work is 8-aligned");
-static_assert(offsetof(Work, field_10) == 0x10, "Work +0x10 entity InternalPtr (Persist 0x1400f7400)");
-static_assert(offsetof(Work, field_18) == 0x18, "Work +0x18 WorkComponent InternalPtr");
-static_assert(offsetof(Work, field_20) == 0x20, "Work +0x20 work id, -1 (0x1400f72e0)");
-static_assert(offsetof(Work, field_24) == 0x24, "Work +0x24");
-static_assert(offsetof(Work, field_28) == 0x28, "Work +0x28 target cell, -1 (0x1400f72e0)");
-static_assert(offsetof(Work, field_2c) == 0x2c, "Work +0x2c");
-static_assert(offsetof(Work, field_30) == 0x30, "Work +0x30 System::Time (Persist v3)");
-static_assert(offsetof(Work, field_38) == 0x38, "Work +0x38 System::Time (Persist v3)");
-static_assert(offsetof(Work, field_40) == 0x40, "Work +0x40 (Persist v3)");
+static_assert(offsetof(Work, _entity) == 0x10, "Work +0x10 entity InternalPtr (Persist 0x1400f7400)");
+static_assert(offsetof(Work, _workComponent) == 0x18, "Work +0x18 WorkComponent InternalPtr");
+static_assert(offsetof(Work, _workId) == 0x20, "Work +0x20 work id, -1 (0x1400f72e0)");
+static_assert(offsetof(Work, _queueOrder) == 0x24, "Work +0x24");
+static_assert(offsetof(Work, _cell) == 0x28, "Work +0x28 target cell, -1 (0x1400f72e0)");
+static_assert(offsetof(Work, _lastRejectStep) == 0x2c, "Work +0x2c");
+static_assert(offsetof(Work, _waitTime) == 0x30, "Work +0x30 System::Time (Persist v3)");
+static_assert(offsetof(Work, _waitBaseTime) == 0x38, "Work +0x38 System::Time (Persist v3)");
+static_assert(offsetof(Work, _tooFarCount) == 0x40, "Work +0x40 (Persist v3)");
 

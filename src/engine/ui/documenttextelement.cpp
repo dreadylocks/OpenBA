@@ -9,9 +9,9 @@
 //
 //   slot  method                retail       where
 //   ----  --------------------  -----------  ---------------------------------
-//    0    vector deleting dtor  0x18003c650  deleting_dtor.cpp row
-//    1    TypeName              0x18003be50  here
-//    2    Type                  0x18003be30  here
+//    0    vector deleting dtor  0x18003c650  virtual ~DocumentTextElement, here
+//    1    TypeName              0x18003be50  DECLARE_TYPE, DocumentTextElement.h
+//    2    Type                  0x18003be30  DECLARE_TYPE, DocumentTextElement.h
 //    4    ComputeSize           0x1800cdb60  here
 //    5    ComputeLayout         0x1800cda00  here
 //    6    Draw                  0x1800cd7a0  here
@@ -26,8 +26,7 @@
 // layout pass ComputeSize calls, is a member in src/engine/ui/documenttext.cpp.
 //
 // B.3.6 block C5: slots 1, 2, 4-7 are members of UI::DocumentTextElement
-// (src/engine/ui/DocumentTextElement.h); the registered names are one-line
-// qualified doors.
+// (src/engine/ui/DocumentTextElement.h).
 //
 // ---------------------------------------------------------------------------
 // LAYOUT — 0x1c8 bytes (`MOV EDX,0x1c8` at 0x18003c66f). Enumerated from the
@@ -59,17 +58,16 @@
 // ITEM (stride 0x24), from Draw and Update:
 //   +0x00 int32 x       +0x04 int32 y      +0x08 int32 width   +0x0c int32 height
 //   +0x10 int32 substring START (kind 0) / sprite INDEX (kind 1)
-//   +0x14 int32 substring LENGTH
+//   +0x14 int32 substring END (inclusive)
 //   +0x18 uint32 colour  +0x1c int32 table index
-//   +0x20 uint8 kind: 0 text, 1 sprite, 2 capture
+//   +0x20 uint8 kind: 0 text, 1 sprite, 2 capture, 3 blank/tab
 //   +0x21 uint8 underline: 0 none, 1 full width, 2 width minus the font's +0x5c
 //
 // LINK (stride 0x18):
 //   +0x08 int32 first item   +0x0c int32 one past last   +0x10 uint8 armed
 //
-// `??0DocumentTextElement@UI@@QEAA@XZ` (0x1800cf410) is NOT here: it is already
-// ported and registered, table-driven, by src/engine/ui/factory_ui1.cpp
-// (the factory roster). One address, one owner.
+// `??0DocumentTextElement@UI@@QEAA@XZ` (0x1800cf410) is NOT here: it is the
+// inline constructor in src/engine/ui/DocumentTextElement.h.
 // ============================================================================
 #include <new>
 
@@ -103,8 +101,6 @@ using Link = UI::DocumentTextElement::Link;
 constexpr int kUiHoverSound  = 4;
 constexpr int kUiClickSound  = 5;
 
-constexpr int32_t kEventActivated = 0x12;
-
 double SecondsPerTick() {
     // ENDGAME B.3.9 SS1 (B39_RULES D7): the class static now, no lazy cache.
     return ::System::Timer::_secondsPerTick;
@@ -114,7 +110,7 @@ double SecondsPerTick() {
 struct Event {
     void*    dialog;
     void*    element;
-    int32_t  kind;
+    UI::EventId kind;
     int32_t  elementId;
     int32_t  x;
     int32_t  y;
@@ -135,7 +131,6 @@ static_assert(sizeof(Event) == 0x30, "UI event record stride");
 void PlayInline(UI::UserInterface* ui, int soundIndex) {
     ::Audio::SoundEffect* sound = ui->_sounds[soundIndex];
     if (sound == nullptr) return;
-    // LEFT: UserInterface::_audioScene is void* (UserInterface.h, R-UI-b).
     ::Audio::Scene* scene = static_cast<::Audio::Scene*>(ui->_audioScene);
     if (scene == nullptr) return;
 
@@ -147,8 +142,11 @@ void PlayInline(UI::UserInterface* ui, int soundIndex) {
         v.soundEffectRef = sound;
         v.startTime._ticks = start;
         v.soundType = 1;
-        scene->playGeneration += 1;
-        v.handleTag = static_cast<uint32_t>(static_cast<int32_t>(i) * 2 | (scene->playGeneration << 9));
+        // Retail's INC / SHL wrap at 32 bits: unsigned here (an int32
+        // overflow or shift is UB), as UserInterface::Play.
+        const uint32_t counter = static_cast<uint32_t>(scene->playGeneration) + 1;
+        scene->playGeneration = static_cast<int32_t>(counter);
+        v.handleTag = (static_cast<uint32_t>(i) * 2u) | (counter << 9);
         return;
     }
 }
@@ -168,7 +166,7 @@ namespace UI {
 // so a document inside a wider box keeps the box's width, while the HEIGHT is
 // unconditionally reset to 0 before the layout pass.
 void DocumentTextElement::ComputeSize() {
-    if (((_flags >> 27) & 1u) == 0) return;
+    if ((_flags & kElementFlagNeedsSizeCalc) == 0) return;
 
     rtcoll::RtColl_ArraySetSize_18003d1c0(&_items);
     rtcoll::RtColl_ArraySetSize_18003d430(&_links);
@@ -179,7 +177,7 @@ void DocumentTextElement::ComputeSize() {
 
     GenerateItems();   // 0x1800cf060 — was by address; the member (documenttext.cpp)
 
-    _flags &= ~kFlagNeedsSizeCalc;
+    _flags &= ~UI::kElementFlagNeedsSizeCalc;
 }
 
 // ============================================================================
@@ -199,7 +197,7 @@ void DocumentTextElement::ComputeLayout(int32_t x, int32_t y, int32_t w, int32_t
 // nothing.
 //
 // The three item kinds:
-//   0  TEXT     — a SUBSTRING of `_sourceText` (start +0x10, length +0x14),
+//   0  TEXT     — a SUBSTRING of `_sourceText` (start +0x10, inclusive end +0x14),
 //                 drawn with `_fonts[+0x1c]`, then optionally an underline bar
 //                 one pixel below the baseline. The temporary String is
 //                 released before the next item.
@@ -231,7 +229,7 @@ void DocumentTextElement::Draw(SpriteContext& context, uint8_t alpha) const {
                             tmp, false, 0, 0, -1,
                             item->x + L, item->y + T, static_cast<uint32_t>(item->color));
 
-            const uint8_t underline = item->byte21;
+            const uint8_t underline = item->underline;
             if (underline == 1 || underline == 2) {
                 int width = item->width;
                 if (underline == 2) {
@@ -249,7 +247,7 @@ void DocumentTextElement::Draw(SpriteContext& context, uint8_t alpha) const {
             sprite.spriteSheet = _sheets._data[item->index];
             sprite.spriteIndex = item->first;
             context.AddSprite(sprite,                                       // 0x18011cf00
-                              L + item->x, T + item->y, 0xffffffffu);
+                              L + item->x, T + item->y, System::kColorWhite);
         } else if (kind == 2) {
             Object::External* obj = _resourceList->_resources[item->index];
             const UI::SpriteCapture* capture = obj->IsDerivedFrom(UI::SpriteCapture::TypeId())
@@ -288,7 +286,7 @@ void DocumentTextElement::Update(const System::Time& time, UserInterface* ui,
         Element::Update(time, ui, &dlgCopy, state);
     }
 
-    if ((_flags & kFlagHidden) != 0) return;
+    if ((_flags & UI::kElementFlagHidden) != 0) return;
 
     const int32_t linkCount = _links._size;
     for (int32_t li = 0; li < linkCount; ++li) {
@@ -298,7 +296,7 @@ void DocumentTextElement::Update(const System::Time& time, UserInterface* ui,
         bool hit = false;
         bool pressed = false;
 
-        if ((_flags & 0x20000u) != 0) {
+        if ((_flags & kElementFlagHovered) != 0) {
             int32_t j = link->firstItem;
             const int32_t end = link->lastItem;
             for (; j < end; ++j) {
@@ -323,7 +321,7 @@ void DocumentTextElement::Update(const System::Time& time, UserInterface* ui,
 
         if (state.buttonPressed != 0 && hit) link->armed = 1;
 
-        if ((_flags & kFlagDisabledMask) == 0) {
+        if ((_flags & UI::kElementFlagAnyDisabled) == 0) {
             if (hit) {
                 colour = (link->armed != 0 && state.leftDown != 0)
                              ? _linkPressedColor : _linkHoverColor;
@@ -340,18 +338,18 @@ void DocumentTextElement::Update(const System::Time& time, UserInterface* ui,
             Item* item = _items._data + j;
             if (item->kind != 0) continue;
             item->color = static_cast<int32_t>(colour);
-            if (j == link->lastItem - 1 && pressed) item->byte21 = 2;
-            else                                    item->byte21 = pressed ? 1 : 0;
+            if (j == link->lastItem - 1 && pressed) item->underline = 2;
+            else                                    item->underline = pressed ? 1 : 0;
         }
 
         if (state.buttonPressed != 0 && hit && link->armed != 0)
             PlayInline(ui, kUiHoverSound);
 
-        if (state.b04 != 0 && hit && link->armed != 0) {
+        if (state.leftReleased != 0 && hit && link->armed != 0) {
             ::Event ev;
             ev.dialog    = dialog->Get();
             ev.element   = this;
-            ev.kind      = kEventActivated;
+            ev.kind      = EventId::Activated;
             ev.elementId = _elementId;
             ev.x         = state.mouseX;
             ev.y         = state.mouseY;

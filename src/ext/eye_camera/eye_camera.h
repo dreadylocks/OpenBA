@@ -43,7 +43,8 @@ namespace Ext {
 namespace EyeCamera {
 
 // True while the extension should own the camera (see the banner). Cheap: one
-// flag, one walk of the open dialogs, one weak-reference test. Call it only
+// flag, one walk of the open dialogs, an InternalFactory slot test (the table is
+// searched only for a new entity or when the slot hint misses). Call it only
 // when Ext::Ext().eye_camera is on.
 bool Active();
 
@@ -69,6 +70,10 @@ void ApplyFrame(PlayerController& pc, float alpha, float fovY, float farZ);
 // PlayerToolManager::UpdateCamera's zoom input: moves the eye's distance and
 // returns 0, so retail's zoom target (PlayerToolManager +0x3C) is untouched.
 int Zoom(int zoomDir);
+
+// The same for a continuous zoom (ext.touch_mode's held zoom button): `steps` of retail's zoom (+ in, fractional)
+// move the eye's distance by steps * kDistanceStep; returns 0.
+float ZoomBy(float steps);
 
 // GameUpdateLoop::Draw step 7 (once per rendered frame): retail's
 // Renderer::Draw with the player camera (the eye, set at step 4), with the

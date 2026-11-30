@@ -23,7 +23,7 @@
 #include "Game/ProfessionList.h"
 #include "Game/WeatherSimulation.h"
 #include "math/Math.h"
-#include "Action/exe_bodies.h"   // B3R: ActCNR_FindComponent_3f60, Pf_IsDstReachable_f810
+#include "Action/exe_bodies.h"
 #include "system/Value.h"      // ENDGAME B.3.4b System callers
 #include <cstdint>
 #include <cmath>
@@ -40,8 +40,8 @@
 // Exe sub-helpers, called by name (B3R)
 // ============================================================
 //   0x140003f60 FindComponent<ModelComponent>
-//   0x14009f810 MapPathCost    = Pf_IsDstReachable_f810      (Action/exe_bodies.h)
-//   0x1400a00f0 ValidateCell   = WorkBase_ValidateCell_a00f0 (Work/exe_bodies.h)
+//   0x14009f810 MapPathCost    = Map::PathDistance (Game/Map.h)
+//   0x1400a00f0 ValidateCell   = Map::ValidateCell (Game/Map.h)
 // Math::Transform::operator*(Vector3 const&) const -> Vector3: dispatch slot [0x140151470]
 // in retail, a direct Math::Transform member call since B.3.1 step 2.
 
@@ -58,8 +58,7 @@ static inline int WalkClampCell(int v, int w) {
 // param_1 = the InteractComponent (its entity's ModelComponent holds the Transform).
 // param_2 = one of its description's node arrays (InteractDescription::NodeArray),
 // param_3 = source world pos (float[2]+), param_4 = best-pos out (float[3]),
-// param_5 = best-distance out (int). An InteractComponent member (its header is
-// COMP's, so this stays free).
+// param_5 = best-distance out (int). An InteractComponent member.
 // Returns true if *param_5 < 0xffff (a reachable node was found).
 bool InteractComponent::FindWalkablePos(const InteractDescription::NodeArray* nodes,
                                  float* param_3, float* param_4, int* param_5) {
@@ -83,7 +82,7 @@ bool InteractComponent::FindWalkablePos(const InteractDescription::NodeArray* no
         int row = WalkClampCell(static_cast<int>(pos.y + static_cast<float>(w2 >> 1)), w2);
         uint32_t destCell = static_cast<uint32_t>(w2 * row + col);
 
-        uint64_t reach = map->ValidateCell(0xe1f, srcCell, static_cast<int>(destCell));
+        uint64_t reach = map->ValidateCell(PathBits::Walk, srcCell, static_cast<int>(destCell));
         if (static_cast<char>(reach) != '\0') {
             int dist = map->PathDistance(srcCell, destCell, '\x01');   // 0x14009f810 (was its Pf_IsDstReachable_f810 forwarder)
             if (dist < 0) {
@@ -107,7 +106,7 @@ bool InteractComponent::FindWalkablePos(const InteractDescription::NodeArray* no
 // 0x140122b00 — recursive walkable-position search across the parts
 // ============================================================
 // param_1 = the InteractComponent. Resolves its InteractDescription (+0x18,
-// IsDerivedFrom DAT_1401c7938), runs WalkablePos_122be0 on node array `param_2`
+// IsDerivedFrom DAT_1401c7938), runs FindWalkablePos (0x140122be0) on node array `param_2`
 // (0 use, 1 build, 2 create: desc + 0x28 + param_2*0x10), then recurses into each
 // part (useLocations +0x28, count +0x30). Returns the OR of all sub-results.
 uint8_t InteractComponent::FindWalkablePosRecursive(int param_2,
@@ -141,10 +140,10 @@ uint8_t InteractComponent::FindWalkablePosRecursive(int param_2,
 uint64_t Work::StepProgress(CitizenComponent** citizen, uint32_t cellA, uint32_t cellB, const System::Time* now) {
 
     // +0x30 += (*now - +0x38)
-    field_30._ticks += (now->_ticks - field_38._ticks);
+    _waitTime._ticks += (now->_ticks - _waitBaseTime._ticks);
 
     GameUpdateLoop* gw = GameUpdateLoop::_singleton;
-    Profession* gateA = gw->m_professionList->field_0x30;
+    Profession* gateA = gw->m_professionList->laborerProfession;
 
     CitizenComponent* target = *citizen;
     if (target->profession != gateA) {
@@ -160,42 +159,42 @@ uint64_t Work::StepProgress(CitizenComponent** citizen, uint32_t cellA, uint32_t
             CitizenDescription* stage = (Object::IsDerivedFromNullSafe(obj, CitizenDescription::TypeId()))
                                             ? static_cast<CitizenDescription*>(obj) : nullptr;
 
-            int   field108 = stage->_i108;
-            int   field0fc = stage->_ifc;
-            int   field100 = stage->_i100;
-            float field10c = stage->_f10c;
-            int   field104 = stage->_i104;
+            int   maxWinterWalk = stage->maxWalkInWinter;
+            int   minDistance = stage->minDistanceForWork;
+            int   maxDistance = stage->maxDistanceForWork;
+            float minWinterWalkTemperature = stage->minTemperatureForWinterWalk;
+            int   rampMonths = stage->timeUntilMaxDistanceForWorkInMonths;
 
-            // Time cap = field104 * 300.0f seconds.
+            // Time cap = rampMonths * 300.0f seconds.
             System::Time cap = {0};
-            RtSystem_Time_Ctor(&cap, static_cast<float>(field104) * 300.0f);
+            RtSystem_Time_Ctor(&cap, static_cast<float>(rampMonths) * 300.0f);
 
-            if ((mapInfo->citizens._size / 2 < field_40) &&
-                (field_30._ticks < cap._ticks)) {
-                field_30._ticks *= 2;
+            if ((mapInfo->citizens._size / 2 < _tooFarCount) &&
+                (_waitTime._ticks < cap._ticks)) {
+                _waitTime._ticks *= 2;
             }
-            if ((field_30._ticks < 0) ||
-                (cap._ticks < field_30._ticks)) {
-                field_30._ticks = cap._ticks;
+            if ((_waitTime._ticks < 0) ||
+                (cap._ticks < _waitTime._ticks)) {
+                _waitTime._ticks = cap._ticks;
             }
 
-            float accSec = field_30.AsSeconds();
+            float accSec = _waitTime.AsSeconds();
             float nowSec = now->AsSeconds();
-            uint32_t progress = static_cast<uint32_t>(((accSec / nowSec) / static_cast<float>(field104 * 300))
-                                * static_cast<float>(field100 - field0fc)) + static_cast<uint32_t>(field0fc);
+            uint32_t progress = static_cast<uint32_t>(((accSec / nowSec) / static_cast<float>(rampMonths * 300))
+                                * static_cast<float>(maxDistance - minDistance)) + static_cast<uint32_t>(minDistance);
 
             uint64_t local_res10_v = resDefault;
             if (static_cast<int>(progress) < budget) {
-                field_40 += 1;
+                _tooFarCount += 1;
                 local_res10_v = static_cast<uint64_t>(progress);
             } else {
                 uint64_t uVar8 = static_cast<uint64_t>(progress);
-                if (budget <= field108) {
+                if (budget <= maxWinterWalk) {
                     return (uVar8 & 0xffffffffffffff00ull) | 1u;
                 }
                 uVar8 = resDefault;
                 float cmp = weather->temperature;
-                if (field10c < cmp || field10c == cmp) {
+                if (minWinterWalkTemperature < cmp || minWinterWalkTemperature == cmp) {
                     return (uVar8 & 0xffffffffffffff00ull) | 1u;
                 }
             }

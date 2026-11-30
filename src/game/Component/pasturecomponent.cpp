@@ -9,10 +9,6 @@
 //   OnAdded   (0x140127a30) — Compute pasture capacity
 //   OnRemove  (0x1401277e0) — release every animal
 //
-// LEFT (B.4 COMP-d): GameUpdateLoop m_game is void* (W0 header) and the Map's 0x30-byte
-// cell (array at +0x80) has no type yet (GAME-b); the Pf_* map
-// helpers take their objects as int64_t (Action's bodies).
-//
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Component/PastureComponent.h"
@@ -48,7 +44,7 @@
 //   0x140004680 FindComponent<MapComponent>       0x140005500 FindComponent<AnimalComponent>
 //   0x1400012d0 FindComponent<CharacterComponent> 0x140002ed0 FindComponent<InteractComponent>
 //   0x1400c3470 ComponentEntity::RefreshEntityFlags
-//   0x140002340 Reimpl_ExternalPtr_Serialize_StringTable  serialize the ExternalPtr at +0x28
+//   0x140002340 ::Object::SerializeExternal<ComponentDescription>  serialize the ExternalPtr at +0x28
 //   0x140152a98 ?IsDerivedFrom@Base@Object@@    import slot
 //   0x140152b00 ??0Time@System@@QEAA@M@Z        import slot (RtSystem_Time_Ctor)
 
@@ -57,7 +53,6 @@
 // map. Pure leaf.
 void AnimalComponent::GetWanderBox(int16_t* outX, int16_t* outY, int16_t* outW, int16_t* outH,
                                    int size) const {
-    if (GameUpdateLoop::_singleton == nullptr) return;
     const Map* map = GameUpdateLoop::_singleton->m_game;
     int cell = habitatCell;
     int mapDim = map->size;
@@ -99,13 +94,13 @@ int PastureComponent::ComputeCapacity() const {
             break;
         }
     }
-    if (found == nullptr) return 0;
-    int cost = found->_i24;
-    if (cost == 0) return 0;
-    return (int)(w * h) / cost;
+    // No test of the desc or the divisor: 0x140128644 `IMUL R15D,R12D; CDQ;
+    // IDIV dword ptr [RBX+0x24]`, RBX the CMOVNZ scan result or 0.
+    return (int)(w * h) / found->_requiredArea;
 }
 
-// B4 FORWARD: 1 outside caller file (Dialog/debugui.cpp).
+// B4 FORWARD: 4 caller files outside this one (Dialog/debugui.cpp, Dialog/pastureui.cpp,
+// pasturecomponent_states.cpp, pasturecomponent_spawn.cpp).
 
 // 0x140105ed0: let the animal wander from where it stands. Sets flag bit 0x400000
 // (notifying the entity on a change), records the tile under its model as the habitat
@@ -136,7 +131,7 @@ void AnimalComponent::ReleaseToWander() {
     habitatCell = mapW * y + x;
     const AnimalDescription* animalTmpl = tmpl->IsDerivedFrom(AnimalDescription::TypeId())
                                               ? static_cast<const AnimalDescription*>(tmpl) : nullptr;
-    GetWanderBox(&wanderX, &wanderY, &wanderWidth, &wanderHeight, animalTmpl->_i20);   // 0x140105e20
+    GetWanderBox(&wanderX, &wanderY, &wanderWidth, &wanderHeight, animalTmpl->_roamSize);   // 0x140105e20
 
     System::Time t{0};
     RtSystem_Time_Ctor(&t, 0.0f);
@@ -274,9 +269,10 @@ void PastureComponent::Persist(IO::Stream& stream) {
     if (count > 0 && entry) {
         for (int64_t i = 0; i < count; i++, entry++) {
             entry->InternalBasePtr::Serialize(ser);
-            LivestockComponent* obj = entry->Get();
-            if (obj != nullptr) {
-                if (!obj->IsDerivedFrom(LivestockComponent::TypeId())) {
+            // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+            // downcast to LivestockComponent*; the answer is the same.
+            if (!entry->IsNull()) {
+                if (!::Object::IsDerivedFromNullSafe(*entry, LivestockComponent::TypeId())) {
                     *entry = nullptr;
                 }
             }
@@ -337,17 +333,18 @@ void PastureComponent::OnEvent(int msgId) {
         if (y < 0) y = 0; if (y >= width) y = width - 1;
         const int cell = width * y + x;
 
-        uint8_t* terrain = &grid[cell].terrainType;   // +0x29
-        const uint8_t was = *terrain;
-        const bool wasRough = ((1u << (was & 0x1f)) & 0x1e0u) != 0;
-        map->field_0xA2 = map->field_0xA2 | wasRough;
-        *terrain = 2;
+        PathType* terrain = &grid[cell].terrainType;   // +0x29
+        const uint8_t was = static_cast<uint8_t>(*terrain);
+        const bool wasRough = ((1u << (was & 0x1f)) & Bits(PathBits::Zoneless)) != 0;
+        map->zonesStale = map->zonesStale | wasRough;
+        *terrain = PathType::Normal;
         TerrainSidecar::NoteWrite(&grid[cell]);   // [terrain sidecar] mirror (missing until AMBMEMO)
         CellStamp::NoteWrite(&grid[cell]);   // [AMBMEMO] cell write clock
         if (wasRough)
             map->regionGraph->MarkCellDirty(cell % width, cell / width);   // 0x1400a8c90 (Pf_FineCellDirty_a8c90's body)
         // 0x1400a6fe0 reads the cell and the type (EDX, R8D) only.
-        map->pathfinder->SetCellTerrain(cell, 2);   // 0x1400a6fe0 (Pf_EnqueueCmd2_a6fe0's body)
+        // 0x1400a6fe0 (Pf_EnqueueCmd2_a6fe0's body)
+        map->pathfinder->SetCellTerrain(cell, ToUnderlying(PathType::Normal));
         grid[cell].occupant = nullptr;   // +0x08 the entity on the cell
         CellStamp::NoteWrite(&grid[cell]);   // [AMBMEMO] cell write clock
     }

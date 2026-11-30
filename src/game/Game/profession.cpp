@@ -33,9 +33,8 @@
 #include "ui/SpriteSheet.h"   // B8 RT2: ::Object::SerializeExternal<UI::SpriteSheet> (the downcast needs it complete)
 #include "ui/StringTable.h"   // B8 RT2: ::Object::SerializeExternal<UI::StringTable> (the downcast needs it complete)
 
-// FUN_14000bf40 / FUN_14000bd30 -- the two ExternalPtr serialize variants.
-// Both addresses are registered to this one body (address_registry.cpp); it is
-// called directly (the old lazily-resolved pointers resolved to it).
+// FUN_14000bf40 / FUN_14000bd30 -- the two ExternalPtr serialize variants: the
+// ::Object::SerializeExternal<T> calls in Serialize below.
 
 // ============================================================
 // Profession::Profession (0x1400a9030)
@@ -49,9 +48,9 @@ Profession::Profession() {
     spriteSheet = nullptr;
 
     // Numeric fields
-    field48 = 0;
-    field4C = 0;
-    field4D = 0;
+    sortPriority = 0;
+    transient = 0;
+    immuneToDisease = 0;
     isAvailable = 1;
     priority = 100;
     skillMult1 = 1.0f;
@@ -106,9 +105,9 @@ bool Profession::Serialize(IO::Stream& stream) {
     stringTool.Serialize(serializer);  // +0x40
 
     // Serialize numeric fields
-    serializer.Serialize(field48, nullptr);      // +0x48 int
-    serializer.Serialize(field4C, nullptr);      // +0x4C bool
-    serializer.Serialize(field4D, nullptr);      // +0x4D bool
+    serializer.Serialize(sortPriority, nullptr);      // +0x48 int
+    serializer.Serialize(transient, nullptr);      // +0x4C bool
+    serializer.Serialize(immuneToDisease, nullptr);      // +0x4D bool
     serializer.Serialize(skillMult1, nullptr);   // +0x54 float
     serializer.Serialize(skillMult2, nullptr);   // +0x58 float
     serializer.Serialize(priority, nullptr);     // +0x50 int

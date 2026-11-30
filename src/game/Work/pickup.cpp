@@ -25,7 +25,6 @@
 #include "Game/exe_constants.h"     // B3R: kRdata_*
 #include "system/MemoryAllocator.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +46,7 @@
 #include "Game/WorkSchedulerNodes.h"   // WorkSchedulerIdNode (Pickup_FindTypeWork)
 #include "Game/ProfessionList.h"
 #include "collection/Collection.h"
+#include "collection/introsort_msvc.h"   // rtsort::Introsort (0x14002c070) / SelectionSortMaxToHigh (0x14002c380)
 #include "Game/Profession.h"   // B8 RT2: ::Object::SerializeExternal<Profession> (the downcast needs it complete)
 
 
@@ -71,16 +71,16 @@ void Pickup::Persist(IO::Stream& stream) {
     IO::Serializer serializer(stream, 2);
 
     // Serialize the int status at +0x48
-    serializer.Serialize(status, nullptr);
+    serializer.Serialize(reinterpret_cast<int&>(status), nullptr);
 
     // Serialize InternalBasePtr at +0x50 (the typed slot serialized through its base)
     citizenIBP.InternalBasePtr::Serialize(serializer);
 
     // Validate the deserialized ptr against Pickup type
-    if (citizenIBP.Get() != nullptr) {
+    if (!citizenIBP.IsNull()) {
         // DAT_1401c7158 = CitizenComponent (ENDGAME B.3.9 D5: by cell, not the legacy
         // variable name "s_typeId_Pickup" -- this is not Pickup's own cell).
-        if (!Object::IsDerivedFromNullSafe(citizenIBP.Get(), CitizenComponent::TypeId())) {
+        if (!Object::IsDerivedFromNullSafe(citizenIBP, CitizenComponent::TypeId())) {
             citizenIBP = nullptr;
         }
     }
@@ -101,7 +101,7 @@ void Pickup::Persist(IO::Stream& stream) {
 // reading the vtable bytes at 0x140161810: [4]=0x1400f2f00, [5]=0x1400f38f0.
 //
 // WHAT IT DOES (plain terms): when this Pickup work is still unclaimed
-// (status==0), a laborer runs it to claim the pile and start hauling:
+// (status == Unassigned), a laborer runs it to claim the pile and start hauling:
 //   1. Look up the target pile's RawMaterialComponent (0x1400223c0) and its
 //      RawMaterialDescription (IsDerivedFrom vs DAT_1401c7cb8).
 //   2. Compute the citizen's free carry capacity: StorageComponent+0x38 minus
@@ -114,17 +114,17 @@ void Pickup::Persist(IO::Stream& stream) {
 //      11x11 cell neighbourhood (dy,dx in -5..+5, skipping the centre) around
 //      the *pile*, collecting every other reachable pile of the same kind whose
 //      per-type Pickup work is not already claimed (vtable slot 11 == false).
-//   5. Sort candidates nearest-first (0x14002c070 = std::sort by +0x08 distance;
-//      reimplemented locally as Pickup_SortByDistance -- see the note there).
+//   5. Sort candidates nearest-first (0x14002c070, ascending on the +0x08 distance;
+//      Pickup_SortByDistance, retail's sort skeleton -- see the note there).
 //   6. For each candidate that still fits in the remaining capacity: convert its
 //      access cell to a world position and dispatch PerformWork (0x1400c0ad0) --
 //      THIS is what actually makes the citizen walk over and haul the pile --
-//      then mark that per-type Pickup work claimed (+0x48=1, +0x50=citizen).
-//   7. Stamp the citizen (+0x30 = work type id, +0x54 |= 4, +0xb0 = 0, and
+//      then mark that per-type Pickup work claimed (+0x48=1 Assigned, +0x50=citizen).
+//   7. Stamp the citizen (+0x30 = work type id, +0x54 |= 4, +0xb0 = 0 lastErrand None, and
 //      +0x88 |= 0x20000 when the work targets the citizen's own workplace).
 //
-// Returns 0/1/2 as an int (never bool -- trampoline bug class #7): 1 = no work
-// available (also the early-out when status != 0), 2 = work dispatched OR the
+// Returns 0/1/2 as an int (never bool): 1 = no work
+// available (also the early-out when status != Unassigned), 2 = work dispatched OR the
 // citizen is full and must re-plan, 0 = nothing dispatched this tick.
 //
 // The candidate record is 32 bytes; layout recovered from the stores at
@@ -151,18 +151,24 @@ static_assert(sizeof(PickupCandidate) == 0x20, "PickupCandidate must be 32 bytes
 // (Game/WorkSchedulerNodes.h: key +0x00, work +0x08, left +0x18, right +0x20, read by the
 // descent at 0x1400f33b0).
 
-// 0x14002c070 is MSVC's inlined std::sort over these 32-byte records, ordering
-// ascending on the int32 at +0x08 (distance): median-of-3 introsort with an
-// explicit range stack, falling back to a selection sort (0x14002c380) once a
-// range is <= 8 elements. Both are unstable, so std::sort reproduces the
-// ordering semantics exactly; only the tie-break among equal-distance
-// candidates may differ, which no caller observes. Reimplemented rather than
-// registered -- porting a hand-rolled introsort would add nothing.
+// 0x14002c070 is the shipped MSVC sort skeleton (rtsort::Introsort,
+// collection/introsort_msvc.h) instantiated on these 32-byte records, ascending on
+// the int32 at +0x08 (distance), with the 32-byte swap inlined; ranges of 8 or
+// fewer go to the max-to-high selection sort 0x14002c380 (rtsort::
+// SelectionSortMaxToHigh). The sort is unstable and equal-distance piles are
+// common, so the swap sequence decides which pile Execute dispatches first:
+// it has to be retail's, not std::sort's.
 static void Pickup_SortByDistance(PickupCandidate* buf, int count) {
-    std::sort(buf, buf + count,
-              [](const PickupCandidate& a, const PickupCandidate& b) {
-                  return a.distance < b.distance;
-              });
+    auto less = [](const PickupCandidate& a, const PickupCandidate& b) { return a.distance < b.distance; };
+    auto swp = [](PickupCandidate* a, PickupCandidate* b) {
+        const PickupCandidate t = *a;
+        *a = *b;
+        *b = t;
+    };
+    rtsort::Introsort(buf, count, less, swp,
+                      [&](PickupCandidate* lo, PickupCandidate* hi) {   // 0x14002c380
+                          rtsort::SelectionSortMaxToHigh(lo, hi, less, swp);
+                      });
 }
 
 // ---- sub-callees of the Execute port, called by name (B3R) ----
@@ -230,7 +236,7 @@ static Work* Pickup_FindTypeWork(WorkScheduler* scheduler, int typeId) {
 // ============================================================
 int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     // 0x1400f2f37: CMP [RCX+0x48],0 -> anything but "unassigned" means no work.
-    if (status != 0) return 1;
+    if (status != PickupStatus::Unassigned) return 1;
 
     // g_pGameWorldSingleton is STORAGE (B3R): its pointer test stays.
     if (!GameUpdateLoop::_singleton) {
@@ -238,13 +244,11 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     }
 
     const uint32_t tidRawMatDesc = RawMaterialDescription::TypeId();
-    // 0x1401c6be0 (Pickup's own cell) is UNREGISTERED -- Pickup_Tid's raw-.rdata read
-    // always failed and fell through to this same Pickup::TypeId() call, so calling
-    // it directly is not a behaviour change (ENDGAME B.3.9 D5 note).
+    // 0x1401c6be0 is Pickup's own cell: Pickup::TypeId().
     const uint32_t tidPickup     = Pickup::TypeId();
 
     // --- pile's RawMaterialComponent + its RawMaterialDescription ---------------
-    RawMaterialComponent* rawMatIBP = field_10->FindComponent<RawMaterialComponent>();
+    RawMaterialComponent* rawMatIBP = _entity->FindComponent<RawMaterialComponent>();
     Description* descRaw = rawMatIBP->_description;
     RawMaterialDescription* desc = Object::IsDerivedFromNullSafe(descRaw, tidRawMatDesc)
         ? static_cast<RawMaterialDescription*>(descRaw) : nullptr;
@@ -252,7 +256,7 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     GameUpdateLoop* gw = GameUpdateLoop::_singleton;
     CitizenBehavior* townMgr = gw->m_citizenList;
     Map* map = gw->m_game;
-    // The map helpers (0x14009ccf0, 0x1400a00f0, 0x140008830) take the map as int*.
+    // The map helpers (0x14009ccf0, 0x1400a00f0, 0x140008830) are Map members.
     Map* grid = map;
 
     // --- citizen's free carry capacity -----------------------------------------
@@ -290,24 +294,24 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     const int citizenCell = cz * dim + cx;
 
     // Work+0x28 = this work's target cell (32-bit; the decompiler widens it to 64).
-    const int selfCell = field_28;
+    const int selfCell = _cell;
     const int pileCol  = selfCell % dim;
     const int pileRow  = selfCell / dim;
 
     // --- gate: does the town still want this resource? --------------------------
     int amount = rawMatIBP->quantity;
-    if (!townMgr->HasStorageFor(field_10->_description, amount))
+    if (!townMgr->HasStorageFor(_entity->_description, amount))
         return 1;
 
-    const int selfAccess = grid->FindCell(selfCell, citizenCell, 0xe07);
+    const int selfAccess = grid->FindCell(selfCell, citizenCell, PathBits::Access);
     if (selfAccess < 0) return 1;
-    if (!grid->ValidateCell(0xe1f, static_cast<uint64_t>(static_cast<uint32_t>(selfAccess)),
+    if (!grid->ValidateCell(PathBits::Walk, static_cast<uint64_t>(static_cast<uint32_t>(selfAccess)),
                           static_cast<uint32_t>(citizenCell)))
         return 1;
 
     CitizenComponent* assignIBP = *citizenRef;
     if (!static_cast<char>(StepProgress(&assignIBP, static_cast<uint32_t>(selfAccess),
-                         static_cast<uint32_t>(citizenCell), time)))   // 0x1400f6ef0; the door read AL
+                         static_cast<uint32_t>(citizenCell), time)))   // 0x1400f6ef0; only AL is read
         return 0;
 
     // --- is there anywhere to drop it off? --------------------------------------
@@ -316,7 +320,7 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     amount = rawMatIBP->quantity;
     townMgr->PickBestDropTarget(
                        &storeOut, static_cast<uint32_t>(selfAccess),
-                       field_10->_description,
+                       _entity->_description,
                        amount, 1, &scratch.x, &dropIBP);   // 0x14008d590
     if (storeOut == nullptr) return 1;
 
@@ -329,8 +333,8 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     cand.accessCell = selfAccess;
     cand.distance   = grid->CalcDistance(static_cast<uint32_t>(citizenCell),
                                    static_cast<uint32_t>(selfCell));
-    cand.typeId     = field_20;
-    cand.entity     = field_10.Get();
+    cand.typeId     = _workId;
+    cand.entity     = _entity.Get();
     cand.rawMat     = rawMatIBP;
 
     int count = 1;
@@ -372,11 +376,11 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
             if (nRawMatIBP == nullptr) continue;
 
             ComponentDescription* nDesc = occIBP->_description;
-            if (!static_cast<char>(dstStorageIBP->CanAdd(nDesc, 1))) continue;   // 0x14012cd80; the door read AL
+            if (!static_cast<char>(dstStorageIBP->CanAdd(nDesc, 1))) continue;   // 0x14012cd80; only AL is read
 
-            const int nAccess = grid->FindCell(nCell, citizenCell, 0xe07);
+            const int nAccess = grid->FindCell(nCell, citizenCell, PathBits::Access);
             if (nAccess < 0) continue;
-            if (!grid->ValidateCell(0xe1f,
+            if (!grid->ValidateCell(PathBits::Walk,
                                   static_cast<uint64_t>(static_cast<uint32_t>(nAccess)),
                                   static_cast<uint32_t>(citizenCell)))
                 continue;
@@ -449,12 +453,12 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
         Work* wRaw = Pickup_FindTypeWork(scheduler, p->typeId);
         Pickup* claimed = Object::IsDerivedFromNullSafe(wRaw, tidPickup)
             ? static_cast<Pickup*>(wRaw) : nullptr;
-        claimed->status = 1;
+        claimed->status = PickupStatus::Assigned;
         claimed->citizenIBP = *citizenRef;
     }
 
     // --- stamp the citizen ------------------------------------------------------
-    const int32_t workTypeId = field_20;
+    const int32_t workTypeId = _workId;
     CitizenComponent* citEntity = *citizenRef;
 
     // vtable slot 10 (+0x50) GetTarget: member value-return ABI -- RCX=this,
@@ -462,11 +466,11 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
     Profession* targetOut = nullptr;
     GetTarget(&targetOut);   // slot 10, virtual in retail
 
-    citEntity->field_0x30 = workTypeId;
-    citEntity->statusFlags |= 4;
-    citEntity->field_0xB0 = 0;
+    citEntity->lastWorkId = workTypeId;
+    citEntity->statusFlags |= Bits(CitizenStatus::TaskDone);
+    citEntity->lastErrand = CitizenErrand::None;
     if (targetOut == citEntity->profession && workTypeId >= 0) {
-        citEntity->happinessFlags |= 0x20000;
+        citEntity->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
     }
 
     // first still set => nothing was dispatched => 0; else 2.
@@ -481,15 +485,16 @@ int Pickup::Execute(CitizenComponent** citizenRef, System::Time* time) {
 // workplace during an active pickup.
 //
 // Algorithm:
-// 1. If status == 0, return false (no active work)
+// 1. If status == Unassigned, return false (no active work)
 // 2. If citizenIBP is null, return false
 // 3. Check if citizen's current profession matches citizenIBP's
-// 4. If different: cancel old work, re-run Slot4 for both entities
+// 4. If different: cancel old work, re-run Slot4 for the new citizen; return true
+//    when that answers 2, else re-run Slot4 for the stored citizen
 // 5. Return false (keep executing)
 // ============================================================
 int Pickup::Slot5(CitizenComponent** citizenSlot, System::Time* param3) {
-    // Check status != 0 and citizenIBP != null
-    if (status == 0 || citizenIBP.Get() == nullptr) {
+    // Check status != Unassigned and citizenIBP != null
+    if (status == PickupStatus::Unassigned || citizenIBP.Get() == nullptr) {
         return 0;
     }
 
@@ -528,33 +533,33 @@ int Pickup::Slot5(CitizenComponent** citizenSlot, System::Time* param3) {
 
 // ============================================================
 // Pickup::Slot6 / OnComplete (0x1400f2ec0)
-// Resets citizenIBP to null, sets status to 2 (completing).
+// Resets citizenIBP to null, sets status to 2 (Completing).
 // Returns false.
 // ============================================================
 int Pickup::OnComplete(CitizenComponent** /*arg1*/, ComponentEntity** /*arg2*/, int /*arg3*/) {
     citizenIBP = nullptr;   // ??0InternalBasePtr(nullptr)
-    status = 2;
+    status = PickupStatus::Completing;
     return false;
 }
 
 
 // ============================================================
 // Pickup::Slot7 / OnCancel (0x1400f2e80)
-// Resets citizenIBP to null, sets status to 0 (unassigned).
+// Resets citizenIBP to null, sets status to 0 (Unassigned).
 // ============================================================
 int Pickup::OnCancel(CitizenComponent** /*arg1*/, ComponentEntity** /*arg2*/, int /*arg3*/) {
     citizenIBP = nullptr;   // ??0InternalBasePtr(nullptr)
-    status = 0;
+    status = PickupStatus::Unassigned;
     return 0;
 }
 
 
 // ============================================================
 // Pickup::Slot8 / CancelAll (0x1400f39f0)
-// If status == 1 (assigned), cancels the citizen's active work.
+// If status == Assigned, cancels the citizen's active work.
 // ============================================================
 int Pickup::Cleanup() {
-    if (status == 1) {
+    if (status == PickupStatus::Assigned) {
         CitizenComponent* citizenEntity = citizenIBP.Get();
 
         citizenEntity->character->actionStack.Clear();
@@ -566,7 +571,7 @@ int Pickup::Cleanup() {
 // ============================================================
 // Pickup::Slot9 / Validate (0x1400f2e20)
 // Validates the assigned citizen entity.
-// If invalid, resets citizenIBP to null and status to 0.
+// If invalid, resets citizenIBP to null and status to 0 (Unassigned).
 // Returns true if valid (or no citizen assigned).
 // ============================================================
 int Pickup::Validate() {
@@ -583,7 +588,7 @@ int Pickup::Validate() {
     if (!valid) {
         // Entity no longer valid -- reset
         citizenIBP = nullptr;   // ??0InternalBasePtr(nullptr)
-        status = 0;
+        status = PickupStatus::Unassigned;
         return false;
     }
 
@@ -597,7 +602,7 @@ int Pickup::Validate() {
 // This is a global target, not per-instance.
 // ============================================================
 Profession** Pickup::GetTarget(Profession** outPtr) {
-    *outPtr = GameUpdateLoop::_singleton->m_professionList->field_0x30;
+    *outPtr = GameUpdateLoop::_singleton->m_professionList->laborerProfession;
     return outPtr;
 }
 
@@ -605,7 +610,7 @@ Profession** Pickup::GetTarget(Profession** outPtr) {
 // ============================================================
 // Pickup::Slot11 / HasWorker (0x14002c000)
 // Returns true if citizenIBP is non-null (worker assigned).
-// 10 bytes, unhookable.
+// 10 bytes.
 // ============================================================
 int Pickup::GetPriority() {
     return citizenIBP.Get() != nullptr ? 1 : 0;
@@ -625,8 +630,8 @@ int Pickup::GetPriority() {
 // ============================================================
 void Pickup::Slot12(int /*version*/) {
     GameUpdateLoop* world = GameUpdateLoop::_singleton;
-    world->m_tutorial->Rekey(static_cast<uint32_t>(field_20), candidateList,
-                             world->m_professionList->field_0x30);   // 0x1400f8400
+    world->m_tutorial->Rekey(static_cast<uint32_t>(_workId), candidateList,
+                             world->m_professionList->laborerProfession);   // 0x1400f8400
 }
 
 
@@ -646,7 +651,7 @@ void Pickup::Slot12(int /*version*/) {
 
 // Ctor 0x1400f3c00: `??0Internal`, the Work base fields, the leaf fields zeroed (the
 // two stamps are the compiler's).
-Pickup::Pickup() : Work(), status(0), citizenIBP(nullptr), candidateList(nullptr) {
+Pickup::Pickup() : Work(), status(PickupStatus::Unassigned), citizenIBP(nullptr), candidateList(nullptr) {
 }
 
 // ============================================================

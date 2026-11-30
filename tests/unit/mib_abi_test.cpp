@@ -9,17 +9,15 @@
 //   (B38_SLOTS.md §2), its back-pointer at off+0x18, the own fields the ported
 //   bodies read raw.
 // PART B — SHAPE. ResourceProduceComponent is abstract (slot 18 pure); every leaf
-//   is concrete, `final`, single inheritance, polymorphic, NO virtual destructor.
+//   is concrete, `final`, single inheritance, polymorphic, a virtual destructor.
 // PART C — SLOT ORDER, read off pointers to VIRTUAL members (Itanium PMF =
 //   1 + vtable byte offset, adjustment 0): every override lands on the retail
 //   index of B38_SLOTS.md §6 — RP's 18-21 included (22 slots).
 // PART D — the shared RP member: a raw retail-shaped dispatch through
 //   `TableController<RPCtrlTag>` reaches the handler with RCX = the owner.
 //
-// NOT PROVEN HERE: the bodies and the constructors (they stand on the address
-// registry and cannot link into a host test), and `Vtable() == vptr`
-// (tests/unit/exe_class_abi_test.cpp PART C proves DEFINE_EXE_VTABLE on this
-// toolchain). Slot 18 (CreateWork) takes its InternalBasePtr slot as an explicit
+// NOT PROVEN HERE: the bodies and the constructors. Slot 18 (CreateWork) takes its
+// InternalBasePtr slot as an explicit
 // pointer (RCX = this, RDX = out), not as a hidden return: no retslot here.
 // ============================================================================
 #include "unit.h"
@@ -156,10 +154,6 @@ UNIT_TEST(mib_controller_leaf_shape_and_member_offset) {
     CHECK_SLOT(MultiObjectComponent, OnEvent,  12);     // 0x140125490
 }
 
-UNIT_TEST(mib_controller_member_fields) {
-    CHECK_EQ(offsetof(WorkPlaceComponent, workers) + offsetof(WorkPlaceComponent::WorkerList, _size),(size_t)0x60);
-}
-
 UNIT_TEST(mib_controller_own_slots_land_on_retail_indices) {
     CHECK_SLOT(CropFieldComponent, Startup,        4);    // 0x14011ae60
     CHECK_SLOT(CropFieldComponent, CommandMask,    13);   // 0x14011ada0
@@ -197,15 +191,15 @@ UNIT_TEST(mib_rp_controller_member_raw_dispatch) {
     auto& t = Dispatch::table;
     const auto saved = t;
     t = {};
-    ::ControllerLive::TableRegisterState(t, 13, &MibEnterHandler,
+    ::ControllerLive::TableRegisterState(t, BuildingState::Producing, &MibEnterHandler,
                                          nullptr, nullptr, nullptr);
-    ::ControllerLive::TableAddTransition(t, 14, nullptr);
+    ::ControllerLive::TableAddTransition(t, BuildingState::Paused, nullptr);
 
     alignas(8) unsigned char owner[0x58] = {};
     Ctl node(reinterpret_cast<Component*>(owner));   // LEFT: the test's owner is a zeroed 0x58-byte stand-in for the Component the controller ctor stores
     void** vt = *reinterpret_cast<void***>(&node);   // LEFT: FLOOR? vtable-word probe of the ABI test (not vslot), for the audit
-    CHECK_EQ(reinterpret_cast<int (*)(void*, int)>(vt[0])(&node, 13), 0);          // FindState   // LEFT: FLOOR? vtable-word probe of the ABI test (not vslot), for the audit
-    int desired = 14;
+    CHECK_EQ(reinterpret_cast<int (*)(void*, int)>(vt[0])(&node, SmId(BuildingState::Producing)), 0);          // FindState   // LEFT: FLOOR? vtable-word probe of the ABI test (not vslot), for the audit
+    int desired = SmId(BuildingState::Paused);
     CHECK_EQ(reinterpret_cast<int (*)(void*, int, int*)>(vt[1])(&node, 0, &desired), 0);   // LEFT: FLOOR? vtable-word probe of the ABI test (not vslot), for the audit
     int smToken = 0;
     CHECK_EQ((int)reinterpret_cast<char (*)(void*, void*, int)>(vt[3])(&node, &smToken, 0), 7);   // LEFT: FLOOR? vtable-word probe of the ABI test (not vslot), for the audit

@@ -9,8 +9,8 @@
 // Key fields:
 //   +0x20: targetId / pathfinder slot index (int, -1 = invalid)
 //   +0x24: path version (int, 0 = no path cached)
-//   +0x28: target entity (InternalBasePtr)
-//   +0x30: path data pointer (External ptr to entity description)
+//   +0x28: the moving character (InternalBasePtr to the CharacterComponent)
+//   +0x30: the character's description (ExternalPtr to CharacterDescription)
 //   +0x38: destination X (float)
 //   +0x3c: destination Y (float)
 //   +0x40: destination Z (float)
@@ -19,10 +19,10 @@
 //   +0x60: current path index (int, -1 = finished)
 //   +0x64: path node count (int)
 //   +0x68: path node array (int[0x100] -- cell indices)
-//   +0x468: idle animation ID (int)
-//   +0x46c: walk animation ID (int)
-//   +0x470: bridge flag (int)
-//   +0x474: road flag (bool/byte)
+//   +0x468: move animation ID (int)
+//   +0x46c: stop animation ID (int)
+//   +0x470: movement profile (int)
+//   +0x474: following flag (bool/byte)
 //   +0x478: speed multiplier (float, default 1.0)
 //
 // Decompiled from Application-x64.exe using Ghidra.
@@ -31,10 +31,11 @@
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Game/terrain_sidecar.h"
-#include "Action/exe_bodies.h"   // ActMv_*, Pf_SpatialProximityQuery_92260
+#include "Action/exe_bodies.h"
 #include "Work/exe_bodies.h"     // WorkImpl_Sqrtf_132010
 #include "Game/exe_constants.h"  // kRdata_*
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
+#include "Action/saved_bounds.h"
 #include "math/Math.h"
 #include <cstdio>
 #include <cstdint>
@@ -52,6 +53,9 @@
 #include "Component/CharacterDescription.h"   // CharacterDescription::TypeId() (moved ctor)
 #include "system/Value.h"      // System::Random (moved ctor)
 #include "Entity/ComponentEntity.h"   // B4 S4 RT2: InternalPtr<ComponentEntity>::Get() needs the class complete
+#include "ext/registry.h"                      // EXT SEAM (NOT RETAIL): Ext::Fix().stranded_wade
+#include "ext/stranded_wade/stranded_wade.h"   // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §19)
+#include "ext/stable_order/stable_order.h"     // FIX stable_order (NOT RETAIL, docs/retail_bugs.md §36): Enter's follow test
 
 // ============================================================
 // Helpers, called by name (B3R)
@@ -60,16 +64,12 @@
 namespace {
 // The .rdata float constants (Game/exe_constants.h) that are stored as bit patterns.
 inline float RdataF(uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof f); return f; }
-// 0x1400032e0 (Array<Ptr8>::SetSize) is the exe-side Collection::Array<T>
-// monomorphisation -- ENDGAME B.3.2 step 2 converted its one call site below to a
-// member call on the typed array, so its resolved-pointer stand-in
-// is gone.
 } // namespace
 
 // ENDGAME B.3.1 step 2: Math::Vector3::Serialize was read from the IAT slot at
 // 0x140152a68; it is now a direct member call on Math::Vector3.
 
-//   0x140022970 ActMv_ExternalPtrSerialize_22970 -- ExternalPtr serialize (path description)
+//   0x140022970 ::Object::SerializeExternal<CharacterDescription> -- ExternalPtr serialize (description)
 //   import slot 0x140152a98 ?IsDerivedFrom@Base@Object@@QEBA_NI@Z -> Object::Base::IsDerivedFrom
 //               (both readers test the object for null first)
 
@@ -91,17 +91,17 @@ inline float RdataF(uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof f); 
 // now a real function parameter.
 
 //   0x140132010 WorkImpl_Sqrtf_132010      -- sqrtf implementation
-//   0x14010a1f0 ActMv_SetAnimation_a1f0    (AnimalComponent_impl_a1f0) -- set animation on
+//   0x14010a1f0 CharacterComponent::SetAnimation -- set animation on
 //               entity (entity_ptr, animId, param3_float, param4_float)
-//   0x140092260 Pf_SpatialProximityQuery_92260 -- bridge entity query near position
-//               (mapBridges, outResult, position, radius, flags, excludeEntity)
-//   0x1400c8c10 ActMv_PathSetup_c8c10      (MoveTo_helper_8c10) -- path setup (world pos to
+//   0x140092260 CharacterGrid::QueryNearestCharacter -- nearest character near position
+//               (grid, outResult, position, radius, typeId, excludeEntity)
+//   0x1400c8c10 MoveTo::PathSetup -- path setup (world pos to
 //               cell, A* query)
-//   0x1400c8d20 ActMv_UpdateFacing_c8d20   (MoveTo_sub_8d20) -- update facing direction
+//   0x1400c8d20 MoveTo::UpdateFacing -- update facing direction
 //               toward next waypoint
-//   0x14009e550 ActMv_SetTerrainCosts_e550 / 0x14009cfb0 ActMv_PathfinderQuery_9cfb0 (not
+//   0x14009e550 Map::SetMovementCosts / 0x14009cfb0 Map::RequestPath (not
 //               called in this file)
-//   0x1400a6d50 ActMv_CopyPathFromFinder_a6d50 (MoveTo_helper_6d50) -- copy path from
+//   0x1400a6d50 PathfinderThread::TakePath -- copy path from
 //               pathfinder result into path array
 
 // Constants (Game/exe_constants.h)
@@ -110,31 +110,23 @@ inline float RdataF(uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof f); 
 // DAT_14017214c = 1.0f (g_fUVScale, used for animation params)
 
 // ============================================================
-// Helper: clamp int to [0, mapSize-1]
-// ============================================================
-static inline int ClampCell(int val, int mapSize) {
-    if (val < 0) return 0;
-    if (val >= mapSize) return mapSize - 1;
-    return val;
-}
-
-// ============================================================
-// Helper: world position to clamped cell index
+// Helper: world position to clamped cell index (each axis: CVTTSS2SI, clamp to
+// [0, mapSize-1]; ActionBounds::WorldToCellAxis)
 // ============================================================
 static inline int WorldToCell(int mapSize, float worldX, float worldY) {
     float halfMap = (float)(mapSize >> 1);
-    int cellX = ClampCell((int)(worldX + halfMap), mapSize);
-    int cellY = ClampCell((int)(worldY + halfMap), mapSize);
+    int cellX = ActionBounds::WorldToCellAxis(worldX + halfMap, mapSize);
+    int cellY = ActionBounds::WorldToCellAxis(worldY + halfMap, mapSize);
     return mapSize * cellY + cellX;
 }
 
 // ============================================================
 // MoveTo::Serialize (0x1400c8ec0)
 // Versioned serialization. Version 0 = status, Version 1 = all path data.
-// Fields: +0x18 status, +0x28 target IBP, +0x30 path desc ExternalPtr,
+// Fields: +0x18 status, +0x28 character IBP, +0x30 description ExternalPtr,
 //   +0x64 pathNodeCount, +0x60 currentPathIndex, +0x68 pathNodes[count],
-//   +0x38 destination Vec3, +0x5c terrainFlags, +0x468 idleAnimId,
-//   +0x46c walkAnimId, +0x470 bridgeFlag (version>0), +0x474 roadFlag,
+//   +0x38 destination Vec3, +0x5c terrainFlags, +0x468 moveAnimation,
+//   +0x46c stopAnimation, +0x470 movementProfile (version>0), +0x474 isFollowing,
 //   +0x478 speedMultiplier
 // ============================================================
 void MoveTo::Persist(IO::Stream& stream) {
@@ -145,8 +137,10 @@ void MoveTo::Persist(IO::Stream& stream) {
 
     // The moving character (+0x28)
     character.InternalBasePtr::Serialize(ser);
-    if (character.Get() != nullptr) {
-        bool valid = character->IsDerivedFrom(CharacterComponent::TypeId());
+    // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+    // downcast to CharacterComponent*; the answer is the same.
+    if (!character.IsNull()) {
+        bool valid = ::Object::IsDerivedFromNullSafe(character, CharacterComponent::TypeId());
         if (!valid) {
             character = nullptr;
         }
@@ -157,10 +151,23 @@ void MoveTo::Persist(IO::Stream& stream) {
 
     // Path node count (+0x64) and current index (+0x60) as ints
     ser.Serialize(pathCount, nullptr);
+    // NOT RETAIL (review F-107): retail 0x1400c8ec0 reads pathCount ints into path[0x100]
+    // with no compare. A saved count past the array keeps the first 0x100 and reads the rest
+    // into a scratch int, so the stream stays where retail leaves it; a negative one is 0.
+    // A hostile count near 0x7FFFFFFF costs one scalar read per excess node through EOF (a
+    // stall, not a fault); that keeps the stream position retail's read would reach.
+    int32_t excessNodes = ActionBounds::ClampSavedPathCount(pathCount);
     ser.Serialize(pathIndex, nullptr);
+    // NOT RETAIL (review F-107): Execute reads path[pathIndex] for any pathIndex other than
+    // -1 below pathCount; a saved index below -1 is -1 (no path yet).
+    pathIndex = ActionBounds::SavedPathIndex(pathIndex);
 
     // Path node array (+0x68), count from +0x64
     ser.Serialize(pathCount, path, nullptr);
+    for (int32_t i = 0; i < excessNodes; i++) {
+        int32_t discarded = 0;
+        ser.Serialize(discarded, nullptr);
+    }
 
     // Destination position (+0x38) as Vector3
     destination.Serialize(ser);
@@ -176,7 +183,7 @@ void MoveTo::Persist(IO::Stream& stream) {
         ::Object::InternalBasePtr tempIBP;
         tempIBP.Serialize(ser);
         if (tempIBP.Get() != nullptr) {
-            ::Object::IsDerivedFromNullSafe(tempIBP.Get(), PopulationComponent::TypeId());
+            ::Object::IsDerivedFromNullSafe(tempIBP, PopulationComponent::TypeId());
         }
     } else {
         // Version > 0: serialize the movement profile (+0x470)
@@ -186,7 +193,7 @@ void MoveTo::Persist(IO::Stream& stream) {
         }
     }
 
-    ser.Serialize(field_0x474, nullptr);       // +0x474 bool
+    ser.Serialize(isFollowing, nullptr);       // +0x474 bool
     ser.Serialize(speedMultiplier, nullptr);   // +0x478 float
 }
 
@@ -239,6 +246,9 @@ int  MoveTo::AbstractImpl(ActionStack* actionStack) {
     if (pathVersion == 0 || pathSlotId < 0) {
         // No valid path cached
         if (pathIndex < 0) {
+            // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §19): fix.stranded_wade records a refusal
+            // on a land-to-land zone mismatch (src/ext/stranded_wade/).
+            if (Ext::Fix().stranded_wade) Ext::StrandedWade::OnRefused(this);
             return 2;  // No path possible
         }
     } else {
@@ -259,7 +269,6 @@ int  MoveTo::AbstractImpl(ActionStack* actionStack) {
 
 // ============================================================
 // MoveTo::Execute (0x1400c8570)
-// DISABLED HOOK (bug class 3: MOV RAX,RSP in prologue).
 // Full A* path traversal along waypoints:
 //   - If no current path index (+0x60 == -1): check for cached path, copy from
 //     pathfinder, or call AbstractImpl (vtable +0x20) for re-query.
@@ -320,6 +329,9 @@ int  MoveTo::Execute(ActionStack* actionStack, const System::Time* time) {
                 pathCount = nodeCount;
 
                 if (nodeCount == 0) {
+                    // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §19): fix.stranded_wade, a failure
+                    // that is not a zone refusal.
+                    if (Ext::Fix().stranded_wade) Ext::StrandedWade::OnEmptyPath(this);
                     return 2;  // Path found but empty -- no valid route
                 }
 
@@ -389,7 +401,7 @@ int  MoveTo::Execute(ActionStack* actionStack, const System::Time* time) {
         // Build 3D facing vector and set on character
         Math::Vector3 facing3d(dir2dN.x, dir2dN.y, 0.0f);
         CharacterComponent* mover = character.Get();
-        mover->field_0x28 = false;  // Clear animation lock flag
+        mover->steeredByMover = false;  // Clear animation lock flag
 
         // Build normalized facing vector from 2D components
         float scalarX = facing3d.x;
@@ -399,13 +411,13 @@ int  MoveTo::Execute(ActionStack* actionStack, const System::Time* time) {
         Math::Vector3 normalized = tempVec.Normalize();
 
         // Write facing direction to character (+0x2c, +0x30, +0x34)
-        mover->field_0x2C.x = normalized.x;
-        mover->field_0x2C.y = normalized.y;
-        mover->field_0x2C.z = normalized.z;
+        mover->moveDirection.x = normalized.x;
+        mover->moveDirection.y = normalized.y;
+        mover->moveDirection.z = normalized.z;
 
         // Compute heading angle from facing direction
         float heading = facing3d.Heading();
-        mover->field_0x3C = heading;
+        mover->targetHeading = heading;
 
         return 1;
     }
@@ -435,20 +447,21 @@ int  MoveTo::Execute(ActionStack* actionStack, const System::Time* time) {
                                             map->cells.GetSize(), curCell);
 
     float speed;
-    bool onRoad = field_0x474;
+    bool following = isFollowing;
 
-    if (onRoad) {
+    if (following) {
         // Following: the description's +0x30 speed
-        speed = description->_f30;
+        speed = description->_slowSpeed;
     } else {
         // Check terrain type for road tiles
-        // terrainType & ~0x08 in {1, 0} means road/path tile
+        // Road tile: (type - 1) & ~8 is 0 exactly for PathType::Fast (1, dirt road) and
+        // PathType::Bridge (9); retail's bit trick kept.
         if (((terrainType - 1) & 0xFFFFFFF7) == 0) {
             // Road tile -- use road speed
-            speed = description->_f34;
-        } else if (terrainType == 0) {
-            // Normal terrain -- use normal speed
-            speed = description->_f38;
+            speed = description->_fastSpeed;
+        } else if (terrainType == ToUnderlying(PathType::Faster)) {
+            // PathType::Faster (stone road) -- the description's +0x38 speed
+            speed = description->_fastestSpeed;
         } else {
             // Default speed (e.g., grass) -- use g_fUVScale (1.0)
             speed = kRdata_14017214c;
@@ -456,7 +469,7 @@ int  MoveTo::Execute(ActionStack* actionStack, const System::Time* time) {
     }
 
     // Apply speed multiplier and set on character
-    character->field_0x38 = speed * speedMultiplier;
+    character->moveSpeedScale = speed * speedMultiplier;
 
     // Check if the citizen's CURRENT cell has reached the current waypoint cell.
     // Verified vs the real MoveTo::Execute (0x1400c8570): the comparison is
@@ -505,31 +518,42 @@ void MoveTo::Enter(ActionStack*, const System::Time*) {
 
     if (bridgeResult != nullptr) {
         // Found a nearby character -- only one at a higher address than ours
-        if (character.Get() < bridgeResult) {
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // with the row on, "higher" is the higher entity id, so whether a mover takes the follow speed
+        // does not depend on where the allocator put the two characters. Off: retail's address compare
+        // (0x1400c8970: `CMP [found], mover; JBE` at 0x1400c8a17, unsigned, before the facing dot).
+        bool after;
+        if (Ext::Fix().stable_order) {
+            after = Ext::StableOrder::FollowsAfter(character.Get(), character.Get()->_entity.Get()->_entityId,
+                                                    bridgeResult, bridgeResult->_entity.Get()->_entityId);
+        } else {
+            after = character.Get() < bridgeResult;
+        }
+        if (after) {
             // Compare facing directions via dot product
             CharacterComponent* mover = character.Get();
 
             // Our character's facing direction (+0x2c..+0x34)
-            Math::Vector3 myFacing(mover->field_0x2C.x,
-                                   mover->field_0x2C.y,
-                                   mover->field_0x2C.z);
+            Math::Vector3 myFacing(mover->moveDirection.x,
+                                   mover->moveDirection.y,
+                                   mover->moveDirection.z);
 
             // The other character's facing direction
-            Math::Vector3 bridgeFacing(bridgeResult->field_0x2C.x,
-                                       bridgeResult->field_0x2C.y,
-                                       bridgeResult->field_0x2C.z);
+            Math::Vector3 bridgeFacing(bridgeResult->moveDirection.x,
+                                       bridgeResult->moveDirection.y,
+                                       bridgeResult->moveDirection.z);
 
             // this = bridgeFacing, other = myFacing (the original's RCX / R8).
             float dotOut = bridgeFacing.Dot(myFacing).v;
             if (dotOut > 0.0f) {
-                field_0x474 = true;
+                isFollowing = true;
                 return;
             }
         }
     }
 
     // None, or facing away -- clear the flag
-    field_0x474 = false;
+    isFollowing = false;
 }
 
 // ============================================================
@@ -538,6 +562,8 @@ void MoveTo::Enter(ActionStack*, const System::Time*) {
 // ============================================================
 void MoveTo::Exit(ActionStack* actionStack) {
     (void)actionStack;
+    // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §19): fix.stranded_wade, an arrival resets the count.
+    if (Ext::Fix().stranded_wade) Ext::StrandedWade::OnExit(this);
     character.Get()->SetAnimation(static_cast<uint32_t>(stopAnimation), kRdata_14017214c, kRdata_14017214c);   // 0x14010a1f0
 }
 
@@ -565,6 +591,7 @@ bool MoveTo::GetTarget(ComponentEntity** param) {
 // the table, DECLARE_EXE_TYPE answers slots 1/2.
 // ============================================================
 #include "Object/factory_registration.h"
+#include "object/class_vptr.h"   // Object::ClassVptr (the ctor records the vptr hint)
 
 // create 0x1400228c0. Retail's default ctor (0x1400c90e0) stores +0x20 = -1, +0x60 = -1, +0x478 = 1.0f;
 // the tree's factory zero-filled every field instead. B38 B8-1: the retail stores are kept; the
@@ -574,12 +601,7 @@ MoveTo::MoveTo()
       character(nullptr),
       description(nullptr),
       destination(),
-      field_0x44(0),
-      field_0x48(0),
-      field_0x4C(0),
-      field_0x50(0),
-      field_0x54(0),
-      field_0x58(0),
+      unusedZeroed{0, 0, 0, 0, 0, 0},
       passFlags(0),
       pathIndex(-1),
       pathCount(0),
@@ -587,10 +609,12 @@ MoveTo::MoveTo()
       moveAnimation(0),
       stopAnimation(0),
       movementProfile(0),
-      field_0x474(false),
+      isFollowing(false),
       _pad475{},
       speedMultiplier(1.0f),
-      _pad47C{} {}
+      _pad47C{} {
+    Object::ClassVptr<MoveTo>::Record(this);   // NOT RETAIL: the vptr hint (object/class_vptr.h)
+}
 
 // [3] 0x1400c8ec0
 // [4] 0x1400c8ab0
@@ -624,7 +648,8 @@ MoveTo::MoveTo()
 
 // 0x1400c9170 — the ctor body: after Action() the retail stores, in retail order.
 MoveTo::MoveTo(CharacterComponent* const* characterRef, uint32_t moveAnim, int stopAnim,
-               const float* dest, uint32_t passFlagsArg, int profile, float speed) {
+               const float* dest, PathBits passFlagsArg, int profile, float speed) {
+    Object::ClassVptr<MoveTo>::Record(this);   // NOT RETAIL: the vptr hint (object/class_vptr.h)
     ticket.slot = -1;
     ticket.token = 0;
     character = *characterRef;   // +0x28 (the InternalPtr's own ctor stored 0 first, as retail)
@@ -633,19 +658,16 @@ MoveTo::MoveTo(CharacterComponent* const* characterRef, uint32_t moveAnim, int s
     destination.y = dest[1];
     destination.z = dest[2];
     // H7: retail zeroes +0x44..+0x5B with three qword stores.
-    field_0x44 = 0;
-    field_0x48 = 0;
-    field_0x4C = 0;
-    field_0x50 = 0;
-    field_0x54 = 0;
-    field_0x58 = 0;
-    passFlags = passFlagsArg;
+    for (int32_t& word : unusedZeroed) {
+        word = 0;
+    }
+    passFlags = Bits(passFlagsArg);
     pathIndex = -1;
     pathCount = 0;
     moveAnimation = static_cast<int32_t>(moveAnim);
     stopAnimation = stopAnim;
     movementProfile = profile;
-    field_0x474 = false;
+    isFollowing = false;
     Description* obj = character->_description;
     // DAT_1401c70b0 is CharacterDescription's type-id cell (Table 1).
     // B6 (14d G67): IsDerivedFrom(+0x18, cell 0x1401c70b0) with no zero-id test, and
@@ -663,7 +685,6 @@ MoveTo::MoveTo(CharacterComponent* const* characterRef, uint32_t moveAnim, int s
 
 DEFINE_EXE_TYPE(MoveTo, "Action")
 
-// [EXT ext.walk_batch] the compiler vtable's address point: Ext::WalkBatch::Tick (src/ext/walk_batch/
-// walk_batch.cpp) tells a MoveTo top node by its vptr (MoveTo is final), as the walk prefetch
-// tells a CharacterComponent. Nothing in the faithful path reads it.
-DEFINE_EXE_VTABLE(MoveTo, "_ZTV6MoveTo")
+// [EXT ext.walk_batch] both ctors record the vptr (Object::ClassVptr<MoveTo>): Ext::WalkBatch::Tick
+// (src/ext/walk_batch/walk_batch.cpp) tells a MoveTo top node by it (MoveTo is final), as the walk
+// prefetch tells a CharacterComponent. Nothing in the faithful path reads it.

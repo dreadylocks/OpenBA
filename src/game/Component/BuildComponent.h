@@ -4,7 +4,7 @@
 //
 // `BuildComponent` as a real C++ class with a compiler-generated vtable and its
 // state controller as an EMBEDDED MEMBER (B38_RULES.md D1-D6; there is no
-// multiple inheritance). The engine/types POD is a forwarder to this file.
+// multiple inheritance).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §2 and §6, bytes read 2026-09-26):
 //   reflected "BuildComponent", parent "ControllerComponent", ti 0x1401c7008
@@ -31,7 +31,7 @@
 //                               (one unit of labour delivered); ctor 0
 //   +0x4C int32 costMultiplier  Serialize(int&); ctor 1; the state-1 body sets
 //                               it from the site's multiplier; completion is
-//                               laborProgress reaching (materials x this)
+//                               laborProgress reaching (_workRequired x this)
 //   +0x50 bool  buildFlag       Serialize(bool&); ctor 0 (meaning not settled)
 //   +0x58 Collection::Array<InternalPtr<ModelComponent>>: data +0x58, count
 //         +0x60, capacity +0x64 (Persist: count via Serialize(int&), SetSize
@@ -74,7 +74,7 @@ public:
     void          Slot11() override {}                            // [11] 0x140108d70 `RET 0` (own)
     void          OnMessage(int message, void* data,
                             uint32_t arg0, uint32_t arg1) override;  // [15] 0x140108710
-    int         GetDefaultState() const override { return 1; }  // [16] 0x14002f2f0
+    int         GetDefaultState() const override { return SmId(BuildingState::GatherMaterials); }  // [16] 0x14002f2f0
     Controller* GetController() override { return &_controller; }  // [17] 0x140004080
     // 0x140109390 (B4 DLG-a; defined in Dialog/entityui.cpp): the description's
     // +0x30 cost times costMultiplier <= laborProgress (`CMP [RDI+0x48],EDX; SETGE`).
@@ -126,10 +126,3 @@ static_assert(offsetof(BuildComponent, modelComponents) + offsetof(BuildComponen
 static_assert(offsetof(BuildComponent, pickingComponents) == 0x68, "BuildComponent picking array data @ +0x68");
 static_assert(offsetof(BuildComponent, pickingComponents) + offsetof(BuildComponent::PickingList, _size) == 0x70, "BuildComponent picking array count @ +0x70");
 static_assert(offsetof(BuildComponent, pickingComponents) + offsetof(BuildComponent::PickingList, _capacity) == 0x74, "BuildComponent picking array capacity @ +0x74");
-
-// The standalone's construction gate (no retail address): a BuildComponent whose
-// model is already at its final sub-mesh and that never ran State1Enter is a
-// force-completed start-town building, and the state handlers skip it
-// (buildcomponent_state1.cpp).
-bool BuildComponent_DemoGateSkip(BuildComponent* buildComp);
-void BuildComponent_ClearLiveSite(BuildComponent* bc);

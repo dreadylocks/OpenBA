@@ -4,7 +4,7 @@
 //
 // `Action`, the exe's citizen action-stack node base, as a REAL C++ class whose
 // vtable the compiler generates. Global namespace, as in retail (reflected name
-// "Action", parent literal "Object::Internal"; the record is DEFINE_EXE_TYPE in
+// "Action", parent literal "Object::Internal"; the record is DEFINE_EXE_ABSTRACT_TYPE in
 // action.cpp with retail's abstract factory, ENDGAME B.3.9 RF).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §1/§6, bytes read 2026-09-26):
@@ -28,7 +28,7 @@
 //
 // SLOT NAMES 4-9 are the tree's (the exe has no symbols; B38 B8-6). The argument
 // list of 8 is the tree's C body's (B38_RULES §6 NOT VERIFIED); 4, 5 and 7 are
-// the executor's (citizenai_executor.cpp:82-100, asm 0x1400c4ced / 0x1400c4d57 /
+// the executor's (citizenai_executor.cpp CallPre / CallMain / CallExit, asm 0x1400c4ced / 0x1400c4d57 /
 // 0x1400c4ddc); 6 is 0x1400c4f80's (B3X W0, below).
 //
 // LAYOUT: Object::Internal (0x10) + InternalBasePtr +0x10 + bool +0x18 = 0x20.
@@ -75,7 +75,7 @@ public:
 
 
     // ---- the 0x10 bytes Action adds, retail order ---------------------------
-    // PUBLIC while unconverted bodies (the executor) read them at raw offsets.
+    // PUBLIC: the executor (citizenai_executor.cpp) and the stack walk read them by name.
     // +0x10 is the next node of the stack entry's chain (B.4 ACT-a: the walk
     // 0x1400c4f10 advances through it, the dtor releases it; the tree called it
     // `_entity`).
@@ -116,7 +116,7 @@ struct ActionStack {
     // CharacterComponent's ctor 0x140109d20 builds the sub-object inline: +0x00 = +0x08 =
     // +0x10 = 0 (0x140109d69..0x140109d70: `actions`' Array ctor and the null +0x10),
     // +0x18 = -1 (0x140109d74). +0x1C is not written.
-    ActionStack() : actions(), field_0x10(), current(-1) {}
+    ActionStack() : actions(), completionAction(), current(-1) {}
     ~ActionStack();                                   // 0x1400c5150
     // Cancels every entry (slot 8 down each chain), DeletePtr's the entries, current = -1,
     // releases +0x10 (work_base_reimpl.cpp).
@@ -129,7 +129,7 @@ struct ActionStack {
     ActionStack& operator=(const ActionStack&) = delete;
 
     ActionList actions;                       // +0x00 the entries (count +0x08, capacity +0x0C)
-    ::Object::InternalPtr<Action> field_0x10; // +0x10 (the executor 0x1400c4c50 and the stack clear
+    ::Object::InternalPtr<Action> completionAction; // +0x10 (the executor 0x1400c4c50 and the stack clear
                                               //       0x1400c5400 DeletePtr it; a trivial type: layout-neutral)
     int32_t  current;                         // +0x18 index of the running entry (-1 = none)
     uint8_t  _pad1C[4];                       // +0x1C
@@ -140,7 +140,7 @@ static_assert(offsetof(ActionStack, _pad1C) == 0x1C, "ActionStack::_pad1C");
 static_assert(offsetof(ActionStack, actions)    == 0x00, "ActionStack::actions @ +0x00");
 static_assert(offsetof(ActionStack, actions) + offsetof(ActionStack::ActionList, _size)     == 0x08, "ActionStack count @ +0x08");
 static_assert(offsetof(ActionStack, actions) + offsetof(ActionStack::ActionList, _capacity) == 0x0C, "ActionStack capacity @ +0x0C");
-static_assert(offsetof(ActionStack, field_0x10) == 0x10, "ActionStack +0x10");
+static_assert(offsetof(ActionStack, completionAction) == 0x10, "ActionStack +0x10");
 static_assert(offsetof(ActionStack, current)    == 0x18, "ActionStack::current @ +0x18");
 
 void ActionStackWalkClear(ActionStack* stack, ::Object::InternalPtr<Action>* cursor);   // 0x1400c4f10 (action_pf_ctors.cpp)

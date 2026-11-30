@@ -41,17 +41,19 @@
 #include "Component/WorkPlaceComponent.h"
 #include "Entity/ComponentEntity.h"
 #include "Entity/CitizenBehavior.h"
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL): Cleanup's cancel order
 
 // ============================================================
-// Sub-functions, called by name (B3R; the module exe_bodies.h headers)
+// Sub-functions, called by name
 // ============================================================
 //   0x14002c8a0  TradeWork::SerializeAssignments (tradework_serialize.cpp)
 //   0x14002c710  TradeWork::InsertAssignment     (tradework_serialize.cpp)
 //   0x14002c690  Avl38SetFindRemove (Work/TradeWork.h; the core in Player/tool_base_trade.cpp)
 //   0x140025740  Avl38SetRemove (Work/TradeWork.h)
-//   0x1400c5400  WorkBase_TaskListCleanup_c5400
+//   0x1400c5400  ActionStack::Clear
 //   0x1400f7100  Work::ValidateTask
-//   0x140014b00  TradeWork_helper_14b00
+//   0x140014b00  Avl38FreeSubtree (Player/exe_bodies.h)
 //
 // The Work BASE vtable is 0x140161a80, byte-verified in retail: TradeWork_Ctor
 // disassembles to `0x1400f6dbd: LEA RAX,[0x140161a80]` followed by MOV [RBX],RAX.
@@ -145,18 +147,18 @@ static void TW_PushEntry(TWEntry** arr, uint32_t* count, uint32_t* cap, Componen
 // read straight back and the scratch is not read again.
 int TradeWork::CommitAssignment(CitizenComponent* const* citizenRef, ComponentDescription* resource,
                                 int quantity) {
-    int taskId = field_20;                                        // plVar31[4] low dword
+    int taskId = _workId;                                        // plVar31[4] low dword
 
     CitizenComponent* citizen = *citizenRef;
 
     Profession* target = nullptr;
     GetTarget(&target);   // slot 10, by name (B.3.x)
 
-    citizen->field_0x30 = taskId;
-    citizen->statusFlags |= 4;
-    citizen->field_0xB0 = 0;
+    citizen->lastWorkId = taskId;
+    citizen->statusFlags |= Bits(CitizenStatus::TaskDone);
+    citizen->lastErrand = CitizenErrand::None;
     if (target == citizen->profession && taskId >= 0)
-        citizen->happinessFlags |= 0x20000;
+        citizen->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
 
     Assignment rec;
     rec.citizen = citizen;          // +0x00 key
@@ -177,16 +179,16 @@ int TradeWork::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
 
     // ---- 0. capacity gate ----------------------------------------------------
     int workers = assignments.count;                           // param_1[10]
-    WorkComponent* workComp = field_18.Get();                  // param_1[3]
+    WorkComponent* workComp = _workComponent.Get();                  // param_1[3]
     if (workComp->workState == 0)
         workComp->workState = workComp->CalcMaxWorkers();
     if (workComp->workState <= workers)
         return 1;
 
     // ---- find components -----------------------------------------------------
-    TradeComponent*    tradeComp = field_10->FindComponent<TradeComponent>();      // 0x140015140 (local_58)
-    StorageComponent*  bldgStor  = field_10->FindComponent<StorageComponent>();    // 0x140006270 (local_50 / local_78)
-    InteractComponent* posComp   = field_10->FindComponent<InteractComponent>();   // 0x140002ed0 (local_e0)
+    TradeComponent*    tradeComp = _entity->FindComponent<TradeComponent>();      // 0x140015140 (local_58)
+    StorageComponent*  bldgStor  = _entity->FindComponent<StorageComponent>();    // 0x140006270 (local_50 / local_78)
+    InteractComponent* posComp   = _entity->FindComponent<InteractComponent>();   // 0x140002ed0 (local_e0)
     CitizenBehavior*   resList   = gw ? gw->m_citizenList : nullptr;               // pplVar30 / local_70
 
     // ---- 1. citizen already carrying trade goods? ---------------------------
@@ -198,8 +200,8 @@ int TradeWork::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
     }
 
     // ---- 2. PASS 1: build import/export lists over all resource types --------
-    int resCount = resList ? resList->field_0x110._size : 0;                    // pplVar30[0x23]
-    ComponentDescription** resArr = resList ? resList->field_0x110._data : nullptr;   // pplVar30[0x22]
+    int resCount = resList ? resList->knownRawMaterials._size : 0;                    // pplVar30[0x23]
+    ComponentDescription** resArr = resList ? resList->knownRawMaterials._data : nullptr;   // pplVar30[0x22]
     for (int i = 0; i < resCount; i++) {
         ComponentDescription* resType = resArr[i];
 
@@ -270,16 +272,17 @@ int TradeWork::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
         // clamp qty to the citizen's carry-storage free space:
         CitizenComponent* citizen = *citizenRef;
         StorageComponent* carryStor = TW_StorageOf(citizen->_entity.Get());   // pvVar18
-        // The matDesc / weight arm is the tree's guard; retail divides unguarded.
-        if (matDesc && matDesc->_weight != 0) {
+        // Retail divides with no test of the desc or its weight (0x1400f6306
+        // `IDIV dword ptr [RDI+0x48]`, RDI the CMOVNZ result or 0).
+        {
             int freeSpace = carryStor->capacity;
             int cur = carryStor->QueryCount();
             int room = (freeSpace - cur) / matDesc->_weight;
-            if (room < qty) qty = room;
+            if (room < qty) qty = room;   // CMOVL 0x1400f630c
         }
 
         // building storage comp -> its items, find resType:
-        StorageComponent* bldgStorComp = TW_StorageOf(field_10.Get());   // -> local_e8
+        StorageComponent* bldgStorComp = TW_StorageOf(_entity.Get());   // -> local_e8
         // The null arm is the tree's guard.
         if (!bldgStorComp || bldgStorComp->storageSlots._size <= 0) continue;
         StorageComponent::Item* items = bldgStorComp->storageSlots._data;
@@ -319,8 +322,8 @@ int TradeWork::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
         // build the fetch path (branch 1): dest = source storage, src = trade-post building.
         ComponentEntity* destStorage = srcStorPrimary;                  // local_d8 = local_b8
         CitizenComponent* citizenVal = *citizenRef;                     // local_b0 = *param2
-        ComponentEntity* bldgVal = field_10.Get();                            // local_res20 = *local_b0(old)
-        uint32_t pathType = static_cast<uint32_t>(field_20);
+        ComponentEntity* bldgVal = _entity.Get();                            // local_res20 = *local_b0(old)
+        uint32_t pathType = static_cast<uint32_t>(_workId);
         WorkAct_GatherRawMatCtor_bf790(&outBuf, &citizenVal, pathType, &destStorage,
                           searchPos, &bldgVal, &destPos.v.x, resType,
                           qty, 1, 0, 1, 0, 1);
@@ -374,11 +377,12 @@ int TradeWork::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
         // clamp by the destination (citizen building) storage free space for resType:
         CitizenComponent* citizen = *citizenRef;
         StorageComponent* b8 = TW_StorageOf(citizen->_entity.Get());   // local_b8
-        if (matDesc && matDesc->_weight != 0) {   // the tree's guard, as in pass 2
+        // Unguarded in retail as in pass 2 (0x1400f6995 `IDIV dword ptr [RSI+0x48]`).
+        {
             int cap  = b8->capacity;
             int cur  = b8->QueryCount();
             int room = (cap - cur) / matDesc->_weight;
-            if (room < qtyMove) qtyMove = room;
+            if (room < qtyMove) qtyMove = room;   // CMOVL 0x1400f699b
         }
 
         // gate: can the trade-post building storage accept this resource+qty?
@@ -407,9 +411,9 @@ int TradeWork::Execute(CitizenComponent** citizenRef, System::Time* /*context*/)
 
         // build the fetch path (branch 2): dest = trade-post building, src = source storage.
         CitizenComponent* citizenVal = *citizenRef;                        // local_b0 = *param2
-        ComponentEntity* bldgVal = field_10.Get();                               // local_d8 = *local_b0(old)
+        ComponentEntity* bldgVal = _entity.Get();                               // local_d8 = *local_b0(old)
         ComponentEntity* srcStorVal = srcEntity;                           // local_90 = local_e8
-        uint32_t pathType = static_cast<uint32_t>(field_20);
+        uint32_t pathType = static_cast<uint32_t>(_workId);
         WorkAct_GatherRawMatCtor_bf790(&outBuf, &citizenVal, pathType, &bldgVal,
                           &srcPos2.v.x, &srcStorVal, srcPos, resType,
                           qtyMove, 0, 0, 0, 0, 1);
@@ -427,7 +431,7 @@ cleanup:
 // ============================================================
 // TradeWork::OnComplete [6] -- BSTFindRemove + return false (0x1400f5d20)
 // ============================================================
-// Both slots call 0x14002c690 through its B4 FORWARD (see the LEFT on the call).
+// Both slots call 0x14002c690 (Avl38SetFindRemove, Work/TradeWork.h).
 int TradeWork::OnComplete(CitizenComponent** param2, ComponentEntity** /*arg2*/, int /*arg3*/) {
     Avl38SetFindRemove(&assignments, param2);   // 0x14002c690
     return false;
@@ -460,6 +464,15 @@ int TradeWork::Cleanup() {
 
         // Cancel the work item
         CitizenComponent* citizen = leftmost->value.citizen.Get();
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the assignments are keyed by the citizen's pointer, so retail (0x1400f6be0) cancels the
+        // lowest ADDRESS first. With the row on, the assignment whose citizen has the lowest entity id.
+        if (Ext::Fix().stable_order) {
+            Node* first = Ext::StableOrder::MinNodeById(assignments.root, [](const Node* n) {
+                return Ext::StableOrder::EntityIdOf(n->value.citizen.Get());
+            });
+            citizen = first->value.citizen.Get();
+        }
         citizen->character->actionStack.Clear();
     }
     return 0;
@@ -580,7 +593,7 @@ int TradeWork::Validate() {
 // ============================================================
 Profession** TradeWork::GetTarget(Profession** outPtr) {
     // 0x140002e10 = FindComponent<WorkPlaceComponent>.
-    WorkPlaceComponent* workplace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workplace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workplace->profession;
     return outPtr;
 }

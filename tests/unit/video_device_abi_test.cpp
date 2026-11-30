@@ -14,25 +14,23 @@
 //                                      deviceData at +0x100
 //   Video::Device::{RefreshRate, DisplayMode, Adapter, GraphicsInterface,
 //                   InterfaceSlot}     8 / 0x18 / 0x38 / 0x18 / 0x18 strides
-//   Video::Configuration               0x44 INFERRED — see PART B
+//   Video::Configuration               0x44 (allocated at 0x1800dbc1c) — see Device.h
 //   Video::RenderBuffer                0x30
 //   Video::{Index,Vertex}Buffer        0x20 each
 //
 // None of them is polymorphic, so the whole risk is the opposite of block A's:
 // not "does GCC put slot N at N*8", but "did giving these PODs member functions,
 // nested classes and a namespace change one single byte of their layout". That is
-// what PART A and PART C assert, and PART C asserts it in the form that would
+// what Device.h's static_asserts and PART C assert, and PART C asserts it in the form that would
 // actually break — a vptr appearing at +0x00 and shifting every field by eight.
 //
-// WHY NO TREE SOURCE LINKS. Every ported body in this block stands on something a
-// host test cannot have: `src/engine/video/device.cpp` on `RT_DATA_SLOT` and
-// `IO::Persistence`, `device_startup.cpp` on the exe's `ResolveAddr` and the
-// Application singleton, `video_interfaces_win.cpp` and the three `_win` twins on
-// `<windows.h>`, `buffers.cpp` and `dynamic_resources.cpp` on the port registry
-// and dx11's live vtables. So the real classes' LAYOUT is checked directly
-// (sizes and offsets are Device.h's own static_asserts; what is here is the
-// relations the header leaves unsaid) and the hidden-return-slot door shape
-// the block relies on is checked on a class declared here in the same shape.
+// WHAT LINKS. Of this block's ported bodies only `src/engine/video/device_enum_types.cpp`
+// is on tests/unit/sources.cmake (PART F runs it); `device.cpp`, `device_startup.cpp`,
+// `video_interfaces_win.cpp`, `buffers.cpp` and `dynamic_resources.cpp` are not. So the
+// real classes' LAYOUT is checked directly (sizes and offsets are Device.h's own
+// static_asserts; what is here is the relations the header leaves unsaid) and the
+// hidden-return-slot shape the block relies on is checked on a class declared here
+// in the same shape.
 // ============================================================================
 #include <cstdint>
 #include <cstddef>
@@ -66,48 +64,6 @@ T& At(void* base, size_t off) {
 }
 
 }  // namespace
-
-// ===========================================================================
-// PART A — layout facts the headers do not static_assert (the byte-for-byte
-// sizes and offsets are Device.h's own asserts).
-// ===========================================================================
-
-UNIT_TEST(video_device_layout) {
-    CHECK_EQ(alignof(Dev), 8u);
-}
-
-UNIT_TEST(video_renderbuffer_and_the_two_buffers_layout) {
-    // Layout-identical, which is what lets dynamic_resources.cpp drive both
-    // through one template.
-    CHECK_EQ(offsetof(VB, size), offsetof(IB, size));
-    CHECK_EQ(offsetof(VB, dynamic), offsetof(IB, dynamic));
-    CHECK_EQ(offsetof(VB, platformData), offsetof(IB, platformData));
-    CHECK_EQ(offsetof(VB, listPrev), offsetof(IB, listPrev));
-    CHECK_EQ(offsetof(VB, listNext), offsetof(IB, listNext));
-}
-
-// ===========================================================================
-// PART B — Video::Configuration, and the ONE size in this block that is NOT
-// measured.
-//
-// B35_RULES §13 item 1 asked block D2 to close the `sizeof == 0x44` gap from the
-// retail DLL. It could not be closed, and this test states the bound that IS
-// established rather than a number that is not:
-//   * the constructor's last store is `MOV byte ptr [RCX+0x42],0` at 0x1800f6f64;
-//   * no body in the DLL (ctor, Save, ValidateConfiguration,
-//     ApplyChangedSettings) touches a byte above +0x42;
-//   * there is NO allocation site — the object is a static reached only through
-//     an indirect call, so no size immediate and no next-symbol bound exist.
-// So 0x43 <= sizeof <= 0x44, and asserting == 0x44 would be a static_assert that
-// cannot fail for the right reason.
-// ===========================================================================
-
-UNIT_TEST(video_configuration_size_is_bounded_not_measured) {
-    CHECK(sizeof(Cfg) >= 0x43u);
-    CHECK(sizeof(Cfg) <= 0x44u);
-    CHECK_EQ(alignof(Cfg), 4u);
-    // The ctor's last store, which is the only hard fact about the tail.
-}
 
 // ===========================================================================
 // PART C — RULE B5-6, and the failure mode that would actually happen.
@@ -172,7 +128,8 @@ UNIT_TEST(video_device_gained_no_vptr_and_stays_a_raw_readable_object) {
 // block with the owner-tid and depth words at PINNED offsets, because dx11 and
 // the four `Platform{Construct,Destruct}` bodies read them there. A `std::mutex`
 // or a scoped guard would move or resize this.
-UNIT_TEST(video_device_lock_is_opaque_and_pinned_rule_b5_6) {
+// Not analysed: it reads the lock's depth word (GUARDED_BY the lock) on a Device that is raw bytes.
+UNIT_TEST(video_device_lock_is_opaque_and_pinned_rule_b5_6) NO_THREAD_SAFETY_ANALYSIS {
     // The two bookkeeping words sit immediately after the block, with no
     // padding: 0x60 + 0x28 == 0x88.
     CHECK_EQ(offsetof(Dev, lock) + sizeof(Dev::lock), offsetof(Dev, lockOwnerThreadId));
@@ -216,15 +173,14 @@ UNIT_TEST(video_device_pod_spellings_are_the_same_type_not_a_copy) {
 }
 
 // ===========================================================================
-// E2: THE HIDDEN-RETURN-SLOT DOOR, RULE B5-12 as amended.
+// E2: THE HIDDEN-RETURN-SLOT SHAPE, RULE B5-12 as amended.
 //
 // `Device::GetDisplayMode` and `Device::GetDLLForInterface` return a class BY
 // VALUE. GCC's ms_abi and MSVC do NOT agree on where the hidden pointer goes
-// relative to `this`, so the amendment's rule is: the MEMBER may return by value
-// only because the REGISTERED DOOR keeps retail's explicit `(this, ret, args)`
-// signature, placement-constructs the member's prvalue into the caller's slot and
-// returns that slot pointer. Both of this block's retslot doors are written that
-// way; this test proves the shape does what it claims:
+// relative to `this`, so the amendment's rule is: the MEMBER returns by value and
+// the caller placement-constructs its prvalue into its own uninitialised slot
+// (`FillSwapChainDesc` in src/render/dx11/devicedata.cpp). This test proves that
+// shape on a mirror whose door returns the slot it was handed:
 //   * the caller's slot is never READ (it arrives uninitialised, and C++17
 //     guarantees the prvalue is built in place rather than copied in);
 //   * the door returns exactly the slot it was handed, which is retail's

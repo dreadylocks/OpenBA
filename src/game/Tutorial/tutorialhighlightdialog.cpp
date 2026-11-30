@@ -94,16 +94,17 @@ void TutorialHighlightDialog::OnUpdate(const System::Time& time) {
 // arrow's bob is  sinf(elapsedSeconds * pi) * 8  pixels.
 // ===========================================================================
 
-#include "Action/exe_bodies.h"      // 0x140003f60 ActCNR_FindComponent_3f60
-#include "Component/exe_bodies.h"   // 0x140004680 FloorComponent_FindResData
-#include "Game/exe_bodies.h"        // 0x14009f3e0 Reimpl_MapGetTerrainPos
-#include "Player/exe_bodies.h"      // 0x140100380 PlayerScreenRect_Entity_0380
+#include "Action/exe_bodies.h"
+#include "Component/exe_bodies.h"
+#include "Game/exe_bodies.h"
+#include "Player/exe_bodies.h"      // 0x140100380 PlayerScreenRect_EntityRect_0380
 #include "Object/factory_registration.h"
 #include "Entity/ComponentEntity.h"
 #include "Component/ModelComponent.h"
 #include "Component/MapComponent.h"
 #include "Game/Map.h"
 #include "volume/Volume.h"
+#include "crt/msvc_libm.h"   // MsvcLibm::Sinf (the exe's sinf 0x140131c90)
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -112,7 +113,7 @@ void TutorialHighlightDialog::OnUpdate(const System::Time& time) {
 namespace {
 
 // Volume::Rectangle::Rectangle() is RtVolume_Rectangle_Ctor; 0x140100380 — entity
-// screen bounding rectangle — is PlayerScreenRect_Entity_0380 (ported in
+// screen bounding rectangle — is PlayerScreenRect_EntityRect_0380 (ported in
 // src/game/Player/tool_base_screenrect.cpp). param_1 is unused by the body; retail
 // passes the rectangle itself there.
 
@@ -121,7 +122,7 @@ float ArrowBob(const TutorialHighlightDialog* self) {
     System::Time elapsed{};
     elapsed._ticks = self->elapsedTicks;
     float t = elapsed.AsSeconds();
-    return std::sin(t * 3.14159274f) * 8.0f;
+    return MsvcLibm::Sinf(t * 3.14159274f) * 8.0f;
 }
 
 }  // namespace
@@ -205,7 +206,7 @@ namespace {
 
 // The FindComponent<T> instances the screen-rect path uses: 0x140003f60 ->
 // ModelComponent, 0x140004680 -> MapComponent.
-// 0x14009f3e0 Reimpl_MapGetTerrainPos — grid cell -> world position (real terrain z).
+// 0x14009f3e0 Map::GetTerrainPos — grid cell -> world position (real terrain z).
 
 // The diagnostic's reprint-on-change filter (main thread only: OnUpdateLayout).
 const ComponentEntity* s_diagLastEntity = nullptr;
@@ -333,7 +334,7 @@ void TutHLDiag(const ComponentEntity* entity, bool ok, const Rectangle& rect) {
 // Row 89 (B7 RES): 0x1400dfda0 tests nothing but the screen-rect result
 // (0x1400dfdfa); glowGroup (+0xc0) and arrow (+0xd0) are read straight.
 void TutorialHighlightDialog::PlaceOnEntity() {
-    glowGroup->SetFlagsOnOff(1, 0);   // hide
+    glowGroup->SetFlagsOnOff(UI::kElementFlagHidden, 0);   // hide
 
     // Volume::Rectangle rect; ok = EntityScreenRect(rect, &entityIBP, &rect)
     alignas(16) struct Rectangle rect;
@@ -355,10 +356,10 @@ void TutorialHighlightDialog::PlaceOnEntity() {
 
     UI::ImageElement* arrowElem = arrow;
     if (!ok) {
-        arrowElem->SetFlagsOnOff(1, 0);   // hide
+        arrowElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);   // hide
         return;
     }
-    arrowElem->SetFlagsOnOff(0, 1);                  // show
+    arrowElem->SetFlagsOnOff(0, UI::kElementFlagHidden);                  // show
 
     UI::Sprite sprite = arrowElem->GetSprite();
     int arrowW = sprite.Width();

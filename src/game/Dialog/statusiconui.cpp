@@ -1,4 +1,4 @@
-// engine/src/ui/statusiconui.cpp
+// src/game/Dialog/statusiconui.cpp
 // Clean reimplementation of StatusIconUI game logic.
 //
 // StatusIconUI (0x40 bytes) — status icon grid panel.
@@ -48,8 +48,6 @@
 
 // [4] 0x14007b270
 void StatusIconUI::OnCreated() {
-    if (!SA_DialogEntityAlive(this)) return;
-
     // Find "icons" container element by name. The original does an
     // IsDerivedFrom check here; the tree skips it (FindElement by name
     // returns the element).
@@ -152,10 +150,10 @@ void StatusIconUI::OnUpdateLayout() {
 
         if (bitSet && iconsActive) {
             // Show icon
-            iconElem->SetFlagsOnOff(0, 1);
+            iconElem->SetFlagsOnOff(0, UI::kElementFlagHidden);
         } else {
             // Hide icon
-            iconElem->SetFlagsOnOff(1, 0);
+            iconElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         }
 
         // Rotate bit mask left

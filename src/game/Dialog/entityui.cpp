@@ -1,4 +1,4 @@
-// engine/src/ui/entityui.cpp
+// src/game/Dialog/entityui.cpp
 // Clean reimplementation of EntityUI panel methods.
 //
 // EntityUI (0x48 bytes): Entity info panel.
@@ -24,6 +24,7 @@
 #include "ui/PageElement.h"  // ENDGAME B.3.6 UI callers (K3)
 #include <new>  // ENDGAME B.3.6 UI callers (K3)
 #include "input/Input.h"  // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 #include "Object/factory_registration.h"
 #include <cstddef>
 #include "Component/MapComponent.h"   // X::TypeId() (B.3.8 callers)
@@ -35,8 +36,8 @@
 #include "Component/BuildDescription.h"   // X::TypeId() (ENDGAME B.3.9)
 #include "Player/EditTool.h"   // X::TypeId() (ENDGAME B.3.9)
 #include "Dialog/exe_bodies.h"
-#include "Player/exe_bodies.h"   // B3R: Avl38SetRemove (0x140025740), Avl38Retrace
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "Player/exe_bodies.h"   // B3R: Avl38SetFindRemove (0x14002c690), Avl38Retrace
+#include "system/MemoryAllocator.h"   // B3R: System::MemoryAllocator::MemAlloc
 #include "ui/CheckElement.h"          // B4 DLG-a: EntityUI::checkPin
 #include "Component/StateMachineComponent.h"
 #include "Component/BuildComponent.h"
@@ -63,16 +64,21 @@
 #include "Component/CreateRemovalDescription.h"
 #include "Component/CreateFencedDescription.h"
 #include "Component/UIComponent.h"
+#include "Component/BuildingState.h"
 #include "application/Application.h"   // Application::IsPaused (Update)
 #include "Game/GameSettings.h"          // g_gameSettings->autoPause (Update)
 #include "showroom.h"                   // HARNESS: Showroom_Enabled (Update, the paused arm)
+#include "options.h"                    // HARNESS: Opt().cameraPin (Update, the paused arm)
+#include "ext/dynamic_professions/dynamic_professions.h"   // EXT SEAM (handins/DYNAMICPROFESSIONS.md)
 #include "ext/toolbar/toolbar.h"         // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTHOSTS.md): RestoreWindow
+#include "ext/registry.h"                // Ext::Ext().touch_pointer (the Update seam below)
+#include "ext/touch_pointer/touch_pointer.h"   // EXT SEAM (NOT RETAIL, docs/android/P11B_POINTER.md): HoldToolAim
 
 // ============================================================
 // GetDescPage (0x140011320)
 // ============================================================
 // Searches the entity's ComponentDescription sub-descriptions (_subDescs /
-// _subDescCount) for the UIDescription (DAT_1401c7f90). Its _valHead (+0x40)
+// _subDescCount) for the UIDescription (DAT_1401c7f90). Its _displayPage (+0x40)
 // is the default page index. The null guards are the tree's (retail has none).
 static UIDescription* GetDescPage_Impl(const ComponentDescription* entityDesc)
 {
@@ -115,7 +121,7 @@ bool BuildComponent::IsBuildComplete() const
 
     if (!resourceComp) return false;
 
-    int totalRequired = resourceComp->_i30;
+    int totalRequired = resourceComp->_workRequired;
     int multiplier    = costMultiplier;
     int delivered     = laborProgress;
 
@@ -123,13 +129,13 @@ bool BuildComponent::IsBuildComplete() const
 }
 
 // ============================================================
-// EntityUI_SetEditMode (0x140102b60)
+// PlayerToolManager::SelectTool (0x140102b60)
 // ============================================================
-// FORWARDER. Retail 0x140102b60 was ported twice, independently: once here as
+// Retail 0x140102b60 was ported twice, independently: once here as
 // EntityUI_SetEditMode_Impl and once in toolbardialog.cpp as
 // Toolbar_ShowGroup_Impl. Same object (gameWorld+0x120), same fields, same
-// retail function. The single surviving body is Toolbar_ShowGroup_Impl; this
-// name is kept because ~15 call sites use it, and it forwards unchanged.
+// retail function. The single surviving body is PlayerToolManager::SelectTool
+// (toolbardialog.cpp).
 //
 // What this copy had WRONG, and why the other body won:
 //   * Its in-order scan did `goto done_search` on the FIRST matching node.
@@ -166,7 +172,7 @@ bool BuildComponent::IsBuildComplete() const
 // SetEditMode is PlayerToolManager::SelectTool (0x140102b60, src/game/Dialog/toolbardialog.cpp).
 
 // ============================================================
-// EntityUI_SelectEntity (0x140102e30)
+// PlayerToolManager::TrackEntity (0x140102e30)
 // ============================================================
 // Inserts or updates entity in the tracking AVL BST at
 // playerController+0x60. Increments count at +0x68 on insert.
@@ -209,7 +215,7 @@ void PlayerToolManager::TrackEntity(ComponentEntity* const* entityPtr,
                                  uint32_t x, uint32_t y) {
     PlayerToolManager* manager = this;
     ComponentEntity* entityKey = *entityPtr;
-    TrackedEntityNode** rootPtr = &manager->field_0x60.root;
+    TrackedEntityNode** rootPtr = &manager->trackedEntities.root;
 
     // Search the tree for an existing node with this key
     TrackedEntityNode* node = *rootPtr;
@@ -267,15 +273,12 @@ void PlayerToolManager::TrackEntity(ComponentEntity* const* entityPtr,
     }
 
     // One more tracked entity (+0x68)
-    manager->field_0x60.count = manager->field_0x60.count + 1;
+    manager->trackedEntities.count = manager->trackedEntities.count + 1;
 }
 
 // ============================================================
-// EditTool_SelectEntity — NEEDS OPUS (0x1400fd3b0)
+// EditTool::SelectEntity (0x1400fd3b0): Dialog/edittool_select.cpp
 // ============================================================
-// 100+ lines: iterates all dialogs finding ToolUI controllers,
-// creates DialogInstance if entity doesn't have one yet.
-// Kept as passthrough via fn_EditTool_SelectEntity.
 
 // ENDGAME B.3.9: ComponentEntity / ToolUI / UIDescription / BuildDescription (was
 // TypeId_ResourceComponent, itself healed here under the WRONG by-name guess
@@ -346,15 +349,15 @@ void EntityUI::OnCreated() {
 // Slot6: Remove entity from world tracking set.
 // [6] 0x140067090
 void EntityUI::OnClosed() {
-    if (!SA_DialogEntityAlive(this)) return;
-
+    // No entity test: the key is compared by address, never dereferenced, so a
+    // dying entity's key leaves the set too.
     // Copy +0x30 (entity InternalBasePtr) to local
     ComponentEntity* entityKey = entity;
 
     // The tracking set: the tool manager (g_pGameWorldSingleton +0x120) +0x60
     PlayerToolManager* tools = GameUpdateLoop::_singleton->m_toolManager;
 
-    Avl38SetFindRemove(&tools->field_0x60, &entityKey);   // 0x14002c690
+    Avl38SetFindRemove(&tools->trackedEntities, &entityKey);   // 0x14002c690
 }
 
 // ============================================================
@@ -368,9 +371,6 @@ void EntityUI::OnClosed() {
 // [7] 0x140066d80
 void EntityUI::OnUpdateLayout() {
     if (!SA_DialogEntityAlive(this)) return;
-
-        // (risky in SA, cosmetic only); the page-selection below is what makes the
-        // entity/citizen content actually render, so it always runs.
 
     // Find components on entity to determine page state. The finders the tree
     // called returned null for a null entity (a standalone guard; retail's
@@ -400,16 +400,17 @@ void EntityUI::OnUpdateLayout() {
     }
 
     if (posComp == nullptr && destroyComp == nullptr) {
-        if (smComp == nullptr || pageIdx != 0) {
+        if (smComp == nullptr || pageIdx != SmId(BuildingState::ClearSite)) {
             // Get default page from entity's description
             UIDescription* descResult = GetDescPage_Impl(entity->_description);
-            pageIdx = descResult ? descResult->_valHead : 2;
+            pageIdx = descResult ? descResult->_displayPage : 2;
         } else {
             pageIdx = 2;
         }
     } else {
         // Build/destroy in progress — sequential checks matching original flow
-        if (pageIdx >= 3 && pageIdx <= 7) {
+        // The demolition states, Demolish (3) .. Rubble (7), show page 3
+        if (pageIdx >= SmId(BuildingState::Demolish) && pageIdx <= SmId(BuildingState::Rubble)) {
             pageIdx = 3;
         } else {
             // Check 2: if posComp exists, verify build is complete
@@ -421,7 +422,7 @@ void EntityUI::OnUpdateLayout() {
                 }
             }
             // Check 3: if not redirected to page 2 and pageIdx != 0, get desc page
-            if (!gotoPage2 && pageIdx != 0) {
+            if (!gotoPage2 && pageIdx != SmId(BuildingState::ClearSite)) {
                 UIDescription* descResult = GetDescPage_Impl(entity->_description);
 
                 UI::PageElement* pagesElem = pages;
@@ -435,7 +436,7 @@ void EntityUI::OnUpdateLayout() {
                 int activePage = pagesElem ? pagesElem->GetActivePage() : 0;
                 pageIdx = activePage;
                 if (activePage != 4) {
-                    pageIdx = descResult ? descResult->_valHead : 2;
+                    pageIdx = descResult ? descResult->_displayPage : 2;
                 }
             } else {
                 pageIdx = 2;
@@ -450,26 +451,28 @@ void EntityUI::OnUpdateLayout() {
 }
 
 // ============================================================
-// EntityUI::UpdateInput — retail's slot 8 (vtable +0x40) body
+// [8] 0x140066ad0 EntityUI::OnUpdate
 // ============================================================
 // Reads mouse position from KeyMap, scales by the UI scale.
 // Gets ToolUI controller, sets +0x4C = 1, syncs the pin check with it.
 // On key 5 press: checks if mouse is over this dialog and entity exists,
-// then selects the entity in the edit tool (creating one if needed).
-//
-// Original: 0x140066AD0. Not wired (see EntityUI.h).
-void EntityUI::UpdateInput() {
+// then selects the entity in the edit tool (creating one if needed). A click
+// anywhere on the panel (the centre button, the pin box, the product box, the
+// body) selects the panel's entity, which draws its outline. The panel's
+// OnUpdateLayout runs in the UI's layout pass (DialogInstance::ComputeLayout
+// 0x180113d90, every dialog every frame), not here.
+void EntityUI::OnUpdate(const System::Time& /*time*/) {
     // Get KeyMap singleton (triple deref from exref: slot → External → KeyMap)
     Input::KeyMap* keyMap = Input::Configuration::_singleton->_keyMap;
 
     // Read mouse axes and scale by the UI scale (UserInterface +0xDC)
     UI::UserInterface* ui = _dialog->_ui;
-    short axisX = keyMap->GetValue(0, 0);
+    short axisX = keyMap->GetValue(0, ToUnderlying(GameKey::MouseX));
     int mouseX = (int)((float)(int)axisX * ui->_uiScale);
 
     // Re-read the UI since the CheckPtr pattern accesses +0x18 again
     ui = _dialog->_ui;
-    short axisY = keyMap->GetValue(0, 1);
+    short axisY = keyMap->GetValue(0, ToUnderlying(GameKey::MouseY));
     int mouseY = (int)((float)(int)axisY * ui->_uiScale);
 
     // Get ToolUI controller from dialog
@@ -487,7 +490,7 @@ void EntityUI::UpdateInput() {
     }
 
     // Check key 5 press (left mouse button / select)
-    if (!keyMap->Pressed(0, 5))
+    if (!keyMap->Pressed(0, ToUnderlying(GameKey::MouseLeft)))
         return;
 
     // Get dialog at mouse position
@@ -534,10 +537,10 @@ void EntityUI::UpdateInput() {
 // Original: 0x140067050.
 
 // [9] 0x140067050
-void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg, int32_t id,
+void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId msg, int32_t id,
                               int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     void* param2 = element;
-    if (msg != 0x12) return;
+    if (msg != UI::EventId::Activated) return;
     // B7 LX (row 994 G33): retail 0x140067050's id-1 arm, first and unguarded:
     // `FUN_140102b60(*(g_pGameWorldSingleton + 0x120), 0); return;` -- SelectTool(0)
     // on the tool manager, no test of the world singleton. It returned here before
@@ -547,18 +550,15 @@ void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t
         return;
     }
     if (id != 0x65 && id != 100) return;
-    // pin (id 100) needs the ToolUI type-id to fetch the sibling controller; center
-    // (id 0x65) tolerates null component type-ids (finders just return "not found").
-    if (GameUpdateLoop::_singleton == nullptr) return;
     // Gate the entity read like every other EntityUI slot (4/6/7): this body reads
     // the cached datasource copy (+0x30) for center (0x65) and toggles tracking on
     // it for pin (100). On a just-demolished building's still-open panel that +0x30
-    // weak-ref dangles, so a center/pin click would deref freed memory
-    // (fn_FindComponent_Character). SA_DialogEntityAlive checks the +0x28
+    // weak-ref dangles, so a center/pin click would deref freed memory.
+    // SA_DialogEntityAlive checks the +0x28
     // datasource (of which +0x30 is a copy) for null / marked-for-removal (0x400).
     if (!SA_DialogEntityAlive(this)) return;
     (void)param2;
-    if (msg != 0x12) return;
+    if (msg != UI::EventId::Activated) return;
 
     PlayerToolManager* playerController = GameUpdateLoop::_singleton->m_toolManager;
 
@@ -571,10 +571,10 @@ void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t
         //     translation (ModelComponent+0x148 Transform, pos at +0x158/+0x15C).
         //   - otherwise -> multi-object building: midpoint of the MapComponent grid
         //     footprint's far corner and origin corner, each mapped tile->world via
-        //     fn_MapGetTerrainPos, then averaged (DAT_140172114 = 0.5).
+        //     Map::GetTerrainPos, then averaged (DAT_140172114 = 0.5).
         // Writes ONLY the camera focus target (game+0xe0 +0x1c/+0x20/+0x24, z forced
         // 0 as retail does); the camera smoothly slides to it. No re-select / no snap
-        // (that is what distinguishes this from Toolbar_CenterOnEntity, which also
+        // (that is what distinguishes this from PlayerToolManager::CenterOnEntity, which also
         // reopens the target dialog).
         GameUpdateLoop* game = GameUpdateLoop::_singleton;
         // The finders the tree called returned null for a null entity (kept).
@@ -662,7 +662,7 @@ void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t
         if (checkPin->_checked == 0) {
             ComponentEntity* entityKey = entity;
             PlayerToolManager* worldObj = GameUpdateLoop::_singleton->m_toolManager;
-            Avl38SetFindRemove(&worldObj->field_0x60, &entityKey);   // 0x14002c690
+            Avl38SetFindRemove(&worldObj->trackedEntities, &entityKey);   // 0x14002c690
             return;
         }
 
@@ -674,10 +674,6 @@ void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t
         return;
     }
 }
-
-// ============================================================
-// EntityUI::Shutdown (vtable +0x18) — No-op
-// ============================================================
 
 // ============================================================
 // STANDALONE promotion — real EntityUI controller vtable
@@ -692,24 +688,9 @@ void EntityUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t
 // Vtable offsets (verified from the exe EntityUI vtable @ 0x14015bb90):
 //   +0x20 (idx4) Slot4 = Startup/Setup  (sets +0x30 entity ref; find elements)
 //   +0x30 (idx6) Slot6 = remove entity from the world tracking set
-//   +0x38 (idx7) Slot7 = page switching (driven per-frame via W_OnUpdate on +0x40)
-//   +0x48 (idx9) Slot9 = OnElementEvent: buttonCenter (0x65) + checkPin (100) buttons
-// Slot9 is wired (W_Slot9) so the panel's "center" and "pin" options work — for every
-// entity dialog, since EntityUI is the shared frame controller. It forwards only the
-// center/pin ids; the close button (id 1) stays with the sibling ToolUI::Slot9 to
-// avoid retail's SetEditMode(0) tool-teardown (see W_Slot9). Slot8 (the real +0x40
-// input handler) remains a no-op — its +0x40 slot is reused to drive Slot7 per-frame,
-// and clicking entities works via EditTool::OnKey. The panel's close/drag come from
-// the ToolUI controller (already wired).
-
-
-
-
-
-// [8] 0x140066ad0
-void EntityUI::OnUpdate(const System::Time& /*time*/) {
-    EntityUI::OnUpdateLayout();
-}
+//   +0x38 (idx7) Slot7 = page switching (the UI's per-frame layout pass)
+//   +0x40 (idx8) Slot8 = OnUpdate: drag arm, pin sync, a click on the panel selects its entity
+//   +0x48 (idx9) Slot9 = OnElementEvent: close (1), buttonCenter (0x65), checkPin (100)
 
 
 // create 0x140011270: MemAlloc(0x48, 8), then the ctor (DialogController ->
@@ -727,11 +708,6 @@ void EntityUI::OnUpdate(const System::Time& /*time*/) {
 }
 
 DEFINE_EXE_TYPE(EntityUI, "UI::DialogController")
-
-// (original comment header retained below)
-// ============================================================
-// EntityUI::Shutdown (vtable +0x18) — No-op
-// ============================================================
 
 // ============================================================
 // PlayerToolManager::Startup (0x140101ee0) and Update (0x1401026a0)
@@ -832,19 +808,21 @@ void PlayerToolManager::Startup() {
 
     // The pinned utility dialogs (and a tutorial's panel, 0x1401001f0): every
     // node whose byte is set is toggled open. The returned dialog is unread.
-    for (PinnedToolNode* node = FirstInOrder(field_0x50.root); node != nullptr; node = NextInOrder(node)) {
+    for (PinnedToolNode* node = FirstInOrder(pinnedToolDialogs.root); node != nullptr; node = NextInOrder(node)) {
         if (node->active)
             ToggleUtilityDialog(node->key);   // 0x140101a80
     }
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTHOSTS.md): the extension window reopens with the save,
     // as the pinned utility windows above do.
     Ext::Toolbar::RestoreWindow(GameUpdateLoop::_singleton->m_userInterface);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/DYNAMICPROFESSIONS.md): so does the Professions window.
+    Ext::DynamicProfessions::RestoreWindow(GameUpdateLoop::_singleton->m_userInterface);
 
     // The pinned entity panels: one EntityUI dialog per tracked entity whose
     // description carries a UIDescription, placed where it was, its pin box
     // checked and synced back into this set.
     UI::UserInterface* ui = GameUpdateLoop::_singleton->m_userInterface;   // +0x98
-    for (TrackedEntityNode* node = FirstInOrder(field_0x60.root); node != nullptr; node = NextInOrder(node)) {
+    for (TrackedEntityNode* node = FirstInOrder(trackedEntities.root); node != nullptr; node = NextInOrder(node)) {
         ComponentEntity* entity = node->key.Get();
         UIDescription* uiDesc = entity->_description->FindDescription<UIDescription>();
         if (uiDesc == nullptr) continue;
@@ -882,9 +860,9 @@ int32_t PlayerToolManager::Update(System::Time time, bool inputFlag) {
     if (currentTool == nullptr)
         SelectTool(nullptr);
     // A tutorial step's pending tool replaces an idle EditTool (exact type).
-    if (field_0x80 && field_0x88 != nullptr) {
+    if (tutorialRestricted && tutorialTool != nullptr) {
         if (currentTool == nullptr || currentTool.Get()->IsA(EditTool::TypeId()))
-            SelectTool(field_0x88);
+            SelectTool(tutorialTool);
     }
 
     if (::Application::Application::_singleton->IsPaused()) {
@@ -895,13 +873,23 @@ int32_t PlayerToolManager::Update(System::Time time, bool inputFlag) {
         // left in the background kept its camera wherever it was while its shot sequence went on
         // (whole passes of the same frame). Under the showroom only, the camera still follows the
         // harness's pin; no input is read (inputFlag 0). Normal play keeps retail's arm unchanged.
-        if (Showroom_Enabled())
+        // The same for BANISHED_CAMERA_PIN (tools/stress_run.sh): a stress run started while the user
+        // worked in another window never zoomed out to its pinned distance, so its draw and culling
+        // figures were those of the start camera.
+        const char* pin = Opt().cameraPin;
+        if (Showroom_Enabled() || (pin != nullptr && pin[0] != '\0'))
             UpdateCamera(0, time._ticks);
         return 1;
     }
 
-    UpdateHotkeys(inputFlag);                       // 0x1400ff6e0 (Game/camera_input.cpp)
+    // EXT SEAM (NOT RETAIL, docs/android/P11B_POINTER.md §5): while ext.touch_pointer's finger presses a dialog
+    // with a placement / drag tool aiming, the tool's hotkeys are skipped and it updates as if no dialog held the
+    // mouse (its cursor ray kept on the aim), so its ghost stays where it was aimed while the cursor is over the
+    // dialog for the click. Row off (always under the faithful profile): retail.
+    const bool holdAim = Ext::Ext().touch_pointer && Ext::TouchPointer::HoldToolAim(currentTool.Get());
+    if (!holdAim)
+        UpdateHotkeys(inputFlag);                   // 0x1400ff6e0 (Game/camera_input.cpp)
     UpdateCamera(inputFlag, time._ticks);           // 0x1400feec0
-    currentTool.Get()->Update(&time, inputFlag);    // slot 7, +0x38
+    currentTool.Get()->Update(&time, holdAim || inputFlag);   // slot 7, +0x38
     return currentTool.Get()->GetCursor();          // slot 12, +0x60
 }

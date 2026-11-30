@@ -11,7 +11,7 @@
 
 // graphics/Camera.h FIRST: it pulls src/engine/volume/Volume.h, whose
 // global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once
-// <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// <windows.h> has been seen.  ENDGAME B.3.5 caller batch I2.
 #include "graphics/Camera.h"
 #include <new>
 #include "video/Context.h"        // ENDGAME B.3.6 UI callers (K4): Video::Viewport by value
@@ -28,6 +28,8 @@
 #include "Component/FrustumOutlineElement.h"
 #include <cstdint>
 #include "Component/exe_bodies.h"
+#include "ext/registry.h"   // FIX SEAM (NOT RETAIL, docs/retail_bugs.md section 31): Ext::Fix().minimap_outline_clip
+#include "ext/minimap_outline_clip/clip_rule.h"
 #include "Game/PlayerController.h"
 #include "Game/Map.h"
 
@@ -39,8 +41,8 @@
 // Camera-frustum ground-projection — port of FrustumOutlineElement_helper_c5b0
 // (exe 0x14006c5b0). Projects the camera view-frustum's 4 FAR corners onto the
 // z=0 ground plane, writing 4 world-space Vector3 points to out[0..3] (12 bytes
-// each). Registered at 0x14006c5b0 (see frustumoutlinedescription.cpp) so
-// fn_MapUI_ProjectCornersToGround (minimap click-to-move-camera) resolves too.
+// each). Also called by name from MapUI_HandleClick (Dialog/mapui.cpp, the minimap
+// click-to-move-camera).
 // ===========================================================================
 // Volume::Frustum::GetCorners is the Runtime body RtVolume_Frustum_GetCorners,
 // called directly. (The exe reaches it through .rdata dispatch slots
@@ -114,9 +116,9 @@ FrustumOutlineElement::FrustumOutlineElement()
 // no engine deps. (RibbonElement::ComputeSize clears the same bit 27 after it.)
 void FrustumOutlineElement::ComputeSize() {
     uint32_t flags = _flags;
-    if ((flags >> 27) & 1u) {
+    if (flags & UI::kElementFlagNeedsSizeCalc) {
         _layoutWidth = _width;
-        _flags = flags & ~(1u << 27);
+        _flags = flags & ~UI::kElementFlagNeedsSizeCalc;
         _layoutHeight = _height;
     }
 }
@@ -148,7 +150,7 @@ void FrustumOutlineElement::Draw(UI::SpriteContext& context, uint8_t alpha) cons
 
     // Line color = _color modulated by alpha (halved if flag bit 18 set).
     uint32_t a32 = alpha;
-    if (_flags & 0x40000) a32 = (uint32_t)(alpha >> 1);
+    if (_flags & UI::kElementFlagDimColor) a32 = (uint32_t)(alpha >> 1);
     uint32_t v = _color;
     uint32_t color = ((((v >> 8) & 0xffff0000u) * a32 ^ v) & 0xffffffu)
                      ^ (((v >> 8) & 0xff0000u) * a32);
@@ -183,6 +185,31 @@ void FrustumOutlineElement::Draw(UI::SpriteContext& context, uint8_t alpha) cons
 
     UI::SpriteContext* sc = &context;
     const Video::Viewport savedVP = sc->SetScissor(ex, ey, width, height);
+
+    // FIX SEAM (NOT RETAIL, docs/retail_bugs.md section 31): fix.minimap_outline_clip clips each side to the
+    // minimap rect first, so the sprite cull keeps a side drawn toward a corner off the map; retail's four
+    // AddLines in the other arm.
+    if (::Ext::Fix().minimap_outline_clip) {
+        static const int kSides[4][2] = { { 0, 1 }, { 1, 3 }, { 2, 3 }, { 2, 0 } };
+        // the rect the cull reads after the scissor's scale round trip, not the element's own
+        float left = 0.0f;
+        float top = 0.0f;
+        float right = 0.0f;
+        float bottom = 0.0f;
+        ::Ext::MinimapOutlineClip::CullRect(sc->_scissorX, sc->_scissorY, sc->_scissorW, sc->_scissorH, sc->_scale,
+                                            ex, ey, left, top, right, bottom);
+        for (const auto& side : kSides) {
+            float x0 = pts[side[0] * 3 + 0];
+            float y0 = pts[side[0] * 3 + 1];
+            float x1 = pts[side[1] * 3 + 0];
+            float y1 = pts[side[1] * 3 + 1];
+            if (::Ext::MinimapOutlineClip::ClipSegment(x0, y0, x1, y1, left, top, right, bottom)) {
+                sc->AddLine(_lineSprite, (int)x0 + ex, (int)y0 + ey, (int)x1 + ex, (int)y1 + ey, color);
+            }
+        }
+        sc->SetScissor(savedVP);
+        return;
+    }
 
     // Wire quad, corner order pt0-pt1-pt3-pt2-pt0 (matches the exe's 4 AddLines).
     sc->AddLine(_lineSprite, ix(0), iy(0), ix(1), iy(1), color);

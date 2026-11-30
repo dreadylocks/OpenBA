@@ -1,4 +1,4 @@
-// engine/src/ui/scenariodialog.cpp
+// src/game/Dialog/scenariodialog.cpp
 // Clean reimplementation of ScenarioDialog methods.
 //
 // ScenarioDialog (0xE8 bytes): Scenario selection screen.
@@ -45,7 +45,7 @@
 #include "Game/Scenario.h"   // X::TypeId() (B.3.9 CG2)
 #include "ui/ButtonElement.h"
 #include "io/Persistence.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator
 
 // ============================================================
 // ScenarioDialog::Slot4 (vtable +0x20) — Setup
@@ -127,7 +127,7 @@ void ScenarioDialog::OnOpened() {
         }
 
         // Filter by difficulty: Scenario +0x69 must match this one's
-        uint8_t scenDifficulty = static_cast<uint8_t>(scenario->_field69);
+        uint8_t scenDifficulty = static_cast<uint8_t>(scenario->tutorial);
         printf("[ScenarioDialog::Slot4] scenario[%d] at %p: difficulty=%d (want %d), isScenario=%d\n",
                i, static_cast<void*>(scenario), scenDifficulty, difficulty, isScenario);
         if (scenDifficulty != difficulty) continue;
@@ -146,8 +146,8 @@ void ScenarioDialog::OnOpened() {
         ScenarioDialogEntry entry = {};
         entry.element = clonedElem;
 
-        // Set element hidden initially (flags 0x10000 = hidden)
-        clonedElem->SetFlagsOnOff(0x10000, 0);
+        // The element raises element events (hover, press, tooltip; flag 0x10000)
+        clonedElem->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
 
         // Set element ID = entryIndex + 1000
         clonedElem->SetElementId(entryIndex + 1000);
@@ -193,7 +193,7 @@ void ScenarioDialog::OnOpened() {
         // "tutorial N legitimately continues N-1's town" from a real off-by-one.
         {
             const char* nameData = ScenarioString(scenario->scenarioName)._data;
-            const char* saveData = ScenarioString(scenario->_field88)._data;
+            const char* saveData = ScenarioString(scenario->saveGame)._data;
             int nameLen = nameData ? RtSystem::StringLength(nameData) : 0;
             int saveLen = saveData ? RtSystem::StringLength(saveData) : 0;
             printf("[ScenarioID] entry[%d] scenario[%d] name=\"%.*s\" (len=%d) "
@@ -263,7 +263,7 @@ void ScenarioDialog::LoadSelected() {
     Scenario* scenario = selectedEntry.scenario;
 
     // The save name (+0x88) and the display name (+0x58)
-    System::String saveNameStr = ScenarioString(scenario->_field88);
+    System::String saveNameStr = ScenarioString(scenario->saveGame);
     System::String displayNameStr = ScenarioString(scenario->scenarioName);
 
     const char* saveStrPtr = saveNameStr._data;
@@ -273,9 +273,9 @@ void ScenarioDialog::LoadSelected() {
 
     if (!hasSaveState) {
         // New scenario: start fresh game with scenario parameters
-        uint32_t seedVal = static_cast<uint32_t>(scenario->_field60);
-        uint32_t terrainSizeVal = static_cast<uint32_t>(scenario->_field64);
-        char disasterOff = static_cast<char>(scenario->_field68);
+        uint32_t seedVal = static_cast<uint32_t>(scenario->randomSeed);
+        uint32_t terrainSizeVal = static_cast<uint32_t>(scenario->terrainSize);
+        char disasterOff = static_cast<char>(scenario->disasters);
         // Scenario generator triple. These offsets were labelled climate/terrain/map;
         // retail's own LoadSelected (0x140077cb0, the call at +0x243) proves the outer
         // two are the other way round: it passes +0x70 as arg6 and +0x80 as arg8, and
@@ -346,17 +346,19 @@ void ScenarioDialog::LoadSelected() {
         }   // (matches retail's early release of the data-directory temp)
 
         // Run SaveLoad::Update loop until operation completes
-        int operation = saveLoad->GetOperation();
-        printf("[ScenarioDialog::LoadSelected] SAVED SCENARIO: entering SaveLoad loop, initial operation=%d\n", operation);
+        Save::SaveLoad::Operation operation = saveLoad->GetOperation();
+        printf("[ScenarioDialog::LoadSelected] SAVED SCENARIO: entering SaveLoad loop, initial operation=%d\n",
+               static_cast<int>(operation));
         int loopCount = 0;
-        while (operation != 0) {
+        while (operation != Save::SaveLoad::kOpNone) {
             System::Time zeroTime;
             RtSystem_Time_Ctor(&zeroTime, 0.0f);
             saveLoad->Update(zeroTime);
             operation = saveLoad->GetOperation();
             loopCount++;
             if (loopCount % 100 == 0) {
-                printf("[ScenarioDialog::LoadSelected] SaveLoad loop iteration %d, operation=%d\n", loopCount, operation);
+                printf("[ScenarioDialog::LoadSelected] SaveLoad loop iteration %d, operation=%d\n", loopCount,
+                       static_cast<int>(operation));
             }
         }
         printf("[ScenarioDialog::LoadSelected] SaveLoad loop done after %d iterations\n", loopCount);
@@ -386,16 +388,16 @@ void ScenarioDialog::LoadSelected() {
 // Slot8 (0x140077F80): OnCommand — selection change and button dispatch.
 // param3=2 (selection change): updates selected index from button IDs 1000+
 // param3=0x12 (button click): id=100 → close, id=101 → load selected scenario
-void ScenarioDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+void ScenarioDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     printf("[ScenarioDialog::Slot8] OnCommand: param3=0x%x, param4=%d\n", param3, param4);
 
-    if (param3 == 2) {
+    if (param3 == UI::EventId::LeftPress) {
         // Selection change — button IDs are 1000 + index
         int maxIndex = entries.GetSize();
         if (param4 > 999 && param4 < maxIndex + 1000) {
             selectedIndex = param4 - 1000;
         }
-    } else if (param3 == 0x12) {
+    } else if (param3 == UI::EventId::Activated) {
         if (param4 == 100) {
             // Close button
             Object::InternalPtr<UI::DialogInstance> self(this);
@@ -418,17 +420,16 @@ void ScenarioDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*
 // null-safe ctor would have handed the dialog a null vtable. Both are ported here.
 //
 // vtable_ScenarioDialog layout, dumped straight from .rdata (tools/dump_vtable.py
-// 0x14015d2d0) — same 10-slot shape as AchievementDialog/GoalDialog
-// (menu_dialog_standalone_vtables.cpp):
+// 0x14015d2d0) — same 10-slot shape as AchievementDialog/GoalDialog:
 //   [0] 0x140013af0 ScalarDtor   (frees +0xD8 array, NOT a bare base thunk)
 //   [1] 0x140013960 static getter (returns DAT_1401c5560 — use GetTypeIdByName instead)
 //   [2] 0x140013950 GetTypeId     (returns DAT_1401c5558 — ditto)
 //   [3] 0x14003a948 Persist       (base thunk)
-//   [4] 0x140078010 Setup         -> ScenarioDialog_Slot4 (ported)
+//   [4] 0x140078010 Setup         -> ScenarioDialog::OnOpened (ported)
 //   [5] 0x14003a94e Shutdown      (base thunk)
-//   [6] 0x140077be0 OnUpdate      -> ScenarioDialog_Slot6 (ported)
-//   [7] 0x140078000 OnUpdateLayout-> ScenarioDialog_Slot7 (ported)
-//   [8] 0x140077f80 OnCommand     -> ScenarioDialog_Slot8 (ported)
+//   [6] 0x140077be0 OnUpdateLayout-> ScenarioDialog::OnUpdateLayout (ported)
+//   [7] 0x140078000 OnUpdate      -> ScenarioDialog::OnUpdate (ported)
+//   [8] 0x140077f80 OnCommand     -> ScenarioDialog::OnElementEvent (ported)
 //   [9] 0x14003a954 OnSerialize   (base thunk)
 
 ScenarioDialog::ScenarioDialog()

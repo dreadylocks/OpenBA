@@ -11,7 +11,7 @@
 //
 //   slot  method                retail       where
 //   ----  --------------------  -----------  ---------------------------------
-//    0    vector deleting dtor  0x18003a050  deleting_dtor.cpp row
+//    0    vector deleting dtor  0x18003a050  ContainerElement.h (the class's own)
 //    1    TypeName              0x180039cc0  here
 //    2    Type                  0x180039ca0  here
 //    4    ComputeSize           0x1800cc850  here
@@ -47,13 +47,10 @@
 // that retail then dereferences — see ComputeSize.
 //
 // ENDGAME B.3.6 block C4: the layout above moved to src/engine/ui/
-// ContainerElement.h (the real class). Every body below is a MEMBER; each
-// registered door is a one-line QUALIFIED delegation. Hand-inlined slot calls
-// onto children became virtual member calls; the scroll bars are reached as
-// `UI::ScrollElement` (this block's class) after retail's type test, the clip
-// region's own fields stay raw offsets (block C1's class, fragment list).
-// RULE B6-5: the type-info records, the vtable and the Video::Device singleton
-// the members read are cached in namespace-scope std::atomic slots.
+// ContainerElement.h (the real class). Every body below is a MEMBER.
+// Hand-inlined slot calls onto children became virtual member calls; the
+// scroll bars are reached as `UI::ScrollElement` (this block's class) after
+// retail's type test, and the clip region (block C1's class) by its named fields.
 // ============================================================================
 #include <new>
 
@@ -125,7 +122,7 @@ namespace UI {
 // started) is what the clamps compare against — not the container's freshly
 // written +0x60/+0x64, which are the same values only until the bars adjust.
 void ContainerElement::ComputeSize() {
-    if ((_flags & kFlagNeedsSizeCalc) == 0) return;
+    if ((_flags & UI::kElementFlagNeedsSizeCalc) == 0) return;
 
     ClipRegionElement* clip = AsClipRegion(_children[0]);
     clip->ComputeSize();                                     // faithful: may be null
@@ -144,9 +141,9 @@ void ContainerElement::ComputeSize() {
         int w = barA->_layoutWidth + barA->_rightPad + barA->_leftPad;
         if (w < barA->_minWidth) w = barA->_minWidth;
         const uint32_t f = barA->_flags;
-        if ((f & (kFlagScreenH | kFlagScreenW)) != 0) {
+        if ((f & (UI::kElementFlagSizeToScreenH | UI::kElementFlagSizeToScreenW)) != 0) {
             const UI::UserInterface* owner = ScaleOwnerOf(barA);
-            if (f & kFlagScreenW) {
+            if (f & UI::kElementFlagSizeToScreenW) {
                 const ::Video::Device* dev = VideoDevice();
                 w = static_cast<int>(static_cast<float>(dev->backBufferWidth) *
                                      owner->_uiScale);
@@ -166,13 +163,13 @@ void ContainerElement::ComputeSize() {
         if (w < barB->_minWidth)  w = barB->_minWidth;
         if (h < barB->_minHeight) h = barB->_minHeight;
         const uint32_t f = barB->_flags;
-        if ((f & (kFlagScreenH | kFlagScreenW)) != 0) {
+        if ((f & (UI::kElementFlagSizeToScreenH | UI::kElementFlagSizeToScreenW)) != 0) {
             const UI::UserInterface* owner = ScaleOwnerOf(barB);
             const ::Video::Device* dev = VideoDevice();
-            if (f & kFlagScreenW)
+            if (f & UI::kElementFlagSizeToScreenW)
                 w = static_cast<int>(static_cast<float>(dev->backBufferWidth) *
                                      owner->_uiScale);
-            if (f & kFlagScreenH)
+            if (f & UI::kElementFlagSizeToScreenH)
                 h = static_cast<int>(static_cast<float>(dev->backBufferHeight) *
                                      owner->_uiScale);
         }
@@ -183,11 +180,11 @@ void ContainerElement::ComputeSize() {
 
     const int32_t reqH = _requestedHeight;
     int32_t clampedH = reqH;
-    if (_clampHeight != 0 && reqH > 0 && reqH > snapH) clampedH = snapH;
+    if (_allowShrinkHeight != 0 && reqH > 0 && reqH > snapH) clampedH = snapH;
 
     const int32_t reqW = _requestedWidth;
     int32_t clampedW = reqW;
-    if (_clampWidth != 0 && reqW > 0 && reqW > snapW) clampedW = snapW;
+    if (_allowShrinkWidth != 0 && reqW > 0 && reqW > snapW) clampedW = snapW;
 
     const int32_t clipW = (reqW > 0) ? (clampedW - barAGap - barAW) : _layoutWidth;
     const int32_t clipH = (reqH > 0) ? (clampedH - barBGap - barBH) : _layoutHeight;
@@ -201,7 +198,7 @@ void ContainerElement::ComputeSize() {
         clip->SetNeedsSizeCalc();
     }
 
-    _flags &= ~kFlagNeedsSizeCalc;
+    _flags &= ~UI::kElementFlagNeedsSizeCalc;
 }
 
 // ============================================================================
@@ -316,7 +313,7 @@ void ContainerElement::Update(const System::Time& time, UserInterface* ui,
         if (range < 0.0f) bar->_maxValue = 0.0f;
     }
 
-    if ((_flags & 0x20000u) != 0) {
+    if ((_flags & kElementFlagHovered) != 0) {
         const int32_t wheel = state.wheel;
         if (wheel != 0) _wheelImpulse += (wheel > 0) ? -7 : 7;
     }

@@ -1,4 +1,4 @@
-// engine/src/ui/immigrationui.cpp
+// src/game/Dialog/immigrationui.cpp
 // Clean reimplementation of ImmigrationUI game logic.
 //
 // ImmigrationUI (0x50 bytes) — immigration allow/deny panel.
@@ -19,6 +19,7 @@
 #include "ui/TextElement.h"  // ENDGAME B.3.6 UI callers round 2 (K3)
 #include "Component/ImmigrationComponent.h"   // X::TypeId() (B.3.8 callers)
 #include "Component/StateMachineComponent.h"   // X::TypeId() (B.3.8 callers)
+#include "Component/BuildingState.h"
 #include "Entity/ComponentEntity.h"   // X::TypeId() (B.3.8 callers)
 
 // Helper: the named element under the panel's root
@@ -36,9 +37,9 @@ static UI::Element* FindElemByName(UI::Element* root, const char* name) {
 // update — finds the ImmigrationComponent on the town-hall entity, enables the
 // buttons + shows the nomad-request text when a group is waiting), and Slot9
 // (+0x48 event — Allow=39000/Deny=0x9859 dispatch to the nomad camp's StateMachine)
-// makes the tab live. Construction stays the stub alloc+zero+vtable; the framework
-// fills the base fields (dialog +0x18, datasource entity +0x28) afterward — the
-// same shape as the ResourceLimitUI/StatusBarUI promotions. The ported Slot7/Slot9
+// makes the tab live. Construction is the factory's alloc + ctor
+// (ui_dialog_stub_factories.cpp); the framework fills the base fields (dialog +0x18,
+// datasource entity +0x28) afterward. The ported Slot7/Slot9
 // degrade to the "no nomads" state if the entity/component is unbound in standalone
 // (see immigrationui.cpp guards), so a missing ImmigrationComponent can't fault.
 namespace immigrationui_sa {
@@ -127,8 +128,8 @@ void ImmigrationUI::OnUpdateLayout() {
         if (buttonAllow) buttonAllow->Enable(false);
         if (buttonDeny)  buttonDeny->Enable(false);
         // Show textNone, hide textNomad.
-        textNomad->SetFlagsOnOff(1, 0);
-        textNone->SetFlagsOnOff(0, 1);
+        textNomad->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        textNone->SetFlagsOnOff(0, UI::kElementFlagHidden);
         return;
     }
 
@@ -138,7 +139,7 @@ void ImmigrationUI::OnUpdateLayout() {
     // The StateMachineComponent on the component's entity
     StateMachineComponent* buildState = immigrationui_sa::FindStateMachine(immigComp->_entity.Get());
 
-    // Check build state: byte at +0x52, if negative use +0x50, compare to 0x11.
+    // Check build state: byte at +0x52, if negative use +0x50, compare to 0x11 (ImmigrationAnswer).
     // Guard the sub-entity's BuildState too (unbuilt/absent nomad camp in SA).
     bool buildComplete = false;
     if (buildState != nullptr) {
@@ -146,7 +147,7 @@ void ImmigrationUI::OnUpdateLayout() {
         if (state < 0) {
             state = buildState->stateMachine.currentInput;
         }
-        buildComplete = (state == 0x11);
+        buildComplete = (state == StateByte(BuildingState::ImmigrationAnswer));
     }
 
     // Enable/disable the buttons (Element slot 8)
@@ -159,7 +160,7 @@ void ImmigrationUI::OnUpdateLayout() {
     textNone->SetFlagsOnOff((uint32_t)buildComplete, (uint32_t)!buildComplete);
 
     // Format immigration count as "%i" and set on textNomad parameter 0
-    System::String countStr = System::String::Format("%i", (uint64_t)immigCount);
+    System::String countStr = System::String::Format("%i", (int)immigCount);
     textNomad->SetParameter(0, countStr);
 
     // The save name, as parameter 1
@@ -177,19 +178,19 @@ void ImmigrationUI::OnUpdateLayout() {
 // Original: 0x14006B300.
 
 // [9] 0x14006b300
-void ImmigrationUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t msg, int32_t id,
+void ImmigrationUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId msg, int32_t id,
                                    int32_t /*param5*/, int32_t /*param6*/, int32_t /*e*/, void* /*userData*/) {
     if (!immigrationui_sa::Ready()) return;
     immigrationui_sa::Trace("Slot9", this);
 
-    if (msg != 0x12) return;
+    if (msg != UI::EventId::Activated) return;
 
-    // Determine action mode: 7 = allow, 8 = deny
+    // Determine action mode: AllowImmigrants (7) or DenyImmigrants (8)
     int mode;
     if (id == 39000) {
-        mode = 7;
+        mode = SmId(BuildingEvent::AllowImmigrants);
     } else if (id == 0x9859) {
-        mode = 8;
+        mode = SmId(BuildingEvent::DenyImmigrants);
     } else {
         return;
     }

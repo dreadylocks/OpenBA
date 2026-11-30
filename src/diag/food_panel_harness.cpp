@@ -1,7 +1,9 @@
 // src/diag/food_panel_harness.cpp
-// BANISHED_FOOD_PANEL=<class> — dialog harness for the six food-production panels.
+// BANISHED_FOOD_PANEL=<class> — dialog harness for the six food-production panels and
+// four non-food workplace panels.
 //
-//   <class> = cropfield | orchard | pasture | fishing | hunting | gatherer | all
+//   <class> = cropfield | orchard | pasture | fishing | hunting | gatherer |
+//             consumeproduce | market | forester | attendance | all
 //
 // The placement harnesses answer "does the building work"; this answers "does its
 // PANEL work", which is a separate failure surface with its own well-documented traps
@@ -12,8 +14,8 @@
 // For each class it reports, as OUTCOMES rather than intent:
 //   * whether an entity of that class exists at all,
 //   * whether selecting it actually opened a dialog,
-//   * every UI controller on that dialog (count + type id + name where resolvable),
-//   * whether the component's command slots 13/14 are filled, and
+//   * every UI controller on that dialog (count + type id), and whether the expected
+//     panel controller class, where one is known, is present, and
 //   * the CanCommand verdict for command ids 0..7, which is what greys or enables each
 //     panel button. "All zero" is the signature of a panel whose buttons are all dead.
 //
@@ -33,6 +35,7 @@
 #include "Game/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include "Object/factory_registration.h"
 #include "Component/AttendanceComponent.h"
 #include "Component/Component.h"
@@ -43,7 +46,7 @@
 #include "Dialog/ToolUI.h"
 #include "Dialog/WorkPlaceUI.h"
 #include "Dialog/exe_bodies.h"
-#include "Component/exe_bodies.h"   // CitizenComp_TryEnrolInSchool (0x140111840)
+#include "Component/exe_bodies.h"
 #include "object/TypeInfo.h"        // Object::IsDerivedFromNullSafe
 #include <cstdint>
 #include <cstdio>
@@ -63,12 +66,11 @@
 // EditTool_HarnessSelectEntity / _HarnessAcquire / _IsEditTool: Player/edittool_funcs.h.
 extern "C" class ComponentDescription* StartTown_ResolveTemplateByPath(const char* path);
 
-// EntityUI_SetEditMode_Impl: Dialog/exe_bodies.h.
-// Retail close path (port of Entity_impl_cc90 0x1400fcc90) — destroys the
-// DialogInstance and runs every controller's teardown. C++ linkage taking EditTool*,
-// so the real declaration is needed for the mangled name to match.
-// RadiusUI::Slot6 is dispatched through the controller's own vtable[6] instead of by
-// name, which is also the honest test: it proves the SLOT is filled, not just that a
+// SetEditMode is PlayerToolManager::SelectTool (Game/PlayerToolManager.h).
+// The retail close path (0x1400fcc90) is EditTool::CloseInfoDialog (Player/EditTool.h):
+// it destroys the DialogInstance and runs every controller's teardown.
+// RadiusUI's slot 6 (OnClosed) is dispatched through the controller's own vtable,
+// which is also the honest test: it proves the SLOT is filled, not just that a
 // body exists somewhere in the tree.
 #include "Player/edittool_funcs.h"
 
@@ -129,7 +131,7 @@ void Init() {
     if (!e || !e[0] || std::strcmp(e, "0") == 0) return;
     std::snprintf(s_want, sizeof(s_want), "%s", e);
     if (const char* f = Opt().foodPanelFrame) {
-        int v = std::atoi(f);
+        int v = HarnessAtoi(f);
         if (v > 0) s_fireFrame = v;
     }
     std::fprintf(stderr, "[FoodPanel] ENABLED target=\"%s\" fireFrame=%d\n",
@@ -354,7 +356,7 @@ void ProbeClass(PlayerToolManager* entityUI, const FoodClass& fc) {
                 // The profession bucket tree (0x1400172f0 compares the key as an
                 // unsigned qword: the profession's address).
                 Profession* const prof = wpc->profession;                     // +0x48
-                ProfessionBucket* node = townMgr->field_0x100._root;                // +0x100
+                ProfessionBucket* node = townMgr->workplacesByProfession._root;                // +0x100
                 while (node) {
                     if (prof < node->element.key)      node = node->left;             // +0x20
                     else if (prof > node->element.key) node = node->right;            // +0x28
@@ -409,7 +411,7 @@ void ProbeClass(PlayerToolManager* entityUI, const FoodClass& fc) {
                 {
                     // msg 0x12 = button command, id 0x1450 = workerCountUp. WorkPlaceUI is a
                     // real class (ENDGAME B.3.8): slot 9 is its OnElementEvent override.
-                    wpUi->OnElementEvent(nullptr, 0x12, 0x1450, 0, 0, 0, nullptr);
+                    wpUi->OnElementEvent(nullptr, UI::EventId::Activated, 0x1450, 0, 0, 0, nullptr);
                     const int rosterNow = wpc->workers._size;           // +0x60
                     const int capNow = wc ? wc->workState : -1;       // WC+0x30
                     std::fprintf(stderr, "[FoodPanel]   seat CLICK workerCountUp(0x1450): "
@@ -440,13 +442,11 @@ void ProbeClass(PlayerToolManager* entityUI, const FoodClass& fc) {
     //   (a) dispatch the controller's own idx6 and re-read +0x30 while the object is
     //       still ALIVE. Reading it after CloseDialog would be a use-after-free, and a
     //       freed-memory read that happens to contain -1 proves nothing.
-    //   (b) then run the real retail close path (EditTool_CloseInfoDialog ->
+    //   (b) then run the real retail close path (EditTool::CloseInfoDialog ->
     //       UI::UserInterface::CloseDialog), which destroys the DialogInstance and every
     //       controller. Slot6 gets dispatched a second time there, so this also proves
     //       the teardown is IDEMPOTENT — the second pass must see overlay=-1 and must
     //       not call RadiusDisplay_Remove again on a slot it no longer owns.
-    //
-    // Pair with BANISHED_DIALOG_TRACE=1 to see the `[RadiusUI] Slot6 ... overlay=N` lines.
     if (!ValOn(Opt().foodPanelClose)) return;
 
     const uint32_t tidRadius = RadiusUI::TypeId();
@@ -477,7 +477,7 @@ void ProbeClass(PlayerToolManager* entityUI, const FoodClass& fc) {
     }
 
     // BANISHED_FOOD_PANEL_CLOSE=2 — close through the PLAYER'S path: the panel's
-    // ToolUI close button (slot 9, msg 0x12 id 1), not EditTool_CloseInfoDialog.
+    // ToolUI close button (slot 9, msg 0x12 id 1), not EditTool::CloseInfoDialog.
     // That is the call site in the open HighlightClear crash report ("closing a
     // panel"), and it differs from the harness close in one way that matters: it
     // reaches Impl_cb40 through the ACTIVE tool it looks up itself, instead of the
@@ -517,7 +517,7 @@ void ProbeClass(PlayerToolManager* entityUI, const FoodClass& fc) {
             std::fprintf(stderr, "[FoodPanel]   teardown: close BUTTON via ToolUI=%p\n",
                          static_cast<void*>(toolUi));
             std::fflush(stderr);
-            toolUi->OnElementEvent(nullptr, 0x12, 1, 0, 0, 0, nullptr);   // slot 9
+            toolUi->OnElementEvent(nullptr, UI::EventId::Activated, 1, 0, 0, 0, nullptr);   // slot 9
             // Re-read the CURRENT active tool: with ARM_BUILDTOOL the EditTool we
             // opened with has been destroyed by SetEditMode, so the captured `tool`
             // pointer is dangling and must not be dereferenced.
@@ -557,7 +557,7 @@ void FollowUp(int frameNum) {
         queued = a->queue._size;                                                // +0x30
         // An AttendanceComponent's description is its AttendanceDescription.
         if (Description* d = a->_description)                                  // +0x18
-            capacity = static_cast<AttendanceDescription*>(d)->_i20;           // desc+0x20
+            capacity = static_cast<AttendanceDescription*>(d)->_maxCitizens;           // desc+0x20
     }
     std::fprintf(stderr, "[FoodPanel]   seat +%d frames: roster(+0x60)=%d%s",
                  frameNum - s_seatFrame, roster,
@@ -596,7 +596,7 @@ void FollowUp(int frameNum) {
                 if (rec->_professions[2] == keyP) ++k30;                    // rec+0x30
                 if (rec->_professions[1] == keyP) ++k28;                    // rec+0x28
                 if (cz->careBuilding) ++linked228;                          // +0x228
-                if (cz->field_0x230) ++linked230;                           // +0x230
+                if (cz->chapel) ++linked230;                           // +0x230
                 // "Nobody carries the key" has two very different causes: the town has
                 // no eligible citizens (faithful), or the record's key fields were never
                 // populated at all (a data-load gap). All-zero keys distinguish them, so
@@ -612,8 +612,8 @@ void FollowUp(int frameNum) {
                     const unsigned long long rec20 = reinterpret_cast<uint64_t>(rec->_professions[0]);  // CAST-OK: ptr_int
                     const unsigned long long rec28 = reinterpret_cast<uint64_t>(rec->_professions[1]);  // CAST-OK: ptr_int
                     const unsigned long long rec30 = reinterpret_cast<uint64_t>(rec->_professions[2]);  // CAST-OK: ptr_int
-                    const unsigned long long pr30 = pr ? reinterpret_cast<uint64_t>(pr->field_0x30) : 0;  // CAST-OK: ptr_int
-                    const unsigned long long pr38 = pr ? reinterpret_cast<uint64_t>(pr->field_0x38) : 0;  // CAST-OK: ptr_int
+                    const unsigned long long pr30 = pr ? reinterpret_cast<uint64_t>(pr->laborerProfession) : 0;  // CAST-OK: ptr_int
+                    const unsigned long long pr38 = pr ? reinterpret_cast<uint64_t>(pr->builderProfession) : 0;  // CAST-OK: ptr_int
                     std::fprintf(stderr, "[FoodPanel]       citizen[%d]=%p rec(+0x288)=%p\n"
                                  "[FoodPanel]         rec+0x20=0x%llx  rec+0x28=0x%llx  rec+0x30=0x%llx\n"
                                  "[FoodPanel]         schoolWPC+0x48=0x%llx  laborer(profReg+0x30)=0x%llx  "
@@ -695,7 +695,7 @@ void FollowUp(int frameNum) {
                                  want[k] == keyP ? "  == THIS building" : "");
                 }
                 // The SCHOOL key is the third ref, +0x20, consumed by the misnamed
-                // CitizenComp_TryEnrolInSchool (0x140111840) — enrollment, which runs ONLY
+                // CitizenComponent::TryEnrolInSchool (0x140111840) — enrollment, which runs ONLY
                 // at the child->adult transition. So an empty queue here is expected
                 // unless somebody actually grew up during the run.
                 if (czArr && czN > 0) {
@@ -762,8 +762,7 @@ void FollowUp(int frameNum) {
     std::fflush(stderr);
 }
 
-// The tool manager (gameupdateloop.cpp hands its `m_toolManager`; its local
-// declaration still spells the parameter void*).
+// The tool manager (gameupdateloop.cpp hands its `m_toolManager`).
 extern "C" void FoodPanel_Tick(PlayerToolManager* entityUI, int frameNum) {
 
     Init();

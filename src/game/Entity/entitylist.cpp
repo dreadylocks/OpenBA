@@ -1,20 +1,17 @@
 // src/game/Entity/entitylist.cpp
 // Clean reimplementation of EntityList methods from Application-x64.exe.
 //
-// EntityList (0xE0 bytes) — manages all ComponentEntity instances in the world.
-// NOT directly hooked — called by GameUpdateLoop::Update (already hooked).
+// EntityList (0xE8 bytes) — manages all ComponentEntity instances in the world.
+// Called by GameUpdateLoop::Update.
 //
-// The original EntityList::Update (0x1400c4090) HANGS due to a spinlock.
-// This module provides a custom reimplementation that replicates the logic
-// without the spinlock, preserving the workaround from gameupdateloop.cpp.
 //
 // Methods reimplemented:
-//   - EntityList::Update           (0x1400c4090) — custom reimpl (original hangs)
+//   - EntityList::Update           (0x1400c4090) — deep reimpl (removal drain deferred one frame)
 //   - EntityList::PreUpdate        (0x1400c3bd0) — deep reimpl
 //   - EntityList::PostUpdate       (0x1400c43d0) — deep reimpl
-//   - EntityList::TreeNodeHandler  (0x1400c2de0) — deep reimpl
-//   - EntityList::PostUpdateNodeHandler (0x1400c2c70) — deep reimpl
-//   - EntityList::PostUpdateStaging(0x1400c3ab0) — deep reimpl (static helper)
+//   - ComponentEntity::TickComponents (0x1400c2de0) — deep reimpl
+//   - ComponentEntity::PostUpdateComponents (0x1400c2c70) — deep reimpl
+//   - EntityList::PostUpdateStaging(0x1400c3ab0) — deep reimpl
 //   - EntityList::RemoveEntity     (0x1400c38e0) — deep reimpl
 //   - EntityList::FlagAggregation  (0x1400c3470) — is ComponentEntity::RefreshEntityFlags
 //   - EntityList::Serialize        (0x1400c44a0) — deep reimpl
@@ -28,6 +25,7 @@
 #include "sampler.h"
 #include <vector>
 #include "Entity/EntityList.h"
+#include "Entity/entitylist_bucket.h"   // the bucket round robin and bucket index
 #include "Entity/ComponentEntity.h"
 #include "Entity/tick_list.h"      // [PerfX WALKCACHE] the slot-8 walk, retail and cached
 #include "object/TypeInfo.h"
@@ -41,23 +39,28 @@
 #include "Component/ParticleComponent.h"   // AuditDyingEntity's particle arm
 #include "Component/CharacterComponent.h"  // [PREFETCH] the staged walk prefetch (kWalkPrefetch == 2)
 #include "graphics/ParticleInstance.h"     // [PREFETCHCOV] the emitter instance lines (kPrefetchCovParticle)
+#include "Action/MoveTo.h"                 // [PREFETCHCOV] the MoveTo lines (kPrefetchCovMoveTo)
 #include "stress_harness.h"               // g_compProfOn / CompProf_AddVtbl (BANISHED_STRESS)
 #include "ext/walk_batch/walk_batch.h"    // EXT SEAM (NOT RETAIL, docs/extensions/handins/WALKBATCH.md, WALKGRID.md): ext.walk_batch (A) / ext.walk_batch_grid (B), the batched walk instantiations
 #include "ext/walk_batch_grid/walk_batch_grid.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/WALKGRID.md): ext.walk_batch_grid (B), the grid walk's character tick
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md): the id-ordered visit
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include "platform_time.h"   // Platform::PerfCounter for the BANISHED_SAVE_TIMING probe
+#include "platform_time.h"   // Platform::PerfCounter for the g_elProfDrainTicks..g_elProfBucketTicks timers
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch D
 #include "io/Stream.h"      // ENDGAME B.3.4 callers batch H: IO::Stream::GetDirection
 #include "system/Value.h"   // ENDGAME B.3.4b System callers: System::Time
+#include "system/Error.h"   // NOT RETAIL (review S-007): a damaged saved list is retail's fatal error box
 #include "ui/DialogInstance.h"   // ENDGAME B.3.6 UI callers (K4)
 #include <new>
 #include <new>
 #include "Entity/exe_bodies.h"
-#include "Game/exe_bodies.h"   // BucketTree_Serialize_21ba0
+#include "Game/exe_bodies.h"
 #include "Work/exe_bodies.h"   // WorkBST_RegisterWork_1a30, WorkBST_BSTRemove_a6e0
+#include "object/class_vptr.h"   // Object::ClassVptr (the vptr hint)
 
 
 // ============================================================
@@ -127,8 +130,8 @@ void ComponentEntity::PostUpdateComponents() {
     uint32_t entityFlags = _entityFlags;
 
     // Check entity has "needs post-update" flag (bit 4) and is not deleted (bit 10)
-    if ((entityFlags & 0x10) == 0) return;
-    if ((entityFlags >> 10) & 1) return;
+    if ((entityFlags & Bits(ComponentFlags::PostUpdate)) == 0) return;
+    if (entityFlags & Bits(ComponentFlags::MarkedForRemoval)) return;
 
     int32_t compCount = _components._size;
     int64_t ci = 0;
@@ -142,7 +145,7 @@ void ComponentEntity::PostUpdateComponents() {
         // Component flags at +0x20, bit 4 = "needs post-update"
         uint32_t compFlags = c->_flags;
 
-        if ((compFlags >> 4) & 1) {
+        if (compFlags & Bits(ComponentFlags::PostUpdate)) {
             // CheckPtr again before vtable call; slot 10 (+0x50) PostUpdate, by name.
             _components[ci].Get()->PostUpdate();
         }
@@ -150,23 +153,22 @@ void ComponentEntity::PostUpdateComponents() {
         ci++;
 
         // Break if entity was deleted during component processing
-        if (_entityFlags & 0x400) break;
+        if (_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) break;
 
     } while (ci < compCount);
 }
 
 // (B3R W2-EZ: IBPTreeInsert_CppImpl / IBPTreeRemove_CppImpl, the plain-BST
 // stand-ins engine_funcs.cpp installed when 0x140021a30 / 0x14001a6e0 resolved null,
-// are gone with it. Both addresses are registered (the AVL ports in
-// src/game/Work/work_base_bst.cpp), so the fallback never ran; nothing else called them.)
+// are gone with it. Both bodies are ported (the AVL templates in
+// src/game/Work/KeyBst.h), so the fallback never ran; nothing else called them.)
 
 // ============================================================
 // Tree-walk corruption guard + diagnostics
 // ============================================================
 // The in-order walk (TreeMinimum/TreeSuccessor) intermittently faults reading
 // a node's child/parent pointer through a HALF-CORRUPTED value — high dword a
-// valid heap segment, low dword small garbage (e.g. 0x00000258_0000F1FA). See
-// docs/history/notes/project_entitylist_postupdate_treesuccessor_crash. Every real node is
+// valid heap segment, low dword small garbage (e.g. 0x00000258_0000F1FA). Every real node is
 // allocated 8-byte aligned (fn_MemAlloc(...,0x28,8)) with a heap address in the
 // low-4GB..high range, so a non-null pointer that is MISALIGNED or has a set
 // high dword with a tiny low dword cannot be a live node — it is corruption.
@@ -223,8 +225,8 @@ static void FlagTreeCorrupt(const char* site, EntityTreeNode* from, const void* 
 // The always-on [TreeGuard] above covers the in-order WALK (TreeMinimum /
 // TreeSuccessor / the walk body's entityIBP key). It does NOT cover the staging
 // loops' own key-search, nor the AVL delete they call
-// (fn_IBPTreeRemove -> WorkBST_BSTRemove_a6e0 -> SimpleBST_Retrace, in
-// src/game/Work/work_base_bst.cpp — a faithful 1:1 port of 0x14001a6e0 that
+// (WorkBST_BSTRemove_a6e0 -> WorkBST_Retrace, in
+// src/game/Work/KeyBst.h — a faithful 1:1 port of 0x14001a6e0 that
 // dereferences node->parent unguarded, exactly as retail does).
 //
 // So the SAME corruption the walk guard was built for still crashed here
@@ -232,9 +234,9 @@ static void FlagTreeCorrupt(const char* site, EntityTreeNode* from, const void* 
 // documented half-written signature, high dword a live heap segment, low dword a
 // small cell-index-like value, landing on a node's +0x08 parent field. Stack was
 // SimpleBST_Retrace <- WorkBST_BSTRemove_a6e0 <- EntityList_PostUpdateStaging.
-// See memory project_entitylist_postupdate_treesuccessor_crash: that writer was
-// root-caused (async pathfinder result commit, fixed 17g) and this is either a
-// second writer or an uncovered path for the same class.
+// One such writer was root-caused (the pathfinder worker's unlocked async result
+// commit, fixed 17g) and this is either a second writer or an uncovered path for
+// the same class.
 //
 // Refusing the remove here is NOT masking a faithful retail crash: retail never
 // has the corrupt pointer. It converts a run-ending AV into a logged event that
@@ -304,8 +306,6 @@ static void ReportTreeCorrupt(const char* walk, EntityList* self, EntityTreeNode
            (void*)self->updateTree._root, (long long)self->updateTree._count);
     fflush(stdout);
 
-    // BANISHED_TREE_CATCH=1 — name the WRITER with a hardware write watchpoint.
-    //
     // The corruption is always the same shape: a fully live node (valid entityIBP,
     // valid children, sane balance/height, real parent linking down to it) whose
     // parent field at +0x08 has had only its LOW 32 BITS overwritten with a small
@@ -315,7 +315,7 @@ static void ReportTreeCorrupt(const char* walk, EntityList* self, EntityTreeNode
     // that field as a full 64-bit pointer.
     //
     // One writer of this class was root-caused and fixed in July (async pathfinder
-    // result commit, see memory project_entitylist_postupdate_treesuccessor_crash).
+    // result commit).
     // This is a second one, and it is not confined to tree nodes: the 2026-09-04
     // tutorial crash was UI::Element::Enable walking a child whose vtable had been
     // zeroed, with RCX=0x00000171_000045F6 — the identical half-written signature on
@@ -359,15 +359,15 @@ static EntityTreeNode* TreeSuccessor(EntityTreeNode* node) {
 }
 
 // ============================================================
-// EntityList::Update (0x1400c4090 — CUSTOM REIMPL)
+// EntityList::Update (0x1400c4090)
 // ============================================================
-// The original function hangs due to a spinlock issue in the hooked environment.
-// This reimplementation replicates the exact logic from the Ghidra decompilation.
+// This reimplementation replicates the logic from the Ghidra decompilation; step 5 runs
+// at the top of the next frame's Update (see UpdateImpl's Step 0).
 //
 // Steps:
 //   1. Accumulate time: *self += *time
 //   2. PreUpdate: process staging arrays into trees
-//   3. Tree walk: in-order traversal of update tree, call TreeNodeHandler per entity
+//   3. Tree walk: in-order traversal of update tree, call TickComponents per entity
 //   4. 5-bucket round-robin: for each bucket, tick processCount entities with vtable[+0x48]
 //   5. If removal list non-empty: PreUpdate again, PostUpdateStaging, then process removals
 // ============================================================
@@ -403,6 +403,17 @@ extern "C" void EntityList_MarkUpdateTreeDirty() { s_walkDirty = true; }
 static std::vector<TickList::Entry> s_tickList;
 static bool s_tickSorted = false;
 
+// FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+// with the row on the walk visits s_walkSnap[s_walkOrder[j]], the snapshot's entities by
+// ascending EntityList id (Ext::StableOrder::BuildIdOrder). The snapshot itself stays in
+// the tree's pointer order, so s_tickList, the PERFXTBL side table and every pointer
+// lookup above are unchanged. The order is stale when the snapshot is rebuilt
+// (RebuildWalkSnapshot) or an id moves (RemoveEntity's swap of the last master entry);
+// the row-on walk rebuilds it then. With the row off nothing reads these.
+static std::vector<uint32_t> s_walkOrder;
+static std::vector<int32_t>  s_walkOrderSlot;   // BuildIdOrder's scratch, one int32 per id
+static bool s_walkOrderValid = false;
+
 void EntityList_TickListInvalidate(const ComponentEntity* entity) {
     if (!s_tickSorted) return;
     const int64_t i = TickList::IndexOf(s_walkSnap.data(), s_walkSnap.size(), entity);
@@ -418,6 +429,7 @@ template <bool kReserve>
     s_walkSnap.clear();
     s_tickList.clear();
     s_tickSorted = false;
+    s_walkOrderValid = false;   // FIX stable_order: the id order follows the snapshot
     s_walkOwner = self;
     s_walkCountAtBuild = self->updateTree._count;
     EntityTreeNode* treeRoot = self->updateTree._root;
@@ -476,8 +488,21 @@ static constexpr size_t kWalkPrefetchStride = 1;
 //                            read (+0x00 vptr / _dirtyFlags / _localBounds, +0x7C _opacity,
 //                            +0xC0 _resource / _boundsPtr) (i+1). The first kPrefetchCovEmitters
 //                            emitters only.
+//   kPrefetchCovMoveTo       CharacterComponent, stage i+1: besides the current Action's head, the
+//                            lines a walking character's MoveTo is read at next (ext.walk_batch's
+//                            Eligible and MoveTo::Execute): +0x00..+0x43 (vptr, _status, _next,
+//                            character, description, destination), +0x60 (pathIndex, pathCount),
+//                            +0x474 (isFollowing, speedMultiplier). The vptr is not resident at
+//                            i+1, so the lines are named for any action; a shorter one wastes the
+//                            two far prefetches. ARM only (docs/android/P13_WALK.md): measured on
+//                            the Galaxy S10, not on the desktop, whose object stays as it was.
 static constexpr bool kPrefetchCovParticle     = true;
 static constexpr int  kPrefetchCovEmitters     = 4;
+#if defined(__aarch64__)
+static constexpr bool kPrefetchCovMoveTo       = true;
+#else
+static constexpr bool kPrefetchCovMoveTo       = false;
+#endif
 
 // kWalkPrefetch == 2. One entity apart per stage (an entity visit is ~75 ns, about one
 // DRAM latency), each stage touching only lines the stage before pulled in:
@@ -546,22 +571,26 @@ template <class Fn>
     }
 }
 
+// `at` maps a visit position to its snapshot index: the identity for retail's order, the
+// fix.stable_order permutation with that row on (the stages then run ahead in the visit
+// order, not the snapshot's).
+template <class AtFn>
 [[gnu::always_inline]] static inline void WalkPrefetchStaged(ComponentEntity* const* arr, const TickList::Entry* tl,
                                       size_t n, size_t i, bool cached, const WalkVptrs& vt,
-                                      const WalkCovVptrs& cv) {
+                                      const WalkCovVptrs& cv, AtFn&& at) {
     if (i + 5 * kWalkPrefetchStride < n) {
-        const ComponentEntity* e = arr[i + 5 * kWalkPrefetchStride];
+        const ComponentEntity* e = arr[at(i + 5 * kWalkPrefetchStride)];
         __builtin_prefetch(&e->_components);
         __builtin_prefetch(&e->_entityFlags);
     }
     if (i + 4 * kWalkPrefetchStride < n) {
-        ForEachWalkCandidate(arr[i + 4 * kWalkPrefetchStride], tl[i + 4 * kWalkPrefetchStride], cached,
+        ForEachWalkCandidate(arr[at(i + 4 * kWalkPrefetchStride)], tl[at(i + 4 * kWalkPrefetchStride)], cached,
             [](const Object::InternalPtr<Component>* comps, int k) __attribute__((always_inline)) {
                 __builtin_prefetch(&comps[k]);
             });
     }
     if (i + 3 * kWalkPrefetchStride < n) {
-        ForEachWalkCandidate(arr[i + 3 * kWalkPrefetchStride], tl[i + 3 * kWalkPrefetchStride], cached,
+        ForEachWalkCandidate(arr[at(i + 3 * kWalkPrefetchStride)], tl[at(i + 3 * kWalkPrefetchStride)], cached,
             [](const Object::InternalPtr<Component>* comps, int k) __attribute__((always_inline)) {
                 const char* c = reinterpret_cast<const char*>(comps[k].Get());  // CAST-OK: crash_walk (a prefetch names a line, never a value)
                 if (!c) return;
@@ -571,7 +600,7 @@ template <class Fn>
             });
     }
     if (i + 2 * kWalkPrefetchStride < n) {
-        ForEachWalkCandidate(arr[i + 2 * kWalkPrefetchStride], tl[i + 2 * kWalkPrefetchStride], cached,
+        ForEachWalkCandidate(arr[at(i + 2 * kWalkPrefetchStride)], tl[at(i + 2 * kWalkPrefetchStride)], cached,
             [&vt, &cv](const Object::InternalPtr<Component>* comps, int k) __attribute__((always_inline)) {
                 const Component* c = comps[k].Get();
                 if (!c) return;
@@ -600,7 +629,7 @@ template <class Fn>
             });
     }
     if (i + 1 * kWalkPrefetchStride < n) {
-        ForEachWalkCandidate(arr[i + 1 * kWalkPrefetchStride], tl[i + 1 * kWalkPrefetchStride], cached,
+        ForEachWalkCandidate(arr[at(i + 1 * kWalkPrefetchStride)], tl[at(i + 1 * kWalkPrefetchStride)], cached,
             [&vt, &cv](const Object::InternalPtr<Component>* comps, int k) __attribute__((always_inline)) {
                 const Component* c = comps[k].Get();
                 if (!c) return;
@@ -610,7 +639,16 @@ template <class Fn>
                     const int32_t cur = st.current;
                     if (cur >= 0 && cur < st.actions._size && st.actions._data) {
                         const char* a = reinterpret_cast<const char*>(st.actions._data[cur].Get());  // CAST-OK: crash_walk (a prefetch names a line, never a value)
-                        if (a) { __builtin_prefetch(a); __builtin_prefetch(a + 0x1F); }
+                        if (a) {
+                            __builtin_prefetch(a);
+                            if constexpr (kPrefetchCovMoveTo) {
+                                __builtin_prefetch(a + offsetof(MoveTo, destination) + 0xB);
+                                __builtin_prefetch(a + offsetof(MoveTo, pathIndex));
+                                __builtin_prefetch(a + offsetof(MoveTo, isFollowing));
+                            } else {
+                                __builtin_prefetch(a + 0x1F);
+                            }
+                        }
                     }
                 } else if (vp == vt.model) {
                     const Graphics::MeshInstance& mi = static_cast<const ModelComponent*>(c)->meshInstance;
@@ -641,7 +679,7 @@ static inline auto MakeWalkTick(const System::Time* time) {
         // CharacterComponent::Tick for everything else (src/ext/walk_batch/walk_batch.h); every
         // other component gets the faithful tick. Out of line on purpose: this TU's faithful
         // code stays as it was.
-        const void* const charVt = CharacterComponent::Vtable();
+        const void* const charVt = Object::ClassVptr<CharacterComponent>::Get();
         return [time, charVt](Component* c) {
             if (*reinterpret_cast<const void* const*>(c) == charVt) {  // CAST-OK: vslot (the vptr names the class)
                 if constexpr (kWalk == Ext::WalkBatch::kWalkNoPlace)
@@ -662,7 +700,10 @@ static inline auto MakeWalkTick(const System::Time* time) {
 // (ext.walk_batch), kWalkNoPlace EntityList::UpdateWalkBatchGrid's (ext.walk_batch_grid);
 // kWalkFaithful is the faithful walk (EntityList::Update), the body as it was, with no test in
 // its loop.
-template <int kWalk>
+// kIdOrder: FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md) -- false is
+// retail's pointer order, the body as it was; true visits the snapshot by ascending entity id
+// through s_walkOrder (the same entities, the same per-entity visit, another order).
+template <int kWalk, bool kIdOrder>
 static bool WalkUpdateTreeSnapshot(EntityList* self, const System::Time* time, bool prof) {
     if (!kTreeSnapshot) return false;
     if (s_walkDirty || s_walkOwner != self || s_walkCountAtBuild != self->updateTree._count) {
@@ -671,6 +712,27 @@ static bool WalkUpdateTreeSnapshot(EntityList* self, const System::Time* time, b
     const size_t n = s_walkSnap.size();
     ComponentEntity* const* arr = s_walkSnap.data();
     TickList::Entry* tl = s_tickList.data();
+    const uint32_t* ord = nullptr;
+    if constexpr (kIdOrder) {
+        if (!s_walkOrderValid || s_walkOrder.size() != n) {
+            const size_t misplaced = Ext::StableOrder::BuildIdOrder(arr, n, self->masterArray._size, s_walkOrder,
+                                                                    s_walkOrderSlot);
+            s_walkOrderValid = true;
+            static int s_misplacedLines = 0;   // capped: never more than 4 lines a session
+            if (misplaced != 0 && s_misplacedLines < 4) {
+                ++s_misplacedLines;
+                std::fprintf(stderr, "[StableOrder] %zu of %zu update-tree entities carry no usable id; "
+                                     "they tick last, in pointer order\n", misplaced, n);
+            }
+        }
+        ord = s_walkOrder.data();
+    }
+    // The visit position's snapshot index: the identity (retail) or the id permutation.
+    auto at = [ord](size_t j) __attribute__((always_inline)) -> size_t {
+        if constexpr (kIdOrder) return ord[j];
+        else return j;
+    };
+    (void)ord;
     const bool cached = s_tickSorted;
     auto tick = MakeWalkTick<kWalk>(time);
     // BANISHED_STRESS_COMPPROF=4: the WALKCACHE shadow (TickList::Cached<true>) checks
@@ -678,11 +740,12 @@ static bool WalkUpdateTreeSnapshot(EntityList* self, const System::Time* time, b
     auto report = [](bool ok, int64_t detail) { StressHarness_Verify("TickList", ok, (long long)detail); };
     const bool verify = g_verifyOn != 0;
     WalkVptrs vt{nullptr, nullptr};
-    if constexpr (kWalkPrefetch == 2) vt = {CharacterComponent::Vtable(), ModelComponent::Vtable()};
+    if constexpr (kWalkPrefetch == 2)
+        vt = {Object::ClassVptr<CharacterComponent>::Get(), Object::ClassVptr<ModelComponent>::Get()};
     WalkCovVptrs cv{nullptr};   // [PREFETCHCOV] set only when the arm is on
-    if constexpr (kWalkPrefetch == 2 && kPrefetchCovParticle) cv.particle = ParticleComponent::Vtable();
+    if constexpr (kWalkPrefetch == 2 && kPrefetchCovParticle) cv.particle = Object::ClassVptr<ParticleComponent>::Get();
     for (size_t i = 0; i < n; ++i) {
-        if constexpr (kWalkPrefetch == 2) WalkPrefetchStaged(arr, tl, n, i, cached, vt, cv);
+        if constexpr (kWalkPrefetch == 2) WalkPrefetchStaged(arr, tl, n, i, cached, vt, cv, at);
         if constexpr (kWalkPrefetch == 1) {
         // Three-deep prefetch pipeline: entity header (i+3) -> its component IBP array
         // (i+2, header already resident) -> the component objects' flag words (i+1,
@@ -716,17 +779,29 @@ static bool WalkUpdateTreeSnapshot(EntityList* self, const System::Time* time, b
             }
         }
         }   // kWalkPrefetch == 1
-        ComponentEntity* entity = arr[i];
-        Ext::RenderCulling::g_walkIndex = static_cast<int64_t>(i);   // [PerfX PERFXTBL] the ticks' side-table slot
-        if (!((entity->_entityFlags >> 10) & 1)) {
+        const size_t si = at(i);   // the snapshot index of visit i (i itself in retail's order)
+        ComponentEntity* entity = arr[si];
+        Ext::RenderCulling::g_walkIndex = static_cast<int64_t>(si);   // [PerfX PERFXTBL] the ticks' side-table slot
+        if (!(entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
             if (!cached)      entity->TickComponents(time);
-            else if (verify)  TickList::Cached<true>(entity, tl[i], tick, report);
-            else              TickList::Cached<false>(entity, tl[i], tick, report);
+            else if (verify)  TickList::Cached<true>(entity, tl[si], tick, report);
+            else              TickList::Cached<false>(entity, tl[si], tick, report);
         }
         if (prof) ++g_elProfTreeNodes;
     }
     Ext::RenderCulling::g_walkIndex = -1;   // [PerfX PERFXTBL] outside the walk: binary search
     return true;
+}
+
+// FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md): the id-ordered walk, out of
+// line so EntityList::Update's faithful walk (inlined there) compiles as it did before the row.
+// Not gnu::flatten: under LTO that attribute inlines every reachable callee of the whole program into
+// this one function (134,786 inline copies, down to the allocator and the error dialog), and the
+// release link's partition holding it ran past 12 GB without finishing.
+template <int kWalk>
+[[gnu::noinline]] static bool WalkUpdateTreeSnapshotById(EntityList* self, const System::Time* time,
+                                                         bool prof) {
+    return WalkUpdateTreeSnapshot<kWalk, true>(self, time, prof);
 }
 
 // ============================================================
@@ -796,7 +871,8 @@ template <int kWalk>
     if (prof) { Platform::PerfCounter(&pq1); g_elProfDrainTicks += pq1 - pq0; pq0 = pq1; }
 
     // Step 1: Accumulate time
-    accumulatedTime._ticks += time->_ticks;
+    // NOT RETAIL (review S-038): a wrapping add (EntityListBucket::AddTicks), as retail's ADD.
+    accumulatedTime._ticks = EntityListBucket::AddTicks(accumulatedTime._ticks, time->_ticks);
 
     // Step 2: PreUpdate — process staging arrays into update tree
     PreUpdate();
@@ -806,7 +882,12 @@ template <int kWalk>
     EntityTreeNode* treeRoot = updateTree._root;
     // [ext.walk_batch / ext.walk_batch_grid] kWalk: the batched snapshot walks. The tree walk
     // below (the snapshot's corrupt-tree fallback) is retail's in every instantiation.
-    if (treeRoot && WalkUpdateTreeSnapshot<kWalk>(this, time, prof)) {
+    // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md): the row is read once per
+    // Update; with it on the snapshot walk visits the entities by EntityList id, else retail's order.
+    // The corrupt-tree fallback below stays retail's pointer order either way.
+    const bool idOrder = Ext::Fix().stable_order;
+    if (treeRoot && (idOrder ? WalkUpdateTreeSnapshotById<kWalk>(this, time, prof)
+                             : WalkUpdateTreeSnapshot<kWalk, false>(this, time, prof))) {
         treeRoot = nullptr;   // [PerfX] flat snapshot walk ran -- identical order, no tree chase
     }
     if (treeRoot) {
@@ -843,7 +924,7 @@ template <int kWalk>
             }
 
             // Check entity not deleted (bit 10 of flags at entity+0x40)
-            if (!((entity->_entityFlags >> 10) & 1)) {
+            if (!(entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
                 // Call tree node handler (inline for Update, calls vtable +0x40)
                 entity->TickComponents(time);
             }
@@ -859,107 +940,94 @@ template <int kWalk>
     if (prof) { Platform::PerfCounter(&pq1); g_elProfTreeTicks += pq1 - pq0; pq0 = pq1; }
 
     // Step 4: 5-bucket round-robin
-    g_samplerTag = 8;   // [Sampler] sub-tag: bucket (slot-9) ticks; restored to 4 at the end
-    struct BucketTagReset { ~BucketTagReset() { g_samplerTag = 4; } } bucketTagReset;
+    g_samplerTag = static_cast<int>(SamplerTag::EntityListBuckets);   // [Sampler] sub-tag: bucket (slot-9) ticks
+    // the tag goes back to EntityList at the end
+    struct BucketTagReset {
+        ~BucketTagReset() { g_samplerTag = static_cast<int>(SamplerTag::EntityList); }
+    } bucketTagReset;
     int64_t currentTime = accumulatedTime._ticks;
 
     for (int bucket = 0; bucket < 5; bucket++) {
         UpdateBucket* bkt = &buckets[bucket];
-        int32_t count = bkt->_size;
-        if (count == 0) continue;
+        if (bkt->_size == 0) continue;
 
-        uint32_t toProcess = processCount[bucket];
-        uint32_t cursorVal = cursor[bucket];
-        if ((int32_t)cursorVal >= count) cursorVal = 0;
+        // The walk, the cursor clamp and the wrap: EntityListBucket::RoundRobin
+        // (Entity/entitylist_bucket.h). The bucket count is read once, as retail does.
+        auto bucketSize = [bkt] { return bkt->_size; };
+        auto tickEntry = [&](int64_t idx) {
+            // Re-read bucket data pointer each iteration (may be reallocated)
+            Object::InternalPtr<ComponentEntity>* arrBase = bkt->_data;
 
-        uint32_t startIdx = cursorVal;
-        uint32_t idx = startIdx;
-        uint32_t processed = 0;
+            // Read entity IBP and CheckPtr
+            ComponentEntity* entIBP = arrBase[idx].Get();
+            if (prof) ++g_elProfBucketVisits;
 
-        if ((int32_t)toProcess > 0) {
-            do {
-                // Re-read bucket data pointer each iteration (may be reallocated)
-                Object::InternalPtr<ComponentEntity>* arrBase = bkt->_data;
+            // Check not deleted (bit 10)
+            if (!(entIBP->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
+                // +0x20 is the entity's last-update System::Time (Serialize below
+                // writes it through Time::Serialize)
+                // NOT RETAIL (review S-038): a wrapping subtract (EntityListBucket::TicksSince),
+                // as retail's SUB; both times come from the save.
+                int64_t delta = EntityListBucket::TicksSince(currentTime, entIBP->_lastUpdateTime._ticks);
 
-                // Read entity IBP and CheckPtr
-                ComponentEntity* entIBP = arrBase[idx].Get();
-                if (prof) ++g_elProfBucketVisits;
+                if (delta > 0) {
+                    if (prof) ++g_elProfBucketTicked;
+                    ComponentEntity* ent = entIBP;
 
-                // Check not deleted (bit 10)
-                if (!((entIBP->_entityFlags >> 10) & 1)) {
-                    // +0x20 is the entity's last-update System::Time (Serialize below
-                    // writes it through Time::Serialize)
-                    int64_t delta = currentTime - entIBP->_lastUpdateTime._ticks;
+                    // Check entity has "needs bucket update" flag (bit 3)
+                    // and is not deleted (bit 10)
+                    if ((ent->_entityFlags & Bits(ComponentFlags::Update)) != 0 &&
+                        (ent->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
 
-                    if (delta > 0) {
-                        if (prof) ++g_elProfBucketTicked;
-                        ComponentEntity* ent = entIBP;
+                        int32_t compCount = ent->_components._size;
+                        System::Time deltaTime = { delta };
 
-                        // Check entity has "needs bucket update" flag (bit 3)
-                        // and is not deleted (bit 10)
-                        if ((ent->_entityFlags & 0x8) != 0 &&
-                            (ent->_entityFlags & 0x400) == 0) {
+                        for (int64_t ci = 0; ci < compCount; ci++) {
+                            // Read component IBP and CheckPtr
+                            Component* comp = ent->_components[ci].Get();
 
-                            int32_t compCount = ent->_components._size;
-                            System::Time deltaTime = { delta };
+                            // Component flags at byte +0x20, bit 3 = "needs Update tick"
+                            // Verified from disassembly: MOV ECX,[RAX+0x20]; SHR ECX,3
+                            if (comp->_flags & Bits(ComponentFlags::Update)) {
 
-                            for (int64_t ci = 0; ci < compCount; ci++) {
-                                // Read component IBP and CheckPtr
-                                Component* comp = ent->_components[ci].Get();
-
-                                // Component flags at byte +0x20, bit 3 = "needs Update tick"
-                                // Verified from disassembly: MOV ECX,[RAX+0x20]; SHR ECX,3
-                                if ((comp->_flags >> 3) & 1) {
-
-                                    // Component slot 9 (+0x48) Update, by name.
-                                    if (g_compProfOn) {
-                                        // [STRESS] per-component-type Update cost. Keyed by
-                                        // vtable, so the only per-call cost is two QPC reads.
-                                        const int slot = CompProf_Begin(comp);
-                                        const long long q0 = CompProf_Now();
-                                        comp->Update(&deltaTime);
-                                        CompProf_End(slot, CompProf_Now() - q0);
-                                    } else {
-                                        comp->Update(&deltaTime);
-                                    }
+                                // Component slot 9 (+0x48) Update, by name.
+                                if (g_compProfOn) {
+                                    // [STRESS] per-component-type Update cost. Keyed by
+                                    // vtable, so the only per-call cost is two QPC reads.
+                                    const int slot = CompProf_Begin(comp);
+                                    const long long q0 = CompProf_Now();
+                                    comp->Update(&deltaTime);
+                                    CompProf_End(slot, CompProf_Now() - q0);
+                                } else {
+                                    comp->Update(&deltaTime);
                                 }
-
-                                // Reload self pointer (matches original: param_1 = local_res8)
-                                // The entity list pointer is stored in GameUpdateLoop and
-                                // component updates may cause reallocation. In the original,
-                                // param_1 is reloaded from a local. We just re-read current time.
-                                currentTime = accumulatedTime._ticks;
-
-                                // Check if entity deleted during component update
-                                if (ent->_entityFlags & 0x400) break;
                             }
+
+                            // Reload self pointer (matches original: param_1 = local_res8)
+                            // The entity list pointer is stored in GameUpdateLoop and
+                            // component updates may cause reallocation. In the original,
+                            // param_1 is reloaded from a local. We just re-read current time.
+                            currentTime = accumulatedTime._ticks;
+
+                            // Check if entity deleted during component update
+                            if (ent->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) break;
                         }
-
-                        // Update entity timestamp
-                        entIBP->_lastUpdateTime._ticks = currentTime;
                     }
-                }
 
-                // Advance cursor with wrap-around
-                idx++;
-                processed++;
-                cursorVal++;
-                // Re-read count (array may have changed size)
-                count = bkt->_size;
-                if ((int64_t)idx >= count) {
-                    idx = 0;
-                    cursorVal = 0;
+                    // Update entity timestamp
+                    entIBP->_lastUpdateTime._ticks = currentTime;
                 }
-            } while (idx != startIdx && (int32_t)processed < (int32_t)toProcess);
-        }
+            }
+        };
 
-        // Save cursor position
-        cursor[bucket] = cursorVal;
+        // Walk, then save the cursor position
+        cursor[bucket] = EntityListBucket::RoundRobin(bucketSize, cursor[bucket], processCount[bucket],
+                                                      tickEntry);
     }
     if (prof) { Platform::PerfCounter(&pq1); g_elProfBucketTicks += pq1 - pq0; }
 
-    // Step 5: removal drain DEFERRED to the TOP of the NEXT EntityList_Update (see
-    // EntityList_DrainRemovals call + rationale at the head of this function). What
+    // Step 5: removal drain DEFERRED to the TOP of the NEXT EntityList::Update (see the
+    // DrainRemovals call + rationale at the head of this function). What
     // state-5 pushed onto removalList this frame stays marked-but-alive through this
     // frame's UI pump + EditTool tick, and is freed at the next frame's Step 0.
 }
@@ -983,12 +1051,9 @@ void EntityList::UpdateWalkBatchGrid(const System::Time* time) {
     UpdateImpl<Ext::WalkBatch::kWalkNoPlace>(time);
 }
 
-// The retail step-5 body (0x1400c4090 tail), relocated so it drains the PRIOR
-// frame's removalList. Faithful otherwise: PreUpdate + PostUpdateStaging then
-// RemoveEntity per pending IBP, then clear the list.
 // Close any still-open info dialog whose data-source entity is marked-for-removal
 // (0x400) this drain, BEFORE the entity is freed below. A PINNED info panel is driven
-// by the UI pump, NOT by EditTool, so EditTool's close-on-death (edittool.cpp:544) can
+// by the UI pump, NOT by EditTool, so EditTool's close-on-death (EditTool::Update, edittool.cpp) can
 // never reach it; next frame the panel would read its dangling +0x28, and because the
 // freed entity's +0x40 no longer has the 0x400 bit it FALSE-POSITIVES the per-panel
 // guard and dereferences freed memory. Confirmed crash 2026-07-22 (pin a house panel,
@@ -1005,11 +1070,11 @@ static void EntityList_CloseDialogsForDyingEntities() {
     if (!ui) return;
 
     // EntityUI is the shared frame controller on every entity info dialog; its +0x28 is
-    // the data-source entity (raw .rdata type-id is null in standalone -> resolve by name).
+    // the data-source entity.
     const uint32_t s_tidEntityUI = EntityUI::TypeId();   // caller batch CB6: was a lazy by-name cache
     if (s_tidEntityUI == 0 || s_tidEntityUI == 0xFFFFFFFFu) return;
 
-    // Collect first, close after — fn_UI_CloseDialog mutates the list we're walking.
+    // Collect first, close after — UI::UserInterface::CloseDialog mutates the list we're walking.
     UI::DialogInstance* toClose[16];
     int nClose = 0;
 
@@ -1029,7 +1094,8 @@ static void EntityList_CloseDialogsForDyingEntities() {
                 Object::Base* ds = ctrl->_dataSource;   // +0x28
                 // The data source's +0x40 entity flags, read with no type check (standalone-only code)
                 // (unchecked: the tree's EntityUI controllers hold a ComponentEntity; B10's check is not made here, as before)
-                if (ds && ((static_cast<const ComponentEntity*>(ds)->_entityFlags >> 10) & 1))
+                if (ds &&
+                    (static_cast<const ComponentEntity*>(ds)->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)))
                     toClose[nClose++] = dialog;
             }
         }
@@ -1055,7 +1121,7 @@ static void EntityList_CloseDialogsForDyingEntities() {
 // (+0x28) and also runs AFTER the follow, so it cannot save it. Clear the tool's selection
 // here, during the marked window (entity still ALIVE — reading +0x40 is safe), so next
 // frame there is nothing dangling to follow. Reaches the tool the same way the tool tick
-// does: EntityUI == GameWorld+0x120, active-tool IBP at EntityUI+0x28 (PlayerToolManager::Update 0x1401026a0).
+// does: PlayerToolManager == GameWorld+0x120, active-tool IBP at its +0x28 (PlayerToolManager::Update 0x1401026a0).
 static void EntityList_ClearToolSelectionForDyingEntities() {
     GameUpdateLoop* gw = GameUpdateLoop::_singleton;
     if (!gw) return;
@@ -1074,10 +1140,11 @@ static void EntityList_ClearToolSelectionForDyingEntities() {
     if (tool->lastEntityRef == 0) return;
     uintptr_t ent = reinterpret_cast<uintptr_t>(tool->lastEntityRef);   // CAST-OK: ptr_int (the tree's address-range probe below)
     if (ent < 0x10000 || ent > 0x00007FFFFFFFFFFFULL) return;
-    if (((tool->lastEntityRef->_entityFlags >> 10) & 1) == 0) return;   // ComponentEntity +0x40
+    // ComponentEntity +0x40
+    if ((tool->lastEntityRef->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) return;
 
     // Drop both the dialog ref (+0x28) and the selected-entity ref (+0x30), exactly as
-    // EditTool_CloseInfoDialog does — leaving +0x30 set would keep the follow chasing it.
+    // EditTool::CloseInfoDialog does — leaving +0x30 set would keep the follow chasing it.
     tool->entityRef = 0;
     tool->lastEntityRef = 0;
     printf("[EntityList] cleared EditTool selection on dying (marked-for-removal) "
@@ -1085,7 +1152,7 @@ static void EntityList_ClearToolSelectionForDyingEntities() {
 }
 
 // ============================================================
-// [diag] BANISHED_DRAIN_AUDIT — "why does a destroyed entity leave a LIVE node in
+// [diag] "why does a destroyed entity leave a LIVE node in
 // Graphics::Scene?" (the open question from the wild-food seed-crash wave).
 //
 // Nothing in the free path removes scene geometry: RemoveEntity only unlinks the
@@ -1094,12 +1161,8 @@ static void EntityList_ClearToolSelectionForDyingEntities() {
 // so any re-registration between the mark and the free ships a scene node that
 // points into memory the drain is about to recycle.
 //
-// Two things are measured on every entity the drain is about to free:
-//   markStillSet — is bit 0x400 still set at free time? A CLEARED bit means the
-//                  entity was un-marked after the mark (NotifyEntityChanged
-//                  0x1400c3470 ZEROES entity+0x40 and rebuilds it from the
-//                  component flag words, which do not carry 0x400) and was
-//                  therefore ticked again like a live entity.
+// Checked on every entity the drain is about to free (the ParticleComponent arm below
+// makes the same test on an emitter's sceneId):
 //   liveModel    — a ModelComponent-derived component whose modelId (+0x16c) is
 //                  >= 0, i.e. it is STILL registered in Graphics::Scene as the
 //                  allocation goes back to the heap. This is the dangling node.
@@ -1175,6 +1238,9 @@ static void AuditDyingEntity(ComponentEntity* entity) {
     }
 }
 
+// The retail step-5 body (0x1400c4090 tail), relocated so it drains the PRIOR
+// frame's removalList. Faithful otherwise: PreUpdate + PostUpdateStaging then
+// RemoveEntity per pending IBP, then clear the list.
 void EntityList::DrainRemovals() {
     int32_t removalCount = removalList._size;
     if (removalCount <= 0) return;
@@ -1223,8 +1289,8 @@ void EntityList::PreUpdate() {
         ComponentEntity** ibpPtr = &stagingUpdate._data[i];
 
         uint32_t entityFlags = (*ibpPtr)->_entityFlags;
-        bool hasUpdateFlag = (entityFlags & 0x4) != 0;
-        bool isDeleted = ((entityFlags >> 10) & 1) != 0;
+        bool hasUpdateFlag = (entityFlags & Bits(ComponentFlags::Tick)) != 0;
+        bool isDeleted = (entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0;
 
         if (hasUpdateFlag && !isDeleted) {
             // Insert into update tree
@@ -1265,7 +1331,7 @@ void EntityList::PreUpdate() {
 }
 
 // ============================================================
-// EntityList::PostUpdateStaging (0x1400c3ab0) — static helper
+// EntityList::PostUpdateStaging (0x1400c3ab0)
 // ============================================================
 // Same pattern as PreUpdate but for the post-update tree (+0x78)
 // and staging array (+0x98/+0xa0), checking flag bit 4 (0x10).
@@ -1284,8 +1350,8 @@ void EntityList::PostUpdateStaging() {
         ComponentEntity** ibpPtr = &stagingPostUpdate._data[i];
 
         uint32_t entityFlags = (*ibpPtr)->_entityFlags;
-        bool hasPostUpdateFlag = (entityFlags & 0x10) != 0;
-        bool isDeleted = ((entityFlags >> 10) & 1) != 0;
+        bool hasPostUpdateFlag = (entityFlags & Bits(ComponentFlags::PostUpdate)) != 0;
+        bool isDeleted = (entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0;
 
         if (hasPostUpdateFlag && !isDeleted) {
             // Insert into post-update tree
@@ -1327,7 +1393,7 @@ void EntityList::PostUpdateStaging() {
 // EntityList::PostUpdate (0x1400c43d0)
 // ============================================================
 // Processes post-update staging array, then does in-order tree walk
-// of the post-update tree (+0x78), calling PostUpdateNodeHandler per entity.
+// of the post-update tree (+0x78), calling PostUpdateComponents per entity.
 //
 // Decompiled from 0x1400c43d0.
 void EntityList::PostUpdate() {
@@ -1356,7 +1422,7 @@ void EntityList::PostUpdate() {
         }
 
         // Check entity not deleted (bit 10 of flags at entity+0x40)
-        if (!((entity->_entityFlags >> 10) & 1)) {
+        if (!(entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
             entity->PostUpdateComponents();
         }
 
@@ -1377,7 +1443,7 @@ void EntityList::PostUpdate() {
 // Entity metadata layout (on the entity itself):
 //   +0x18: int32 — index in master array
 //   +0x1C: packed field — low 24 bits = index in bucket, high 8 bits include bucket ID
-//   +0x1F: int8 — bucket index (0-5, where 6 means "not in any bucket")
+//   +0x1F: int8 — bucket index (0-4, where 6 means "not in any bucket")
 //
 // Decompiled from 0x1400c38e0.
 void EntityList::RemoveEntity(ComponentEntity** entityIBP) {
@@ -1393,12 +1459,12 @@ void EntityList::RemoveEntity(ComponentEntity** entityIBP) {
         UpdateBucket* bucket = &buckets[bucketIdx];
 
         // Last element index in bucket
-        uint32_t lastIdx = bucket->_size - 1;
+        int32_t lastIdx = bucket->_size - 1;
 
         entity = *entityIBP;
 
         // Entity's index within bucket (low 24 bits of +0x1C)
-        uint32_t entityBucketIdx = (entity->_handle << 8) >> 8;
+        int32_t entityBucketIdx = EntityListBucket::IndexOf(entity->_handle);
 
         if (lastIdx != entityBucketIdx) {
             // Swap last element into removed element's slot
@@ -1431,6 +1497,9 @@ void EntityList::RemoveEntity(ComponentEntity** entityIBP) {
 
         // Update swapped entity's master array index
         masterData[entityMasterIdx]->_entityId = entityMasterIdx;
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md): an id moved, so the
+        // id-ordered walk recomputes its order. A store only; retail's order never reads it.
+        s_walkOrderValid = false;
     }
 
     // Shrink master array.
@@ -1513,11 +1582,19 @@ void EntityList::FlushForSerialize(IO::Stream& stream) {
     if (static_cast<int>(stream.GetDirection()) == 1) {   // IO::Stream::GetDirection, retail 0x180006200
         int32_t removalCount = removalList._size;
         if (removalCount > 0) {
+            // NOT RETAIL: the nets of DrainRemovals. Retail drains at the end of Update
+            // (0x1400c434f), so this list is near empty when a save runs and the info
+            // dialogs hold a strong ref. The port's one-frame drain deferral leaves this
+            // frame's marks here, and freeing them without the nets leaves a pinned info
+            // panel, the EditTool selection and Graphics::Scene pointing at freed memory.
+            EntityList_CloseDialogsForDyingEntities();
+            EntityList_ClearToolSelectionForDyingEntities();
             for (int64_t i = 0; i < removalCount; i++) {
                 ComponentEntity* localIBP = removalList._data[i];
                 // EXT SEAM (NOT RETAIL, ext.neighbour): the shared map forgets an entity before its free
                 // here too, as in DrainRemovals; a structure freed by a save otherwise stayed in its
                 // list and was read after the free.
+                AuditDyingEntity(localIBP);
                 Neighbour::SharedMap::NoteRemoved(localIBP);
                 RemoveEntity(&localIBP);
             }
@@ -1526,6 +1603,16 @@ void EntityList::FlushForSerialize(IO::Stream& stream) {
             removalList.SetSize(0);
         }
     }
+}
+
+// NOT RETAIL (review S-007): a saved entity list whose placements do not describe its own
+// arrays cannot be loaded: retail's own fatal error box (System::Error::SetText(.., true) +
+// Display: the box, then exit), as Map::Serialize refuses a damaged map (review F-026).
+static void RefuseDamagedEntityList() {
+    std::fprintf(stderr, "[EntityList::Serialize] FATAL: the saved entity placements are damaged\n");
+    std::fflush(stderr);
+    System::Error::SetText("This save's entity list is damaged and cannot be loaded.", true);
+    System::Error::Display();   // the box; _stopApplication then exits the process
 }
 
 void EntityList::Serialize(IO::Stream& stream) {
@@ -1558,8 +1645,10 @@ void EntityList::Serialize(IO::Stream& stream) {
             currentIBP->Object::InternalBasePtr::Serialize(serializer);   // IAT 0x140152aa0 (0x1400c4587)
 
             // After loading, verify it's a ComponentEntity
-            if (currentIBP->Get() != nullptr) {
-                bool isDerived = ::Object::IsDerivedFromNullSafe(currentIBP->Get(), ComponentEntity::TypeId());
+            // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+            // downcast to ComponentEntity*; the answer is the same.
+            if (!currentIBP->IsNull()) {
+                bool isDerived = ::Object::IsDerivedFromNullSafe(*currentIBP, ComponentEntity::TypeId());
                 if (!isDerived) {
                     *currentIBP = Object::InternalPtr<ComponentEntity>();
                 }
@@ -1582,14 +1671,23 @@ void EntityList::Serialize(IO::Stream& stream) {
     serializer.Serialize(5, cursor, nullptr);
 
     // Step 8: Per-entity metadata serialization
+    const bool loading = static_cast<int>(serializer.GetDirection()) == 0;
     int32_t entityIdx = 0;
     if (masterArray._size > 0) {
         do {
+            // NOT RETAIL (review S-007): a master slot the load left null (a null or
+            // non-ComponentEntity record, cleared by the F-143 filter above) is refused before
+            // the reads below dereference it. Retail reads through it.
+            if (loading && masterArray._data[entityIdx].IsNull()) {
+                RefuseDamagedEntityList();
+                return;
+            }
+
             // Read master array index from entity+0x18
             int32_t masterIdxField = masterArray._data[entityIdx]->_entityId;
 
             // Read bucket index (low 24 bits of entity+0x1C)
-            int32_t bucketIdxField = static_cast<int32_t>((masterArray._data[entityIdx]->_handle << 8) >> 8);
+            int32_t bucketIdxField = EntityListBucket::IndexOf(masterArray._data[entityIdx]->_handle);
 
             // Read bucket ID from entity+0x1F (the category byte of _handle)
             int32_t bucketId = (int32_t)static_cast<int8_t>(masterArray._data[entityIdx]->_handle >> 24);
@@ -1614,6 +1712,28 @@ void EntityList::Serialize(IO::Stream& stream) {
 
             entityIdx++;
         } while (entityIdx < masterArray._size);
+    }
+
+    // NOT RETAIL (review S-007): the master / bucket placements just read are the ones
+    // RemoveEntity and the bucket round robin index with, unchecked (retail stores them at
+    // 0x1400c46b9..0x1400c46dd and RemoveEntity 0x1400c38e0 writes through them). A list whose
+    // placements do not describe its own arrays is refused, as Map::Serialize refuses a
+    // damaged map (review F-026). A valid save always passes.
+    if (loading) {
+        auto master = [this](int32_t i) {
+            return masterArray._data[i].Get();
+        };
+        auto bucketSize = [this](int32_t b) {
+            return buckets[b]._size;
+        };
+        auto bucket = [this](int32_t b, int32_t i) {
+            return buckets[b]._data[i].Get();
+        };
+        if (!EntityListBucket::PlacementsConsistent<ComponentEntity>(masterArray._size, master, bucketSize,
+                                                                     bucket)) {
+            RefuseDamagedEntityList();
+            return;
+        }
     }
 
     // Step 9: the Serializer's destructor runs here

@@ -15,7 +15,7 @@
 //                    — the 8->2 transition ACTION: refund leftover materials to town stock
 //                    (townMgr+0x170) and reconfigure the site storage as OUTPUT storage.
 //
-// Node-slot mapping (recovered 2026-07-11 — see reference_construction_pipeline_map):
+// Node-slot mapping:
 //   StateMachineComponent::Update -> StateMachine::Tick(sm, time, altDraw=1, doDraw=1)
 //   EVERY frame. Tick skips its UPDATE phase (slot +0x20) unless a transition is pending,
 //   and runs the DRAW phase (slot +0x38, altDraw=1) every frame. So the PER-FRAME handler
@@ -25,12 +25,11 @@
 // A ported handler requests a transition via ControllerLive::RequestStateTransition(sm,id)
 // (replicates `node->slot08(node, sm->index, &desired); sm[+0xa/+0xb] = ...`).
 //
-// Faithful offset-by-offset port of the Ghidra decompilations. All exe-internal helpers
-// are resolved guarded; if one is unavailable the step is skipped.
+// Faithful offset-by-offset port of the Ghidra decompilations.
 
 // graphics/*.h FIRST: they pull src/engine/volume/Volume.h, whose global-scope
 // `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once <windows.h> has
-// been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// been seen.  ENDGAME B.3.5 caller batch I2.
 #include "graphics/Mesh.h"
 #include "Component/StorageDescription.h"   // B.3.8 CB1a (TypeId)
 #include "Component/ModelDescription.h"   // B.3.8 CB1a (TypeId)
@@ -43,6 +42,7 @@
 #include "graphics/Camera.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: atoi on BANISHED_* text
 #include "Component/controller_state_table.h"
 #include <cstdint>
 #include <cstdio>
@@ -53,26 +53,26 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "Component/exe_bodies.h"
 #include "Work/exe_bodies.h"
-#include "Work/BuildStructure.h"   // B4 X4-WORK: BuildStructure_CreateInPlaceFull returns the typed work
+#include "Work/BuildStructure.h"   // B4 X4-WORK: the BuildStructure class (State8Enter constructs it in place)
 #include "Action/exe_bodies.h"
 #include "Component/pickingcomponent_funcs.h"
 #include "system/MemoryAllocator.h"
 
 #include "Component/BuildComponent.h"
+#include "Component/DecalComponent.h"
+#include "Game/exe_constants.h"   // kRdata_14017214c
 #include "Component/ModelComponent.h"
 #include "Component/StatusIconComponent.h"
 #include "Component/StorageComponent.h"
 #include "Component/WorkComponent.h"
 #include "Entity/ComponentEntity.h"
 #include "Entity/CitizenBehavior.h"
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
 
 extern "C" void* g_pConstructionDemoSite;                            // the seeded foundation
 extern "C" void* g_pBuildStructureWork = nullptr;                    // 2c-B probe: last spawned build work
-// BuildStructure_CreateInPlace (0x1400e5a90) and BuildStructure_CreateInPlaceFull
-// (0x1400e59c0), buildstructure.cpp, are declared in Work/exe_bodies.h.
-// workplacecomponent.cpp — roster-only mode: the WPC attach/detach (fa20/f7e0 reimpl) skips the
-// Scene mesh-visual toggle, so seating a Builder does NOT swap the site's build mesh.
-extern bool g_wpcRosterOnly;
+// The BuildStructure constructors (0x1400e5a90 and the full 0x1400e59c0) are declared in
+// Work/BuildStructure.h and defined in buildstructure.cpp.
 
 // ---- demo-force gate -------------------------------------------------------------
 // Brick-2a plumbing harness: fake the citizen half so the state chain can be validated
@@ -97,7 +97,7 @@ static bool BC8_IsDemo(BuildComponent* bc) { return g_pConstructionDemoSite && b
 //   0x140128f50   PickingComponent_RegisterMesh (Entity_impl_8f50)
 //   0x140006270   FindComponent<StorageComponent>
 //   0x140002f90   FindComponent<StatusIconComponent>
-//   FUN_14012c3f0 CitizenComp_FUN_14012c3f0 (mesh finalize)
+//   FUN_14012c3f0 CitizenComp_FUN_14012c3f0 (StatusIconComponent::SetFlag)
 //   FUN_140088f90 ActRm_GetResourceCategory_88f90
 //   0x140017550   Collection::Array<InternalPtr<T>>::Find (BuildComponent_helper_7550)
 //   0x14012ec60   CitizenAI_WorkScheduler_Post (CitizenAI_impl_ec60, scheduler post)
@@ -175,14 +175,9 @@ static BuildDescription* BC8_MatComp(BuildComponent* bc) {
 }
 static int BC8_Target(BuildComponent* bc, BuildDescription* matComp) {
     if (!matComp) return 0;
-    // target = base build effort (matComp+0x30) * multiplier (bc+0x4c). The multiplier is
-    // MultiObjectComponent+0x58 (0 when that component is inert in the standalone exe);
-    // clamp to the retail default of 1 so the target never collapses to 0 (which would
-    // instant-complete the build with no visible labor). See buildcomponent_state1.cpp for
-    // the source clamp.
-    int mult = bc->costMultiplier;
-    if (mult <= 0) mult = 1;
-    return matComp->_i30 * mult;
+    // target = base build effort (matComp+0x30) * multiplier (bc+0x4c), no clamp
+    // (0x140107bb5 MOV EAX,[RBX+0x30] / 0x140107bb8 IMUL EAX,[R15+0x4c]; review F-175).
+    return matComp->_workRequired * bc->costMultiplier;
 }
 
 // Ensure the construction mesh list (+0x58 / count +0x60) is populated.
@@ -211,15 +206,13 @@ static void BC8_EnsureMeshList(BuildComponent* bc) {
 // State1Update — sub_81e0 (per-frame while in state 1). trans38Handler for state 1.
 // ==================================================================================
 char BuildComponent::State1Update(StateMachine* sm) {
-    if (BuildComponent_DemoGateSkip(this)) return 1;   // don't self-advance completed/non-demo
-
     bool haveAll = HaveAllMaterials();
     if (!haveAll && BC8_DemoForce() && BC8_IsDemo(this)) {
         haveAll = true;   // brick-2a harness: pretend materials arrived (real haul = 2b)
     }
     if (haveAll) {
         BC8_StopWorker(this);
-        ::ControllerLive::RequestStateTransition(sm, 8);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Construct);
     }
     return 1;
 }
@@ -238,7 +231,18 @@ char BuildComponent::State1Update(StateMachine* sm) {
 // See docs/history/notes/BRIDGE_HIGHLIGHT_DIALOG_BRIEF.md.
 // ==================================================================================
 char BuildComponent::State8Enter(StateMachine* sm) {
-    if (BuildComponent_DemoGateSkip(this)) return 1;
+    // The footprint decal goes opaque (0x140107b1e-0x140107b79, review F-176): when the
+    // site has a DecalComponent whose alpha is not 1.0 and whose decal is live, remove it
+    // (slot 7), set the alpha to 1.0 and add it again (slot 6). The same body as
+    // DecalComponent::OnEvent(1), inlined at the head of this handler.
+    if (_entity->FindComponent<DecalComponent>() != nullptr) {    // 0x14000b630
+        DecalComponent* decal = _entity->FindComponent<DecalComponent>();   // 0x14000b630
+        if (!(decal->decalScale == kRdata_14017214c) && decal->decalId >= 0) {
+            decal->OnRemove();          // [RAX+0x38]
+            decal->decalScale = 1.0f;   // retail stores 0x3f800000
+            decal->OnAdded();           // [RAX+0x30]
+        }
+    }
 
     uint8_t instant = 0;
     if (GameUpdateLoop::_singleton != nullptr)
@@ -272,8 +276,8 @@ char BuildComponent::State8Enter(StateMachine* sm) {
             void* mem = (::System::MemoryAllocator::_singleton)
                             ? ::System::MemoryAllocator::MemAlloc(0x70, 8) : nullptr;
             // Construct via the FULL retail ctor (0x1400e59c0): it routes base init through
-            // Work_Ctor25 (sets field_10=site entity, +0x18 WorkComponent, +0x28 target cell)
-            // AND allocates the build-position byte array field_50/field_58 from the site's
+            // Work_Ctor25 (sets _entity=site entity, +0x18 WorkComponent, +0x28 target cell)
+            // AND allocates the build-position byte array _slots (+0x50/+0x58) from the site's
             // PositionComponent footprint. sub_7ae0 passes &(*(BuildComponent+0x10)) as the
             // entity IBP. Without the array, BuildStructure::Execute sees 0 unbuilt positions
             // and returns 1 (never assigns labor) — this is the 2c-B fix.
@@ -290,10 +294,10 @@ char BuildComponent::State8Enter(StateMachine* sm) {
                 if (workComp != nullptr) {
                     workComp->PostWork(0x2001, 1, &bsIBP);
 
-                    // Builders are seated by the tick-driven Builder pool
-                    // (BuilderPool_Tick) through the townMgr+0x100 registration made at
-                    // State1Enter — State8Enter must not also direct-seat, or the site
-                    // would be double-staffed.
+                    // Builders are seated through the workplace panel's workerCountUp click,
+                    // which finds the site by the townMgr+0x100 registration that
+                    // WorkPlaceComponent::EnterBuilderProfession (its state-0 enter) makes —
+                    // State8Enter must not also direct-seat, or the site would be double-staffed.
                 }
             }
         }
@@ -329,7 +333,7 @@ char BuildComponent::State8Enter(StateMachine* sm) {
                 pickingComponents[i].Get()->RefreshMesh();  // lane D: deref the IBP -- retail takes the PickingComponent, not its slot
             }
         }
-        ::ControllerLive::RequestStateTransition(sm, 2);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     }
     return 1;
 }
@@ -340,33 +344,29 @@ char BuildComponent::State8Enter(StateMachine* sm) {
 // requests 8 -> 2.
 // ==================================================================================
 char BuildComponent::State8Update(StateMachine* sm) {
-    if (BuildComponent_DemoGateSkip(this)) return 1;
-
     BuildDescription* matComp = BC8_MatComp(this);
     int target = BC8_Target(this, matComp);
 
     if (BC8_DemoForce() && BC8_IsDemo(this)) {
-        // brick-2a harness: ramp progress toward target (~60 frames) to drive the mesh
+        // brick-2a harness: ramp progress toward target (rampFrames, below) to drive the mesh
         // progression + completion. Real BuildStructure labor = brick 2c.
         //
         // The real target = matComp[0x30] (base build effort) * bc[0x4c] (build
         // multiplier). In standalone bc[0x4c] can be 0 — FillModelLists stage 4 copies
         // it from the MultiObjectComponent's +0x58 field — so the real target is 0.
-        // Substitute a nominal positive target (base effort, or 120 frames) so the mesh
-        // progression + completion demonstrate visibly. Real BuildStructure labor (2c)
-        // computes and raises the true target.
+        // Substitute rampFrames as the target so the mesh progression + completion
+        // demonstrate visibly.
         // Ramp budget in frames (~60fps): default 600 (~10s) so the rise is easy to watch.
         // Override with BANISHED_BUILD_DEMO_FRAMES.
         static int rampFrames = -1;
         if (rampFrames < 0) {
             const char* e = Opt().buildDemoFrames;
-            rampFrames = (e && e[0]) ? std::atoi(e) : 600;
+            rampFrames = (e && e[0]) ? ClampedAtoi(e) : 600;
             if (rampFrames < 1) rampFrames = 600;
         }
         // Demo mode ALWAYS ramps over rampFrames. The real target (matComp[0x30] *
-        // bc[0x4c]) is tiny in SA — when bc[0x4c] (build multiplier) is 0, BC8_Target
-        // falls back to the bare base effort (~30), so the foundation would complete in
-        // ~30 ticks, too fast to inspect or click. Stretching to rampFrames keeps the
+        // bc[0x4c], BC8_Target, no clamp) can be small enough that the foundation would
+        // complete too fast to inspect or click. Stretching to rampFrames keeps the
         // building visibly under construction (default 600 ≈ 10s; raise BANISHED_BUILD_DEMO_FRAMES
         // to e.g. 30000 for a leisurely click test). Real BuildStructure labor (2c) uses
         // the true target and is unaffected (this block is demo-force + demo-site only).
@@ -422,19 +422,17 @@ char BuildComponent::State8Update(StateMachine* sm) {
                 pickingComponents[i].Get()->RefreshMesh();  // lane D: deref the IBP -- retail takes the PickingComponent, not its slot
             }
         }
-        ::ControllerLive::RequestStateTransition(sm, 2);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     }
     return 1;
 }
 
 // ==================================================================================
 // State8OneShot — sub_7600 (updateHandler for state 8; fires as state 8 exits).
-// Model mode 4 + remove site from the pending-build registry (townMgr+0xd0) + finalize
-// the site MeshInstance.
+// Model mode 4 + remove site from the pending-build registry (townMgr+0xd0) + clear
+// the site StatusIconComponent's icon bit 0 (SetFlag(0, 0)).
 // ==================================================================================
 char BuildComponent::State8OneShot(StateMachine* /*sm*/) {
-    if (BuildComponent_DemoGateSkip(this)) return 1;
-
     _entity->SendEvent(4);
 
     CitizenBehavior* townMgr = nullptr;
@@ -467,18 +465,15 @@ char BuildComponent::State8OneShot(StateMachine* /*sm*/) {
 // ==================================================================================
 void BuildComponent::State8Finalize() {
     // Retail order: the 8->2 transition puts every controller into state 2, so the
-    // workplace hand-off happens alongside this storage reconfigure. Do it first and
-    // unconditionally — the storage half below early-returns on several data shapes
-    // (no StorageComponent, no StorageDescription) and the profession must clear anyway.
-    // The live WorkPlaceComponent controller links a real state node, so the SAME 8->2
-    // transition enters state 2 on it and the SM dispatches edf0 itself (the faithful
-    // path). BuildComponent_ClearBuilderWorkplace is NOT called here: running the hook
-    // too would drive the enter twice (the register half dedups, but f670's worker
-    // release does not want a second pass).
+    // workplace hand-off happens alongside this storage reconfigure: the live
+    // WorkPlaceComponent controller links a real state node, so the SAME 8->2
+    // transition enters state 2 on it and the SM dispatches edf0 itself. Nothing here
+    // calls it.
 
     // No decal event here: retail 0x140107ff0 (and the 8->2 action 0x1401075e0 that
     // calls it) sends none. The footprint decal went opaque at ClearArea state 2
-    // (DecalComponent::OnEvent(1), 0x1401177f0); D.4 RESIDUE dropped the tree's call.
+    // (DecalComponent::OnEvent(1), 0x1401177f0) and again at the head of State8Enter
+    // (0x140107ae0); D.4 RESIDUE dropped the tree's call.
 
     StorageComponent* storage = _entity->FindComponent<StorageComponent>();
     if (storage == nullptr) return;
@@ -488,6 +483,7 @@ void BuildComponent::State8Finalize() {
         townMgr = GameUpdateLoop::_singleton->m_citizenList;
 
     // (a) refund leftover storage slots to town stock (townMgr+0x170; entry idx*0x20+0xc).
+    const bool mapOverlays = Ext::MapOverlays::g_on;   // ext.map_overlays: tested once, above the loop
     int slotCount = storage->storageSlots._size;
     for (int k = 0; k < slotCount; ++k) {
         StorageComponent::Item* slotArr = storage->storageSlots._data;
@@ -499,9 +495,13 @@ void BuildComponent::State8Finalize() {
         if (resIdx >= 0 && townMgr) {
             ProfessionResourceEntry* stockBase = townMgr->professionResources._data;
             if (stockBase) {
-                int* pStock = &stockBase[resIdx].field_0x0C;
+                int* pStock = &stockBase[resIdx].consumedCount;
                 *pStock += count;
             }
+        }
+        if (mapOverlays) {
+            // ext.map_overlays: the materials a finished building was built with, at the building
+            Ext::MapOverlays::OnConsumedAt(matType, _entity.Get(), count);
         }
     }
 
@@ -541,12 +541,6 @@ void BuildComponent::State8Finalize() {
 
 // sub_75e0 — the 8->2 transition ACTION (node slot +0x28 / our OnState).
 char BuildComponent::State8To2Action() {
-    if (!BuildComponent_DemoGateSkip(this)) {
-        State8Finalize();
-        // Construction is over and the hand-off has run: drop the live-site record so
-        // the model-complete heuristic governs this BuildComponent again (it is now
-        // genuinely a finished building, and must not be re-driven through state 1/8).
-        BuildComponent_ClearLiveSite(this);
-    }
+    State8Finalize();
     return 0;   // return ignored by Tick (Phase A2 discards the slot-0x28 return)
 }

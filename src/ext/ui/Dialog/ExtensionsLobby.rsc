@@ -97,7 +97,7 @@ EditDescription editSearch : "field" { int _minWidth = 360; }
 // The scrolling list, as the Mods dialog has it; the controller appends one roomRow per room.
 ContainerDescription roomBox : "Mod.rsc:tableList"
 {
-	int _requestedWidth = 430; int _requestedHeight = 270; ElementDescription _content = "roomTable";
+	int _width = 430; int _height = 270; ElementDescription _content = "roomTable";
 }
 RibbonDescription roomTable : "Mod.rsc:tableMods" { }
 

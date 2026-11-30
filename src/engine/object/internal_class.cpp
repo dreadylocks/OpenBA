@@ -10,23 +10,20 @@
 // WHY THIS FILE IS SEPARATE FROM internal.cpp
 // -------------------------------------------
 // The same split src/engine/object/type_reflection.cpp has against
-// type_system.cpp: internal.cpp owns the REGISTRY — the `RtObject_*` ABI shims,
-// the mangled-name doors, the attendance counters and the vtable-pin screen.
-// None of that can link into `make unit` (tests/unit/rt_port_stub.cpp stubs
-// `ResolveExport`/`ResolveAddr` but not `RtResolveCached`). The CLASSES have to
-// be unit-testable — B33_RULES §9 step 5 asks for the slot order, the
-// `Type()`/`TypeName()` chain, `Destroy(p)` and the factory table logic — so the
-// bodies live here behind one `-DBANISHED_UNIT_TEST` seam and the doors stay
-// there.
+// type_system.cpp: internal.cpp holds `InternalBasePtrSerializeBody` and is not
+// in the unit build. The CLASSES have to be unit-testable — B33_RULES §9 step 5
+// asks for the slot order, the `Type()`/`TypeName()` chain, `Destroy(p)` and
+// the factory table logic — so the bodies live here behind one
+// `-DBANISHED_UNIT_TEST` seam.
 //
 // WHAT DID **NOT** MOVE, AND WHY
 // ------------------------------
-//   * `??0InternalFactory@Object@@QEAA@XZ` (0x1800c0030) is registered from
-//     src/engine/engine/singleton_ctors.cpp and `??1InternalFactory@Object@@`
-//     (0x18002f860) from src/engine/object/factory_dtors.cpp. Neither file is
-//     in this step's set, so the class declares neither: a second spelling of a
-//     body that is already registered at those two addresses is exactly the
-//     drift B31_RULES' two-step shim pattern exists to avoid.
+//   * `??0InternalFactory@Object@@QEAA@XZ` (0x1800c0030) is `Ctor_InternalFactory`
+//     in src/engine/engine/singleton_ctors.cpp and `??1InternalFactory@Object@@`
+//     (0x18002f860) is `RtObject_InternalFactory_Dtor` in
+//     src/engine/object/factory_dtors.cpp. The class declares neither: a second
+//     spelling of a body that already exists is exactly the drift B31_RULES'
+//     two-step shim pattern exists to avoid.
 //   * `?Clone@Internal@Object@@QEAAPEAV12@XZ` (0x1800bfb10) *** IS PORTED AS OF
 //     ENDGAME B.3.4 STREAMS (6/6) *** and is declared on the class. This
 //     paragraph used to read "is UNPORTED — nothing in the tree registers it by
@@ -35,16 +32,13 @@
 //     B.3 step 4; B34_RULES §6.5(e) re-measured that blocker as ALREADY
 //     SATISFIED (all eight slots of ??_7MemoryStream@ have had real bodies
 //     since Wave 9/19) and scheduled the port as its own small commit.
-//     The body is at the bottom of this file and the registered door is
-//     `RtObject_Internal_Clone` in internal.cpp — the symbol's FIRST
-//     registration, by name AND by address.
+//     The body is `Internal::Clone` in this file.
 //   * B.3.4 block 3 LANDED `IO::Serializer`, so every `Serialize`/persist body
 //     here now goes through the real class instead of `RtObject::SerializerLite`
 //     (which is deleted). What did NOT change is the numbers: the **retail**
-//     ReaderWriter vtable byte offsets, now spelled `rt::io::rw_vtbl::k*`,
-//     still DIFFER in the profile build, and the raw slot calls stay raw until
-//     nothing hands a Serializer a minted-table ReaderWriter (B34_RULES §3.1,
-//     §4.2). Nothing here is cross-checked against the profile disassembly.
+//     ReaderWriter vtable byte offsets, spelled `rt::io::rw_vtbl::k*`, still
+//     DIFFER in the profile build; the ReaderWriter members are called by name.
+//     Nothing here is cross-checked against the profile disassembly.
 //
 // No C++ exceptions anywhere in this file (PLAN.md §4.3 risk 5).
 // PORTABILITY: no <windows.h> (PLAN.md §4.1 decision 1).
@@ -75,14 +69,14 @@ namespace Object {
 // MemoryAllocator STATICS, not through the container's own allocator policy:
 // every inlined copy is `EnterCS(_singleton+0x640); Allocate(...); LeaveCS`,
 // which is precisely `?MemAlloc@MemoryAllocator@System@@SAPEAX_KH@Z`
-// (0x1800c7a50) with the align argument threaded through. This step does not
-// move that door — it only gives the bodies a home on the class.
+// (0x1800c7a50) with the align argument threaded through; `detail::InternalMemAlloc`
+// below calls it.
 //
 // `?MemFree@MemoryAllocator@System@@SAXPEAX@Z` (0x1800c7ad0) is the same body as
 // the class-scoped `operator delete` at 0x180006a10 that `Internal`'s slot 0
-// tail-calls (proved for all 88 such deletes in
-// src/engine/object/class_operator_delete.cpp's banner), so slot 0's free arm
-// goes through this one door rather than pinning an 89th copy.
+// tail-calls (proved for all 88 such deletes). Slot 0's free arm is
+// `Object::Base::operator delete` in src/engine/object/root_operator_delete.cpp,
+// which calls `System::MemoryAllocator::MemFree`.
 namespace detail {
 
 #if defined(BANISHED_UNIT_TEST)
@@ -93,12 +87,10 @@ void* InternalMemAlloc(uint64_t bytes, int /*align*/) { return std::malloc((size
 void  InternalMemFree(void* p)                        { std::free(p); }
 
 // `?Rand@Random@System@@QEAAIXZ` (0x1800c7f90) is ported in
-// src/engine/system/value_types.cpp, which stands on the registry and is not
-// linked into `make unit`. A test that wants to observe the generation draw
-// installs this hook for its duration and clears it again — the same shape
-// tests/unit/rt_port_stub.cpp's `g_unitResolveAddr` has, and the same shape
-// tests/unit/array_test.cpp already drives. With no hook installed the draw is
-// 0, which is what `_generation` is initialised to anyway.
+// src/engine/system/value_types.cpp; this unit arm does not call it. A test that
+// wants to observe the generation draw installs this hook for its duration and
+// clears it again (tests/unit/object_internal_test.cpp does). With no hook
+// installed the draw is 0, which is what `_generation` is initialised to anyway.
 uint32_t (*g_unitInternalRandHook)(System::Random*) = nullptr;
 
 uint32_t InternalRand(System::Random* random) {
@@ -285,13 +277,11 @@ void ArrayIntSetSize(Collection::Array<int32_t>* a, int newSize) {
 // block the mint ALSO minted `?_typeInfo@Internal@Object@@0VBaseTypeInfo@2@A`
 // (0x1801f9c18) and spliced it in front of this one, so `Factory::Startup` saw
 // the name twice and its `Insert` silently kept the minted node. That row is
-// retired (tools/rt_mint_retired/obj.txt): this CRT-init record is the only
+// retired: this CRT-init record is the only
 // `Internal` in `_firstTypeInfo`, `Factory::Startup` inserts it, and every
-// reader of the type id -- `Internal::TypeId()`/`Type()`, the minted
-// `??_7Internal@Object@@6B@` slot doors (object_typeinfo_accessors.cpp),
+// reader of the type id -- `Internal::TypeId()`/`Type()`,
 // `PersistObject` and `Clone` below -- reads it. Its factory pointers are the
 // real `return nullptr` bodies, which is what retail has.
-// tests/unit/b39_obj_typeinfo_unique_test.cpp keeps it the only one.
 DEFINE_TYPE(Object::Internal, "Base", nullptr)
 
 // 0x18002fc80 / 0x1800070c0 — `XOR EAX,EAX; RET`, both of them.
@@ -306,10 +296,8 @@ Base* Internal::CreateInPlaceObject(void*)     { return nullptr; }
 //
 // The two vptr stores retail makes at 0x1800bfd2b and 0x1800bfd35 are the
 // constructor chain (Base's, then Internal's own) and GCC emits both for us.
-// They are NOT written by hand: a hand-written store would name the MINTED
-// table address, and an object built by this constructor carries the COMPILER's.
-// tests/unit/object_vtable_abi_test.cpp is why that is safe — the two tables are
-// slot-for-slot interchangeable in both directions.
+// They are NOT written by hand: an object built by this constructor carries the
+// COMPILER's table.
 Internal::Internal() {
     _factoryIndex = -1;   // 0x1800bfd3f — dead: AddObject overwrites it
     _generation   = 0;    // 0x1800bfd46 — dead likewise. Reproduced anyway.
@@ -404,9 +392,8 @@ void Internal::Persist(IO::Stream&/*stream*/) {
 // FIELD-STORE ORDER IS RETAIL'S: data, size, cursor, direction, ownsData, for
 // both streams, after the constructor has run and overwriting what it wrote.
 //
-// Not compiled into `make unit`: the host links no IO::MemoryStream bodies
-// (its vtable's slots live in compressedstream.cpp) and nothing there calls
-// `Clone`, which needs a live Object::Factory and a real Persist override.
+// Not compiled into the unit build: nothing there calls `Clone`, which needs a
+// live Object::Factory and a real Persist override.
 #if !defined(BANISHED_UNIT_TEST)
 Internal* Internal::Clone() {
     // 0x1800bfb35 loads the singleton BEFORE the virtual call at 0x1800bfb3f.
@@ -419,9 +406,10 @@ Internal* Internal::Clone() {
     // MSVC: the same AVL descent on `_types` (key at +0x00, left +0x38, right
     // +0x40), then `node+0x10` is `record.info` and `info+0x20` is the static
     // `factoryFn`, called with NO arguments. That is instruction for
-    // instruction what type_reflection.cpp's `Factory::CreateObject` does,
-    // including its unguarded `rec->info` on a missing node, so the member is
-    // called rather than the descent inlined a second time.
+    // instruction what type_reflection.cpp's `Factory::CreateObject` does, so
+    // the member is called rather than the descent inlined a second time. (Its
+    // port-only miss arm, review F-144, is unreachable here: a live object's own
+    // type is registered.)
     Base* const created = factory->CreateObject(typeId);
 
     // 0x1800bfb75 reads `?_typeInfo@Internal@Object@@` + 0x00, which is the
@@ -477,10 +465,9 @@ Internal* Internal::Clone() {
 // ============================================================================
 
 // ?_singleton@InternalFactory@Object@@0PEAV12@EA — retail 0x1801fc6d8. The
-// class static (ENDGAME B.3.9 OBJ, B39_RULES D7); the minted row is redirected
-// onto it in RtObjectPortInit, so the name and address doors answer these
-// bytes. The mint never zeroes or re-seeds it; the language zero-initialises
-// it and the ctor door publishes into it.
+// class static (ENDGAME B.3.9 OBJ, B39_RULES D7); the language zero-initialises
+// it and `Ctor_InternalFactory` (src/engine/engine/singleton_ctors.cpp)
+// publishes into it.
 InternalFactory* InternalFactory::_singleton = nullptr;
 
 // ?Get@InternalFactory@Object@@SAPEAV12@XZ   retail 0x18002f850 —
@@ -523,7 +510,8 @@ void InternalFactory::AddObject(Internal* obj) {
 
 // ?RemoveObject@InternalFactory@Object@@QEAAXPEAVInternal@2@@Z  retail 0x1800c0110
 //
-// The swap-remove reference_internalfactory_swapremove_wild_write.md is about.
+// The swap-remove `~Internal` (0x1800bfdb0) unregisters through, writing the moved entry's
+// new index at its +0x08.
 // THERE IS NO VALIDATION OF `idx` — not here and not in the profile build. If
 // `idx` is stale the second store lands wherever the allocator has since put
 // that block. That is retail's behaviour and this port keeps it; the fix for the
@@ -580,8 +568,8 @@ void InternalFactory::ClearPersistState() {
 // port pinned the same arity from the out-of-line 0x1800b9960, where
 // BinaryWriter STORES that int and writes it to the stream.
 //
-// *** THE READERWRITER VTABLE OFFSETS ARE BUILD-SPECIFIC. *** `kScalarInt`
-// below is 0xa0, the RETAIL number. The PROFILE build uses 0xb8 for the same
+// *** THE READERWRITER VTABLE OFFSETS ARE BUILD-SPECIFIC. *** `SerializeInt`
+// below is +0xa0, the RETAIL number. The PROFILE build uses 0xb8 for the same
 // call. Copying the profile number writes the right value through the wrong
 // slot and desyncs every save.
 //
@@ -623,18 +611,23 @@ void InternalFactory::ResetPersistState(IO::Stream& stream) {
         _persistIds._data[i] = -1;
 }   // ~Serializer: 0x1800bfef8
 
+#endif  // !BANISHED_UNIT_TEST
+
+// PersistObject builds in the unit too (review_object_index_bounds_test.cpp): its read arm
+// reaches only the stream's direction, the two arrays and, on a miss, the Factory type tree.
+
 // ============================================================================
 // ?PersistObject@InternalFactory@Object@@QEAAPEAVInternal@2@AEAVStream@IO@@IHI@Z
 //                                                          retail 0x1800bff10
 // ============================================================================
-// Moved here UNCHANGED from src/engine/object/internalfactory_persist.cpp,
-// whose banner carries the full read-out of both arms and is still the place to
-// read it. The three things that must survive any future tidy-up are restated
-// because each one is load-bearing:
+// The three things that must survive any future tidy-up, because each one is
+// load-bearing:
 //
 //   * THE DESCENT'S MISS ARM PRODUCES A NULL NODE AND RETAIL DEREFERENCES IT.
 //     `MOV [RSI+0xc],R15D` at address 0xc is how a save file naming an
-//     unregistered type announces itself. No guard is added (CLAUDE.md).
+//     unregistered type announces itself in retail. The port loads such a
+//     record as a null pointer instead (review F-123 / F-145, NOT RETAIL notes
+//     in the body): the dereference is undefined behaviour.
 //   * `_persistIds._data` is RE-LOADED after the factory call (0x1800bffb4 /
 //     0x1800bffbc) because the factory can have grown the table, and
 //     `_objects._data` is RE-LOADED after the Serialize (0x1800bffea) because
@@ -687,6 +680,19 @@ Internal* InternalFactory::PersistObject(IO::Stream& stream, uint32_t generation
         // `slot` stays `index`: EBX is never reassigned on this arm.
     } else {
         // ---- READ, 0x1800bff3d ---------------------------------------------
+        // NOT RETAIL (review F-022): `index` is the InternalPtr record's int from
+        // the save, and retail indexes `_persistIds` with it unchecked. An index
+        // outside the table ResetPersistState sized from the save's object count
+        // is a corrupt record (an out-of-bounds read, and on a miss a write of the
+        // new object's index past the buffer). It returns null without running
+        // Persist, so the stream is NOT kept in step: on retail's miss path the
+        // object's body follows inline, and the rest of the load parses those bytes
+        // as later fields. The InternalPtr caller stores null where the record said
+        // present. This only bounds the table access; it does not make the corrupt
+        // save load. Every index a valid save holds is in range and takes retail's
+        // path unchanged.
+        if (index < 0 || index >= _persistIds._size)
+            return nullptr;
         slot = persistIds[i];
         if (slot < 0) {
             // ---- the type-tree descent, 0x1800bff5f ------------------------
@@ -699,19 +705,38 @@ Internal* InternalFactory::PersistObject(IO::Stream& stream, uint32_t generation
                 if (node->element.typeId >= typeId) { found = node; break; }   // equal
                 node = node->right;
             }
-            // A MISS LEAVES `found` NULL AND RETAIL DEREFERENCES IT.
+            // A MISS LEAVES `found` NULL AND RETAIL DEREFERENCES IT (0x1800bff8c).
+            // NOT RETAIL (review F-123): retail has no such check. The type id is
+            // the save's; one that names no registered type is a read through
+            // null (undefined behaviour). The record loads as a null pointer:
+            // `_persistIds[i]` stays -1 and nothing is created.
+            if (found == nullptr)
+                return nullptr;
             ::Object::BaseTypeInfo* const info = found->element.record.info;   // node + 0x10
             // Zero-argument: retail leaves `info` in RCX at the call site but
             // the factory is a static that reads nothing.
             Base* const created = info->factoryFn();                  // CALL [RCX+0x20]
+            // NOT RETAIL (review F-145): retail calls IsDerivedFrom on the result
+            // unchecked (0x1800bff9f), a virtual call through null when the id names
+            // an abstract type (its factory answers null). Loads as a null pointer.
+            if (created == nullptr)
+                return nullptr;
 
             const uint32_t internalTypeId = Internal::TypeId();       // [0x1801f9c18]
             Internal* obj =                                           // 0x1800c0390
                 created->IsDerivedFrom(internalTypeId)
                                 ? static_cast<Internal*>(created)     // B10: downcast after the type test
                                 : nullptr;                            // CMOVNZ RSI,RBX
+            // NOT RETAIL (review F-123): a registered type that is not an Internal
+            // (an External resource type, say) leaves `obj` null, and retail reads
+            // [RSI+0x8] through it (0x1800bffad). The object built for it is
+            // destroyed (retail leaks it) and the record loads as a null pointer.
+            if (obj == nullptr) {
+                ::Object::Destroy(created);
+                return nullptr;
+            }
 
-            // UNGUARDED on purpose. Retail reads `_factoryIndex` (+0x08) BEFORE
+            // Retail reads `_factoryIndex` (+0x08) BEFORE
             // it writes `_generation` (+0x0c); two distinct fields, so the order
             // is unobservable, and it is kept because an unobservable order that
             // is transcribed costs nothing while one that is tidied is a
@@ -729,7 +754,5 @@ Internal* InternalFactory::PersistObject(IO::Stream& stream, uint32_t generation
     // 0x1800bffea — `_objects._data` is re-read AFTER the Serialize.
     return _objects._data[static_cast<int64_t>(slot)];
 }
-
-#endif  // !BANISHED_UNIT_TEST
 
 }  // namespace Object

@@ -160,7 +160,7 @@ void AddSea(WorldGeometry* wg, const TerrainHeightfield* hf) {
     }
 
     const int dim = wg->_gridSize;
-    const int n = wg->_fieldD0;   // dim + 1 heights a row
+    const int n = wg->_heightRowStride;   // dim + 1 heights a row
     const int half = dim >> 1;
     const int16_t* h16 = wg->_heights.data;
 
@@ -275,7 +275,7 @@ bool NomadLanding(const Map* map, int hallCell, System::Random* rng, int* x, int
     const int w = map->size;
     const MapCell* cells = map->cells.GetData();
     if (cells == nullptr || w <= 0 || hallCell < 0 || hallCell >= w * w) return false;
-    const TileType typeAt = [cells, w](int tx, int ty) { return cells[ty * w + tx].terrainType; };
+    const TileType typeAt = [cells, w](int tx, int ty) { return static_cast<uint8_t>(cells[ty * w + tx].terrainType); };
     if (!RingedBySea(w, typeAt)) return false;
     // A random direction from the Town Hall, walked out to the open sea: the group comes ashore on the
     // last walkable tile before it. Each town's nomads are its own, so the platform's maths.

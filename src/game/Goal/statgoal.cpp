@@ -29,12 +29,13 @@
 #include <cstring>
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch D
 #include "achievement/Goal.h"   // ENDGAME B.3.7: QUALIFIED base calls
+#include "ext/registry.h"                                // Ext::Fix().firefighter_wells
+#include "ext/firefighter_wells/firefighter_wells_rule.h"
 
 // The two exe helpers the slots call — FUN_1400265b0 (the lazy ExternalPtr
 // resolve) and FUN_1400da4e0 (the stat value switch) — are ported
-// (goal_exe_helpers.cpp, statvaluedispatch.cpp) and registered at those
-// addresses by standalone/reg_goal.cpp. ENDGAME B.3.8 (B6-5): the members call
-// them directly instead of a lazily filled ResolveAddr cache.
+// (goal_exe_helpers.cpp, statvaluedispatch.cpp) and the members call them
+// directly.
 
 // ============================================================
 // Construction / destruction
@@ -124,7 +125,7 @@ void StatGoal::Destruct() { this->~StatGoal(); }
 // 2. If comparisonType is odd, the same for statB; else fixedValue (+0x3c)
 // 3. Switch on comparisonType (even/odd pairs share the comparison):
 //    0,1 = EQ; 2,3 = NE; 4,5 = LT; 6,7 = LE; 8,9 = GT; 10,11 = GE
-// 4. requireOtherGoalsMet: comparisonMet ? 2 : 1, otherwise comparisonMet ? 1 : 0
+// 4. requireOtherGoalsMet: comparisonMet ? kFailed : kMet, otherwise comparisonMet ? kMet : kNotMet
 
 // Operand computation, split out unchanged so a diagnostic can read the two
 // numbers the comparison is about to use. Retail has no such split; the
@@ -150,7 +151,10 @@ void StatGoal::ComputeOperands(int& statValueA, int& comparisonValue) const {
         comparisonValue = static_cast<int>(StatValue(statTypeB, extB));
     } else {
         // Even comparisonType: use fixedValue
-        comparisonValue = fixedValue;
+        // FIX firefighter_wells (docs/retail_bugs.md section 20): the Firefighter goal's data says
+        // 40 wells where its description says 20; with the row on that one goal compares against 20.
+        comparisonValue = Ext::FirefighterWells::Threshold(Ext::Fix().firefighter_wells, statTypeA,
+                                                           fixedValue, statA.name._data);
     }
 }
 
@@ -175,9 +179,9 @@ Achievement::Goal::GoalState StatGoal::CheckGoalState() const {
 
     // Apply requireOtherGoalsMet modifier
     if (requireOtherGoalsMet) {
-        return static_cast<GoalState>(comparisonMet ? 2 : 1);
+        return comparisonMet ? kFailed : kMet;
     }
-    return static_cast<GoalState>(comparisonMet ? 1 : 0);
+    return comparisonMet ? kMet : kNotMet;
 }
 
 // ============================================================
@@ -211,9 +215,5 @@ Object::External* StatGoal::Construct() {
     return static_cast<Object::Base*>(::new (storage) StatGoal());
 }
 
-// B38_RULES D5: src/app/main.cpp's factory self-test compares a
-// factory-built object's vptr with this (ENDGAME B.3.9 EXA: directly; the
-// 0x1401604c0 registration it used to read back is gone).
-DEFINE_EXE_VTABLE(StatGoal, "_ZTV8StatGoal")
 
 DEFINE_EXE_TYPE(StatGoal, "Achievement::Goal")
