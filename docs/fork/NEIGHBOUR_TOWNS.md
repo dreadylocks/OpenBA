@@ -18,7 +18,7 @@ be a Continents map, a land each with sea between and all round (§12). A
 Multiplayer lobby on the main menu creates and joins rooms; both towns build the same map with the
 same forests; the neighbour's land is claimed, their buildings are drawn in your game and are solid,
 their roads are real roads, and a tree felled or planted in one town is felled or planted in the
-other. In game, N opens the Neighbour panel (chat, goods, a family). On 2026-10-23 the branch took in
+other. In game, N opens the Neighbor window: goods, the townspeople to pick from, chat (§17). On 2026-10-23 the branch took in
 upstream (the native macOS port among it), moved its save state onto upstream's save tail v2, and
 speaks protocol 2: seats by token, the layer-1 handshake, no built-in relay, a WebSocket client on the
 Mac (§11). What was built and how it was tested: §7 (M0), §8 (M1), §9 (M2), §10 (M2 leftovers and
@@ -367,8 +367,8 @@ there, which the old 20 s watchdog budget killed). The upstream v1.0.0 exe also 
 
 Simpler than §2 on purpose, so the two towns can exchange things now; the richer versions are
 follow-ups (§6).
-- **The Neighbour panel** (`src/ext/neighbour/neighbour_panel.cpp`, `src/ext/ui/Dialog/ExtensionsNeighbour.rsc`):
-  N opens / closes it in a game with `ext.neighbour` on (not while a text box has the keyboard).
+- **The Neighbour panel** (`src/ext/neighbour/neighbour_panel.cpp`, `src/ext/ui/Dialog/ExtensionsNeighbour.rsc`),
+  since replaced by the Neighbor window (§17): N opens / closes it in a game with `ext.neighbour` on (not while a text box has the keyboard).
   A status line (room, the neighbour, parcels not yet sent / waiting), a chat box (Enter or Send;
   Esc keeps the text), goods (`<` `>` pick a material the town holds, `-` `+` the amount
   1..500, capped at the stock; Send goods) and the family that would move (Send this family).
@@ -381,8 +381,8 @@ follow-ups (§6).
   (largest fit per storage); what does not fit WAITS (saved) and is retried every ~10 s. Goods are
   named on the wire by their template path (`Template\RawMaterialPotato.rsc:resource`); an unknown
   path is dropped with a line in the log. No barter, no boat yet.
-- **Families**: "send" picks the town's smallest household that has an adult, never the town's
-  last family, and removes it in one frame, children first (`EntityList::QueueDestroy`; a child
+- **Families** (replaced by picking people, §17): "send" picks the town's smallest household that has
+  an adult, never the town's last family, and removes it in one frame, children first (`EntityList::QueueDestroy`; a child
   whose last parent is removed first is buried by `CitizenComponent::OnRemove`). An arriving
   family becomes new citizens the way a birth makes one (a copy of a townsperson's template,
   `CitizenComponent::Initialize`, `RegisterEntity`), standing where a townsperson stands, the two
@@ -918,3 +918,74 @@ finished it from the far bank, and neither town's citizens would cross the whole
   (BANISHED_CELL_DUMP), and after loading it and joining again the bridge was walkable again. Not seen:
   a citizen of the other town walking across (the bridge was far from its town, over a lake its
   citizens could walk round), and the mirror going when its owner takes the bridge down.
+
+## 17. The Neighbor window and picking who moves (2026-11-29)
+After the first two-player game the user asked for "a more delightful menu ... more like a structure's
+menu", and to "specifically pick which citizens to send". N now opens a building's window, not a modal box.
+
+**The window** (`ExtensionsNeighbour.rsc`, `neighbour_panel.cpp`). Built from the game's own pieces by
+reference (nothing copied): the title bar every building window has (`StandardDialog.rsc:titleBar`, its
+drag handle and close button) with the Trading Post's handshake icon added before the title, a status line
+(who the neighbor is, whether they are here, parcels not yet sent or waiting for room), and the building
+windows' tab control (`StandardDialog.rsc:pageTab`) with the stockpile's tab button:
+- **Goods**: one row a material the town holds, as the Trading Post lists them (`Trade.rsc:labelItem`, the
+  stored count, a spinner; the Town Hall's small icons): set amounts, Send goods. Every material set
+  above 0 goes in ONE goods parcel (up to 16 kinds, the parcel's limit). The line beside the button says
+  what will go, then what went.
+- **People**: every citizen, house by house, the homeless last; a row is a check box and a house's
+  resident cells (name, gender, age, work as the house window names it) and how they belong to their
+  family ("Wife of Tom", "Daughter of Anna and Tom", "Single"). A line under the list says why a click
+  was refused, or what the move does to the families; the button says how many go.
+- **Chat**: the newest twelve lines of the exchange (the neighbor's words in the chat blue, ours in white,
+  parcels sent and received in grey), and the line to type in with Send. The event log still has
+  everything.
+
+**Decisions.**
+- *Not modal* (no dialog flags), like the game's building and utility windows: the town runs, the world
+  and the other windows take clicks. N toggles it (not while a text box has the keys), the X closes it,
+  the title bar drags it. It first opens centred near the top of the screen, then where it was last
+  dragged, for the rest of the game.
+- *Typing*: while the chat line (or a spinner's number box) has the keys, the engine's text-input latch
+  (EditElement, `KeyMap::_suspendCount`) mutes every game key binding, so typing "n" or a space does not
+  close the window or pause. Enter sends the line; Esc or a click elsewhere ends the typing and keeps the
+  text.
+- *Esc*: over a building window Esc opens the game's menu (checked in the port: the stockpile's window
+  stays, the menu opens), so it does the same here. One exception: an Esc (or Enter) that ends typing
+  would drop the latch in the middle of the frame, before the toolbar's menu button reads the same press,
+  and open the menu as well. The window holds the latch one more frame on that press
+  (`HoldLatch`, released by `PanelPollHotkey` next frame), so that Esc only ends the typing.
+- *The rules of a move* (`people.h`, unit tested). What a departure does is `CitizenComponent::OnRemove`:
+  a child is linked to one parent; when that parent leaves, the children go to its spouse, and with no
+  spouse every child still under age dies. So: a child goes only with one of its parents (picking a child
+  alone is refused, naming the parents); picking a child's last staying parent picks the child too, and
+  un-picking a child whose parents all go is refused; un-picking a parent un-picks the children left with
+  no parent going; the town's last adult is never picked. A spouse who stays is told ("Tom's wife Anna
+  stays: they part"): the marriage ends, as OnRemove clears both links. Adult children may go alone.
+- *How they travel*: one family parcel per household (a married couple, or one adult, with the children
+  going with them), adults first. That is exactly what a family parcel already meant, so any receiver,
+  an older build too, marries the two adults and gives each child its parent, and nobody arrives married
+  to the wrong person (the old "send this family" sent a whole house, adult children included, and the
+  receiver married its first two adults).
+- *Names travel* in an optional `names` field of the parcel ("Anna;Tom;Mia", NEIGHBOUR_PROTOCOL.md): the
+  body is unchanged, so an older build reads a new parcel as before and names the newcomers itself; a
+  relay that does not know the field drops it (the family still arrives, named by the receiver). The
+  relay keeps and passes on the names now (`cleanNames`, selftest +5 checks). Names are NOT in the save
+  payload (still v5, so saves still load in older builds): a family parcel restored from a save, still
+  unsent, arrives with names the receiver gives.
+
+**Pieces.** `text_reader.cpp` learned `SpinnerDescription` and `NumberDescription` (their Serialize
+slots, none named), to give the Trading Post's spinner and count our tool tips. Our own Chat tab icon
+(`NeighbourChat`, `tools/ext_icons/neighbourchat.py`; the game has no speech icon); the other icons are
+the game's, by name (`TradeTab`, `StorageTab`, `ResidenceTab`). `fake_neighbour.mjs` prints received names
+and sends them with `--names "A;B;C"` before a `--send-family`.
+
+**Tested on the Mac (2026-11-29)**: unit tests (6 new for the rules and the names), the relay selftest
+(87 checks), and a new game against a local relay and the fake town: 75 Firewood and 10 Iron in one
+parcel reached the fake town; a couple with their child went as one household and a man whose wife
+stayed as another, with their names; the fake town's named family (a couple and a child) arrived as
+"Oskar, Greta and Lina", married and the child theirs; a child alone was refused, the second parent took
+the children along, a split couple was explained; chat with capitals and punctuation arrived; typing
+"n" did not close the window; Esc while typing kept the text and did not open the menu, the next Esc
+opened it, and the window and its text were still there after. Not tested: Windows and Linux builds,
+a real second game (the fake town acknowledges but does not apply), a save and load with the window
+open, and moving many households at once (each is its own parcel; the relay holds 64 per town).
