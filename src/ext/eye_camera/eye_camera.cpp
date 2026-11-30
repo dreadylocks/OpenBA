@@ -136,10 +136,10 @@ bool SampleCitizen(const ComponentEntity* entity, float alpha, bool hiddenToo,
     // The age scale SetupYoung / SetupAdult / SetupElder wrote (eye_math.h,
     // CONVENTIONS): uniform, so the z component is the height factor.
     scale = model->meshInstance._color[2];
-    // Model yaw = heading + CharacterDescription::_f24 (the move tick's offset).
+    // Model yaw = heading + CharacterDescription::_headingOffset (the move tick's offset).
     float offset = 0.0f;
     if (const CharacterComponent* ch = entity->FindComponent<CharacterComponent>())
-        if (ch->characterDescription != nullptr) offset = ch->characterDescription->_f24;
+        if (ch->characterDescription != nullptr) offset = ch->characterDescription->_headingOffset;
     heading = WrapDegrees(ModelYawFromQuaternion(t.rotation.z, t.rotation.w) - offset);
     return true;
 }
@@ -149,7 +149,7 @@ void ClampToTerrain(Pose& pose) {
     Map* map = GameUpdateLoop::_singleton->m_game;
     const float in[2] = {pose.eye.x, pose.eye.y};
     float out[3] = {0.0f, 0.0f, 0.0f};
-    map->GetTerrainPos(out, in, 1, nullptr);   // flag 1: the heightmap only (clamped to the map)
+    map->GetTerrainPos(out, in, 1, nullptr);   // flag 1: the heightmap only (off the map: 0)
     const float floorZ = out[2] + kMinClearance;
     if (pose.eye.z < floorZ) pose.eye.z = floorZ;
 }
@@ -189,7 +189,7 @@ void HandBack(const char* reason, bool dialogOpen, bool followFlag) {
 bool InFactoryTable(const void* entity) { return FactorySlot(entity, -1) >= 0; }
 
 bool MarkedForRemoval(const ComponentEntity* entity) {
-    return ((entity->_entityFlags >> 10) & 1) != 0;
+    return (entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0;
 }
 
 }  // namespace
@@ -205,7 +205,7 @@ bool Active() {
     // is not a test since EYECAM3: it is one byte for any number of
     // FollowDialogs, so closing one of two clears it while the other still
     // follows. The open dialog list is the truth; the trace reports the flag.
-    const bool followFlag = loop->m_toolManager->field_0x38;
+    const bool followFlag = loop->m_toolManager->followActive;
     FollowDialog* dialog = FindFollowDialog(loop->m_userInterface);
     const ComponentEntity* front = nullptr;
     if (dialog != nullptr && dialog->citizen != nullptr)
@@ -232,9 +232,12 @@ bool Active() {
         float heading = 0.0f;
         if (!SampleCitizen(front, 1.0f, true, feet, heading, g_scale)) {
             // No ModelComponent: nothing to put an eye on (retail's follow has
-            // no camera write for it either). Asked again next step.
+            // no camera write for it either). Asked again next step, so the line is
+            // debug only: it would print every step.
+#ifdef _DEBUG
             std::fprintf(stderr, "[EyeCamera] engage refused reason=no-model entity=%p dialog=%p\n",
                          static_cast<const void*>(front), static_cast<const void*>(dialog));
+#endif
             return false;
         }
         g_latched.entity = front;
@@ -299,6 +302,11 @@ void ApplyFrame(PlayerController& pc, float alpha, float fovY, float farZ) {
 int Zoom(int zoomDir) {
     if (zoomDir != 0) g_distance = ZoomDistance(g_distance, zoomDir);
     return 0;
+}
+
+float ZoomBy(float steps) {
+    if (steps != 0.0f) g_distance = ZoomDistanceBy(g_distance, steps);
+    return 0.0f;
 }
 
 void DrawScene(Graphics::Renderer& renderer, Video::Context& context, float alpha,

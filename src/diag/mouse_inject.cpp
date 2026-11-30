@@ -9,7 +9,7 @@
 // -------------------------------
 // `UI::UserInterface::Update` does not take the mouse as an argument. It reads
 // it out of the `Input::Device` singleton, at the offsets
-// src/engine/ui/userinterface_frame.cpp:442-461 decode:
+// src/engine/ui/userinterface_frame.cpp:378-394 decode:
 //
 //     in + kMouseOffset + 0*0x18 + 4   int16   MouseX raw
 //     in + kMouseOffset + 1*0x18 + 4   int16   MouseY raw
@@ -24,30 +24,28 @@
 // the shipped `DialogInstance::Update` / `Element::Update` decide whether that
 // is a hover. Three consequences, all of them the point:
 //
-//   * It drives the DLL's `UserInterface::Update` and our port identically —
-//     both read the same bytes. Nothing here depends on what is registered
-//     (cf. WAVE10C_LANE_UIF6.md §3, where a driver that resolved a callback
-//     through the port registry silently stopped matching the DLL's).
+//   * It drives `UserInterface::Update` through the `Input::Device` bytes it
+//     reads every frame; nothing here replaces a UI callback.
 //   * Everything downstream is retail: the clip test, the strict rect test,
 //     `_hovering`, the tooltip flag bits, the event queue.
 //   * It cannot manufacture a pass. If the game disagrees that the cursor is
 //     on the element, the hover bit stays clear and the counters say so.
 //
 // The write has to land after the frame's input poll and before the UI reads
-// it, so the seam is the two lines around the `fn_UI_Update` call in
+// it, so the seam is the two lines around the `m_userInterface->Update` call in
 // `GameUpdateLoop::Update` (src/game/Game/gameupdateloop.cpp) and around the
-// `fn_DialogLoopT_Update` tail call in `MenuDLT::Stub_Update`
+// `Engine::DialogLoopT::Update` call in `MenuDialogLoopT::Update`
 // (src/game/Game/menudialogloopt_stubs.cpp). PostUpdate reads the element flags
 // back once retail has had its say.
 //
 // THE SCALE ROUND TRIP — the one piece of arithmetic that can be wrong
 // -------------------------------------------------------------------
-// The UI coordinate is not the raw value: `userinterface_frame.cpp:446` is
+// The UI coordinate is not the raw value: `userinterface_frame.cpp:378` is
 //
 //     mx = (int32)((float)rawX * ui->_uiScale)
 //
 // so placing the cursor at UI x requires solving for rawX. We do not invert it
-// analytically and hope; we search the three candidates around x/scale and
+// analytically and hope; we search the five candidates around x/scale and
 // keep the one whose forward evaluation — the exact expression above — equals
 // the request. When none does (a scale that skips the requested coordinate) we
 // keep the nearest and REPORT THE MISS on its own screen, rather than
@@ -74,8 +72,7 @@
 // THE SCREENS, AND WHY THEY ARE SCORED SEPARATELY
 // ----------------------------------------------
 // This is a route, not a differential, so its "controls caught" question is
-// "can each screen be made to read false by a wrong input?"
-// (reference_probe_needs_an_effectiveness_control.md). Five screens:
+// "can each screen be made to read false by a wrong input?" Five screens:
 //
 //   S1 injected     frames on which we wrote the input bytes
 //   S2 coordMatch   frames on which the forward evaluation of the bytes we
@@ -87,8 +84,7 @@
 //
 // The screens NEST (S5 needs S3 and S4, S3 needs S2, S2 needs S1), and that is
 // stated rather than hidden, because a control caught on the union of a nested
-// set proves nothing about the inner members
-// (reference_union_control_hides_a_blind_screen.md). Each control below is
+// set proves nothing about the inner members. Each control below is
 // therefore chosen to be the FIRST wrong input that a given screen — and not
 // the screen above it — must catch, and the report prints all five for every
 // control so a blind screen is visible as a screen that never moves.
@@ -112,6 +108,7 @@
 #include "mouse_inject.h"
 #include "input/Device.h"   // ENDGAME B.3.9 SS2: Input::Device::_singleton
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -119,11 +116,7 @@
 #include <cmath>
 
 #include "options.h"
-// FULL PATHS ON PURPOSE. `engine/types/` also has a `ui/DialogInstance.h`,
-// and `-Iengine/types` precedes `-Iruntime/types` on the standalone command
-// line, so the short spelling silently picks up the WRONG header -- which
-// compiles far enough to be confusing (it has no RtUI namespace) and would
-// have been a wrong field layout if it had.
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include "system/String.h"
 #include "ui/UserInterface.h"
 #include "ui/Element.h"
@@ -137,27 +130,26 @@ namespace {
 // from the exported one-line accessor that reads each one; the two without an
 // accessor are named from the body that writes them.
 // ---------------------------------------------------------------------------
-constexpr uint32_t kFlagHidden      = UI::kElementFlagHidden;       // bit 0
-constexpr uint32_t kFlagNoHitTest   = UI::kElementFlagNoHitTest;    // bit 1
-constexpr uint32_t kFlagToolTip16   = UI::kElementFlagToolTip16;    // bit 16
-constexpr uint32_t kFlagHovering    = 0x00020000u;                  // bit 17,
-    // written by Element::Update itself (element_vtable.cpp:786/791, BTS/BTR
+constexpr uint32_t kFlagHidden       = UI::kElementFlagHidden;       // bit 0
+constexpr uint32_t kFlagNoHitTest    = UI::kElementFlagNoHitTest;    // bit 1
+constexpr uint32_t kFlagRaisesEvents = UI::kElementFlagRaisesEvents; // bit 16
+constexpr uint32_t kFlagHovering     = UI::kElementFlagHovered;      // bit 17,
+    // written by Element::Update itself (element_vtable.cpp:375/381, BTS/BTR
     // 0x11). There is no accessor for it; the writer is the evidence.
-constexpr uint32_t kFlagToolTipOk   = UI::kElementFlagToolTipValid; // bit 19
-constexpr uint32_t kFlagTipShown    = 0x00100000u;                  // bit 20,
+constexpr uint32_t kFlagToolTipOk    = UI::kElementFlagToolTipValid; // bit 19
+constexpr uint32_t kFlagTipShown     = UI::kElementFlagToolTipShown; // bit 20,
     // set beside the BeginToolTip call and cleared beside EndHover
-    // (element_vtable.cpp:833/862, BTS/BTR 0x14).
-constexpr uint32_t kFlagDisabled    = UI::kElementFlagDisabled;     // bit 23
+    // (element_vtable.cpp:420/444, BTS/BTR 0x14).
+constexpr uint32_t kFlagDisabled     = UI::kElementFlagDisabled;     // bit 23
 
 // Mouse input indices inside the Input::Device state array.
-constexpr int kMouseX      = 0;
-constexpr int kMouseY      = 1;
-constexpr int kMouseButton = 4;   // the one Element::Update's drop arm reads
-                                  // as `b04` (in[0x10ff] == input 4 released)
+constexpr int kMouseX      = static_cast<int>(Input::Device::MouseInput::X);
+constexpr int kMouseY      = static_cast<int>(Input::Device::MouseInput::Y);
+constexpr int kMouseButton = static_cast<int>(Input::Device::MouseInput::Left);   // the one
+    // Element::Update's drop arm reads as `b04` (in[0x10ff] == input 4 released)
 
-// The linked-list node UserInterface::_dialogs is built from. Spelled raw, as
-// userinterface_frame.cpp:281 spells it, rather than instantiating the
-// template over an InternalPtr we would only strip again.
+// The linked-list node UserInterface::_dialogs is built from, spelled raw. Unused:
+// FindTarget and TargetStillLive walk Collection::LinkedList<UI::DialogInstancePtr>::Node.
 struct ListNode { void* value; ListNode* prev; ListNode* next; };
 
 // ---------------------------------------------------------------------------
@@ -170,7 +162,7 @@ struct ListNode { void* value; ListNode* prev; ListNode* next; };
 // UpdateState+0x07 back as 0, so `UserInterface::Update`'s own end-drag block
 // (`!leftDown && _dragDropDialog`) tears the drag down INLINE -- and that block
 // does the teardown itself and NEVER calls EndDragDrop
-// (src/engine/ui/userinterface_frame.cpp:527-539).
+// (src/engine/ui/userinterface_frame.cpp:460-491).
 //
 // `DropNow` therefore builds the drop frame's state in the order retail has it
 // AT THAT FRAME: `_dragDropDialog` set (through the real exported
@@ -239,9 +231,9 @@ void ReadConfig() {
     if (g_cfg.stepCount == 0) return;
 
     if (const char* h = Opt().mouseHold)
-        if (int v = std::atoi(h)) g_cfg.hold = v;
+        if (int v = HarnessAtoi(h)) g_cfg.hold = v;
     if (const char* f = Opt().mouseStart)
-        if (int v = std::atoi(f)) g_cfg.startFrame = v;
+        if (int v = HarnessAtoi(f)) g_cfg.startFrame = v;
     g_cfg.trace = Opt().mouseTrace != nullptr;
 
     if (const char* ts = Opt().mouseTipStr) {
@@ -268,9 +260,11 @@ void ReadConfig() {
             g_cfg.byName = true;
             std::snprintf(g_cfg.name, sizeof(g_cfg.name), "%s", t + 1);
         } else if (t[0] == '@') {
-            int x = 0, y = 0;
-            if (std::sscanf(t + 1, "%d,%d", &x, &y) == 2) {
-                g_cfg.byCoord = true; g_cfg.coordX = x; g_cfg.coordY = y;
+            int xy[2] = {0, 0};
+            if (ScanClampedInts(t + 1, xy, 2, -kHarnessIntLimit, kHarnessIntLimit) == 2) {
+                g_cfg.byCoord = true;
+                g_cfg.coordX = xy[0];
+                g_cfg.coordY = xy[1];
             }
         } else if (!std::strcmp(t, "any")) {
             g_cfg.wantTipCapable = false;
@@ -338,9 +332,9 @@ Report g_report;
 // Input::Device singleton.
 // ---------------------------------------------------------------------------
 // RENAMED (ENDGAME B.3.3 step 6B): was `InputDevice()`. This file now reaches
-// `engine/types/common.h` (through DialogInstance.h -> object/Internal.h ->
+// `engine/global_types.h` (through DialogInstance.h -> object/Internal.h ->
 // system/Value.h, which stopped duplicating the global `struct Time`), and
-// common.h:57 forward-declares `struct InputDevice` at global scope — which
+// global_types.h:62 forward-declares `struct InputDevice` at global scope — which
 // made the unqualified call at MouseInject::PreUpdate ambiguous. The helper is
 // file-local; only its two call sites move.
 ::Input::Device* InputDeviceSingleton() {
@@ -361,7 +355,11 @@ int32_t Forward(int16_t raw, float scale) {
 // Returns the raw value; *exact is whether the forward evaluation hit `want`.
 int16_t SolveRaw(int32_t want, float scale, bool* exact) {
     if (!(scale > 0.0f)) { *exact = (want == 0); return 0; }
-    const double guess = static_cast<double>(want) / static_cast<double>(scale);
+    // Clamped just outside int16: any raw value out there is rejected below anyway,
+    // and the clamp keeps the cast and `base + d` defined for a huge
+    // BANISHED_MOUSE_TARGET coordinate or a tiny UI scale (review F-282).
+    const double guess = std::clamp(static_cast<double>(want) / static_cast<double>(scale),
+                                    -32770.0, 32770.0);
     int32_t base = static_cast<int32_t>(std::floor(guess));
     int16_t best = 0;
     int32_t bestErr = INT32_MAX;
@@ -388,17 +386,17 @@ struct Target {
     bool                tipCapable = false;
 };
 
-// The four guards BeginToolTip itself applies (userinterface_hover.cpp:386-390)
+// The four guards BeginToolTip itself applies (userinterface_hover.cpp:321-324)
 // plus the two flag bits Element::Update tests before it ever calls
 // BeginToolTip. Asking the same questions the subject asks is what makes a
 // found target actually reach the body rather than merely look plausible.
 bool TipCapable(const UI::Element* e) {
-    if ((e->_flags & kFlagToolTip16) == 0)  return false;   // Element::Update
-    if ((e->_flags & kFlagToolTipOk) == 0)  return false;   // Element::Update
-    if (e->_toolTipDialog == nullptr)       return false;   // BeginToolTip +0x40
-    if (e->_toolTip.table == nullptr)       return false;   // BeginToolTip +0x48
-    if (e->_toolTip.index < 0)              return false;   // BeginToolTip +0x50
-    if ((e->_flags & kFlagDisabled) != 0)   return false;   // BeginToolTip +0x34
+    if ((e->_flags & kFlagRaisesEvents) == 0) return false;   // Element::Update
+    if ((e->_flags & kFlagToolTipOk) == 0)    return false;   // Element::Update
+    if (e->_toolTipDialog == nullptr)         return false;   // BeginToolTip +0x40
+    if (e->_toolTip.table == nullptr)         return false;   // BeginToolTip +0x48
+    if (e->_toolTip.index < 0)                return false;   // BeginToolTip +0x50
+    if ((e->_flags & kFlagDisabled) != 0)     return false;   // BeginToolTip +0x34
     return true;
 }
 
@@ -624,7 +622,7 @@ void ApplyToolTipString(UI::Element* elem) {
 // we are not writing +0x60 by hand.
 void StartDrag(UI::UserInterface* ui, const Target& t) {
     // Both InternalPtr<> parameters go by hidden reference, the same way
-    // element_vtable.cpp:747 and userinterface_hover.cpp pass them.
+    // element_vtable.cpp:406 and userinterface_hover.cpp pass them.
     //
     // THE ELEMENT ARGUMENT IS READ-ONLY, AND THAT WAS MEASURED, NOT ASSUMED.
     // BeginDragDrop (0x18011f5f0) is fifteen instructions and it is entirely
@@ -695,6 +693,26 @@ int  g_stepFrame  = 0;
 bool g_done       = false;
 UI::Element* g_lastTarget = nullptr;   // handed from PreUpdate to PostUpdate
 UI::DialogInstance* g_lastDlg = nullptr;
+
+// True when `elem` sits in the element tree of `dlg` and `dlg` is still in the
+// open-dialog list. Compares pointers on the way down and reads only live nodes.
+bool ElementInTree(UI::Element* node, const UI::Element* elem) {
+    if (!node) return false;
+    if (node == elem) return true;
+    for (int32_t i = 0; i < node->_children._size; ++i) {
+        if (ElementInTree(node->_children._data[i], elem)) return true;
+    }
+    return false;
+}
+
+bool TargetStillLive(UI::UserInterface* ui, UI::DialogInstance* dlg, const UI::Element* elem) {
+    using ListNode = Collection::LinkedList<UI::DialogInstancePtr>::Node;
+    for (ListNode* n = ui->_dialogs._head; n; n = n->next) {
+        if (n->element != dlg) continue;
+        return ElementInTree(dlg->_root.Get(), elem);
+    }
+    return false;
+}
 
 void PrintStepBoundary(const char* what) {
     printf("[MouseInject] frame=%d step=%d/%d %s | S1=%llu S2=%llu S3=%llu S4=%llu S5=%llu\n",
@@ -841,6 +859,15 @@ void PostUpdate(UI::UserInterface* ui) {
     ReadConfig();
     if (!g_cfg.armed || !ui) return;
     if (!g_lastTarget) return;
+    // UserInterface::Update ran between PreUpdate and here, and may have closed
+    // and freed the dialog (CleanRemovedDialogs) or dropped the element from its
+    // tree. Read through the two pointers only when both are still reachable
+    // (review F-270 / F-296).
+    if (!TargetStillLive(ui, g_lastDlg, g_lastTarget)) {
+        g_lastTarget = nullptr;
+        g_lastDlg    = nullptr;
+        return;
+    }
 
     // Retail has now run. These three reads are the whole difference between
     // "we wrote some bytes" and "the game hovered the thing we aimed at".

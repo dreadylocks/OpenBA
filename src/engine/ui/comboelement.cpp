@@ -25,7 +25,7 @@
 // whole 0x128-byte layout, including the two description handles this file
 // used to carry as file-local constants). `?AddItem@`, `?RemoveAllItems@`,
 // `?SetCurrentItem@`, the three getters and `?UpdateText@` are declared on the
-// class and stay DOORS in src/engine/ui/widgets_input.cpp (fragment pass).
+// class and defined in src/engine/ui/widgets_input.cpp.
 // ============================================================================
 #include "element_common.h"
 #include "ui/ComboElement.h"
@@ -43,20 +43,7 @@ using namespace rtuielem;
 
 namespace {
 
-// UI::TextElement (block C3's class), the per-item element the list is filled
-// with — reached at raw offsets.
-
-// UI::ListElement (block C4's class)
-
-// UI::DialogInstance (block B's class)
-
-// UI::UserInterface (block E's): the open-dialog array at +0x28 {data, size, capacity}.
-
 constexpr int kDialogSize = 0xd0;
-
-// Element::_flags bits Element.h does not name (see buttonelement.cpp).
-constexpr uint32_t kFlagHover        = 0x00020000u;
-constexpr uint32_t kFlagPressStarted = 0x00200000u;
 
 // ENDGAME B.3.9 TI-UI: the two type ids Update tests against are
 // `UI::ListElement::TypeId()` / `UI::TextElement::TypeId()`, read at the use.
@@ -84,12 +71,10 @@ namespace UI {
 // `??0Dialog@UI@@QEAA@XZ` (0x180112db0) and `??1Dialog@UI@@UEAA@XZ`
 // (0x180112e40) are the SAME two bodies out of line — src/engine/ui/
 // dialog_ctor_dtor.cpp transcribes them instruction for instruction — so they
-// are CALLED here rather than re-inlined. That is the same deliberate departure
-// src/engine/object/deleting_dtor.cpp's banner records for its 22 inlined
-// destructors: identical computation, one extra call.
+// are CALLED here rather than re-inlined: identical computation, one extra call.
 //
 // The two descriptions' slot 8 is a VIRTUAL call on `UI::ElementDescription`
-// through the description's own (minted) table, with the hidden return slot in
+// through the description's own vtable, with the hidden return slot in
 // retail order (RULE B6-2).
 //
 // ---------------------------------------------------------------------------
@@ -99,9 +84,9 @@ namespace UI {
 //     `pLVar10` for the list (0x1801127fc reads `+0xe8` off it) and `pDVar` for
 //     each item. Retail relies on the descriptions being the right types. No
 //     guard is added.
-//  2. The item's text is written into `_parameters[i]` — the TextElement's
-//     parameter array at +0xc8 — and ONLY when that array is non-empty
-//     (`if (_paramCount > 0)`). An item description with no parameter slot
+//  2. Item i's text (`_strings[i]`) is written into slot 0 of `_params` — the
+//     TextElement's parameter array at +0xc8 — and ONLY when that array is
+//     non-empty (`_params._size > 0`, +0xd0). An item description with no parameter slot
 //     silently shows its own default text.
 //  3. The dirty walk around the text write happens BEFORE the assignment
 //     (0x180112750), not after it.
@@ -111,11 +96,11 @@ void ComboElement::Update(const System::Time& time, UserInterface* ui,
                           Object::InternalPtr<DialogInstance>* dialog,
                           const UpdateState& state) {
     const uint32_t flags = _flags;
-    const bool open = (flags & kFlagDisabledMask) == 0 &&
+    const bool open = (flags & UI::kElementFlagAnyDisabled) == 0 &&
                       _strings._size > 0 &&
-                      state.b04 != 0 &&
-                      (flags & kFlagHover) != 0 &&
-                      (flags & kFlagPressStarted) != 0;
+                      state.leftReleased != 0 &&
+                      (flags & kElementFlagHovered) != 0 &&
+                      (flags & kElementFlagPressed) != 0;
 
     if (open) {
         alignas(16) uint8_t dialogBuf[kDialogSize];
@@ -160,7 +145,7 @@ void ComboElement::Update(const System::Time& time, UserInterface* ui,
         const int32_t cur = _currentItem;
         if (cur < 0 || cur >= list->_userData._size) list->_selectedIndex = 0;
         else                                         list->_selectedIndex = cur;
-        list->_alignment = 0;
+        list->_alignment = ElementDescription::TopLeft;
 
         void* combo = RtUi_ComboDialog_OperatorNew(kDialogSize);   // ??2ComboDialog 0x180074770
         ComboDialog* made2 = nullptr;
@@ -172,7 +157,7 @@ void ComboElement::Update(const System::Time& time, UserInterface* ui,
         _openDialog = made2;
 
         made2->SetUpperLeft(_layoutLeft, _layoutBottom, false);    // 0x180114a60
-        made2->_flags |= 2u;                                        // == _openDialog
+        made2->_flags |= kDialogFlagModal;                          // == _openDialog
 
         DialogInstance* pushed = made2;
         pushed->OnOpened();                                         // DialogInstance slot 4

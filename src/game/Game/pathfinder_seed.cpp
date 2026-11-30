@@ -23,18 +23,17 @@
 #include "Game/Map.h"
 #include "Action/PathSearch.h"
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
-#include "Action/exe_bodies.h"   // Pf_WorkerApplyCmd_a6430, Pf_EnqueueCmd1_a6a30, Pf_ArrayResize18_d830
+#include "Action/exe_bodies.h"
 #include <cstdint>
 #include <new>
 #include <cstdio>
 #include <cstdlib>
 #include "system/Thread.h"     // ENDGAME B.3.4b System caller batch (CriticalSection/Thread)
-#include "Object/exe_type.h"     // DEFINE_EXE_VTABLE
 #include "ext/path_workers/path_workers.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/PATHWORKERS.md): Ext::PathWorkers::Engaged / Dispatch
 
-// A* / pathfinder helpers (reimplemented + registered elsewhere) — called by name through
-// Action/exe_bodies.h: Pf_WorkerApplyCmd_a6430 (0x1400a6430), Pf_EnqueueCmd1_a6a30
-// (0x1400a6a30), Pf_ArrayResize18_d830 (0x14001d830).
+// A* / pathfinder helpers, called by name: PathfinderThread::ApplyCommand (0x1400a6430),
+// PathfinderThread::SetStepCost (0x1400a6a30), SearchNodesResize (0x14001d830,
+// Action/PathSearch.h).
 // Runtime-DLL functions, called by name: ??0CriticalSection@System@@QEAA@XZ is the
 // +0x30 member's own ctor (B6 row 50); ?MemFree@MemoryAllocator@System@@ ->
 // System::MemoryAllocator::MemFree.
@@ -53,15 +52,21 @@
 //
 // Worker run-loop — faithful 1:1 port of FUN_1400a6360. Pop the head command node under the
 // pathfinder CS (+0x30), unlink + free it, then apply via a6430 (runs the A* for cmd type 5
-// and publishes the result slot). a6430's param_3/param_4 are dead for the queued path
-// (Pf_AstarRun_ce00 `(void)param_4`s the only consumer), so pass null — matching ThreadFunc,
-// which invokes slot 0 with `this` only. The command-node MemAlloc (a6c10/a6240) and this
-// MemFree, plus the result-array resize, all run under the now-thread-safe global allocator
-// lock (standalone/allocator_lock.cpp), so the worker can't race the main thread on the
+// and publishes the result slot). a6430 reads RCX and RDX only, so ApplyCommand takes the
+// command alone — matching ThreadFunc, which invokes slot 0 with `this` only.
+// The command-node MemAlloc (a6c10/a6240) and this MemFree, plus the result-array resize,
+// all take the allocator lock (MemoryAllocator::lock, +0x640), so the worker can't race the
+// main thread on the
 // engine free-list. Queue: tail@+0x60, head@+0x68, count@+0x70; node qwords [0]=cmd{type,arg1}
 // [1]=cmd{arg2,arg3} [2]=next(+0x10) [3]=prev(+0x18).
+// NOT RETAIL (UB fix, found by clang -Wthread-safety): every access to queueCount is atomic
+// (Game/pathfinder_queue_count.h). Retail reads it with plain CMPs outside the critical section
+// (0x1400a6366 `CMP dword ptr [RCX+0x70],0`, 0x1400a6400 `CMP [RBX+0x70],ESI`) while an enqueuer on
+// the main thread writes it under the lock: a data race in C++. Acquire loads and release stores
+// are the same plain MOVs on x86-64; a stale value only under-counts (only this thread
+// decrements), as in retail.
 void PathfinderThread::Run() {
-    int count = queueCount;
+    int count = LoadQueueCount(&queueCount);
     while (count > 0) {
         // EXT SEAM (NOT RETAIL, docs/extensions/handins/PATHWORKERS.md): ext.path_workers -- once per command; the
         // dispatcher drains the rest of the queue (src/ext/path_workers/path_workers.h).
@@ -76,11 +81,11 @@ void PathfinderThread::Run() {
         if (node->prev != nullptr) node->prev->next = node->next;
         node->next = nullptr;
         node->prev = nullptr;
-        queueCount = queueCount - 1;
+        StoreQueueCount(&queueCount, LoadQueueCount(&queueCount) - 1);
         System::MemoryAllocator::MemFree(node);
         lock.Unlock();
         ApplyCommand(cmd);                                 // 0x1400a6430
-        count = queueCount;
+        count = LoadQueueCount(&queueCount);                       // NOT RETAIL: atomic (above)
     }
 }
 
@@ -114,7 +119,9 @@ static void GridCtor(GridPathSearch& g, int dim) {
 } // namespace
 
 // Build + link the pathfinder. gameObj = the Map (GameUpdateLoop::m_game); dim = map width.
-extern "C" void Pathfinder_Seed(Map* game, int dim) {
+// Not analysed (clang -Wthread-safety): it writes the queue fields as retail's ctor does, before the
+// worker's first Start (the thread is parked on its start event until then).
+extern "C" void Pathfinder_Seed(Map* game, int dim) NO_THREAD_SAFETY_ANALYSIS {
     if (!game || dim <= 0) return;
     if (game->pathfinder != nullptr) return;   // already seeded
 
@@ -135,7 +142,7 @@ extern "C" void Pathfinder_Seed(Map* game, int dim) {
     pf->runInline  = 0;          // 0x1400a683b: retail's ctor stores 0 -- the priming below QUEUES (row 962)
     pf->queueTail  = nullptr;    // queue tail
     pf->queueHead  = nullptr;    // queue head
-    pf->queueCount = 0;          // queue count
+    StoreQueueCount(&pf->queueCount, 0);   // queue count (NOT RETAIL: atomic, above)
     GridCtor(pf->grid, dim);     // FUN_1400a6110
     pf->results.data = nullptr;  // result-slot array base
     pf->results.size = 0;        // +0x168: one qword over size and capacity (H7)
@@ -172,7 +179,7 @@ extern "C" void Pathfinder_Seed(Map* game, int dim) {
     MapCell* cellGrid = game->cells.GetData();
     int      cellN    = game->cells.GetSize();
     for (int i = 0; i < cellN; ++i) {
-        uint8_t  type    = cellGrid[i].terrainType;
+        uint8_t  type    = static_cast<uint8_t>(cellGrid[i].terrainType);
         bool     blocked = cellGrid[i].blocker != nullptr;
         flags[i] = static_cast<uint8_t>((flags[i] & 0x80) | type);
         flags[i] = static_cast<uint8_t>((blocked ? 0x80 : 0) | (flags[i] & 0x7f));

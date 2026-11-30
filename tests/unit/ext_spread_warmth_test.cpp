@@ -1,5 +1,5 @@
 // tests/unit/ext_spread_warmth_test.cpp -- ext.spread_warmth (class B, HITCH_PFBURST.md):
-//   the registry row (class B, format 1, default off, locked for the game, the pseudo-mod
+//   the registry row (class B, format 1, default on, locked for the game, the pseudo-mod
 //   ext:spread_warmth), and the per-frame budget: off never defers and the meter is inert; on,
 //   the first scan of a frame always runs, later scans run until the frame has charged
 //   kMissBudget searches (the pair-cache ring advance, wrap included) or kCandidateBudget
@@ -26,7 +26,7 @@ UNIT_TEST(ext_spread_warmth_registry_row) {
     const Ext::Entry& e = E("spread_warmth");
     CHECK(e.tier == Ext::Tier::Extension);
     CHECK(e.cls == Ext::Class::B);           // a deferred citizen diverges from retail
-    CHECK(!e.defaultOn);
+    CHECK(e.defaultOn);   // ruled 2026-11-08 for 1.0.3, DESIGN.md section 2
     CHECK(e.formatVersion == 1);
     CHECK(std::strstr(e.description, "iverges") != nullptr);
     CHECK(Ext::SettingsKey(e) == "ext.spread_warmth");

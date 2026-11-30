@@ -26,10 +26,6 @@
 // "the one fact that changes the rules since the port"). What still binds is
 // the OBJECT LAYOUT, which is why every assert below stays.
 //
-// The `RtMath_*` free functions still exist, in src/engine/math/*.cpp, as
-// one-line shims onto these members, and the `RegisterRuntimeExport` rows
-// register the shims. They die in step 2, when the last caller moves.
-//
 // TRIVIAL COPYABILITY IS LOAD-BEARING AND IS PRESERVED
 // ----------------------------------------------------
 // These are value types with no ownership. Retail's copy ctor / operator= are
@@ -38,8 +34,7 @@
 // user-provided bodies: that reproduces retail exactly AND keeps every type
 // trivially copyable, so the tree's memcpy / reinterpret_cast traffic over
 // these bytes stays well defined and by-value passing keeps the register shape
-// it has today. The retail address of each is a comment on the declaration;
-// the shim the registry points at keeps the memcpy body.
+// it has today. The retail address of each is a comment on the declaration.
 //
 // DEFAULT CONSTRUCTORS (B31_RULES rule 5)
 // ---------------------------------------
@@ -112,13 +107,14 @@ public:
     Scalar Abs() const;                             // 0x1800646b0
     Scalar Lerp(const Scalar& to, const Scalar& t); // 0x1800218c0 (QEAA: non-const in retail)
     Scalar Max(const Scalar& other) const;          // 0x18005ff60
+    void SinCos(Scalar& sinOut, Scalar& cosOut) const;   // 0x180078790 (degrees in)
 };
 static_assert(sizeof(Scalar) == 4, "Math::Scalar must be 4 bytes");
 static_assert(offsetof(Scalar, v) == 0x0, "Scalar::v");
 
 // ============================================================
 // Math::Vector2 — {x, y}. The global `Vector2` that the exe-side tree spells
-// (engine/types/common.h) is an alias of this class.
+// (src/engine/global_types.h) is an alias of this class.
 // ============================================================
 class Vector2 {
 public:
@@ -154,6 +150,7 @@ public:
     Vector3(const Scalar& x_, const Scalar& y_, const Scalar& z_);            // 0x180015120
     explicit Vector3(const Scalar& s);                                        // 0x180015360 (splat)
 
+    Vector3 Clamp(const Vector3& min, const Vector3& max) const;    // 0x18007cbe0
     Vector3 Cross(const Vector3& rhs) const;                        // 0x180021b10
     Scalar  Dot(const Vector3& rhs) const;                          // 0x18001dff0
     static Vector3 FromYawPitch(const Scalar& yaw, const Scalar& pitch);      // 0x1800220b0
@@ -270,7 +267,7 @@ public:
     constexpr Transform() : rotation(), translation() {}            // 0x180015080
     // Retail's copy ctor (0x180015020) and operator= (0x180014fd0) are plain
     // seven-dword field copies; `= default` is that, and keeps the type
-    // trivially copyable. The registered shims keep the memcpy body.
+    // trivially copyable.
     Transform(const Transform&) = default;                          // 0x180015020
     Transform& operator=(const Transform&) = default;               // 0x180014fd0
 
@@ -374,7 +371,7 @@ static_assert(offsetof(Transform3, translation) == 0x24, "Transform3::translatio
 // BODIES ARE THE ONES THAT WERE THERE, moved verbatim — same statements, same
 // operand order, same retail address on each — so this is a linkage change and
 // nothing else. Anything that calls out (RtLibm::Sqrt/Sin/Cos/Atan2, the
-// Serialize vtable hop, the Normalize/Inverse/AsMatrix/Lerp families) stays
+// Serialize vtable hop, the Normalize/Inverse/AsMatrix families) stays
 // out of line.
 
 inline Scalar Scalar::Abs() const {
@@ -469,6 +466,34 @@ inline Vector3 Vector3::Lerp(const Vector3& to, const Scalar& t) const {
     return ret;
 }
 
+// ?Clamp@Vector3@Math@@QEBA?AV12@AEBV12@0@Z  retail 0x18007cbe0 (RCX this, RDX ret,
+// R8 min, R9 max). All three max sides first (z, y, x), then the min sides:
+//   18007cbe0: MOVSS  XMM0,[R9+0x8]      ; max.z
+//   18007cbe6: MOVSS  XMM2,[RCX+0x8]     ; v.z
+//   18007cbeb: COMISS XMM0,XMM2
+//   18007cbee: JA     0x18007cbf3        ; max.z > v.z: keep v.z
+//   18007cbf0: MOVAPS XMM2,XMM0          ; else (also unordered) t.z = max.z
+//   ...
+//   18007cc17: MOVSS  XMM3,[R8+0x8]      ; min.z
+//   18007cc1d: COMISS XMM3,XMM2
+//   18007cc20: JA     0x18007cc25        ; min.z > t.z: result min.z
+//   18007cc22: MOVAPS XMM3,XMM2          ; else (also unordered) result t.z
+// COMISS on an unordered pair sets ZF = PF = CF = 1, so JA falls through: a NaN
+// component takes MAX at the first step and keeps it (max is ordered against min).
+// `a > b ? keep : other` is that branch exactly, NaN included. A component equal to
+// a bound comes out as the bound's own value (so v = -0.0 against max = +0.0 gives
+// +0.0). Ghidra's `max <= v ? max : v` rendering of the same code loses the NaN case.
+inline Vector3 Vector3::Clamp(const Vector3& min, const Vector3& max) const {
+    const float tz = (max.z > this->z) ? this->z : max.z;
+    const float ty = (max.y > this->y) ? this->y : max.y;
+    const float tx = (max.x > this->x) ? this->x : max.x;
+    Vector3 ret;
+    ret.x = (min.x > tx) ? min.x : tx;
+    ret.y = (min.y > ty) ? min.y : ty;
+    ret.z = (min.z > tz) ? min.z : tz;
+    return ret;
+}
+
 inline Vector3 Vector3::Min(const Vector3& rhs) const {
     Vector3 ret;
     ret.x = (rhs.x <= this->x) ? rhs.x : this->x;
@@ -527,16 +552,13 @@ inline Transform3 Transform3::Identity() {
 }  // namespace Math
 
 // ============================================================================
-// Transitional global aliases (ENDGAME B.3.1 step 1).
+// Global aliases (ENDGAME B.3.1 step 1).
 //
-// Wave 1 declared these types at GLOBAL scope, and ~800 sites across code/,
-// engine/, runtime/, standalone/ and src/render/dx11/ still spell them that way. The
-// aliases keep every one of them compiling while the classes move to retail's
-// namespace; step 2 converts the callers and deletes the aliases.
+// Wave 1 declared these types at GLOBAL scope, and sites across the tree still
+// spell them that way; the aliases keep those sites compiling.
 //
-// Vector2/Vector3/Vector4 are aliased in engine/types/common.h instead — that
-// is the header the exe-side tree includes for them, and it is where they were
-// defined before this batch.
+// Vector2/Vector3/Vector4 are aliased in src/engine/global_types.h instead,
+// which is included at the bottom of this header.
 // ============================================================================
 using Scalar     = Math::Scalar;
 using Quaternion = Math::Quaternion;

@@ -4,8 +4,7 @@
 //
 // `CitizenComponent` (a citizen's full state: health, happiness, inventory,
 // housing, work, the age/clothing mesh) as a real C++ class with a
-// compiler-generated vtable (B38_RULES.md D1-D4). The engine/types POD is a
-// forwarder to this file.
+// compiler-generated vtable (B38_RULES.md D1-D4).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §6):
 //   reflected "CitizenComponent", parent "Component", ti 0x1401c7158
@@ -47,13 +46,10 @@
 // ~MeshInstance(+0xB8), ~Array(+0x98: MemFree + zero) and ~String(+0x28) in
 // that order, which is retail's dtor 0x1401146f0. System::Time fields are `System::Time`
 // (src/engine/system/Value.h: one int64 tick count, no vtable, trivially
-// constructible and destructible, so declaring it runs no code; B4 P2 CIT-4),
-// except +0x60 / +0x70 / +0x78 / +0x1E8, still `int64_t` ticks: member bodies in
-// citizen_updatehealth.cpp (CIT-2) and citizen_needsupdate.cpp (CIT-1) do integer
-// arithmetic on them (LEFT for those blocks / wave X).
-// InternalBasePtr / ExternalPtr members are declared as the bare pointer they
-// hold (`T*`, retail's layout: one qword; the tree's precedent is
-// ComponentEntity::_description).
+// constructible and destructible, so declaring it runs no code; B4 P2 CIT-4).
+// ExternalPtr members are declared as the bare pointer they hold (`T*`, retail's
+// layout: one qword; the tree's precedent is ComponentEntity::_description);
+// InternalPtr members are `Object::InternalPtr<T>`.
 //
 // CORRECTED (B.4 W0-H1, retail): +0x238 is the HOME, not the workplace: the
 // status icon 0 ("imageStatusHome") is raised on `+0x238 == 0`, the happiness
@@ -75,6 +71,42 @@
 #include "system/Value.h"   // System::Time (8 bytes, trivial)
 #include "collection/Collection.h"   // Collection::Array (+0x98)
 #include "graphics/Mesh.h"           // Graphics::MeshInstance (+0xB8, embedded)
+#include "system/EnumFlags.h"         // OPENBA_ENUM_FLAGS (CitizenStatus)
+
+// CitizenComponent::statusFlags (+0x54): what happened to the citizen since the last
+// health update. Update (0x140112e70), the eat loop EatFrom (0x1401152e0), the AI state
+// handlers / Work bodies and NeedsUpdate (0x140112260) set bits; UpdateHealth
+// (0x140112990) scores them and zeroes the word. No retail name (no reflection table);
+// the names come from the writers. A grep finds no other reader.
+enum class CitizenStatus : uint32_t {
+    Hungry         = 0x001,   // Update: hunger above the description's threshold; costs health
+    Cold           = 0x002,   // Update: coldness above the description's threshold; costs health
+    TaskDone       = 0x004,   // a state handler's or Work body's success epilogue (`+0x54 |= 4`);
+                              //   an adult out of school without it loses health
+    Ate            = 0x008,   // EatFrom: a meal; the first one clears the four diet bits
+    DietGroup0     = 0x010,   // EatFrom: the food carried RawMaterialFlags::DietGroup0 (bit 0)
+    DietGroup1     = 0x020,   // EatFrom: RawMaterialFlags::DietGroup1 (bit 1)
+    DietGroup2     = 0x040,   // EatFrom: RawMaterialFlags::DietGroup2 (bit 2)
+    DietGroup3     = 0x100,   // EatFrom: RawMaterialFlags::DietGroup3 (bit 4)
+    UsedHealthItem = 0x200,   // NeedsUpdate message 3 (+0.5 health), sent after the State_GrowUp
+                              //   builder 0x1400bc790 consumes a Health item; candidate 4 is not
+                              //   offered again while it is set
+};
+OPENBA_ENUM_FLAGS(CitizenStatus)
+
+// CitizenComponent::lastErrand (+0xB0): the kind of the last task the citizen finished.
+// No retail name; the names come from the writers. The two gather handlers store it on
+// success (retail's own two stores, `= 0` then the value): GatherResources 0x14010bc90
+// (AI state 6, food, driven by hunger) stores GatherFood and GatherResources2 0x14010b3e0
+// (AI state 7, fuel, driven by coldness) stores GatherFuel. Every other state handler's or
+// Work body's success epilogue stores None. The only reader is the candidate list builder
+// (citizenai_candidatelist.cpp): a spouse whose last errand was GatherFood / GatherFuel
+// keeps the citizen from offering candidate 6 / 7.
+enum class CitizenErrand : uint32_t {
+    None       = 0,   // ctor; every non-gather task completion
+    GatherFood = 1,   // GatherResources 0x14010bc90 (AI state 6) succeeded
+    GatherFuel = 2,   // GatherResources2 0x14010b3e0 (AI state 7) succeeded
+};
 
 class Disease;
 class Profession;
@@ -91,6 +123,11 @@ class CitizenComponent final : public Component {
     DECLARE_EXE_TYPE(CitizenComponent)
 
 public:
+    // happinessFlags bit 17: the citizen worked at its own profession (every Work body
+    // sets it when `target == profession && priority >= 0`; UpdateHappiness 0x140112ae0
+    // scores it). The other happinessFlags bits are not named yet.
+    static constexpr uint32_t kHappinessWorkedOwnProfession = 0x20000u;
+
     CitizenComponent();                                           // 0x140114770
 
     // 0x1401146f0: ~MeshInstance(+0xB8) 0x140114717, MemFree(+0x98) + zero
@@ -174,8 +211,8 @@ public:
                                    //       serialized first (0x140151238), handed to the event log
                                    //       by PostLifeEvent (EventLog_AddCitizenEvent's name
                                    //       argument), ~String in the dtor
-    int32_t  field_0x30;           // +0x30 int, ctor -1; serialized after +0xB0
-    int32_t  field_0x34;           // +0x34 int, ctor 0; serialized last
+    int32_t  lastWorkId;           // +0x30 int, ctor -1; serialized after +0xB0
+    int32_t  appearanceVariant;           // +0x34 int, ctor 0; serialized last
     int32_t  gender;               // +0x38 int; 0 = female: Update's childbearing block runs only
                                    //       on `+0x38 == 0` (0x140113873)
     float    age;                  // +0x3C += dt * desc->agingRate; >= desc->adultAge = adult
@@ -184,14 +221,14 @@ public:
     float    coldness;             // +0x48 += dt * desc->coldRate[clothingLevel]; capped at desc->maxColdness
     float    pregnancyTimer;       // +0x4C > 0 counts down to a birth, < 0 counts up (the wait after one)
     float    health;               // +0x50 birth-risk ratio health / desc->maxHealth
-    uint32_t statusFlags;          // +0x54 |= 1 hungry, |= 2 cold (Update)
-    System::Time foodTimer;        // +0x58 += dt; each desc->foodInterval -> ConsumeFood
-    System::Time field_0x60;       // +0x60 System::Time: += dt (Update)
+    uint32_t statusFlags;          // +0x54 CitizenStatus bits, zeroed by UpdateHealth
+    System::Time foodTimer;        // +0x58 += dt; each desc->foodInterval -> UpdateHealth
+    System::Time diseaseRollTimer;       // +0x60 System::Time: += dt (Update)
     Disease* disease;              // +0x68 ExternalPtr<Disease> (serialize helper 0x140030790)
-    System::Time field_0x70;       // +0x70 System::Time, serialized
-    System::Time field_0x78;       // +0x78 System::Time, serialized
+    System::Time diseaseTimer;       // +0x70 System::Time, serialized
+    System::Time diseaseSpreadTimer;       // +0x78 System::Time, serialized
     float    happiness;            // +0x80 the happiness update 0x140112ae0, clamped to [0, desc->maxHappiness]
-    int32_t  field_0x84;           // +0x84 int, NOT written by the ctor, not serialized; the happiness
+    int32_t  ownProfessionWorkCount;           // +0x84 int, NOT written by the ctor, not serialized; the happiness
                                    //       update compares it with desc+0xB0
     uint32_t happinessFlags;       // +0x88 the bits the happiness update 0x140112ae0 scores
     uint8_t  _pad8C[4];            // +0x8C
@@ -203,9 +240,9 @@ public:
                                    //       serialized by 0x1400049c0 (validated ComponentDescription);
                                    //       EatFrom 0x1401152e0 appends the eaten material's description;
                                    //       the happiness update compares its count (+0xA0) with desc+0xA8/+0xAC
-    int32_t  field_0xA8;          // +0xA8 int, ctor -1; serialized (version > 0)
-    int32_t  field_0xAC;           // +0xAC int, ctor 0; serialized
-    uint32_t field_0xB0;           // +0xB0 uint (Encoding slot 0x98), ctor 0
+    int32_t  toolGrade;          // +0xA8 int, ctor -1; serialized (version > 0)
+    int32_t  toolUses;           // +0xAC int, ctor 0; serialized
+    CitizenErrand lastErrand;      // +0xB0 uint (Encoding slot 0x98), ctor 0 (None)
     uint8_t  _padB4[4];            // +0xB4
 
     Graphics::MeshInstance meshInstance; // +0xB8 the carried tool / item mesh (ctor 0x140114808,
@@ -213,24 +250,25 @@ public:
 
     int32_t  toolId;               // +0x1D8 int, ctor -1 (one qword store with +0x1DC); serialized
     int32_t  toolSceneId;          // +0x1DC int, ctor -1; NOT serialized; HideTool 0x1401176e0 guards >= 0
-    int32_t  field_0x1E0;          // +0x1E0 int, ctor 4 (one qword store with +0x1E4); serialized (version > 1)
+    int32_t  clothingType;          // +0x1E0 int, ctor 4 (one qword store with +0x1E4); serialized (version > 1)
     int32_t  clothingLevel;        // +0x1E4 indexes desc->coldRate[]; reset to 0 when clothingTimer < 0
     System::Time clothingTimer;    // +0x1E8 System::Time: -= dt; < 0 -> clothingLevel = 0
     Profession* profession;        // +0x1F0 ExternalPtr<Profession> (0x140018020); Update reads its +0x4C
     Profession* pendingProfession; // +0x1F8 ExternalPtr<Profession>; != 0 -> HandleLifeEvent(7, its name)
-    System::Time field_0x200;      // +0x200 += dt (Update), not serialized
+    System::Time professionRollTimer;      // +0x200 += dt (Update), not serialized
     Object::InternalPtr<AttendanceComponent> school;   // +0x208 InternalPtr (cell 0x1401c3f40); != 0: schoolTime += dt
     int32_t  education;            // +0x210 raised to desc->maxEducation (Update)
     uint8_t  _pad214[4];           // +0x214
     System::Time schoolTime;       // +0x218 += dt while school != 0 (version > 2)
-    bool     field_0x220;          // +0x220 bool; 0 at adulthood -> TryEnrolInSchool 0x140111840
+    bool     hasBeenSchooled;          // +0x220 bool; 0 at adulthood -> TryEnrolInSchool 0x140111840
     uint8_t  _pad221[7];           // +0x221
     Object::InternalPtr<AttendanceComponent> careBuilding; // +0x228 InternalPtr (cell 0x1401c3f40); FindCareBuilding 0x140111590
-    Object::InternalPtr<AttendanceComponent> field_0x230;  // +0x230 InternalPtr (cell 0x1401c3f40); found through desc+0x28
+    Object::InternalPtr<AttendanceComponent> chapel;  // +0x230 InternalPtr (cell 0x1401c3f40); found through desc+0x28
                                        //        by 0x1401116f0; != 0 scores happiness
     Object::InternalPtr<ComponentEntity> home;         // +0x238 InternalPtr<ComponentEntity> (cell 0x1401c5d70): the residence
     int32_t  homeSlot;             // +0x240 int, NOT written by the ctor; the household slot in the residence
-    uint8_t  _pad244[4];           // +0x244
+    uint8_t  _pad244[4];           // +0x244 never read by retail; fix.stranded_wade keeps the lost home's
+                                   //        cell + 1 here (NOT RETAIL, src/ext/stranded_wade/; never saved)
     Object::InternalPtr<ComponentEntity> workplace;    // +0x248 InternalPtr<ComponentEntity> (cell 0x1401c5d70)
     Object::InternalPtr<CitizenComponent> spouse;      // +0x250 InternalPtr (cell 0x1401c7158); set pairwise by the marriage scan
     Object::InternalPtr<CitizenComponent> _parent;     // +0x258 InternalPtr (profile assert `child->_parent.IsPtrNull()`)
@@ -245,8 +283,8 @@ public:
 static_assert(sizeof(CitizenComponent) == 0x290, "CitizenComponent is 0x290 (create 0x140030110)");
 static_assert(alignof(CitizenComponent) == 8, "CitizenComponent alignment");
 static_assert(offsetof(CitizenComponent, name)                 == 0x28,  "");
-static_assert(offsetof(CitizenComponent, field_0x30)           == 0x30,  "");
-static_assert(offsetof(CitizenComponent, field_0x34)           == 0x34,  "");
+static_assert(offsetof(CitizenComponent, lastWorkId)           == 0x30,  "");
+static_assert(offsetof(CitizenComponent, appearanceVariant)           == 0x34,  "");
 static_assert(offsetof(CitizenComponent, gender)               == 0x38,  "");
 static_assert(offsetof(CitizenComponent, age)                  == 0x3C,  "");
 static_assert(offsetof(CitizenComponent, maxAge)               == 0x40,  "");
@@ -256,39 +294,40 @@ static_assert(offsetof(CitizenComponent, pregnancyTimer)       == 0x4C,  "");
 static_assert(offsetof(CitizenComponent, health)               == 0x50,  "");
 static_assert(offsetof(CitizenComponent, statusFlags)          == 0x54,  "");
 static_assert(offsetof(CitizenComponent, foodTimer)            == 0x58,  "");
-static_assert(offsetof(CitizenComponent, field_0x60)           == 0x60,  "");
+static_assert(offsetof(CitizenComponent, diseaseRollTimer)           == 0x60,  "");
 static_assert(offsetof(CitizenComponent, disease)              == 0x68,  "");
-static_assert(offsetof(CitizenComponent, field_0x70)           == 0x70,  "");
-static_assert(offsetof(CitizenComponent, field_0x78)           == 0x78,  "");
+static_assert(offsetof(CitizenComponent, diseaseTimer)           == 0x70,  "");
+static_assert(offsetof(CitizenComponent, diseaseSpreadTimer)           == 0x78,  "");
 static_assert(offsetof(CitizenComponent, happiness)            == 0x80,  "");
-static_assert(offsetof(CitizenComponent, field_0x84)           == 0x84,  "");
+static_assert(offsetof(CitizenComponent, ownProfessionWorkCount)           == 0x84,  "");
 static_assert(offsetof(CitizenComponent, happinessFlags)       == 0x88,  "");
 static_assert(offsetof(CitizenComponent, _pad8C)               == 0x8C,  "");
 static_assert(offsetof(CitizenComponent, happinessTimer)       == 0x90,  "");
 static_assert(offsetof(CitizenComponent, consumedTypes)        == 0x98,  "");
 static_assert(sizeof(Collection::Array<ComponentDescription*>) == 0x10, "+0x98 Array is {data, size, capacity}");
 static_assert(sizeof(Graphics::MeshInstance) == 0x120, "+0xB8 MeshInstance ends at +0x1D8");
-static_assert(offsetof(CitizenComponent, field_0xA8)           == 0xA8,  "");
-static_assert(offsetof(CitizenComponent, field_0xAC)           == 0xAC,  "");
-static_assert(offsetof(CitizenComponent, field_0xB0)           == 0xB0,  "");
+static_assert(offsetof(CitizenComponent, toolGrade)           == 0xA8,  "");
+static_assert(offsetof(CitizenComponent, toolUses)           == 0xAC,  "");
+static_assert(offsetof(CitizenComponent, lastErrand)           == 0xB0,  "");
+static_assert(sizeof(CitizenErrand) == 4, "+0xB0 lastErrand is a 4-byte uint");
 static_assert(offsetof(CitizenComponent, _padB4)               == 0xB4,  "");
 static_assert(offsetof(CitizenComponent, meshInstance)         == 0xB8,  "");
 static_assert(offsetof(CitizenComponent, toolId)               == 0x1D8, "");
 static_assert(offsetof(CitizenComponent, toolSceneId)          == 0x1DC, "");
-static_assert(offsetof(CitizenComponent, field_0x1E0)          == 0x1E0, "");
+static_assert(offsetof(CitizenComponent, clothingType)          == 0x1E0, "");
 static_assert(offsetof(CitizenComponent, clothingLevel)        == 0x1E4, "");
 static_assert(offsetof(CitizenComponent, clothingTimer)        == 0x1E8, "");
 static_assert(offsetof(CitizenComponent, profession)           == 0x1F0, "");
 static_assert(offsetof(CitizenComponent, pendingProfession)    == 0x1F8, "");
-static_assert(offsetof(CitizenComponent, field_0x200)          == 0x200, "");
+static_assert(offsetof(CitizenComponent, professionRollTimer)          == 0x200, "");
 static_assert(offsetof(CitizenComponent, school)               == 0x208, "");
 static_assert(offsetof(CitizenComponent, education)            == 0x210, "");
 static_assert(offsetof(CitizenComponent, _pad214)              == 0x214, "");
 static_assert(offsetof(CitizenComponent, schoolTime)           == 0x218, "");
-static_assert(offsetof(CitizenComponent, field_0x220)          == 0x220, "");
+static_assert(offsetof(CitizenComponent, hasBeenSchooled)          == 0x220, "");
 static_assert(offsetof(CitizenComponent, _pad221)              == 0x221, "");
 static_assert(offsetof(CitizenComponent, careBuilding)         == 0x228, "");
-static_assert(offsetof(CitizenComponent, field_0x230)          == 0x230, "");
+static_assert(offsetof(CitizenComponent, chapel)          == 0x230, "");
 static_assert(offsetof(CitizenComponent, home)                 == 0x238, "");
 static_assert(offsetof(CitizenComponent, homeSlot)             == 0x240, "");
 static_assert(offsetof(CitizenComponent, _pad244)              == 0x244, "");

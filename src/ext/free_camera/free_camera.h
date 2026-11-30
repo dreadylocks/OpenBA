@@ -36,9 +36,10 @@ namespace FreeCamera {
 bool On();
 
 // PlayerToolManager::UpdateCamera's zoom / pitch / distance block. `zoomDir` is retail's (the zoom keys,
-// else the wheel, already zeroed while a dialog has the mouse); `dragging` is the middle mouse held (its
-// horizontal motion already turned the yaw). Returns the pan speed for the frame.
-float Update(PlayerToolManager& tools, PlayerController& pc, const Input::KeyMap& keys, int zoomDir, float dt);
+// else the wheel, already zeroed while a dialog has the mouse); `heldZoom` is ext.touch_mode's continuous
+// zoom in retail's units (+ in, 0 without touch). Returns the pan speed for the frame.
+float Update(PlayerToolManager& tools, PlayerController& pc, const Input::KeyMap& keys, int zoomDir, float heldZoom,
+             float dt);
 
 // The distance the camera is at (for the map-bounds clamp of the focus).
 float Distance();

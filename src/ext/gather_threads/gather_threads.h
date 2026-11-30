@@ -4,8 +4,8 @@
 // NOT RETAIL. docs/extensions/handins/CULLPAR.md. Standard C++ plus the platform
 // thread / time seams (src/platform/common); the unit tests link gather_threads.cpp.
 // The row shares its walk with ext.draw_gather: the parallel walk that drives this pool is in
-// src/ext/draw_gather/gather_walk.h (ParWalk / ParallelGather) and the pool's lifetime in
-// draw_gather.cpp (SyncThreads), beside the sequential walk they mirror.
+// src/ext/draw_gather/gather_walk.h (ParWalk / ParGather), its driver ParallelGather and the pool's
+// lifetime (SyncThreads) in draw_gather.cpp, beside the sequential walk they mirror.
 //
 // The frame helpers of the parallel cull (THREADRESEARCH §2.3-§2.5). NOT the path
 // workers' pool (§2.4: one FIFO of millisecond jobs and a Barrier that waits for all
@@ -17,6 +17,10 @@
 //   awake     the helpers SPIN on the task ticket with a pause instruction, never a
 //             syscall, through every gather pass of the frame (pass 1 of
 //             Renderer::Draw): a hand-off costs ~1 us instead of an event's 5-30 us.
+//             P7: a spin that finds no task for kSpinMicros (50 us) sleeps on the
+//             condition variable until the next Publish (or Wake / quit); Publish
+//             notifies only when a helper sleeps. On the S25 the unbounded spin was
+//             10% of all the process's CPU samples (docs/android/PERF_P7.md §3.3).
 //   Park()    at the end of pass 1 (Scene::_extDrawPass1End, set by draw_gather.cpp):
 //             the spin is bounded by the frame.
 //
@@ -87,6 +91,7 @@ private:
     alignas(64) std::atomic<uint64_t> _ticket{0};
     alignas(64) std::atomic<int32_t>  _done{0};      // tasks finished by helpers this pass
     alignas(64) std::atomic<bool>     _awake{false};
+    alignas(64) std::atomic<int32_t>  _sleepers{0};  // P7: helpers asleep inside an awake frame
     TaskFn   _fn  = nullptr;
     void*    _ctx = nullptr;
     int32_t  _count = 0;

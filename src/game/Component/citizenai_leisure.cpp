@@ -17,36 +17,35 @@
 // B.4 W1 COMP-b: Leisure is a CitizenAIComponent member; `citizen` is the sibling
 //   CitizenComponent (its _description = CitizenDescription, IsDerivedFrom 0x1c7190; home;
 //   character->modelComponent whose transform +0x158/+0x15c/+0x160 = world pos, raw).
-//   Success epilogue writes field_0x30 = -1, statusFlags |= 4, field_0xB0 = 0 and
+//   Success epilogue writes lastWorkId = -1, statusFlags |= 4, lastErrand = None and
 //   leisureTimer = 0, then returns 1.
 //
 // GameUpdateLoop: m_game (+0xf8) = the Map (size, cells: MapCell stride 0x30),
 //   m_random (+0xd8), m_citizenList (+0xf0) = CitizenBehavior (its happiness list).
 // The two candidate sets: Component/LeisureCandidateSet.h (B.4 P2 CAI-5).
 //
-// ALREADY-REGISTERED exe sub-callees (resolved via ResolveAddr; bodies NOT duplicated):
-//   0x14009f3e0 CharacterComponent_impl_f3e0 (GridToWorld; writes Vector3, XMM1=2nd ret) [reg]
-//   0x14001a8c0 Pf_AvlRebalanceA_a8c0       (AVL retrace; (root, node))               [reg]
-//   0x140004680 FUN_140004680               (FindComponent MapComponent, type 0x1c79e0)[reg]
-//   0x140014c30 FUN_140014c30               (recursive BST free; (root, node))         [reg]
-//   0x14009c480 FUN_14009c480 / Pf_ZoneRefresh (zone refresh; (grid,?,?,int))          [reg]
-//   0x1400a00f0 FUN_1400a00f0               (cell reachability test; (grid,mask,from,to))[reg]
-//   0x1400ba6b0 PlayAnimation_Action_Ctor4  (push PlayAnimation; 5-arg)                [reg]
-//   0x140002ed0 Entity_FindComponent_Position (FindComponent; (entity,outIBP))         [reg]
-//   0x140122e20 Entity_impl_2e20            (resolve entity world pos -> Vector3)       [reg]
-//   0x140087fb0 Entity_impl_7fb0            (entity anchor cell index; (ibp,outVec?))   [reg]
-//   0x1401158d0 CitizenComponent_CheckWorkplaceValid ((citizen, &entIBP))              [reg]
-//   0x140021a30 CitizenAI_impl_1a30 (AVL/BST insert; (tree,outNode,keyIBP))            [reg]*
+// Exe sub-callees (called by name; bodies NOT duplicated):
+//   0x14009f3e0 CharacterComponent_impl_f3e0 (GridToWorld; writes Vector3, XMM1=2nd ret)
+//   0x14001a8c0 Pf_AvlRebalanceA_a8c0       (AVL retrace; (root, node))
+//   0x140004680 FUN_140004680               (FindComponent MapComponent, type 0x1c79e0)
+//   0x140014c30 FUN_140014c30               (recursive BST free; (root, node))
+//   0x14009c480 FUN_14009c480 / Pf_ZoneRefresh (zone refresh; (grid,?,?,int))
+//   0x1400a00f0 FUN_1400a00f0               (cell reachability test; (grid,mask,from,to))
+//   0x1400ba6b0 PlayAnimation_Action_Ctor4  (push PlayAnimation; 5-arg)
+//   0x140002ed0 Entity_FindComponent_Position (FindComponent; (entity,outIBP))
+//   0x140122e20 Entity_impl_2e20            (resolve entity world pos -> Vector3)
+//   0x140087fb0 Entity_impl_7fb0            (entity anchor cell index; (ibp,outVec?))
+//   0x1401158d0 CitizenComponent_CheckWorkplaceValid ((citizen, &entIBP))
+//   0x140021a30 CitizenAI_impl_1a30 (AVL/BST insert; (tree,outNode,keyIBP))            *
 //
-//   * COLLISION NOTE: 0x140021a30 is registered under the (misleading) name
-//     WorkBST_RegisterWork_1a30(uintptr_t*, void*, void*). Verified by decompile that the
-//     function AT 0x140021a30 IS CitizenAI_impl_1a30 — a key-ordered AVL insert that
-//     reads the key from *param_3 and calls Pf_AvlRebalanceA_a8c0. The 3-arg signature
-//     (tree, outNode, key) matches Leisure's use exactly. We call it via ResolveAddr.
+//   * COLLISION NOTE: 0x140021a30 carries the (misleading) name WorkBST_RegisterWork_1a30
+//     (Work/KeyBst.h). Verified by decompile that the function AT 0x140021a30 IS
+//     CitizenAI_impl_1a30 — a key-ordered AVL insert that reads the key from *param_3 and
+//     calls Pf_AvlRebalanceA_a8c0. The 3-arg signature (tree, outNode, key) matches
+//     Leisure's use exactly; Leisure calls it by that name.
 //
-// SELF-CONTAINED-BRICK type-ids (UNFILLED 0xFFFFFFFF in standalone; resolved via
-//   Object::GetTypeIdByName, scan-result derefs null-guarded). TypeNames recovered from
-//   each global's *_Register[Type] DATA writer:
+// SELF-CONTAINED-BRICK type-ids (each class's TypeId(), cached by EnsureInit). TypeNames
+//   recovered from each global's *_Register[Type] DATA writer:
 //     DWORD_1401c7190 -> "CitizenDescription"  (CitizenDescription_Register)
 //     DAT_1401c42f8   -> "HappinessDescription"(HappinessDescription_Register)
 //     DAT_1401c42c0   -> "HappinessComponent"  (HappinessComponent_RegisterType)
@@ -91,11 +90,14 @@
 #include "Action/exe_bodies.h"
 #include "Work/exe_bodies.h"
 #include "Game/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
+#include "Object/type_cache.h"   // PERF (TYPECACHE): Type() through the vptr cache
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL, docs/retail_bugs.md §36): the home-box pick
 
 namespace {
 
-// --- registered exe sub-callees ---
+// --- cached type ids and .rdata float consts ---
 
 static uint32_t s_tid_CitizenDescription   = 0;  // DWORD_1401c7190
 static uint32_t s_tid_HappinessDescription  = 0;  // DAT_1401c42f8
@@ -130,7 +132,7 @@ static inline System::Random* Rng() { return GameUpdateLoop::_singleton->m_rando
 // B6 row 240: retail calls [[slot]+0x10] with no null test (0x14010ac70 / 0x14010ac7c,
 // 0x14002fd90 / 0x14002fd9c); the tree's 0xffffffff for a null object is gone.
 static inline uint32_t VGetTypeId(const Object::Base* obj) {
-    return obj->Type();   // slot 2
+    return TypeCache::TypeOf(obj);   // slot 2 (PERF TYPECACHE: the same answer)
 }
 
 // The object an element of a scanned array holds.
@@ -265,7 +267,8 @@ static ComponentEntity** CitizenAI_State_Leisure_sub_99d0(CitizenBehavior* param
                 cost = static_cast<int>(d) + wgrid;
             }
 
-            if (cost < param_4 * 2 && (static_cast<char>(mapGrid->ValidateCell(0xe1f, param_3, destCell)) != '\0')) {
+            if (cost < param_4 * 2
+                && (static_cast<char>(mapGrid->ValidateCell(PathBits::Walk, param_3, destCell)) != '\0')) {
                 HappinessComponent* node = param_1->happinessComponents._data[idx].Get();
                 Description* prim = node->_description;
                 HappinessDescription* narrowed = Object::IsDerivedFromNullSafe(prim, s_tid_HappinessDescription)
@@ -397,7 +400,7 @@ uint64_t CitizenAIComponent::State_Leisure() {
         if (tcol < 0) tcol = 0; if (w <= tcol) tcol = w - 1;
         if (trow < 0) trow = 0; if (w <= trow) trow = w - 1;
         uint32_t uVar35 = static_cast<uint32_t>(w * trow + tcol);
-        uint8_t reach = piVar5->ValidateCell(0xe1f, uVar37, uVar35);
+        uint8_t reach = piVar5->ValidateCell(PathBits::Walk, uVar37, uVar35);
         if (static_cast<char>(reach) == '\0') goto LAB_14010a7e0;
         goto LAB_14010a83d;   // target validated
     }
@@ -408,14 +411,14 @@ LAB_14010a7e0:
     {
         // 0x14010a7e7 / 0x14010a81c MOV R9D,[RSI+0xbc]: RSI is the narrowed (or 0)
         // CitizenDescription, read with no test (B6 row 240).
-        uint32_t radius = pvVar26->_ibc;
+        uint32_t radius = pvVar26->idleRange;
         ComponentEntity* findBuf = nullptr;
         ComponentEntity** pr = CitizenAI_State_Leisure_sub_99d0(GameUpdateLoop::_singleton->m_citizenList,
                                                                 &findBuf, uVar37, static_cast<int>(radius));
         local_res20 = *pr;
         if (local_res20 == nullptr) {
             if (static_cast<int>(uVar14) >= 0) {
-                uint32_t radius2 = pvVar26->_ibc;
+                uint32_t radius2 = pvVar26->idleRange;
                 ComponentEntity* findBuf2 = nullptr;
                 ComponentEntity** pr2 = CitizenAI_State_Leisure_sub_99d0(GameUpdateLoop::_singleton->m_citizenList,
                                                                          &findBuf2, uVar14, static_cast<int>(radius2));
@@ -512,7 +515,13 @@ LAB_14010a846:
             }
         }
         // pick (rand%count)-th in-order node; its key (+0x00) is local_res20.
-        if (homeBox._count > 0) {
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the home box is keyed by pointer, so retail's Rand(count)-th in-order key is a building
+        // chosen by address. With the row on the same draw takes the pick-th key in entity-id order.
+        if (homeBox._count > 0 && Ext::Fix().stable_order) {
+            uint32_t pick = pRVar6->Rand(static_cast<uint32_t>(homeBox._count));
+            local_res20 = Ext::StableOrder::NthById(homeBox._root, pick);
+        } else if (homeBox._count > 0) {
             uint32_t pick = pRVar6->Rand(static_cast<uint32_t>(homeBox._count));
             LeisureHomeNode* node = homeBox._root; LeisureHomeNode* chosen = homeBox._root;
             while (node != nullptr) { chosen = node; node = node->left; }
@@ -550,7 +559,7 @@ LAB_14010abbc:
         Description* pvr = ScanType5(local_res20, s_tid_HappinessDescription);
         // 0x14010ac30 MOV R12D,[RCX+0x2c]: a miss leaves RCX = 0 (0x14010ac2c) and the read
         // has no test (B6 row 240).
-        iVar27 = static_cast<HappinessDescription*>(pvr)->_i2c;
+        iVar27 = static_cast<HappinessDescription*>(pvr)->_idleRange;
     }
 
 LAB_after_target:
@@ -608,16 +617,16 @@ LAB_14010ae8a:
                 if (iVar16 >= 0 && iVar16 < w && iVar13 >= 0 && iVar13 < w) {
                     int cellIdx = w * iVar13 + cc + (iVar30 - iVar27);
                     int64_t lv = static_cast<int64_t>(cellIdx);
-                    if (piVar5->cells.GetData()[lv].terrainType < 3) {
+                    if (piVar5->cells.GetData()[lv].terrainType < PathType::Occasional) {   // a road or Normal
                         piVar5->FillZones();   // 0x14009c480 (RCX only)
                         MapCell* arrBase = piVar5->cells.GetData();
-                        uint32_t mNew = 1u << (arrBase[lv].terrainType & 0x1f);
-                        uint32_t mSrc = 1u << (arrBase[local_a8].terrainType & 0x1f);
+                        uint32_t mNew = 1u << (static_cast<uint8_t>(arrBase[lv].terrainType) & 0x1f);
+                        uint32_t mSrc = 1u << (static_cast<uint8_t>(arrBase[local_a8].terrainType) & 0x1f);
                         uint32_t both = mSrc | mNew;
-                        uint32_t mask = both | 0xe1f;
+                        uint32_t mask = both | Bits(PathBits::Walk);
                         bool match = false;
                         if ((mask & mSrc) != 0 && (mask & mNew) != 0) {
-                            if ((both & 0x1e0) != 0) match = true;
+                            if ((both & Bits(PathBits::Zoneless)) != 0) match = true;
                             else {
                                 short z0 = arrBase[local_a8].zone;
                                 short z1 = arrBase[lv].zone;
@@ -718,9 +727,9 @@ LAB_14010ae8a:
                                        fVar39t * kAgeMult + kAnimTimeBase,
                                        static_cast<uint32_t>(static_cast<unsigned char>(cVar12)));
 
-            citizen->field_0x30 = -1;
-            citizen->statusFlags |= 4;
-            citizen->field_0xB0 = 0;
+            citizen->lastWorkId = -1;
+            citizen->statusFlags |= Bits(CitizenStatus::TaskDone);
+            citizen->lastErrand = CitizenErrand::None;
             leisureTimer._ticks = 0;
             uVar41 = 1;
         }

@@ -72,3 +72,11 @@ UNIT_TEST(ext_free_camera_clip_planes_and_clearance) {
     CHECK(FC::LiftEye(5.0f, 1.0f) == 5.0f);
     CHECK(std::fabs(FC::LiftEye(1.0f, 1.0f) - (1.0f + FC::kEyeClearance)) < 1e-6f);
 }
+
+UNIT_TEST(ext_free_camera_held_zoom_and_far_plane_floor) {
+    CHECK(std::fabs(FC::HeldZoom(40.0f, 5.0f) - 40.0f * FC::kZoomInFactor) < 1e-3f);   // one retail step = one notch
+    CHECK(std::fabs(FC::HeldZoom(FC::HeldZoom(40.0f, 2.5f), -2.5f) - 40.0f) < 1e-3f);
+    CHECK(FC::HeldZoom(2.0f, 1000.0f) == FC::kMinDistance);
+    CHECK(FC::FarPlane(-1.0f, 2000.0f) == 2000.0f);                     // better_camera's far plane is kept
+    CHECK(FC::FarPlane(-70.0f, 2000.0f) == 2000.0f);
+}

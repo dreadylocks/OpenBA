@@ -26,6 +26,7 @@
 #include "collection/Collection.h"
 
 class Toolbar;   // Game/Toolbar.h
+class CitizenBehavior;   // Entity/CitizenBehavior.h
 namespace UI { class RadioElement; class Element; }
 
 class ToolbarDialog final : public UI::DialogInstance {
@@ -42,7 +43,7 @@ public:
     void OnClosed() override;                                      // [5] 0x1400b97b0
     void OnUpdateLayout() override;                                // [6] 0x1400b8d40
     void OnElementEvent(Object::InternalPtr<UI::Element>* element,
-                        int32_t a, int32_t b, int32_t c,
+                        UI::EventId a, int32_t b, int32_t c,
                         int32_t d, int32_t e, void* userData) override;  // [8] 0x1400b92a0
 
     // FUN_1400b9730: close the open sub-toolbar dialog and reset the radio. Not a
@@ -80,4 +81,8 @@ static_assert(offsetof(ToolbarDialog, currentSpeedIndex) == 0xF4, "ToolbarDialog
 static_assert(offsetof(ToolbarDialog, speedValues) == 0xF8, "ToolbarDialog +0xf8");
 static_assert(sizeof(ToolbarDialog) == 0x108, "ToolbarDialog is 0x108 (create 0x140021710)");
 static_assert(alignof(ToolbarDialog) == 8, "ToolbarDialog is qword-aligned");
+
+// How many entities the town has built from `tmpl` (a toolbar item's template): the count the toolbar's own
+// buttons test against a ToolbarDescription's limit. 0 for a template the town has none of.
+int32_t Toolbar_BuiltCount(const CitizenBehavior* town, const void* tmpl);
 

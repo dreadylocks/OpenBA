@@ -27,17 +27,15 @@
 // is asserted for the first time so that the tree's `memcpy` / `memset` /
 // `reinterpret_cast` traffic over these 0x2168 bytes stays well defined.
 // `Math::Matrix` and `Math::Vector4` are NOT trivially default-constructible
-// (their retail default constructors zero the storage, Math.h:218/175), so
+// (their retail default constructors zero the storage, Math.h:234/183), so
 // `Context` is not either — which is fine and is asserted the other way: see
 // "NO REAL CONSTRUCTOR" below.
 //
 // `RtVideo::Context`, `RtVideo::Viewport` and `RtVideo::ConstantBufferOpaque`
-// are now ALIASES for the real classes, at the bottom of this file. Nine files
-// outside block D1's set spell `RtVideo::Context` (src/engine/engine/loops.cpp,
-// graphics/wave21_lane_gfxbody.cpp, graphics/wave27_lane_gfxbig.cpp,
-// save/saveload_draw.cpp, ui/spritecontext.cpp, ui/spritecontext_flush.cpp,
-// ui/userinterface_draw.cpp, video/video_program.cpp) and they are untouched —
-// one definition, an alias, and no duplicate layout (B4b-1).
+// are ALIASES for the real classes, at the bottom of this file. Two files use
+// `RtVideo::Context` through a `using` (src/engine/graphics/wave21_lane_gfxbody.cpp,
+// src/engine/save/saveload_draw.cpp) — one definition, an alias, and no
+// duplicate layout (B4b-1).
 //
 // NOTHING HOLDS `Video::Context` BY VALUE — CHECKED, NOT ASSUMED
 // ---------------------------------------------------------------------------
@@ -47,9 +45,8 @@
 // `standalone/`." Repeated this pass over `code/`, `engine/`, `standalone/`,
 // `src/engine/`, `src/engine/`, `src/render/dx11/` and `tests/`, for a by-value member,
 // local, array or parameter and for every `sizeof(Context)` / `kContextSize`
-// site: **no by-value holder exists.** Every `kContextSize` use is a raw
-// `uint8_t[]` scratch subject inside `src/engine/video/context_bind.cpp`'s own
-// probe. So `Context` needs neither a protected `= default` constructor nor a
+// site: **no by-value holder exists.** `kContextSize` has no use beyond its own
+// definition. So `Context` needs neither a protected `= default` constructor nor a
 // `friend` holder (B4b-3 / RULE B5-4 do not fire), and it is CONCRETE with no
 // constructor at all.
 //
@@ -62,9 +59,9 @@
 // (`Engine::MainLoop::CreateVideoContext`, 0x1800dd500) and its first act is to
 // write `_device`; it builds seven `ConstantBuffer`s in line, four sub-objects
 // through four different class `operator new`s, and two default ImageBuffers. It
-// stays a registered ctor DOOR (`RtVideo_Context_Ctor`,
-// src/engine/video/context_ctor.cpp), and so do `??1` (the destructor,
-// `RtVideo_Context_Dtor` in context_lifecycle.cpp), the two `??2` and the `??3`.
+// is the free function `RtVideo_Context_Ctor` (src/engine/video/context_ctor.cpp);
+// `??1` is `RtVideo_Context_Dtor` and `??3` is `Video_Context_OperatorDelete`, both
+// in context_lifecycle.cpp, and the two `??2` are not ported.
 // A user-provided constructor, destructor, copy constructor or copy assignment
 // here would also destroy `std::is_trivially_copyable<Context>`, which the whole
 // of `src/engine/video/` and `src/render/dx11/` relies on.
@@ -184,17 +181,14 @@
 //
 // Wave 9 lane CTX read `?BindResources@Context@Video@@` (0x1800ef060) — the one
 // function that consumes the whole mask — and that is where 0x100, 0x2000 and
-// 0x8000 above come from, along with one correction that is NOT applied to the
-// enum name: bit 0x1000 uploads +0x3f8 length 0x20 (`_inverseScale` and
-// `_color`) into the buffer at +0x1fc0, which this header calls
-// `_instanceConstants`. `kDirtyMaterialConstants` is therefore a MISLEADING
-// name for 0x1000 — the material constants are 0x8000 — and it is left alone
-// only because `src/engine/ui/userinterface_draw.cpp:261` spells it. Renaming
-// it is owed to the caller pass.
+// 0x8000 above come from, along with one correction: bit 0x1000 uploads +0x3f8
+// length 0x20 (`_inverseScale` and `_color`) into the buffer at +0x1fc0, which
+// this header calls `_instanceConstants`. It is kDirtyInstanceConstants (it was
+// once misnamed kDirtyMaterialConstants); kDirtyMaterialConstants is 0x8000.
 //
 // BindResources also settles what +0x20 and +0x24 are for: its transform arm
 // fires on `(dirty & 0x4000) || (int32)+0x20 > 0 || (int32)+0x24 > 0`, and its
-// final clear is a QWORD store over BOTH. So `_unknown0024` is a live counter
+// final clear is a QWORD store over BOTH. So `_boneCount` is a live counter
 // with the same sign convention as `_transformCount`, not padding.
 // ============================================================================
 
@@ -204,6 +198,7 @@
 
 #include "../math/Math.h"
 #include "ConstantBuffer.h"
+#include "ClearFlags.h"       // Video::ClearFlags (Clear's first argument)
 // ENDGAME B.3.5 block D2, RULE B5-2.3: the real `Video::RenderBuffer`, which
 // `RtVideo::RenderBufferPrefix` below is now an alias of rather than a third view.
 #include "Device.h"
@@ -215,9 +210,7 @@ namespace Video {
 // `VertexBuffer` are D2's; `ImageBuffer` and `RenderState` are C's;
 // `VertexLayout`, `VertexProgram`, `PixelProgram`, `VideoProgram` are B's;
 // `ContextData` is block A's, in CompanionData.h), so this header declares and
-// never defines them, and every FIELD stays `void*` — nine files outside this
-// block cast those fields to their own partial views and a typed field would
-// break every one of those casts.
+// never defines them; the pointer FIELDS below are typed with them.
 class ContextData;
 class Device;
 class ImageBuffer;
@@ -240,7 +233,7 @@ class VideoProgram;
 // `MOV [RCX+4],R8D` (y), `MOV [RCX+8],R9D` (width), `MOV [RCX+0xc],[RSP+0x28]`
 // (height) — so the argument order really is (x, y, width, height).
 //
-// TRIVIALITY IS THE CONSTRAINT, AND IT IS WHY THE CONSTRUCTORS STAY DOORS
+// TRIVIALITY IS THE CONSTRAINT, AND IT IS WHY THE CONSTRUCTORS ARE NOT DECLARED
 // (RULE B5-4). `Video::Context` holds two Viewports BY VALUE and has no real
 // constructor, so `Viewport` must stay trivially copyable AND trivially
 // default-constructible. Retail exports both constructors, and the default one
@@ -249,7 +242,7 @@ class VideoProgram;
 // either a user-provided zeroing body (which makes `Context` non-trivially
 // default-constructible, i.e. gives `Context` a constructor B4b-2 forbids) or
 // `= default` (which is a DIVERGENCE: retail zeroes, a trivial default ctor
-// does not). Neither is acceptable, so both constructors stay registered DOORS
+// does not). Neither is acceptable, so neither constructor is declared
 // and this class stays an aggregate — exactly the B4b-2 posture `Context`
 // itself takes, for the same reason.
 //
@@ -296,15 +289,13 @@ static_assert(offsetof(Viewport, height) == 0x0c, "Viewport::height");
 class Context {
 public:
     // ---- ported: the state mutators ------------------------------------
-    // Bodies in src/engine/video/context.cpp; each registered door there is a
-    // one-line QUALIFIED non-virtual delegation onto the member.
+    // Bodies in src/engine/video/context.cpp, except SetVertexBuffer (context_bind.cpp),
+    // SetDefaultRenderBuffer (context_ctor.cpp), SetLight (batchc_context_setlight.cpp)
+    // and ClearResources (context_lifecycle.cpp).
     //
-    // Where retail's parameter is a class pointer whose class is another
-    // block's, the parameter stays `const void*` and the real type is in the
-    // comment: the FIELD is `void*` (see the forward-declaration note above),
-    // and a typed parameter would only move the cast from the door into the
-    // body. Where the parameter's class is real TODAY — `Math::Matrix`,
-    // `Math::Vector4`, `Viewport` — it is spelled.
+    // Where retail's parameter is a class pointer, the parameter is spelled with
+    // that class (`ImageBuffer`, `VertexBuffer`, `RenderBuffer`), as are
+    // `Math::Matrix`, `Math::Vector4` and `Viewport`.
     void SetColor(const Math::Vector4& color);                     // 0x18001a8e0
     void SetInverseScale(float x, float y, float z, float w);      // 0x18001a880
     void SetTime(float time);                                      // 0x18001a330
@@ -339,9 +330,8 @@ public:
 
     // ---- ported: the two private bind halves the frame loop drives -----
     // Bodies in src/engine/video/context_bind.cpp. `AEAA` in the mangled name:
-    // both are PRIVATE in retail, and a `QEAA` guess resolves NULL in silence
-    // (reference_resolveexport_phantom_names.md). Public here because the two
-    // registered doors and the `src/render/dx11/` backend reach them from outside.
+    // both are PRIVATE in retail. Public here because the backends
+    // (src/render/dx11/, src/render/vulkan/, src/render/metal/) call them from outside.
     void BindResources();                                          // 0x1800ef060
     void BindTextures();                                           // 0x1800ef330
 
@@ -353,12 +343,22 @@ public:
     // ---- ported: the nine backend forwarders ---------------------------
     // Each is a three-instruction tail call through the `ContextData` vtable at
     // the byte offset in the `kSlot*` enum below. Bodies in context.cpp.
-    void Clear(uint32_t flags, uint32_t color, float depth, int32_t stencil);  // 0x1800f23f0
+    void Clear(ClearFlags flags, uint32_t color, float depth, int32_t stencil);  // 0x1800f23f0
     void DrawIndexed(int32_t primitiveType, int32_t a, int32_t b,
                      int32_t c, int32_t d, int32_t e);             // 0x1800f2410
     int32_t GetMaxDynamicInstances(int32_t a, int32_t b, int32_t c) const;     // 0x1800f21d0
     bool BeginVertices(int32_t count, int32_t stride);              // 0x1800f21b0
     void EndVertices(int32_t primitiveType);                       // 0x1800f2190
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SMOOTHREPLAY.md section 3): null by default and in
+    // the faithful profile. While set, BeginVertices calls `begin` after a begin that succeeded (the
+    // cursor is at the stream's first vertex) and EndVertices calls `end` before it submits (the cursor
+    // is past the last one): ext.render_pipe copies the tool's overlay vertices for its replayed frames.
+    // Set and cleared on the drawing thread around Tool::Draw only.
+    struct ExtVertexTap {
+        void (*begin)(Context& context);
+        void (*end)(Context& context, int32_t primitiveType);
+    };
+    static const ExtVertexTap* _extVertexTap;
     bool BeginIndexedVertices(int32_t a, int32_t b, int32_t c);     // 0x1800f2170
     void EndIndexedVertices(int32_t primitiveType);                // 0x1800f2150
     bool BeginInstancedIndexedVertices(int32_t a, int32_t b,
@@ -370,8 +370,7 @@ public:
     // the eight constructors / destructor / `operator new` / `operator delete`
     // spellings in the comment that follows. Declared and left undefined so no
     // later block has to edit this header (BLOCK_BRIEF "the shape"); nothing in
-    // the tree calls any of them as a member, and the rows exist today only in
-    // `standalone/rt_export_addrs.inc`.
+    // the tree calls any of them as a member.
     void AddIndex(uint16_t index);                                 // 0x18001adc0 — not ported
     void AddIndices(int32_t count, const uint16_t* indices);       // 0x18001ade0 — not ported
     bool BeginCommands();                                          // 0x1800f2340 — not ported
@@ -380,8 +379,8 @@ public:
     void ForceRenderStateDirty(uint32_t bits);                     // 0x180019eb0 — not ported
     // The seven private one-line bind thunks `BindResources` dispatches
     // through. Each is `MOV RCX,[RCX+0x2160] / MOV RAX,[RCX] / JMP [RAX+off]`,
-    // and the offsets are the `kSlotBind*` values context_bind.cpp already
-    // uses; the ported `BindResources` reaches the backend directly, exactly as
+    // and the slots are the `ContextData` virtuals context_bind.cpp calls by
+    // name; the ported `BindResources` reaches the backend directly, exactly as
     // retail does, rather than through these.
     void BindRenderBuffer();                                       // 0x1800f2280 — not ported (AEAA)
     void BindViewport();                                           // 0x1800f2300 — not ported (AEAA)
@@ -422,10 +421,7 @@ public:
     // return pointer BEFORE `this`, retail passes `this` first, so a VIRTUAL
     // that retail returns by value must be declared `T* M(T* ret, args…)` in
     // retail order. This one is NON-virtual, so the by-value declaration is
-    // allowed — but only for C++ callers. **The day a door is written for it,
-    // that door must keep the explicit `(this, ret)` signature and
-    // placement-new the member's prvalue into the caller's slot.** There is no
-    // door today: the member is unported and nothing in the tree calls it.
+    // allowed. The member is unported and nothing in the tree calls it.
     Viewport GetViewport() const;                                  // 0x18001a0c0 — not ported
     void SetScissor(const Viewport& vp);                           // 0x18001a0f0 — not ported
     void SetIndexBuffer(const void* ib, int32_t offset);           // 0x180019fb0 — not ported
@@ -442,8 +438,8 @@ public:
     // NOT DECLARED, DELIBERATELY — the eight lifecycle spellings. Declaring any
     // of them would make this class non-trivially-copyable (and the
     // constructors non-trivially-default-constructible), which is the property
-    // the whole of src/engine/video/ and src/render/dx11/ relies on; and B4b-2 keeps
-    // them as registered DOORS anyway. Recorded here so the census can see that
+    // the whole of src/engine/video/ and src/render/dx11/ relies on; the ported
+    // ones are free functions instead. Recorded here so the census can see that
     // all 85 exports were read, not 77:
     //   ??0Context@Video@@QEAA@AEBV01@@Z                    0x180018560  copy ctor, unported
     //   ??0Context@Video@@QEAA@PEAVDevice@1@@Z              0x1800f1280  1-arg ctor, unported
@@ -457,19 +453,19 @@ public:
     //   ??4Context@Video@@QEAAAEAV01@AEBV01@@Z              0x180018f90  operator=, unported
 
     // ---- the 0x2168 bytes ----------------------------------------------
-    // Public for the same reason `Object::External`'s are: the registered doors,
-    // the probes and nine files outside this block read and write them by name.
+    // Public for the same reason `Object::External`'s are: the render backends and
+    // the engine code outside this class read and write them by name.
     // B.4 (R-VIDEO), H4: the pointer members carry the classes the setters'
     // and getters' mangled names give them (see the member declarations above).
     Device*  _device;                                   // 0x0000
     int32_t  _frameIndex;                               // 0x0008
     int32_t  _shaderDetail;                             // 0x000c
     uint32_t _dirty;                                    // 0x0010
-    uint32_t _unknown0014;                              // 0x0014
+    uint32_t _unreadDirtyCompanion;                              // 0x0014
     uint32_t _imageBufferDirty;                         // 0x0018
     uint32_t _vertexBufferDirty;                        // 0x001c
     int32_t  _transformCount;                           // 0x0020
-    int32_t  _unknown0024;                              // 0x0024
+    int32_t  _boneCount;                              // 0x0024
     // Retail: const RenderBuffer*, const ImageBuffer*[16] (the setters'
     // mangled names, `PEBVRenderBuffer@2@` / `PEBVImageBuffer@2@`).
     const RenderBuffer* _renderBuffer;                  // 0x0028
@@ -482,7 +478,7 @@ public:
     // QEAAXPEBVIndexBuffer@2@H@Z` (0x180019fb0) stores here.
     const IndexBuffer* _indexBuffer;                    // 0x01b8
     int32_t  _indexOffset;                              // 0x01c0
-    int32_t  _unknown01c4;                              // 0x01c4
+    int32_t  _pad01c4;                              // 0x01c4
     const RenderState* _renderState;                    // 0x01c8
     Viewport _viewport;                                 // 0x01d0
     Viewport _scissor;                                  // 0x01e0
@@ -520,7 +516,7 @@ public:
     Math::Matrix   _viewProjection;                     // 0x0328
     Math::Matrix   _inverseView;                        // 0x0368
     Math::Vector4  _cameraPosition;                     // 0x03a8
-    Math::Vector4  _unknown03b8;                        // 0x03b8
+    Math::Vector4  _userPosition;                        // 0x03b8
     Math::Vector4  _time;                               // 0x03c8
     Math::Vector4  _fogParams;                          // 0x03d8
     Math::Vector4  _fogColor;                           // 0x03e8
@@ -538,8 +534,8 @@ public:
     // 0x1dd8 .. 0x1f77, one 0x1a0-byte block `?Reset@` clears in a single
     // memset and `BindResources` uploads as one source. `?SetLight@`
     // (0x18001a950) writes its first 0x60 bytes; B.4 (R-VIDEO) names them as
-    // SetLight's stores do (batchc_context_setlight.cpp's banner). The rest is
-    // never written by a ported body and stays bytes.
+    // SetLight's stores do (batchc_context_setlight.cpp's banner). The shadow
+    // matrix at +0xa0 is written by WriteShadowMatrix; the rest stays bytes.
     struct LightStaging {
         uint32_t colour[4];        // +0x00  copied as dwords, never float arithmetic
         uint32_t position[4];      // +0x10  likewise
@@ -549,7 +545,7 @@ public:
         float    farPlane;         // +0x40
         float    negNearPlane;     // +0x44  -nearPlane, by sign-mask XOR
         float    invRange;         // +0x48  1.0f / (far - near)
-        float    zero4c;           // +0x4c
+        float    depthRangeW;           // +0x4c
         float    shadow[4];        // +0x50  1.0f / shadowResolution, 0, 0, 0
         uint8_t  _unwritten60[0x40];   // +0x60
         // +0xa0 (Context+0x1e78): the shadow matrix the Graphics lights'
@@ -567,9 +563,9 @@ public:
 
     uint8_t* _dynamicVertexCursor;                      // 0x20e0
     int32_t  _dynamicVertexStride;                      // 0x20e8
-    int32_t  _unknown20ec;                              // 0x20ec
-    // The dynamic INDEX cursor: the backend (dx11 contextdata.cpp
-    // kDynIndexCursor) maps it, the geometry writers store 16-bit indices
+    int32_t  _pad20ec;                              // 0x20ec
+    // The dynamic INDEX cursor: the backend (dx11 contextdata.cpp's
+    // ContextData::BeginInstancedIndexedVertices) maps it, the geometry writers store 16-bit indices
     // through it and step it (wave27_lane_gfxpart.cpp: `ADD R14W,4`, word
     // stores).
     uint16_t* _dynamicIndexCursor;                      // 0x20f0
@@ -582,15 +578,15 @@ public:
     //                           through its `int&` out-parameter
     //   0x2104 / 0x2124  int32  vertex count (BeginVertices) / index count
     //   0x2108 / 0x2128  void*  a copy of the Lock result (the mapped base)
-    int32_t  _unknown2100;                              // 0x2100
-    int32_t  _unknown2104;                              // 0x2104
-    void*    _unknown2108;                              // 0x2108
+    int32_t  _dynamicVertexOffset;                              // 0x2100
+    int32_t  _dynamicVertexCount;                              // 0x2104
+    void*    _dynamicVertexBase;                              // 0x2108
     int32_t  _instanceCount;                            // 0x2110
-    int32_t  _unknown2114;                              // 0x2114
+    int32_t  _pad2114;                              // 0x2114
     IndexBuffer* _dynamicIndexBuffer;                   // 0x2118
-    int32_t  _unknown2120;                              // 0x2120
-    int32_t  _unknown2124;                              // 0x2124
-    void*    _unknown2128;                              // 0x2128
+    int32_t  _dynamicIndexOffset;                              // 0x2120
+    int32_t  _dynamicIndexCount;                              // 0x2124
+    void*    _dynamicIndexBase;                              // 0x2128
     VertexBuffer* _dynamicInstanceBuffer;               // 0x2130
     RenderBuffer* _defaultRenderBuffer;                 // 0x2138
     ImageBuffer*  _defaultColorImage;                   // 0x2140
@@ -611,7 +607,7 @@ static_assert(offsetof(Context, _dirty)                 == 0x0010, "Context::_di
 static_assert(offsetof(Context, _imageBufferDirty)      == 0x0018, "Context::_imageBufferDirty");
 static_assert(offsetof(Context, _vertexBufferDirty)     == 0x001c, "Context::_vertexBufferDirty");
 static_assert(offsetof(Context, _transformCount)        == 0x0020, "Context::_transformCount");
-static_assert(offsetof(Context, _unknown0024)           == 0x0024, "Context::_unknown0024 (BindResources' second counter)");
+static_assert(offsetof(Context, _boneCount)           == 0x0024, "Context::_boneCount (BindResources' second counter)");
 static_assert(offsetof(Context, _renderBuffer)          == 0x0028, "Context::_renderBuffer");
 static_assert(offsetof(Context, _imageBuffers)          == 0x0030, "Context::_imageBuffers");
 static_assert(offsetof(Context, _dynamicIndexCursor)    == 0x20f0, "Context::_dynamicIndexCursor");
@@ -653,7 +649,7 @@ static_assert(offsetof(Context::LightStaging, attenuationDot) == 0x3c, "LightSta
 static_assert(offsetof(Context::LightStaging, farPlane)       == 0x40, "LightStaging::farPlane");
 static_assert(offsetof(Context::LightStaging, negNearPlane)   == 0x44, "LightStaging::negNearPlane");
 static_assert(offsetof(Context::LightStaging, invRange)       == 0x48, "LightStaging::invRange");
-static_assert(offsetof(Context::LightStaging, zero4c)         == 0x4c, "LightStaging::zero4c");
+static_assert(offsetof(Context::LightStaging, depthRangeW)         == 0x4c, "LightStaging::depthRangeW");
 static_assert(offsetof(Context::LightStaging, shadow)         == 0x50, "LightStaging::shadow");
 static_assert(offsetof(Context::LightStaging, _unwritten60)   == 0x60, "LightStaging +0x60");
 static_assert(offsetof(Context::LightStaging, shadowMatrix)   == 0xa0, "LightStaging::shadowMatrix (Context+0x1e78)");
@@ -680,22 +676,21 @@ static_assert(offsetof(Context, _contextData)           == 0x2160, "Context::_co
 
 // The allocation size in Engine::MainLoop::CreateVideoContext (0x1800dd500).
 static_assert(sizeof(Context) == 0x2168, "sizeof(Video::Context) == 0x2168");
-static_assert(offsetof(Context, _unknown0014) == 0x14, "Context::_unknown0014");
-static_assert(offsetof(Context, _unknown01c4) == 0x1C4, "Context::_unknown01c4");
-static_assert(offsetof(Context, _unknown03b8) == 0x3B8, "Context::_unknown03b8");
-static_assert(offsetof(Context, _unknown20ec) == 0x20EC, "Context::_unknown20ec");
-static_assert(offsetof(Context, _unknown2100) == 0x2100, "Context::_unknown2100");
-static_assert(offsetof(Context, _unknown2104) == 0x2104, "Context::_unknown2104");
-static_assert(offsetof(Context, _unknown2108) == 0x2108, "Context::_unknown2108");
-static_assert(offsetof(Context, _unknown2114) == 0x2114, "Context::_unknown2114");
-static_assert(offsetof(Context, _unknown2120) == 0x2120, "Context::_unknown2120");
-static_assert(offsetof(Context, _unknown2124) == 0x2124, "Context::_unknown2124");
-static_assert(offsetof(Context, _unknown2128) == 0x2128, "Context::_unknown2128");
+static_assert(offsetof(Context, _unreadDirtyCompanion) == 0x14, "Context::_unreadDirtyCompanion");
+static_assert(offsetof(Context, _pad01c4) == 0x1C4, "Context::_pad01c4");
+static_assert(offsetof(Context, _userPosition) == 0x3B8, "Context::_userPosition");
+static_assert(offsetof(Context, _pad20ec) == 0x20EC, "Context::_pad20ec");
+static_assert(offsetof(Context, _dynamicVertexOffset) == 0x2100, "Context::_dynamicVertexOffset");
+static_assert(offsetof(Context, _dynamicVertexCount) == 0x2104, "Context::_dynamicVertexCount");
+static_assert(offsetof(Context, _dynamicVertexBase) == 0x2108, "Context::_dynamicVertexBase");
+static_assert(offsetof(Context, _pad2114) == 0x2114, "Context::_pad2114");
+static_assert(offsetof(Context, _dynamicIndexOffset) == 0x2120, "Context::_dynamicIndexOffset");
+static_assert(offsetof(Context, _dynamicIndexCount) == 0x2124, "Context::_dynamicIndexCount");
+static_assert(offsetof(Context, _dynamicIndexBase) == 0x2128, "Context::_dynamicIndexBase");
 static_assert(alignof(Context) == 8, "Video::Context is qword-aligned (MemAlloc's align 8)");
 
 // The property that makes the 0x2168-byte block a flat block: nine files read
-// and write it through `memcpy`, `memset` and `reinterpret_cast`, and
-// context_bind.cpp's probe compares every one of the 0x2168 bytes.
+// and write it through `memcpy`, `memset` and `reinterpret_cast`.
 static_assert(std::is_trivially_copyable<Context>::value,
               "Video::Context must stay trivially copyable: no user-provided "
               "ctor, dtor, copy ctor or copy assignment (B4b-2 keeps all four "
@@ -710,9 +705,9 @@ static_assert(std::is_standard_layout<Context>::value,
 // The `RtVideo` compatibility layer — ALIASES, not a second layout (B4b-1)
 // ============================================================================
 // `Video::Context`, `Video::Viewport` and `Video::ConstantBuffer` now own the
-// retail names. These aliases keep the pre-B.3.5 spellings working so the nine
-// files outside block D1's set that use them are untouched; they die with the
-// caller pass. There is exactly ONE definition of each layout.
+// retail names. These aliases keep the pre-B.3.5 spellings working for the two
+// files that still spell `RtVideo::Context` / `RtVideo::Viewport`. There is
+// exactly ONE definition of each layout.
 namespace RtVideo {
 
 using Context              = ::Video::Context;
@@ -753,9 +748,6 @@ using Vector4Raw = ::Math::Vector4;
 // b35-D1 was already merged and adding this include there would have
 // manufactured a merge-order dependency.
 //
-// STILL OPEN, both handed to the closing pass: two more duplicates of
-// `Video::Viewport` itself, at src/engine/ui/clipregionelement.cpp:73
-// (`struct Viewport { int32_t x, y, w, h; }`) and src/render/dx11/contextdata.cpp:425.
 // ----------------------------------------------------------------------------
 using RenderBufferPrefix = ::Video::RenderBuffer;
 static_assert(offsetof(RenderBufferPrefix, width)  == 0x10, "RenderBuffer::width");
@@ -770,9 +762,13 @@ constexpr int kTransformSlots  = 52;
 // and Reset both walk exactly 0x10 iterations over each array.
 constexpr int kImageBufferSlots  = 16;
 constexpr int kVertexBufferSlots = 16;
+// Context::_imageBufferDirty (+0x18) is one bit per texture slot: every slot dirty.
+constexpr uint32_t kAllImageBufferSlotsDirty = 0xffffu;   // (1u << kImageBufferSlots) - 1
 
 // ---- Dirty-mask bits (named by their setters; see the banner) ---------------
-enum : uint32_t {
+// Context::_dirty (+0x10): what BindResources (0x1800ef060) must re-bind or re-upload.
+// Unscoped so `ctx->_dirty |= RtVideo::kDirtyX` stays an integer expression.
+enum ContextDirty : uint32_t {
     kDirtyRenderBuffer      = 0x00000001u,
     kDirtyImageBuffers      = 0x00000002u,
     kDirtyVertexLayout      = 0x00000004u,
@@ -785,16 +781,15 @@ enum : uint32_t {
     kDirtyViewport          = 0x00000200u,
     kDirtyScissor           = 0x00000400u,
     kDirtyGlobalConstants   = 0x00000800u,
-    // MISNAMED — this bit feeds the INSTANCE constants at +0x1fc0; the material
-    // constants are 0x8000. See the banner; one caller outside this block
-    // spells it, so the rename is owed to the caller pass.
-    kDirtyMaterialConstants = 0x00001000u,
+    // The INSTANCE constants: BindResources uploads +0x3f8 length 0x20
+    // (`_inverseScale` and `_color`) into the buffer at +0x1fc0 (context_bind.cpp).
+    // Formerly misnamed kDirtyMaterialConstants; see the banner.
+    kDirtyInstanceConstants = 0x00001000u,
     kDirtyLightConstants    = 0x00002000u,
     kDirtyTransformConstants= 0x00004000u,
-    // 0x00008000 is the REAL material-constant bit (the buffer at +0x298). It is
-    // deliberately NOT given a name here: the name it should have is taken by
-    // 0x1000 above, and inventing a second spelling would make the two
-    // indistinguishable at a call site. context_bind.cpp uses the literal.
+    // The REAL material constants: the buffer at +0x298 (staging +0x208),
+    // BindResources' upload {0x08000, &_materialConstants}.
+    kDirtyMaterialConstants = 0x00008000u,
     kDirtyPixelConstants    = 0x00010000u,
     // The literal Reset (0x1800f1e50) stores into +0x10 before it starts
     // re-dirtying individual bindings. Bits 9..16 inclusive.
@@ -828,11 +823,10 @@ enum : unsigned {
 
 }  // namespace RtVideo
 
-// ==== B3R W0-P0c: Runtime bodies reached by retail address ====
-// ENDGAME B.3R (B3R_RULES R5): each body below is registered at the retail
-// address in its trailing comment and read through the registry today. It is
-// declared here, copied from its definition (linkage, namespace, types), so the
-// reader can call it by name. Nothing calls it through this declaration yet.
+// ==== B3R W0-P0c: Runtime bodies called by name ====
+// Each body below is declared here, copied from its definition (linkage,
+// namespace, types), so a caller can call it by name; the trailing comment is
+// its retail address.
 
 // ---- video/context_lifecycle.cpp
 extern "C" void RtVideo_Context_Dtor(Video::Context* self);  // 0x1800f16e0

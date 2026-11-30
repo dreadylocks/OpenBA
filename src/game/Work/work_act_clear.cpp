@@ -20,7 +20,7 @@
 //     PerformWork / AnimateNaturalResource block (that belongs to the c1eb0 sibling).
 //   * the list "append" is INLINED in the disasm for every action except the first
 //     two (CompleteTask + the first ShowTool), which use FUN_1400c54e0. We mirror
-//     the inlined append faithfully via WA_AppendInline (same list-growth logic the
+//     the inlined append faithfully via WAC_AppendInline (same list-growth logic the
 //     out-of-line FUN_1400c54e0 / FUN_1400032e0 perform on character+0x48..+0x60).
 //
 // Instruction-faithful: do NOT "improve" behavior. Every offset / constant below
@@ -51,18 +51,18 @@
 // ============================================================
 // Sub-callees, called by name (B3R)
 // ============================================================
-// Every exe sub-callee is one of our own bodies (Action/, Work/ exe_bodies.h):
-//   0x1400c29a0 Entity_impl_29a0 (heading, XMM0)    ActChild_Entity29a0_c29a0
+// Every exe sub-callee is one of our own bodies (Action/, Entity/ headers):
+//   0x1400c29a0 Entity_impl_29a0 (heading, XMM0)    HeadingToward
 //               (disasm 0x1400c1586: RCX=param_5 worldPos, RDX=&local_res8 entity inner)
-//   0x1400c5400 TaskListCleanup                     WorkBase_TaskListCleanup_c5400
-//   0x1400c54e0 TaskListAppend                      Pf_ActStackPush_54e0
-//   0x1400c3470 Work-target detach                  ActHunt_NotifyEntityChanged_c3470
-//   0x1400012d0 Entity_FindComponent_Family         ActMv_FindComponentFamily_12d0
-//   0x1400cb1d0 SendComponentMessage copy-ctor      Pf_SendComponentMessageCopyCtor_b1d0
-//   0x1400c5da0 CompleteTask copy-ctor              Pf_CompleteTaskCopyCtor_5da0
-//   0x140042890 ShowTool ctor (R8D=toolType)        ActChild_ShowToolCtor_42890
-//   0x1400c9720 PerformWork_Action_Ctor7            Pf_PerformWorkCtor7_9720
-//   0x1400c9170 MoveTo ctor                         Pf_MoveToCtor_9170
+//   0x1400c5400 TaskListCleanup                     ActionStack::Clear
+//   0x1400c54e0 TaskListAppend                      ActionStackPush
+//   0x1400c3470 Work-target detach                  ComponentEntity::RefreshEntityFlags
+//   0x1400012d0 Entity_FindComponent_Family         ComponentEntity::FindComponent<CharacterComponent>
+//   0x1400cb1d0 SendComponentMessage copy-ctor      SendComponentMessage::SendComponentMessage
+//   0x1400c5da0 CompleteTask copy-ctor              CompleteTask::CompleteTask
+//   0x140042890 ShowTool ctor (R8D=toolType)        ShowTool::ShowTool
+//   0x1400c9720 PerformWork_Action_Ctor7            PerformWork::PerformWork
+//   0x1400c9170 MoveTo ctor                         MoveTo::MoveTo
 // Dispatch slots:
 //   0x140152a98 IsDerivedFrom        -> the member Object::Base::IsDerivedFrom
 //   0x140152b60 MemAlloc             -> System::MemoryAllocator::MemAlloc
@@ -176,9 +176,9 @@ void WorkAct_HarvestAreaCtor_c1530(CitizenComponent* const* citizenRef, uint32_t
             sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
         }
         ibpA = sm;
-        if (character->actionStack.field_0x10 != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
-            character->actionStack.field_0x10.DeletePtr();
-        character->actionStack.field_0x10 = ibpA;
+        if (character->actionStack.completionAction != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
+            character->actionStack.completionAction.DeletePtr();
+        character->actionStack.completionAction = ibpA;
     }
 
     // --- CompleteTask action; append via FUN_1400c54e0 (0x1400c1677..0x1400c16dc) ---
@@ -248,8 +248,8 @@ void WorkAct_HarvestAreaCtor_c1530(CitizenComponent* const* citizenRef, uint32_t
 
     // --- actionType: EBX=8 default; if the description's +0x80 <= 0xa: EBX = that+9 (0x1400c1936..0x1400c194b) ---
     int actionType = 8;
-    if (local_60->_u80 <= 0xa)   // read through the narrowed pointer with no test (B6 14d G24)
-        actionType = static_cast<int>(local_60->_u80) + 9;
+    if (local_60->_toolType <= 0xa)   // read through the narrowed pointer with no test (B6 14d G24)
+        actionType = static_cast<int>(local_60->_toolType) + 9;
 
     // --- PerformWork_Ctor7: heading(XMM2)=heading, actionType(R9)=actionType,
     //     time=description+0x68, p6=1, p7=description+0x80 (0x1400c194e..0x1400c1998) ---
@@ -260,8 +260,8 @@ void WorkAct_HarvestAreaCtor_c1530(CitizenComponent* const* citizenRef, uint32_t
         Action* pwIbp = nullptr;
         if (obj) {
             CitizenComponent* entityInner = *citizenRef;
-            int p7  = static_cast<int>(local_60->_u80);         // [RSP+0x30]
-            int64_t time = local_60->_time68._ticks;            // [RSP+0x20]
+            int p7  = static_cast<int>(local_60->_toolType);         // [RSP+0x30]
+            int64_t time = local_60->_preAnimateTime._ticks;            // [RSP+0x20]
             Action* pw = nullptr;
             pw = new (obj) PerformWork(&entityInner, heading, actionType, time, 1, p7);
             ibpA = pw;
@@ -282,7 +282,7 @@ void WorkAct_HarvestAreaCtor_c1530(CitizenComponent* const* citizenRef, uint32_t
             // jump table @0x1400c1e7c (idx = resKind+1, 0-based):
             //   idx0→0x1b3f Slow(1); idx1,2,5,6,7,8→0x1b31 Fast(2); idx3,4→0x1b38 Fastest(3).
             int pathType;
-            uint32_t resKind = local_60->_u80;
+            uint32_t resKind = local_60->_toolType;
             uint32_t idx = resKind + 1; // INC ECX @0x1400c1b14
             if (idx > 8) {
                 pathType = 1; // Slow (default; CMP ECX,8 / JA @0x1400c1b16)
@@ -299,7 +299,7 @@ void WorkAct_HarvestAreaCtor_c1530(CitizenComponent* const* citizenRef, uint32_t
             CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
             float speed = kRdata_140172280; // -1.0f
             Action* mv = nullptr;
-            mv = new (obj) MoveTo(&family, pathType, 0, param_5, 0xe1f, 0, speed);
+            mv = new (obj) MoveTo(&family, pathType, 0, param_5, PathBits::Walk, 0, speed);
             ibpA = mv;
             mvIbp = ibpA.Get();
         } else {
@@ -316,7 +316,7 @@ void WorkAct_HarvestAreaCtor_c1530(CitizenComponent* const* citizenRef, uint32_t
         Action* stIbp = nullptr;
         if (obj) {
             CitizenComponent* entityInner = *citizenRef;                  // RBX
-            uint32_t toolType = local_60->_u80;                           // EDI = [R15+0x80]
+            uint32_t toolType = local_60->_toolType;                           // EDI = [R15+0x80]
             // 0x1400c1d1e..0x1400c1d3f: the inlined ShowTool ctor — the real ctor.
             ibpB = new (obj) ShowTool(&entityInner, static_cast<int>(toolType)); // &local_res20
             stIbp = ibpB.Get();

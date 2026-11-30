@@ -20,8 +20,8 @@
 //
 // Field layout (0x30 bytes):
 //   +0x00-0x1F: Action base (vtable, Internal base, entity ptr, status byte)
-//   +0x20: InternalBasePtr  sourceBuilding  (building to pick up from)
-//   +0x28: InternalBasePtr  sourceEntity    (entity carrying the raw material)
+//   +0x20: InternalBasePtr  _citizen        (the citizen picking up)
+//   +0x28: InternalBasePtr  _pile           (the raw-material pile entity)
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
@@ -31,7 +31,7 @@
 #include "Component/StorageComponent.h"
 #include "Entity/EntityList.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"   // ActRm_*, ActHunt_* helpers
+#include "Action/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include "Component/CitizenComponent.h"
 #include "Entity/ComponentEntity.h"
@@ -42,10 +42,10 @@
 
 // ============================================================
 // Helpers, called by name (B3R)
-//   0x1400223c0 ActRm_FindComponent_223c0 -- FindComponent for the RawMaterial component
+//   0x1400223c0 ComponentEntity::FindComponent<RawMaterialComponent> -- the RawMaterial component
 //               (type ID DAT_1401c7c80): (entity, retval_IBP), returns the IBP
-//   0x14012d000 ActRm_StorageAdd_d000 -- StorageComponent::AddItem(storage, itemType, count)
-//   0x1400c2ea0 ActHunt_MarkEntityRemoval_c2ea0 -- entity flag set (sets bit 0x400 on entity
+//   0x14012d000 StorageComponent::AddItem(itemType, count)
+//   0x1400c2ea0 ComponentEntity::MarkForRemoval -- entity flag set (sets bit 0x400 on entity
 //               +0x40 flags, optionally exits components)
 //
 // FUN_140003110 (DynArrayPush 8-byte elements, used to add the entity to the game
@@ -67,18 +67,18 @@ void PickupRawMaterial::Persist(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
 
     // The carrying citizen (+0x20)
-    _field20.InternalBasePtr::Serialize(ser);
-    if (_field20.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(_field20.Get(), CitizenComponent::TypeId())) {
-            _field20 = nullptr;
+    _citizen.InternalBasePtr::Serialize(ser);
+    if (!_citizen.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_citizen, CitizenComponent::TypeId())) {
+            _citizen = nullptr;
         }
     }
 
     // The raw-material pile entity (+0x28)
-    _field28.InternalBasePtr::Serialize(ser);
-    if (_field28.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(_field28.Get(), ComponentEntity::TypeId())) {
-            _field28 = nullptr;
+    _pile.InternalBasePtr::Serialize(ser);
+    if (!_pile.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_pile, ComponentEntity::TypeId())) {
+            _pile = nullptr;
         }
     }
 }
@@ -97,20 +97,20 @@ int  PickupRawMaterial::AbstractImpl(ActionStack* actionStack) {
     (void)actionStack;
 
     // The pile's RawMaterialComponent and its quantity
-    RawMaterialComponent* rawMaterial = _field28->FindComponent<RawMaterialComponent>();   // 0x1400223c0
+    RawMaterialComponent* rawMaterial = _pile->FindComponent<RawMaterialComponent>();   // 0x1400223c0
     int quantity = rawMaterial->quantity;
 
     // The pile's template
-    ComponentDescription* itemType = _field28->_description;
+    ComponentDescription* itemType = _pile->_description;
 
     // The StorageComponent on the citizen's entity
-    StorageComponent* storage = _field20->_entity->FindComponent<StorageComponent>();   // 0x140006270
+    StorageComponent* storage = _citizen->_entity->FindComponent<StorageComponent>();   // 0x140006270
 
     // Add the material to the storage
     storage->AddItem(itemType, quantity);   // 0x14012d000
 
     // Check the pile entity again, flag it for removal if not yet flagged
-    ComponentEntity* entityRef = _field28.Get();
+    ComponentEntity* entityRef = _pile.Get();
     EntityList* worldList = GameUpdateLoop::_singleton->m_entityList;
 
     if (entityRef != nullptr) {
@@ -118,7 +118,7 @@ int  PickupRawMaterial::AbstractImpl(ActionStack* actionStack) {
 
         // Check bit 10 of the entity flags (+0x40)
         uint32_t flags = localEntity->_entityFlags;
-        if (((flags >> 10) & 1) == 0) {
+        if ((flags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
             // Not yet flagged -- flag it and queue it on the removal list
             localEntity->MarkForRemoval();   // 0x1400c2ea0
 
@@ -138,11 +138,11 @@ int  PickupRawMaterial::AbstractImpl(ActionStack* actionStack) {
 bool PickupRawMaterial::GetTarget(ComponentEntity** param) {
     void* paramVal = *param;
 
-    if (_field28.Get() == paramVal) {
+    if (_pile.Get() == paramVal) {
         return true;
     }
 
-    return _field20->_entity.Get() == paramVal;
+    return _citizen->_entity.Get() == paramVal;
 }
 
 // ============================================================
@@ -156,8 +156,8 @@ bool PickupRawMaterial::GetTarget(ComponentEntity** param) {
 // create 0x140022c60 (inlined ctor). The tree's factory zeroed every field above
 // +0x10; kept (not a behaviour change of this step).
 PickupRawMaterial::PickupRawMaterial()
-    : _field20(nullptr),
-      _field28(nullptr) {}
+    : _citizen(nullptr),
+      _pile(nullptr) {}
 
 // [3] 0x1400c99e0
 // [4] 0x1400c98d0

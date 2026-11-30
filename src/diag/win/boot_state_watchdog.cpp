@@ -23,7 +23,7 @@
 // an in-game modal nobody is there to answer. Every unattended caller then burns its
 // whole ten-minute timeout before anyone notices. So the state now carries a HEARTBEAT:
 // a counter the main loop bumps once per frame (BootState_MarkFrame, called from
-// RtEngine_MainLoop_Run) and the number of seconds since it last moved. A stalled
+// Engine::MainLoop::Run) and the number of seconds since it last moved. A stalled
 // counter is what "frozen" means, and it costs ~30s to find instead of ~10min.
 //
 // WHAT IT DOES
@@ -72,26 +72,29 @@
 // WHAT HUNG DOES
 //  1. publishes STATE=HUNG and logs one [BootState] HUNG line to stderr;
 //  2. writes standalone_hang.log: an all-thread stack dump. Each other thread is
-//     suspended, GetThreadContext'd, walked through the exe's ONE stack walker
-//     (StandaloneWalkStack in src/diag/win/crash_handler_win.cpp, the VEH crash handler's) and resumed.
+//     suspended, GetThreadContext'd, unwound with calls that take no lock, resumed, and
+//     only then named (ThreadStack::DumpOtherThreads, src/diag/win/thread_stack.h), and no
+//     step takes a loader lock: RtlLookupFunctionEntry and GetModuleHandleExA wait on locks a
+//     suspended thread, or a main thread hung inside DllMain, can hold for good.
 //     Thread ids are printed and the main thread is marked;
-//  3. on an UNATTENDED run only, TerminateProcess(self, 3).
+//  3. on an UNATTENDED run only, TerminateProcess(self, 4).
 //
-// EXIT CODE 3 IS SHARED WITH THE CRASH HANDLER (crash_handler_win.cpp's CrashHandler ends in
-// ExitProcess(3)). The artifact is what discriminates: a hang leaves standalone_hang.log and
+// EXIT CODE 4 IS SHARED WITH THE PURE-VIRTUAL HANDLER (crash_handler_win.cpp's LogPureVirtualCall
+// ends in ExitProcess(4)). The artifact is what discriminates: a hang leaves standalone_hang.log and
 // NO standalone_crash.log. (A failed Engine::Startup is neither: since Phase D.4 GAPS, row
 // 1273, GameMain shows retail's fatal box and returns -1 = exit 255 after the click.)
 
 #include "boot_state_watchdog.h"
 
 #include <windows.h>
-#include <tlhelp32.h>
+#include <io.h>          // _get_osfhandle: the HUNG line goes to stderr's handle
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
 
 #include "options.h"
+#include "thread_stack.h"   // ThreadStack::Capture / FormatFrame: each thread's stack
 #include "devloop_harness.h"   // DevLoopHarness_Attended: a dev loop game in play is attended
 #include "platform/common/cpu/topology.h"   // CPULIMIT: the [Cpu] facts on the RUNNING line
 
@@ -181,9 +184,8 @@ void WriteStateFile(const char* state, unsigned uptimeSec, unsigned frame,
 // ---------------------------------------------------------------------------
 // The hang dump
 // ---------------------------------------------------------------------------
-// CRT-free output, for the same reason the crash log is: we run this with every
-// other thread SUSPENDED, and a suspended thread can be holding the CRT's file
-// lock. One handle, WriteFile, FILE_FLAG_WRITE_THROUGH.
+// CRT-free output, for the same reason the crash log is: the hung thread can be
+// holding the CRT's file lock for good. One handle, WriteFile, FILE_FLAG_WRITE_THROUGH.
 
 HANDLE g_hangLog = INVALID_HANDLE_VALUE;
 
@@ -208,11 +210,29 @@ void HangLogf(const char* fmt, ...) {
     }
 }
 
-void HangStackSink(void*, const char* line) { HangLogRaw(line); }
+// One line to stderr (standalone_error.log) without the stream's FILE lock: WriteFile on the
+// handle under stderr's descriptor. _fileno / _get_osfhandle read the CRT's tables and lock
+// nothing. stderr is unbuffered (main.cpp), so nothing is queued ahead of this line.
+void StderrRaw(const char* s) {
+    const int fd = _fileno(stderr);
+    if (fd < 0) return;
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));  // CAST-OK: win32
+    if (h == INVALID_HANDLE_VALUE || h == reinterpret_cast<HANDLE>(-2)) return;  // CAST-OK: win32 (no console)
+    DWORD len = 0;
+    while (s[len]) ++len;
+    DWORD wrote = 0;
+    WriteFile(h, s, len, &wrote, nullptr);
+}
 
-// Suspend every other thread of this process in turn, walk it, resume it. The
-// walking thread (this one) is dumped from a captured context without any
-// suspend/resume, since it is the one running.
+void HangLogLine(void*, const char* line) {
+    HangLogRaw(line);
+}
+
+// Suspend every other thread of this process in turn, walk it, resume it, then name the
+// frames' modules (ThreadStack::DumpOtherThreads). This thread (the watchdog) is not dumped.
+// Nothing here takes the loader lock, which a main thread hung inside DllMain holds for
+// good (review F-297): CreateFileA, WriteFile, the toolhelp thread list, Capture and
+// ThreadStack::ModuleAt are system calls on this process, and TerminateProcess follows.
 void WriteHangDump(const char* phase, unsigned uptimeSec, unsigned frame,
                    unsigned staleSec, unsigned budgetSec) {
     g_hangLog = CreateFileA("standalone_hang.log", GENERIC_WRITE, FILE_SHARE_READ,
@@ -232,68 +252,7 @@ void WriteHangDump(const char* phase, unsigned uptimeSec, unsigned frame,
                "means an unanswered in-game modal, not a deadlock (see\n"
                "src/diag/win/boot_state_watchdog.cpp).\n\n");
 
-    const DWORD selfTid = GetCurrentThreadId();
-    const DWORD selfPid = GetCurrentProcessId();
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) {
-        HangLogRaw("(CreateToolhelp32Snapshot failed -- no thread list)\n");
-        CloseHandle(g_hangLog);
-        g_hangLog = INVALID_HANDLE_VALUE;
-        return;
-    }
-
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    if (Thread32First(snap, &te)) {
-        do {
-            if (te.dwSize < FIELD_OFFSET(THREADENTRY32, th32ThreadID) + sizeof(DWORD))
-                continue;
-            if (te.th32OwnerProcessID != selfPid) continue;
-
-            const bool isMain = (te.th32ThreadID == g_mainThreadId);
-            const bool isSelf = (te.th32ThreadID == selfTid);
-
-            HangLogf("\n--- thread %u%s%s ---\n",
-                     static_cast<uint32_t>(te.th32ThreadID),
-                     isMain ? "  [MAIN THREAD]" : "",
-                     isSelf ? "  [watchdog -- this thread]" : "");
-
-            if (isSelf) {
-                HangLogRaw("  (the watchdog itself; not interesting)\n");
-                continue;
-            }
-
-            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-                                   THREAD_QUERY_INFORMATION,
-                                   FALSE, te.th32ThreadID);
-            if (!th) {
-                HangLogf("  (OpenThread failed, GetLastError=%lu)\n", GetLastError());
-                continue;
-            }
-
-            if (SuspendThread(th) == (DWORD)-1) {
-                HangLogf("  (SuspendThread failed, GetLastError=%lu)\n", GetLastError());
-                CloseHandle(th);
-                continue;
-            }
-
-            CONTEXT ctx{};
-            ctx.ContextFlags = CONTEXT_FULL;
-            if (GetThreadContext(th, &ctx)) {
-                HangLogf("  RIP=%016llX RSP=%016llX RBP=%016llX\n",
-                         (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp,
-                         (unsigned long long)ctx.Rbp);
-                StandaloneWalkStack(&ctx, &HangStackSink, nullptr);
-            } else {
-                HangLogf("  (GetThreadContext failed, GetLastError=%lu)\n", GetLastError());
-            }
-
-            ResumeThread(th);
-            CloseHandle(th);
-        } while (Thread32Next(snap, &te));
-    }
-    CloseHandle(snap);
+    ThreadStack::DumpOtherThreads(g_mainThreadId, &HangLogLine, nullptr);
 
     HangLogRaw("\n=== END HANG ===\n");
     FlushFileBuffers(g_hangLog);
@@ -302,7 +261,7 @@ void WriteHangDump(const char* phase, unsigned uptimeSec, unsigned frame,
 }
 
 DWORD WINAPI WatchdogThread(LPVOID) {
-    const char* lastState = "";
+    const char* lastState = BootStateName(BootStateId::None);
     unsigned    blockedTicks = 0;
     LONG        lastFrame    = -1;
     DWORD       lastMoveTick = GetTickCount();
@@ -323,8 +282,8 @@ DWORD WINAPI WatchdogThread(LPVOID) {
             lastMoveTick = now;
             hungReported = false;
         }
-        if (quitting && std::strcmp(lastState, "QUITTING") != 0 &&
-            std::strcmp(lastState, "HUNG") != 0) {
+        if (quitting && std::strcmp(lastState, BootStateName(BootStateId::Quitting)) != 0 &&
+            std::strcmp(lastState, BootStateName(BootStateId::Hung)) != 0) {
             lastMoveTick = now;
             hungReported = false;
         }
@@ -336,29 +295,34 @@ DWORD WINAPI WatchdogThread(LPVOID) {
         // A modal Win32 dialog is a BLOCKED boot, not a hang, and it is tested
         // first so it keeps its own verdict and its own instructions.
         const char* phase = quitting
-            ? "QUITTING"
-            : (InterlockedCompareExchange(&g_startupComplete, 0, 0) ? "RUNNING" : "BOOTING");
+            ? BootStateName(BootStateId::Quitting)
+            : (InterlockedCompareExchange(&g_startupComplete, 0, 0) ? BootStateName(BootStateId::Running)
+                                                                    : BootStateName(BootStateId::Booting));
         const unsigned budget = quitting ? kHungQuittingSec
                               : (frame == 0 ? kHungFirstFrameSec : kHungRunningSec);
         const bool hung = !blocked && (staleSec >= budget);
 
-        const char* state = blocked ? "BLOCKED_DIALOG" : (hung ? "HUNG" : phase);
+        const char* state = blocked ? BootStateName(BootStateId::BlockedDialog)
+                                    : (hung ? BootStateName(BootStateId::Hung) : phase);
 
         WriteStateFile(state, uptimeSec, (unsigned)frame, staleSec,
                        blocked ? title : (hung ? phase : "-"));
 
         if (hung && !hungReported) {
             hungReported = true;
-            // stderr BEFORE any suspension: the main thread may hold the CRT's
-            // file lock, and this must not be the line that deadlocks us.
-            std::fprintf(stderr,
+            // Straight to stderr's file handle, not through the CRT stream: the main thread
+            // may be hung holding stderr's FILE lock (a blocked write to a full pipe), and
+            // fprintf / fflush would then stop the watchdog before the dump and the exit 4
+            // (review F-297).
+            char hungLine[384];
+            std::snprintf(hungLine, sizeof(hungLine),
                 "[BootState] HUNG in %s after %us -- the main loop has not completed a "
                 "frame for %us (budget %us, frame=%d). Writing standalone_hang.log "
-                "(all-thread stacks).%s\n",
+                "(all-thread stacks).%s\r\n",
                 phase, uptimeSec, staleSec, budget, static_cast<int32_t>(frame),
                 Unattended() ? " Unattended run: terminating with exit code 4."
                                      : " Attended run: NOT terminating.");
-            std::fflush(stderr);
+            StderrRaw(hungLine);
 
             WriteHangDump(phase, uptimeSec, (unsigned)frame, staleSec, budget);
 
@@ -384,7 +348,7 @@ DWORD WINAPI WatchdogThread(LPVOID) {
             }
             ++blockedTicks;
         } else {
-            if (changed && std::strcmp(state, "RUNNING") == 0) {
+            if (changed && std::strcmp(state, BootStateName(BootStateId::Running)) == 0) {
                 // CPULIMIT: the process mask and core counts ride on the RUNNING line, so
                 // every run (and every stress A/B leg) proves its sys.cpu_limit.
                 char cpu[192];
@@ -393,7 +357,7 @@ DWORD WINAPI WatchdogThread(LPVOID) {
                              uptimeSec, cpu);
                 std::fflush(stderr);
             }
-            if (changed && std::strcmp(state, "QUITTING") == 0) {
+            if (changed && std::strcmp(state, BootStateName(BootStateId::Quitting)) == 0) {
                 std::fprintf(stderr, "[BootState] QUITTING at %us after %d frames "
                                      "(teardown budget %us)\n",
                              uptimeSec, static_cast<int32_t>(frame), kHungQuittingSec);
@@ -413,7 +377,20 @@ DWORD WINAPI WatchdogThread(LPVOID) {
     return 0;
 }
 
+// The line Stop() writes: EXITED / clean-shutdown unless SetExitState named another
+// (boot_state_watchdog.h).
+char g_exitState[32]   = "EXITED";   // BootStateName(BootStateId::Exited)
+char g_exitDetail[512] = "clean-shutdown";
+
 }  // namespace
+
+void SetExitState(const char* state, const char* detail) {
+    std::snprintf(g_exitState, sizeof(g_exitState), "%s", state);
+    std::snprintf(g_exitDetail, sizeof(g_exitDetail), "%s", detail);
+    // Published at once as well: a box shown before the process exits must not leave a previous
+    // run's line (STALE) or none at all behind while it waits.
+    WriteStateFile(g_exitState, 0, 0, 0, g_exitDetail);
+}
 
 void Start() {
     if (g_thread) return;
@@ -421,7 +398,7 @@ void Start() {
     g_mainThreadId = GetCurrentThreadId();   // Start() is called from WinMain
     // Publish BOOTING immediately: a run that dies before the first tick should still
     // leave a file saying it got this far, rather than none at all.
-    WriteStateFile("BOOTING", 0, 0, 0, "-");
+    WriteStateFile(BootStateName(BootStateId::Booting), 0, 0, 0, "-");
     g_thread = CreateThread(nullptr, 0, &WatchdogThread, nullptr, 0, nullptr);
     if (!g_thread) {
         std::fprintf(stderr, "[BootState] WARNING: watchdog thread failed to start "
@@ -442,15 +419,16 @@ void Stop() {
         CloseHandle(g_thread);
         g_thread = nullptr;
     }
-    WriteStateFile("EXITED", (GetTickCount() - g_startTick) / 1000,
-                   (unsigned)InterlockedCompareExchange(&g_frames, 0, 0), 0,
-                   "clean-shutdown");
+    // Before Start() (a boot stopped by the game-data check) there is no uptime to report.
+    const unsigned uptimeSec = g_startTick != 0 ? (GetTickCount() - g_startTick) / 1000 : 0;
+    WriteStateFile(g_exitState, uptimeSec, (unsigned)InterlockedCompareExchange(&g_frames, 0, 0), 0,
+                   g_exitDetail);
 }
 
 }  // namespace BootState
 
 // One interlocked increment per rendered frame. Cheap enough to sit in the main
-// loop unconditionally; there is no flag for it (DIRECTION.md: a verified
+// loop unconditionally; there is no flag for it (AGENTS.md §3: a verified
 // feature is unconditional code).
 extern "C" void BootState_MarkFrame() {
     InterlockedIncrement(&BootState::g_frames);

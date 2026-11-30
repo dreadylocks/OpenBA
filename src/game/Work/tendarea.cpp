@@ -6,15 +6,17 @@
 // Inherits: Object::Internal -> Work (0x48) -> TendArea
 // Vtable: 0x140161990
 //
-// BST node layout (simple, 0x20 bytes):
-//   +0x00: key (InternalBasePtr, citizen entity)
+// BST node layout (Collection::Set<CitizenComponent*>::Node, 0x28 bytes):
+//   +0x00: key (the CitizenComponent*)
 //   +0x08: parent pointer
 //   +0x10: left child
 //   +0x18: right child
+//   +0x20: int16 balance, +0x22: int16 height
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Work/TendArea.h"
+#include "Work/work_rules.h"   // review F-199..F-206: the shared Execute decisions
 #include "object/Internal.h"
 #include "object/TypeInfo.h"
 #include "Game/exe_bodies.h"
@@ -40,32 +42,33 @@
 #include "Component/WorkPlaceComponent.h"
 #include "Entity/ComponentEntity.h"
 #include "Game/Map.h"
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL): Cleanup's cancel order
 
 // ============================================================
-// Sub-functions, called by name (B3R; the module exe_bodies.h headers)
+// Sub-functions, called by name
 // ============================================================
 //   0x1400296b0  WorkBST_BST_Serialize_296b0
 //   0x140025520  WorkBST_BSTFindRemove_25520
 //   0x14001a6e0  WorkBST_BSTRemove_a6e0
-//   0x1400c5400  WorkBase_TaskListCleanup_c5400
-//   0x1400f7100  WorkBase_ValidateTask_f7100
-//   0x140014c30  WorkBase_TreeNodeFree_14c30
-//   0x140002e10  AttendanceComponent_GetJobHostComponent
+//   0x1400c5400  ActionStack::Clear
+//   0x1400f7100  Work::ValidateTask
+//   0x140014c30  WorkBase_TreeNodeFree
+//   0x140002e10  ComponentEntity::FindComponent<WorkPlaceComponent>
 //   0x14012e5c0 WorkComponent::CalcMaxWorkers
-//   0x140003050  WorkBase_FindComponent_3050
-//   0x140005380  WorkAcc_FindComponent_5380
-//   0x140005440  WorkAcc_FindComponent_5440
-//   0x14009ccf0  WorkGrid_FindCell_9ccf0
-//   0x1400a00f0  WorkBase_ValidateCell_a00f0
-//   0x14009f3e0  Reimpl_MapGetTerrainPos
+//   0x140003050  ComponentEntity::FindComponent<WorkComponent>
+//   0x140005380  ComponentEntity::FindComponent<CropFieldComponent>
+//   0x140005440  ComponentEntity::FindComponent<OrchardComponent>
+//   0x14009ccf0  Map::FindCell
+//   0x1400a00f0  Map::ValidateCell
+//   0x14009f3e0  Map::GetTerrainPos
 //   0x1400bb0a0  WorkAct_GrazingWorkCtor_bb0a0
 //   0x140021a30  WorkBST_RegisterWork_1a30
-//   0x140115e60  CitizenAI_State_LongTermPlan
-//   0x140006270  WorkBase_FindComponent_6270
+//   0x140115e60  CitizenComponent::LongTermPlan
+//   0x140006270  ComponentEntity::FindComponent<StorageComponent>
 //   0x14012cf10  StorageComponent::QueryCount
 //   0x140172114  kRdata_140172114 (.rdata)
 //
-// Vtable pointers for dtor chain
 //
 // The Work BASE vtable is 0x140161a80, byte-verified in retail: TendArea_Ctor
 // disassembles to `0x1400f5a1d: LEA RAX,[0x140161a80]` followed by MOV [RBX],RAX.
@@ -81,7 +84,7 @@
 // Algorithm:
 // 1. Check max workers vs current count
 // 2. Get citizen position, random access RNG
-// 3. Depending on tendMode: find CropAreaComponent or OrchardAreaComponent
+// 3. Depending on tendMode: find CropFieldComponent or OrchardComponent
 // 4. Pick a random cell from the area, check pathability
 // 5. Get terrain position for target and citizen
 // 6. Create PerformWork action
@@ -89,7 +92,7 @@
 //
 int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) {
     // Step 1: Check max workers
-    WorkComponent* workComp = field_10->FindComponent<WorkComponent>();   // 0x140003050
+    WorkComponent* workComp = _entity->FindComponent<WorkComponent>();   // 0x140003050
 
     int currentWorkers = _citizens._count;
 
@@ -98,7 +101,7 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
         workComp->workState = maxWorkers;
     }
 
-    if (currentWorkers >= workComp->workState) {
+    if (WorkRules::OverWorkerCap(currentWorkers, workComp->workState)) {   // 0x1400f54ed CMP; JLE
         return 1;  // At capacity, no work
     }
 
@@ -131,7 +134,7 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
 
     if (tendMode == 0) {
         // Crop mode: the field's CropFieldComponent (0x140005380)
-        CropFieldComponent* crop = field_10->FindComponent<CropFieldComponent>();
+        CropFieldComponent* crop = _entity->FindComponent<CropFieldComponent>();
 
         uint32_t areaSize = static_cast<uint32_t>(crop->slots._size);
         randIdx = rng->Rand(areaSize);
@@ -141,7 +144,7 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
         typeId = CropFieldComponent::TypeId();  // DAT_1401c7510
     } else {
         // Orchard mode: the OrchardComponent (0x140005440)
-        OrchardComponent* orchard = field_10->FindComponent<OrchardComponent>();
+        OrchardComponent* orchard = _entity->FindComponent<OrchardComponent>();
 
         uint32_t areaSize = static_cast<uint32_t>(orchard->slotCount);
         randIdx = rng->Rand(areaSize);
@@ -152,12 +155,12 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
     }
 
     // Step 5: Find nearest passable cell and check pathability
-    int nearestCell = mapGrid->FindCell(targetCell, citizenGridCell, 0xe1f);
+    int nearestCell = mapGrid->FindCell(targetCell, citizenGridCell, PathBits::Walk);
     if (nearestCell < 0 || (int)randIdx < 0) {
         return 0;  // No passable cell found
     }
 
-    bool canPath = static_cast<uint8_t>(mapGrid->ValidateCell(0xe1f, citizenGridCell, nearestCell));   // the door read AL
+    bool canPath = static_cast<uint8_t>(mapGrid->ValidateCell(PathBits::Walk, citizenGridCell, nearestCell));   // low byte (AL) only
     if (!canPath) {
         return 0;  // Can't path to cell
     }
@@ -179,12 +182,12 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
     map->GetTerrainPos(citizenTerrain, &citizenPos.x, '\0', nullptr);
 
     // Step 7: Create PerformWork action
-    ComponentEntity* workEntityRef = field_10.Get();
+    ComponentEntity* workEntityRef = _entity.Get();
     CitizenComponent* entityBuf[2] = { *citizenRef, nullptr };
 
     WorkAct_GrazingWorkCtor_bb0a0(
         entityBuf,                  // citizenIBP
-        field_20,                   // priority
+        _workId,                   // priority
         &workEntityRef,             // work entity
         0,                          // unused
         citizenTerrain,             // target position
@@ -194,19 +197,19 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
         randIdx);                   // cell index
 
     // Step 8: Assign work and register with AI
-    int priority = field_20;
+    int priority = _workId;
     CitizenComponent* citEnt = *citizenRef;
 
     // Slot 10 (GetTarget): the workplace's Profession
     Profession* workEnt = nullptr;
     GetTarget(&workEnt);
 
-    citEnt->statusFlags |= 4;
-    citEnt->field_0x30 = priority;
-    citEnt->field_0xB0 = 0;
+    citEnt->statusFlags |= Bits(CitizenStatus::TaskDone);
+    citEnt->lastWorkId = priority;
+    citEnt->lastErrand = CitizenErrand::None;
 
     if (workEnt == citEnt->profession && priority >= 0) {
-        citEnt->happinessFlags |= 0x20000;
+        citEnt->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
     }
 
     WorkCitizenSetNode* inserted = nullptr;
@@ -215,9 +218,8 @@ int TendArea::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) 
 }
 
 
-// LEFT (slots 6 / 7, the validate removal, Persist): the set bodies 0x140025520 /
-// 0x14001a6e0 / 0x1400296b0 keep their C signature (outside callers): the set as
-// uintptr_t*.
+// Slots 6 / 7, the validate removal and Persist call the set bodies 0x140025520 /
+// 0x14001a6e0 / 0x1400296b0 (Work/KeyBst.h) on the Collection::Set member.
 
 // ============================================================
 // TendArea::OnComplete [6] -- BSTFindRemove + return false (0x1400f5470)
@@ -253,6 +255,12 @@ int TendArea::Cleanup() {
 
         // Cancel the work item
         CitizenComponent* citizen = leftmost->element;
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the set is keyed by pointer, so retail (0x1400f5830) cancels the lowest ADDRESS first. With
+        // the row on, the citizen with the lowest entity id.
+        if (Ext::Fix().stable_order) {
+            citizen = Ext::StableOrder::LowestIdKey(_citizens._root);
+        }
 
         citizen->character->actionStack.Clear();
     }
@@ -374,7 +382,7 @@ int TendArea::Validate() {
 // ============================================================
 Profession** TendArea::GetTarget(Profession** outPtr) {
     // 0x140002e10 = FindComponent<WorkPlaceComponent>.
-    WorkPlaceComponent* workplace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workplace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workplace->profession;
     return outPtr;
 }

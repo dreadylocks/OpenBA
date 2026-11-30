@@ -41,6 +41,8 @@
 #include "video/Context.h"
 #include "video/Device.h"
 #include "Dialog/LoaderDialog.h"
+#include "ext/phone_menu/loading_screen.h"        // LoadingUiScale (P9)
+#include "platform/common/display_density.h"     // UiScaleRatio (P9)
 
 #include <atomic>
 #include <cstdint>
@@ -123,24 +125,25 @@ bool Hook(Engine::LoaderLoop& /*loop*/, int32_t point, const System::Time* time)
     // kExtDraw: DialogLoaderLoopT::Draw's body over our UI (loops.cpp).
     Engine::MainLoop* ml = Engine::MainLoop::_singleton;
     Video::Context* ctx = ml->_context;
-    ctx->_contextData->Clear(7u, 0u, 1.0f, 0);
+    ctx->_contextData->Clear(Video::ClearFlags::Color | Video::ClearFlags::Depth | Video::ClearFlags::Stencil,
+                             0u, 1.0f, 0);
 
     const float secs = System::Timer::TicksToSeconds(g_elapsedTicks);
     ctx->_time.x = secs;
     ctx->_time.y = 0.0f;
     ctx->_time.z = 0.0f;
     ctx->_time.w = 0.0f;
-    ctx->_dirty |= 0x800u;
-    ctx->_unknown03b8.x = secs;
-    ctx->_unknown03b8.y = 0.0f;
-    ctx->_unknown03b8.z = 0.0f;
-    ctx->_unknown03b8.w = 0.0f;
+    ctx->_dirty |= RtVideo::kDirtyGlobalConstants;
+    ctx->_userPosition.x = secs;
+    ctx->_userPosition.y = 0.0f;
+    ctx->_userPosition.z = 0.0f;
+    ctx->_userPosition.w = 0.0f;
     Math::Vector4& staging = ctx->_pixelConstantStaging.pixel[4];
     staging.x = secs;
     staging.y = 0.0f;
     staging.z = 0.0f;
     staging.w = 0.0f;
-    ctx->_dirty |= 0x10800u;
+    ctx->_dirty |= RtVideo::kDirtyGlobalConstants | RtVideo::kDirtyPixelConstants;
 
     g_ui->Draw(*ctx);
     return true;
@@ -148,7 +151,7 @@ bool Hook(Engine::LoaderLoop& /*loop*/, int32_t point, const System::Time* time)
 
 }  // namespace
 
-void BootBegin(const UI::Dialog* loadingDialog) {
+void BootBegin(const UI::Dialog* loadingDialog, int32_t uiScalePercent) {
     if (!Ext().load_progress || loadingDialog == nullptr)
         return;
     const int32_t mods = EnabledMods();
@@ -182,7 +185,10 @@ void BootBegin(const UI::Dialog* loadingDialog) {
     // buffer height against 900 pixels, truncated to a whole percent.
     const float heightRatio =
         900.0f / static_cast<float>(::Video::Device::_singleton->backBufferHeight);
-    g_ui->_uiScale = static_cast<float>(static_cast<int32_t>(heightRatio * 100.0f)) / 100.0f;
+    // P9: with ext.phone_menu on, the Options UI scale instead (phone_menu's loading_screen.h).
+    g_ui->_uiScale = Ext::PhoneMenu::LoadingUiScale(
+        static_cast<float>(static_cast<int32_t>(heightRatio * 100.0f)) / 100.0f,
+        Platform::Display::UiScaleRatio(uiScalePercent));
 
     g_line = FindLine(dlg);
     if (g_line != nullptr) {

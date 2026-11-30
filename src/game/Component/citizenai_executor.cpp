@@ -5,7 +5,7 @@
 // plus the CharacterComponent per-tick "move-tick" that drives it.
 //
 // Faithful 1:1 ports of three exe functions (lead-verified addresses this session):
-//   0x1400c4c50  CitizenAI_ActionExecutor_c4c50   — the action-stack executor
+//   0x1400c4c50  ActionStack::Execute             — the action-stack executor
 //   0x1400c4bb0  CitizenAI_ActionFlush_c4bb0      — the executor's flush/cleanup tail
 //   0x1401094c0  CharacterComponent_MoveTick_1094c0 — runs the executor IF the stack is
 //                non-empty, then (only when char-index>=0) updates the ModelComponent
@@ -25,26 +25,21 @@
 //       main:      CALL [vt+0x28] with RCX=node, RDX=stack, R8=time   (asm 0x1400c4d57)
 //       exit:      CALL [vt+0x38] with RCX=node, RDX=stack            (asm 0x1400c4ddc)
 //   * RETURN WIDTH (bug #7): each slot return is read as INT (EAX), compared ==1 / ==0 / ==2.
-//     Keep `int` returns through the function pointer typedefs — never bool.
+//     Keep `int` returns through the Action slots — never bool.
 //
-// Crash-safety for the move-tick (0x1401094c0): in standalone the citizen's
-// ModelComponent (CharacterComponent+0x68), its MeshInstance(+0x28)/Geometry/Picking,
-// and the char render-index (self+0x40) are INERT (zeroed/negative). The disasm shape is:
+// The move-tick (0x1401094c0) has this disasm shape:
 //     RCX = self+0x48
 //     if (*(int*)(RCX+0x18) /* self+0x60 top index */ >= 0) FUN_1400c4c50(RCX, time);
 //     if (*(int*)(self+0x40) < 0) return;        // <-- early-return SKIPS the whole tail
 //     ...big transform/animation/rendering block...
-// Because self+0x40 < 0 in standalone, the early-return is the intended crash-safety: the
-// transform tail (which touches the inert ModelComponent/MeshInstance/Geometry/Picking
-// rendering layer) is NEVER reached. It is ported faithfully below but all its engine
-// dispatch-slots / exe sub-callees are null-guarded; it stays dormant until ModelComponent
-// is brought live. See the report for the rendering-coupled sub-callee table.
+// self+0x40 is the char render-index CharacterComponent gets when it registers with the
+// character manager; while it is unregistered (-1) the transform tail is skipped.
 //
 
 
 // graphics/*.h FIRST: they pull src/engine/volume/Volume.h, whose global-scope
 // `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once <windows.h> has
-// been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// been seen.  ENDGAME B.3.5 caller batch I2.
 #include "graphics/Mesh.h"
 #include "Component/PickingDescription.h"   // B.3.8 CB1a (TypeId)
 #include <new>
@@ -76,7 +71,9 @@
 #include "Component/PickingComponent.h"
 #include "Component/still_path.h"             // STILLPATH: the exact still fast path of the tail
 #include "Component/still_terrain.h"          // STILLTERRAIN: the last iteration's terrain memo
+#include "crt/msvc_libm.h"                     // MsvcLibm::Sinf / Cosf (the exe's sinf / cosf)
 #include "stress_harness.h"                     // g_verifyOn / StressHarness_Verify (the StillFastPath shadow)
+#include "ext/winter_ice/walk_type.h"                // EXT SEAM: ext.walk_on_ice, a walker on a frozen lake stands on the ice
 
 namespace {
 
@@ -112,7 +109,7 @@ static inline void CallExit(Action* node, ActionStack* stack) {
 
 
 // FUN_1400c5400 — TaskListCleanup, called when a main-slot returns 2 (push-more / requeue):
-// WorkBase_TaskListCleanup_c5400, called by name.
+// ActionStack::Clear, called by name.
 
 } // namespace
 
@@ -128,7 +125,7 @@ static inline void CallExit(Action* node, ActionStack* stack) {
 // ===========================================================================
 // B4 P2 CAI-2: no declaration outside this file; the stack is typed (Action.h ActionStack).
 extern "C" void CitizenAI_ActionFlush_c4bb0(ActionStack* param_1) {
-    Action* node = param_1->field_0x10.Get();
+    Action* node = param_1->completionAction.Get();
     if (node != nullptr) {
         do {
             node->_status = true;                                // node+0x18 = 1
@@ -136,9 +133,9 @@ extern "C" void CitizenAI_ActionFlush_c4bb0(ActionStack* param_1) {
             if (iVar1 != 1) break;
             node = node->_next.Get();                            // advance via node+0x10
         } while (node != nullptr);
-        param_1->field_0x10.DeletePtr();
+        param_1->completionAction.DeletePtr();
         // re-Ctor a default InternalBasePtr (null internal) and store into [stack+0x10]
-        param_1->field_0x10 = nullptr;
+        param_1->completionAction = nullptr;
     }
 }
 
@@ -216,12 +213,9 @@ LAB_e38:
 
 // ===========================================================================
 // 0x1401094c0  CharacterComponent move-tick (Ghidra: "CharacterComponent_OnAttach").
-// HEAD (exercised in standalone): run the executor if the stack is non-empty, then
-// early-return when the char render-index (self+0x40) is < 0 — the crash-safety gate.
-// TAIL (DORMANT in standalone, char-index < 0): the ModelComponent transform/animation
-// update. Ported faithfully but every engine dispatch-slot / exe sub-callee is resolved
-// lazily + null-guarded. The tail touches the inert rendering layer and must NOT run
-// until ModelComponent is brought live. See report for the full sub-callee table.
+// HEAD: run the executor if the stack is non-empty, then early-return when the char
+// render-index (self+0x40) is < 0.
+// TAIL (char-index >= 0): the ModelComponent transform/animation update, ported faithfully.
 // ===========================================================================
 namespace {
 
@@ -237,9 +231,9 @@ static inline float RdataF(uint32_t bits) {
 }
 
 // --- exe sub-callees used by the tail, called by name ---
-//   0x14009f3e0 GridToWorld = Reimpl_MapGetTerrainPos; 0x140018660 = CharMgr_sub_8660.
-//   sinf / cosf (0x140131c90 / 0x140131090) come from CharacterComponent_SinCosf and
-//   sqrtf (0x140132010) is __builtin_sqrtf, see the tail.
+//   0x14009f3e0 GridToWorld = Map::GetTerrainPos; 0x140018660 = CharacterGrid::Place.
+//   sinf / cosf (0x140131c90 / 0x140131090) are the exe's MSVC CRT bodies, ported as
+//   MsvcLibm::Sinf / Cosf; sqrtf (0x140132010) is __builtin_sqrtf, see the tail.
 
 // --- engine calls the tail makes through exe import slots (all rendering-layer) ---
 // Value-return ABIs (CLAUDE.md gotcha): MeshInstance::RootAnimationOffset returns
@@ -273,8 +267,7 @@ static Math::Transform* PickXfCtorMember(void* xformOut, const Math::Transform* 
     return ::new (xformOut) Math::Transform(*transformIn);
 }
 // PerfX's deferred pick push (ext.render_culling, PICK_CULL) replays through this: the
-// member Picking::Scene::SetTransform, which the exe slot 0x1401529a8 used to
-// be resolved for (the slot's registered target is the same member's door).
+// member Picking::Scene::SetTransform, which the exe slot 0x1401529a8 names.
 static void PickSetXfMember(Picking::Scene* scene, uint32_t id, const Math::Transform* xform) {
     scene->SetTransform(id, *xform);
 }
@@ -285,8 +278,6 @@ static inline float fabs_f(float v) {
 }
 
 } // namespace
-
-extern "C" void CharacterComponent_SinCosf(float x, float* s, float* c);   // character_trig.cpp
 
 // STILLPATH (still_path.h): the fast-path counter and the trig memo, one entry per
 // CharacterGrid index. Main thread only (the slot-8 walk).
@@ -328,7 +319,7 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     if (-1 < self->actionStack.current) {
         self->actionStack.Execute(time);
     }
-    // Crash-safety gate: char render-index < 0 (always in standalone) → skip the tail.
+    // Char render-index < 0 (not registered) → skip the tail.
     if (self->characterIndex < 0) {
         return;
     }
@@ -354,8 +345,8 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     float pos[3] = { fx, fy, fz };
     const float mtEntryX = fx, mtEntryY = fy, mtEntryZ = fz;  // for movement trace
 
-    float fVar14 = self->field_0x3C;
-    float fVar10 = self->modelComponent->yaw - self->characterDescription->_f24;
+    float fVar14 = self->targetHeading;
+    float fVar10 = self->modelComponent->yaw - self->characterDescription->_headingOffset;
     float fVar13 = fVar14 - fVar10;
     // Exe .rdata math constants (exe_constants.h; values verified against the exe):
     // 0x140172220=180, 0x140172238=360, 0x1401720e4=0.1 (turn epsilon),
@@ -376,7 +367,7 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
         }
     }
     if (c1720e4 < fabs_f(fVar13)) {
-        float t = self->characterDescription->_slowSpeed;   // +0x28
+        float t = self->characterDescription->_turnFilter;   // +0x28
         fVar14 = (fVar13 + fVar10) * (uvScale - t) + t * fVar10;
         if (fVar14 <= c172220) {
             if (fVar14 < c1722a0) fVar14 = fVar14 + c172238;
@@ -398,11 +389,11 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     // builtin compiles to SQRTSS, which is correctly rounded, so this is bit-identical
     // and saves an indirect call per character per tick (1.4% of the phase).
     float speed = __builtin_sqrtf(dotOut);
-    speed = speed * self->field_0x38;
+    speed = speed * self->moveSpeedScale;
     if (0.0f < speed) {
-        float ax = speed * self->field_0x2C.x;
-        float ay = speed * self->field_0x2C.y;
-        float az = speed * self->field_0x2C.z;
+        float ax = speed * self->moveDirection.x;
+        float ay = speed * self->moveDirection.y;
+        float az = speed * self->moveDirection.z;
         // two Vector3 ctors in the original (locals), result folded into pos.
         pos[0] = fx + ax; pos[1] = fy + ay; pos[2] = fz + az;
         fx = pos[0]; fy = pos[1];
@@ -423,8 +414,8 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     uint32_t stillBefore[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     if (StillPath::kEnabled && rootOnly != 0 && !(0.0f < speed)) {
         const CharacterDescription* stillDesc = self->characterDescription;
-        const float yawOut = fVar14 + stillDesc->_f24;
-        const float zOut = StillPath::ZOut(stillDesc->_b3c, stillDesc->_f40, fz);
+        const float yawOut = fVar14 + stillDesc->_headingOffset;
+        const float zOut = StillPath::ZOut(stillDesc->_forceHeight, stillDesc->_height, fz);
         const Math::Quaternion& rot = model->transform.rotation;
         if (StillPath::IsFixedPoint(rot.x, rot.y, rot.z, rot.w, fz, model->yaw, yawOut, zOut,
                                     s_stillMemo.Find(self->characterIndex)) &&
@@ -468,7 +459,7 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     }
 
     if (!blockedHandled) {
-        if (!self->characterDescription->_b3c) {
+        if (!self->characterDescription->_forceHeight) {
             if (rootOnly == 0) {
                 float triOut[4] = { 0, 0, 0, 0 };
                 float* pf = nullptr;
@@ -499,7 +490,7 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
                 // pos.z = Scalar(gridZ).Max(desc+0x44)  — clamp terrain height to the
                 // description's min. Const-member by-value ABI: (this=gridZ, retbuf, other).
                 float maxThis  = pf[2];
-                float maxOther = self->characterDescription->_f44;
+                float maxOther = self->characterDescription->_minHeight;
                 float maxRet   = maxThis;
                 fx = pf[0]; fy = pf[1];
                 InlScalarMax(&maxThis, &maxRet, &maxOther);   // was s_slot_max (Runtime call)
@@ -507,20 +498,20 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
                 pos[0] = fx; pos[1] = fy;
             }
         } else {
-            pos[2] = self->characterDescription->_f40;
+            pos[2] = self->characterDescription->_height;
             pos[0] = fx; pos[1] = fy;
         }
     }
 
     // LAB_14010981e:
-    fVar14 = fVar14 + self->characterDescription->_f24;
+    fVar14 = fVar14 + self->characterDescription->_headingOffset;
     // deg->half-angle: 0x1401720cc=0.0174533 (pi/180) * 0x140172114=0.5 (half angle for
     // the (-sin,cos) heading pair).
     float c1720cc = RdataF(kRdata_1401720cc);
     float c172114 = kRdata_140172114;
     float ang = fVar14 * c1720cc * c172114;
-    // Retail calls sinf (0x140131c90) then cosf (0x140131090) on the same angle; both
-    // are ours (character_trig.cpp), so take the pair from one reduction.
+    // Retail calls sinf (0x140131c90) then cosf (0x140131090) on the same angle: two
+    // separate CRT bodies with their own reductions and tables (MsvcLibm::Sinf / Cosf).
     float s_ang = 0.0f, c_ang = 0.0f;
     float negSin = 0.0f;
     // [STILLTERRAIN] on the last iteration a character that did not step reads the trig from
@@ -540,7 +531,8 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
         negSin = StillTerrain::FromBits(trigMemo->negSin);
         c_ang = StillTerrain::FromBits(trigMemo->cos);
     } else {
-        CharacterComponent_SinCosf(ang, &s_ang, &c_ang);
+        s_ang = MsvcLibm::Sinf(ang);   // CALL 0x140131c90 (0x14010983f)
+        c_ang = MsvcLibm::Cosf(ang);   // CALL 0x140131090 (0x140109851)
         negSin = -s_ang;
         if (trigMemo != nullptr) {
             const long long d = (StillPath::Bits(negSin) != trigMemo->negSin ? 1 : 0) |
@@ -575,6 +567,16 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     model->transform = xform;   // Transform::operator=
     model->yaw = fVar14;
     // [COPY-PINNED end]
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/WINTERICE.md 5.3 step 4): ext.walk_on_ice stands a walker
+    // on a frozen lake cell on the ice, not on the lake bed: the tail's terrain height (the branch above,
+    // taken on the last iteration of a walker that is not description-pinned) raised to the ice's top. Placed
+    // after the pinned region so the literal copies (copy_drift_test.cpp) stay the faithful tail; it runs
+    // before the transform reaches the Geometry. One null test while no lake holds walkable ice.
+    if (Ext::WalkOnIce::g_surface != nullptr && rootOnly == 0 && !blockedHandled &&
+        !self->characterDescription->_forceHeight) {
+        float& z = model->transform.translation.z;
+        z = Ext::WalkOnIce::OnIce(*gameWorld, pos[0], pos[1], z);
+    }
     // [ext.render_culling GEOMXF_LASTONLY -- NON-RETAIL] retail pushes the transform into the
     // Geometry (bounds, attached children, scene quadtree) on EVERY speed iteration; only
     // the last one is ever drawn, and the render-side interpolation is snapped from that
@@ -613,7 +615,7 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
             // citizen moves but appliedYaw never changes, the facing pipeline is
             // not turning the mesh; if desiredFacing changes but appliedYaw lags,
             // it is the smoothing (desc+0x28). model is the ModelComponent (self+0x68).
-            float desiredFacing = self->field_0x3C;
+            float desiredFacing = self->targetHeading;
             float appliedYaw    = model ? model->yaw : 0.0f;
             // Log every move, plus a heartbeat every 240 calls even when static.
             if (moved || (s_calls % 240) == 0) {
@@ -623,7 +625,7 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
                     "facing(want=%.3f applied=%.3f)\n",
                     slot, (void*)self, self->characterIndex,
                     pos[0], pos[1], pos[2], dx, dy, dz, speed,
-                    self->field_0x38,
+                    self->moveSpeedScale,
                     self->actionStack.current,
                     desiredFacing, appliedYaw);
                 fflush(stderr);
@@ -633,7 +635,9 @@ extern "C" void CharacterComponent_MoveTick_1094c0(CharacterComponent* self, con
     }
 
     if ((self->pickingComponent != nullptr) && (rootOnly == 0)) {
-        uint8_t localXform[136];
+        // NOT RETAIL (review F-064, undefined behaviour): a Transform constructed in a byte
+        // array needs the Transform's alignment; retail's local was typed.
+        alignas(Math::Transform) uint8_t localXform[136];
         Math::Transform* localXf = ::new (static_cast<void*>(localXform)) Math::Transform(
             self->modelComponent->transform);   // Transform copy ctor
         // Row 252 (B7 RES): retail registers no pick mesh here -- the pick id is read and

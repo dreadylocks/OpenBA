@@ -5,8 +5,8 @@
 // drives the same WorkerMain from System::Thread). The mock pathfinder below is
 // retail's worker reduced to what the protocol touches: a flag byte per cell,
 // the parameter record commands 0 / 1 / 4 write (ApplyCommand 0x1400a6430's
-// cases), and a result table. The search is Ext::FastPaths::Searcher -- at scale 1
-// it is retail's search (ext_fast_paths_test proves it), and with the real
+// cases), and a result table. The search is GridSearch::Searcher -- at scale 1
+// it is retail's search (grid_search_test.cpp proves it), and with the real
 // scale it reads the present-type mask, so the ext.fast_paths composition
 // (the mask taken at dispatch) is exercised too.
 //
@@ -17,11 +17,12 @@
 //         no job sees the grid change under it (the barrier)
 //   (iii) Stop under load: every submitted job still runs exactly once, every
 //         thread returns; Stop before the threads start; Stop on an idle pool
-//   (iv)  the worker count rule
+//   (the worker count rule, Cpu::PathWorkers, is tested in tests/unit/cpu_roster_test.cpp)
 // ============================================================================
 #include "unit.h"
 #include "ext/path_workers/pool.h"
-#include "ext/fast_paths/fast_search.h"
+#include "Action/grid_search.h"
+#include "Game/PathType.h"   // PathBits (the walk masks)
 
 #include <atomic>
 #include <cstdint>
@@ -56,9 +57,14 @@ struct MockGrid {
         switch (c.type) {
         case 0: passableTypes = static_cast<uint32_t>(c.arg1); break;
         case 1: stepCost[c.arg1] = c.arg2; break;
-        case 2: cells[c.arg1] = static_cast<uint8_t>((cells[c.arg1] & 0x80) | static_cast<uint8_t>(c.arg2)); break;
-        case 3: cells[c.arg1] = static_cast<uint8_t>((static_cast<uint8_t>(-(c.arg2 != 0)) & 0x80U) |
-                                                     (cells[c.arg1] & 0x7f)); break;
+        case 2:
+            cells[c.arg1] = static_cast<uint8_t>((cells[c.arg1] & GridSearch::kCellBlocked) |
+                                                 static_cast<uint8_t>(c.arg2));
+            break;
+        case 3:
+            cells[c.arg1] = static_cast<uint8_t>((static_cast<uint8_t>(-(c.arg2 != 0)) & GridSearch::kCellBlocked) |
+                                                 (cells[c.arg1] & GridSearch::kCellTypeMask));
+            break;
         case 4: allowDiagonal = c.arg1 != 0; manhattan = c.arg2 != 0; respectBlocked = c.arg3 != 0; break;
         default: break;
         }
@@ -72,7 +78,7 @@ struct MockGrid {
         p.manhattan = manhattan;
         p.respectBlocked = respectBlocked;
         p.fast = fast ? 1 : 0;
-        p.presentTypes = fast ? Ext::FastPaths::PresentTypes(cells.data(), static_cast<int>(cells.size())) : 0u;
+        p.presentTypes = fast ? GridSearch::PresentTypes(cells.data(), static_cast<int>(cells.size())) : 0u;
         return p;
     }
 };
@@ -84,9 +90,9 @@ struct Result {
 };
 
 // The search one request runs: retail's at scale 1, ext.fast_paths' when `fast`.
-int Search(Ext::FastPaths::Searcher& s, const Params& p, int width, const uint8_t* cells,
+int Search(GridSearch::Searcher& s, const Params& p, int width, const uint8_t* cells,
            int start, int goal, int32_t* out) {
-    Ext::FastPaths::SearchInput in;
+    GridSearch::SearchInput in;
     in.width = width;
     in.cellFlags = cells;
     in.stepCost = p.stepCost;
@@ -96,10 +102,10 @@ int Search(Ext::FastPaths::Searcher& s, const Params& p, int width, const uint8_
     in.respectBlocked = p.respectBlocked != 0;
     in.start = start;
     in.goal = goal;
-    in.heuristicScale = p.fast ? Ext::FastPaths::HeuristicScale(p.stepCost, p.passableTypes, p.presentTypes) : 1;
+    in.heuristicScale = p.fast ? GridSearch::HeuristicScale(p.stepCost, p.passableTypes, p.presentTypes) : 1;
     if (in.heuristicScale < 0) return -1;
-    const Ext::FastPaths::SearchResult r = s.Run(in, out);
-    return r.status == Ext::FastPaths::Status::Unsupported ? -1 : r.count;
+    const GridSearch::SearchResult r = s.Run(in, out);
+    return r.status == GridSearch::Status::Unsupported ? -1 : r.count;
 }
 
 uint64_t Checksum(const std::vector<uint8_t>& v) {
@@ -124,16 +130,17 @@ Case MakeCase(std::mt19937& rng) {
     static const uint8_t kTypes[] = { 0, 1, 2, 2, 2, 3, 4, 7, 8, 10, 10, 11 };
     for (uint8_t& b : c.start.cells) {
         b = kTypes[rng() % sizeof(kTypes)];
-        if (rng() % 10 == 0) b |= 0x80;
+        if (rng() % 10 == 0) b |= GridSearch::kCellBlocked;
     }
     for (int t = 0; t < 0x20; ++t) c.start.stepCost[t] = 1;   // the grid ctor's
     static const int32_t kProfile0[11] = { 3, 3, 4, 8, 16, 16, 16, 16, 16, 3, 4 };
     for (int t = 0; t < 11; ++t) c.start.stepCost[t] = kProfile0[t];
-    c.start.passableTypes = 0xe1f;
+    c.start.passableTypes = Bits(PathBits::Walk);
     c.start.allowDiagonal = 1;
     c.fast = rng() % 2 == 0;
 
-    static const int32_t kMasks[] = { 0xe1f, 0x7, 0x1ff, 0x404 | 0x4, -1, 0xe1f | (1 << 7) | (1 << 8) };
+    static const int32_t kMasks[] = { Bits(PathBits::Walk), 0x7, 0x1ff, 0x404 | 0x4, -1,
+                                      Bits(PathBits::AnimalWalk) };
     const int n = 20 + static_cast<int>(rng() % 120);
     const int cellsN = w * w;
     for (int i = 0; i < n; ++i) {
@@ -161,8 +168,8 @@ Case MakeCase(std::mt19937& rng) {
 std::vector<Result> RunSerial(const Case& c) {
     MockGrid g = c.start;
     std::vector<Result> out(static_cast<size_t>(c.slots));
-    Ext::FastPaths::Searcher s;
-    std::vector<int32_t> buf(Ext::FastPaths::kPathCap);
+    GridSearch::Searcher s;
+    std::vector<int32_t> buf(GridSearch::kPathCap);
     for (const Command& cmd : c.commands) {
         if (cmd.type != 5) { g.Apply(cmd); continue; }
         const Params p = g.Snapshot(c.fast);
@@ -188,14 +195,14 @@ class TestRunner final : public Ext::PathWorkers::Runner {
 public:
     explicit TestRunner(int workers) {
         for (int i = 0; i < workers; ++i) {
-            searchers.emplace_back(new Ext::FastPaths::Searcher());
-            buffers.emplace_back(Ext::FastPaths::kPathCap);
+            searchers.emplace_back(new GridSearch::Searcher());
+            buffers.emplace_back(GridSearch::kPathCap);
         }
     }
     PoolCase* pc = nullptr;   // swapped only while the pool is idle
     std::atomic<int> running{0};
     std::atomic<int64_t> gridChangedUnderJob{0};
-    std::vector<std::unique_ptr<Ext::FastPaths::Searcher>> searchers;
+    std::vector<std::unique_ptr<GridSearch::Searcher>> searchers;
     std::vector<std::vector<int32_t>> buffers;
     unsigned shake = 0;       // > 0: yield now and then, to vary completion order
 
@@ -264,14 +271,22 @@ bool SameResults(const std::vector<Result>& a, const std::vector<Result>& b) {
 }  // namespace
 
 UNIT_TEST(ext_path_workers_pool_matches_serial) {
+    // 750 streams and their serial results, made once; each pool size (N = 1..4) runs every stream.
+    // (The serial reference per stream was ~40% of this test's time when every N drew its own 750.)
     std::mt19937 rng(0x9a7b1u);
+    std::vector<Case> streams;
+    std::vector<std::vector<Result>> serials;
+    for (int k = 0; k < 750; ++k) {
+        streams.push_back(MakeCase(rng));
+        serials.push_back(RunSerial(streams.back()));
+    }
     int64_t cases = 0, requests = 0, mismatches = 0, edits = 0, editsBusy = 0, changed = 0, found = 0;
     for (int n = 1; n <= Ext::PathWorkers::kMaxWorkers; ++n) {
         RunningPool rp(n);
         rp.runner.shake = n == 1 ? 0u : 7u;
-        for (int k = 0; k < 750; ++k) {
-            const Case c = MakeCase(rng);
-            const std::vector<Result> serial = RunSerial(c);
+        for (int k = 0; k < static_cast<int>(streams.size()); ++k) {
+            const Case& c = streams[static_cast<size_t>(k)];
+            const std::vector<Result>& serial = serials[static_cast<size_t>(k)];
 
             PoolCase pc;
             pc.grid = c.start;
@@ -335,7 +350,7 @@ UNIT_TEST(ext_path_workers_stop_under_load) {
     pc.grid.width = 64;
     pc.grid.cells.assign(64 * 64, 2);
     for (int t = 0; t < 0x20; ++t) pc.grid.stepCost[t] = 4;
-    pc.grid.passableTypes = 0xe1f;
+    pc.grid.passableTypes = Bits(PathBits::Walk);
     pc.grid.allowDiagonal = 1;
     const int kJobs = 4000;
     pc.results.assign(kJobs, Result());
@@ -372,7 +387,7 @@ UNIT_TEST(ext_path_workers_stop_before_start_and_idle) {
     pc.grid.width = 16;
     pc.grid.cells.assign(256, 2);
     for (int t = 0; t < 0x20; ++t) pc.grid.stepCost[t] = 4;
-    pc.grid.passableTypes = 0xe1f;
+    pc.grid.passableTypes = Bits(PathBits::Walk);
     pc.results.assign(100, Result());
     {
         // Jobs queued and Stop called before any thread exists: each still runs.

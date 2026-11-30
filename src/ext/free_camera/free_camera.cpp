@@ -17,6 +17,7 @@
 #include "Game/PlayerController.h"
 #include "Game/PlayerToolManager.h"
 #include "graphics/Camera.h"
+#include "Game/inputbindings.h"   // GameKey
 #include "input/Input.h"
 
 namespace Ext {
@@ -70,7 +71,7 @@ bool GroundAt(float x, float y, float& z) {
 void TakeFromFields(const PlayerToolManager& tools, const PlayerController& pc) {
     g.pc = &pc;
     g.distance = Clamp(pc.distance, kMinDistance, kMaxDistance);
-    g.zoom = tools.field_0x3C > 0.0f ? Clamp(tools.field_0x3C, kMinDistance, kMaxDistance) : g.distance;
+    g.zoom = tools.zoomTarget > 0.0f ? Clamp(tools.zoomTarget, kMinDistance, kMaxDistance) : g.distance;
     g.pitch = Clamp(pc.pitch, kSteepestPitch, kFlattestPitch);
     g.tilt = Clamp(g.pitch - AutoPitch(g.distance), -kMaxTilt, kMaxTilt);
     g.focusValid = false;
@@ -89,23 +90,27 @@ bool On() {
     return true;
 }
 
-float Update(PlayerToolManager& tools, PlayerController& pc, const Input::KeyMap& keys, int zoomDir, float dt) {
+float Update(PlayerToolManager& tools, PlayerController& pc, const Input::KeyMap& keys, int zoomDir, float heldZoom,
+             float dt) {
     (void)dt;
     if (!g.valid || g.pc != &pc || Differs(pc.distance, g.wroteDistance) || Differs(pc.pitch, g.wrotePitch) ||
-        Differs(tools.field_0x3C, g.wroteZoom)) {
+        Differs(tools.zoomTarget, g.wroteZoom)) {
         TakeFromFields(tools, pc);
     }
 
     // The wheel / zoom keys: one notch is one step along the curve.
     if (zoomDir != 0) g.zoom = ZoomStep(g.zoom, zoomDir > 0 ? 1 : -1);
+    // ext.touch_mode's held zoom button or pinch: retail's units, one notch per retail step (5).
+    if (heldZoom != 0.0f) g.zoom = HeldZoom(g.zoom, heldZoom);
 
-    // The tilt: Pitch Up / Pitch Down (retail's ids 0x11 / 0x12) and the middle mouse dragged up or down
-    // (id 7 held, the vertical delta id 3; its horizontal delta turns the yaw in retail's code).
+    // The tilt: Pitch Up / Pitch Down (retail's PitchUp / PitchDown) and the middle mouse dragged up or down
+    // (MouseMiddle held, its MouseDeltaY; its MouseDeltaX turns the yaw in retail's code).
     int keySteps = 0;
-    if (keys.Pressed(0, 0x11)) keySteps = 1;
-    else if (keys.Pressed(0, 0x12)) keySteps = -1;
+    if (keys.Pressed(0, ToUnderlying(GameKey::PitchUp))) keySteps = 1;
+    else if (keys.Pressed(0, ToUnderlying(GameKey::PitchDown))) keySteps = -1;
     int dragY = 0;
-    if (keys.GetValue(0, 7)) dragY = static_cast<short>(keys.GetValue(0, 3));
+    if (keys.GetValue(0, ToUnderlying(GameKey::MouseMiddle)))
+        dragY = static_cast<short>(keys.GetValue(0, ToUnderlying(GameKey::MouseDeltaY)));
     g.tilt = StepTilt(g.tilt, keySteps, dragY);
 
     // Smooth toward the targets as retail does.
@@ -123,11 +128,11 @@ float Update(PlayerToolManager& tools, PlayerController& pc, const Input::KeyMap
     // The saved fields, clamped into retail's ranges.
     pc.distance = Clamp(g.distance, kRetailMinDistance, kRetailMaxDistance);
     pc.pitch = Clamp(g.pitch, kRetailSteepest, kRetailFlattest);
-    tools.field_0x3C = Clamp(g.zoom, kRetailMinDistance, kRetailMaxDistance);
-    tools.field_0x40 = Clamp(targetPitch, kRetailSteepest, kRetailFlattest);
+    tools.zoomTarget = Clamp(g.zoom, kRetailMinDistance, kRetailMaxDistance);
+    tools.pitchTarget = Clamp(targetPitch, kRetailSteepest, kRetailFlattest);
     g.wroteDistance = pc.distance;
     g.wrotePitch = pc.pitch;
-    g.wroteZoom = tools.field_0x3C;
+    g.wroteZoom = tools.zoomTarget;
 
     return PanSpeed(g.distance);
 }

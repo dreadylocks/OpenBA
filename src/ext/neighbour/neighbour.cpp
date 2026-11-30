@@ -26,7 +26,6 @@
 #include "ext/auto_update/auto_update.h"   // CheckSoon, when the neighbour plays another version
 #include "ext/neighbour/save_state.h"   // the saved state, shared with the save-tail codec
 #include "ext/neighbour/seat_store.h"   // seat tokens kept beside settings.cfg
-#include "ext/neighbour/world_maths.h"  // SetPortableWorldMaths: a shared map is built with the ported maths
 #include "ext/neighbour/continents_world.h"   // a Continents room's map (§12)
 
 #include "Game/EventLog.h"         // EventLogEntry
@@ -208,7 +207,7 @@ void PollPause() {
     const bool now = t->paused;
     if (!s_pauseKnown) {
         s_pauseSeen = now;
-        s_speedSeen = t->field_0x34;
+        s_speedSeen = t->gameSpeed;
         s_pauseKnown = true;
         return;
     }
@@ -228,7 +227,7 @@ void ApplyPause(const Message& m) {
         Post((from.empty() ? PeerLabel() : from) + (on ? " paused the game." : " carried on."), kColourStatus);
     }
     s_pauseSeen = on;   // the neighbour's change: not news to send back
-    if (!s_pauseKnown) s_speedSeen = t->field_0x34;
+    if (!s_pauseKnown) s_speedSeen = t->gameSpeed;
     s_pauseKnown = true;
 }
 
@@ -250,8 +249,8 @@ void SendSpeed(int32_t speed) {
 void PollSpeed() {
     PlayerToolManager* t = ToolManager();
     if (t == nullptr || !s_pauseKnown) return;
-    if (t->field_0x34 == s_speedSeen) return;
-    s_speedSeen = t->field_0x34;
+    if (t->gameSpeed == s_speedSeen) return;
+    s_speedSeen = t->gameSpeed;
     SendSpeed(s_speedSeen);
 }
 
@@ -261,8 +260,8 @@ void ApplySpeed(const Message& m) {
     PlayerToolManager* t = ToolManager();
     if (t == nullptr) return;
     const std::string from = Sanitize(m.GetOr("from", ""), kMaxNameChars);
-    if (t->field_0x34 != x) {
-        t->field_0x34 = static_cast<int32_t>(x);
+    if (t->gameSpeed != x) {
+        t->gameSpeed = static_cast<int32_t>(x);
         Post((from.empty() ? PeerLabel() : from) + " set the speed to " + std::to_string(x) + "x.", kColourStatus);
     }
     s_speedSeen = static_cast<int32_t>(x);   // the neighbour's change: not news to send back
@@ -271,7 +270,7 @@ void ApplySpeed(const Message& m) {
 // A neighbour arriving: it takes this town's speed.
 void ShareCurrentSpeed() {
     PlayerToolManager* t = ToolManager();
-    if (t != nullptr) SendSpeed(t->field_0x34);
+    if (t != nullptr) SendSpeed(t->gameSpeed);
 }
 
 // A fresh parcel id: this town's clock and a counter, in base 36 (ValidParcelId's alphabet).
@@ -657,7 +656,6 @@ void ResetForGame(const void* owner) {
         s_restoreRequested = true;
         s_restoreTo = s_pendingPrevRequested;
     }
-    SetPortableWorldMaths(s_lobbyGame);   // before this Load generates the world (world_maths.h)
     Continents::SetForGame(s_lobbyGame && s_lobby.settings.map == Continents::kMapContinents,
                            static_cast<uint32_t>(s_lobby.settings.seed));
     // A lobby game is a shared map from its first structure on (the start town is built during

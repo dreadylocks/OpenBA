@@ -16,7 +16,7 @@
 //      gate FruitComponent::Update tests as `growthRate >= 1.0f` before it will accumulate
 //      ANY ripeness — which is why a young orchard correctly bears nothing.
 //   2. only once a tree is mature, fruit ripeness at FruitComponent(slot+0x18) + 0x30, the
-//      field OrchardComponent_GetGrowth averages and TryHarvest compares against 0.99.
+//      field OrchardComponent::GetGrowth averages and TryHarvest compares against 0.99.
 // So a harvest driven by this harness is still a real harvest: TryHarvest still has to fire,
 // the year check at +0x4c still has to pass, and state 11 still has to do its job.
 //
@@ -40,6 +40,7 @@
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Object/factory_registration.h"   // ::Object::GetTypeIdByName
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -68,7 +69,7 @@ bool Enabled() {
         s_state = 0;
         return false;
     }
-    const double v = std::atof(e);
+    const double v = ClampedAtof(e);
     if (v > 1.0) s_step = static_cast<float>(v / 100.0);
     s_state = 1;
     std::fprintf(stderr, "[OrchardGrow] ENABLED (BANISHED_ORCHARD_GROW=\"%s\") — advancing tree "
@@ -122,7 +123,7 @@ extern "C" void OrchardGrowthHarness_Tick(int frameNum) {
 
         for (int s = 0; s < count; ++s) {
             OrchardSlot& slot = slots[s];                        // stride 0x28
-            if (slot.state != 1) continue;  // only planted+bound   (+0x04)
+            if (slot.state != OrchardSlotState::Planted) continue;  // only planted+bound   (+0x04)
             ++slotsSeen;
 
             NaturalResourceComponent* natRes = slot.resource.Get();   // +0x10

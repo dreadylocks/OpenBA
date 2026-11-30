@@ -15,13 +15,9 @@
 //   enum  @ +0x24  (encoding vtable +0x98)
 //   enum  @ +0x30  (encoding vtable +0x98)
 //   int   @ +0x34
-//   ExternalRefArray(count=5) @ +0x38  (FUN_1400049c0 / fn_ExternalRefArray_Serialize)
+//   ExternalRefArray(count=5) @ +0x38  (FUN_1400049c0 / Object::SerializeExternalArray)
 // GetVersion (vtable +0x18, 0x1401196a0): mov eax,2; ret -> version 2.
 // Dtor (vtable +0x00, 0x1400328f0): External::~External + free.
-//
-// NOTE: fn_ExternalRefArray_Serialize resolves to exe FUN_1400049c0 — null in
-// standalone until 0x1400049c0 is registered (REPORTED to orchestrator). The 4th
-// param (param4) is a dead init inside FUN_1400049c0, so nullptr is safe.
 //
 // Field knowledge harvested from engine/reimpl/createbridgedescription.cpp.
 // Decompiled from Application-x64.exe (READ-ONLY recon).
@@ -46,25 +42,25 @@
 // the defaults.
 CreateBridgeDescription::CreateBridgeDescription()
     : Description(),
-      _u20(0),
-      _u24(0),
-      _u28(0),
-      _u2c(0),
-      _u30(0),
-      _i34(0) {
-    for (auto& r : _refs) r = nullptr;
+      _placeBits(0),
+      _invalidBits(0),
+      _startEndBits(0),
+      _requiredBits(0),
+      _edgeBits(0),
+      _edgeWidth(0) {
+    for (auto& r : _sections) r = nullptr;
 }
 
 // [5] 0x1401195d0: stream order as retail.
 bool CreateBridgeDescription::Serialize(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
-    ser.Serialize(_u20, nullptr);
-    ser.Serialize(_u28, nullptr);
-    ser.Serialize(_u2c, nullptr);
-    ser.Serialize(_u24, nullptr);
-    ser.Serialize(_u30, nullptr);
-    ser.Serialize(_i34, nullptr);
-    ::Object::SerializeExternalArray<ComponentDescription>(ser, 5, _refs);   // ExtPtr[5] +0x38 (0x1400049c0)
+    ser.Serialize(_placeBits, nullptr);
+    ser.Serialize(_startEndBits, nullptr);
+    ser.Serialize(_requiredBits, nullptr);
+    ser.Serialize(_invalidBits, nullptr);
+    ser.Serialize(_edgeBits, nullptr);
+    ser.Serialize(_edgeWidth, nullptr);
+    ::Object::SerializeExternalArray<ComponentDescription>(ser, 5, _sections);   // ExtPtr[5] +0x38 (0x1400049c0)
     return true;
 }
 

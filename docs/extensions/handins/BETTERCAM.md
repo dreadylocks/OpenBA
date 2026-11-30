@@ -44,3 +44,37 @@ No engine seam and no new setting keys beyond `ext.better_camera`. No new serial
 * VERIFIED: unit 1180 / 0 failures / 5 skipped (the skips need the ModKit or the Francophil font); the exe builds clean with the new code.
 * LOOKED AT BY THE USER (2026-10-18, a run of the build): the row in the Extensions menu, the wider zoom range and the steady tilt - "everything looks great". Pan speed and the draw distance at zoom 200 were not examined separately.
 * STILL THE MAINTAINER'S: the default-OFF choice.
+
+## 5. The Enhanced tab row (2026-11-08, maintainer ruling)
+
+Options > Enhanced gains "Better camera" Off / On (next game) (`src/ext/better_camera/enhanced_entry.cpp`, `EnhancedOptions.rsc` row 16), beside the Extensions dialog row; both write the same `ext.better_camera`. Class B is unchanged: the combo writes the REQUESTED value through `SetAndRecord`, so in a running game it is taken by the next new game or load, and a loaded save keeps the set it was saved with. Default OFF (ruled).
+
+* VERIFIED: unit 2303 / 0 / 3 skipped; the exe builds; `tools/build.sh run` (faithful) reaches a running game.
+* NOT YET LOOKED AT in game: the combo on the Enhanced tab.
+
+## 6. Steady tilt moved to Camera angle (2026-11-08, maintainer ruling)
+
+The row is now the zoom range only, shown as "Wider zoom" in the Extensions dialog and on the Enhanced tab. The steady tilt is `ext.camera_angle`'s slider at 90 (CAMERAANGLE.md); a settings.cfg with `ext.better_camera=1` and no `ext.camera_angle` key is migrated there at boot. `BetterCamera::PitchTarget` is still the pitch expression (called with `steady = false` and the far pair `CameraAngle::FarPair` hands it).
+
+ON by default on a desktop since 1.0.3 (maintainer ruling 2026-11-08); the Android first run seeds `ext.better_camera=0`. Class B as before: a new game's save lists `ext:better_camera`.
+
+## 7. The pan clamp keeps retail's floor (2026-11-16, a player's report)
+
+Retail clamps the focus to a square of half-extent `mapSize / 2 * clamp(1 - (distance - 100) / 150, 0, 1)` (0x1400ff451..0x1400ff4ae, constants 0x140172208 / 0x14017221c): the factor is 0.8 at retail's far limit, 130. The row raised the limit to 200 and left the clamp alone, so the factor fell to 0.33 there and the focus could not leave the middle third of the map ("the camera not allowing me to get to the rim when zoomed out"). With the row on the clamp now reads `BetterCamera::PanClampDistance(distance)`, the distance capped at 130: the factor never drops below retail's 0.8, and every distance retail can hold gives retail's value bit for bit. Row off: the distance as it is. `ext.camera_angle` does not enter the clamp (it never reads the pitch).
+
+* VERIFIED: unit (`ext_better_camera_pan_clamp_keeps_retails_floor`).
+* NOT YET LOOKED AT in game.
+
+## 8. The far plane covers the terrain (2026-11-16, the maintainer's hand test)
+
+The report: "can still see the outside of the map even with the edge fade, only when fully zoomed out and in between mountains", and the water "reflects a random circle of trees" looking toward the middle of the map.
+
+Retail's camera far plane is fixed at 512 (`PlayerController::UpdateCamera(40, 2, 512)`, `.rdata 0x140172240`). At retail's zoom the fog has hidden the ground before that distance. At the row's zoom (200) with a flat tilt (`ext.camera_angle`) and the fog pushed back (`ext.no_fog`), ground past 512 is clipped while a nearer mountain still draws: the clear colour shows between the mountains, and `ext.map_edge_fade` leaves it alone because the view ray meets the ground plane inside the terrain. The reflection's camera is a copy of the view's (`ReflectionImageBuffer::Render`), so the water's reflection was cut at the same distance.
+
+With the row on the far plane is `BetterCamera::FarPlane`: the terrain's diagonal and the row's highest eye, plus 16, one value for the whole game from `WorldGeometry::_heightRowStride` (about 1120 on a Medium map). `BetterCamera::FrameFarPlane` hands it to the three callers of the game's `UpdateCamera` (`GameUpdateLoop::Draw` step 4, `ext.render_pipe`'s copy and its idempotence check). Row off: 512, the same bits. `ext.eye_camera`'s own call is not changed. The sun's shadow box does not read the far plane (`SunLight::GetSunCamera`); AO's fade ends at view depth 460. The frustum cull now passes what the wider view shows: at zoom 200 with a flat tilt that can be the whole map.
+
+`BANISHED_CAMERA_PIN` takes a fifth value, the manual pitch (0 top-down .. 1 flat), to pin a view near the horizon.
+
+* VERIFIED: unit (`ext_better_camera_far_plane_covers_the_terrain`).
+* VERIFIED in game by engine screenshot (Vulkan, the maintainer's settings.cfg, seed 511106701, Medium, pin `104,106,200,135,1`): on retail's plane the ground is cut behind the near mountains and the lake reflects only the near shore; with the row's plane the terrain draws to the faded rim and the lake reflects the far ground.
+* NOT MEASURED: the frame cost of the wider view at zoom 200. Small and Large maps not run. DX11 not run.

@@ -20,19 +20,19 @@
 //
 // Field layout (0x40 bytes):
 //   +0x00-0x1F: Action base (vtable, Internal base, entity ptr, status byte)
-//   +0x20: uint8_t  flag          (bool: if set, create raw material on drop failure)
+//   +0x20: uint8_t  flag          (bool: if set, search for another storage when full)
 //   +0x24: int32_t  count         (max count to drop, -1 = unlimited)
 //   +0x28: void*    resourceType  (InternalBasePtr, ExternalPtr to resource description)
-//   +0x30: void*    targetStorage (InternalBasePtr, storage entity to drop into)
-//   +0x38: void*    sourceEntity  (InternalBasePtr, source entity carrying resources)
+//   +0x30: void*    citizen       (InternalBasePtr, the citizen carrying the resources)
+//   +0x38: void*    destination   (InternalBasePtr, the entity to drop into)
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "DropOffRawMaterial.h"
 #include "object/TypeInfo.h"
 #include "Component/StorageComponent.h"
-#include "Action/exe_bodies.h"        // DropOffExec 0x1400c7620, SpillAllStorage 0x1400c7570
-#include "Game/exe_bodies.h"          // Reimpl_ExternalPtr_Serialize_StringTable
+#include "Action/exe_bodies.h"
+#include "Game/exe_bodies.h"
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
 #include <cstdio>
@@ -46,11 +46,11 @@
 
 // ============================================================
 // Helpers, called by name (B3R)
-//   0x140002340 Reimpl_ExternalPtr_Serialize_StringTable -- ExternalPtr serialize (resource
+//   0x140002340 ::Object::SerializeExternal -- ExternalPtr serialize (resource
 //               type at +0x28)
-//   0x1400c7620 Pf_DropOffExec_7620 (DropOffRawMaterial_Serialize_sub_7620) -- the resource
+//   0x1400c7620 DropOffRawMaterial::Deposit -- the resource
 //               transfer sub-helper (self, actionStack, storageIBP, resourceType)
-//   0x1400c7570 Pf_SpillAllStorage_7570 (Entity_impl_7570) -- drop off ALL inventory items
+//   0x1400c7570 DropOffRawMaterial::SpillAllStorage -- drop off ALL inventory items
 //               (called when +0x38 is null; slot 8 is a JMP to it)
 //
 // ENDGAME B.3.9 CB: retail reads this record field ONLY in the class's own TypeName
@@ -60,7 +60,7 @@
 
 // ============================================================
 // Serialize (0x1400c7b10)
-// Serializes: status(+0x18), storage(+0x30), source(+0x38), resource(+0x28), flag(+0x20), count(+0x24)
+// Serializes: status(+0x18), citizen(+0x30), destination(+0x38), resource(+0x28), flag(+0x20), count(+0x24)
 // ============================================================
 void DropOffRawMaterial::Persist(IO::Stream& stream) {
     Action::Persist(stream);   // inlined in retail: Serializer(stream, 0), status +0x18
@@ -69,53 +69,53 @@ void DropOffRawMaterial::Persist(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
 
     // The carrying citizen (+0x30)
-    _field30.InternalBasePtr::Serialize(ser);
-    if (_field30.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(_field30.Get(), CitizenComponent::TypeId())) {
-            _field30 = nullptr;
+    _citizen.InternalBasePtr::Serialize(ser);
+    if (!_citizen.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_citizen, CitizenComponent::TypeId())) {
+            _citizen = nullptr;
         }
     }
 
     // The destination entity (+0x38)
-    _field38.InternalBasePtr::Serialize(ser);
-    if (_field38.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(_field38.Get(), ComponentEntity::TypeId())) {
-            _field38 = nullptr;
+    _destination.InternalBasePtr::Serialize(ser);
+    if (!_destination.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_destination, ComponentEntity::TypeId())) {
+            _destination = nullptr;
         }
     }
 
     // Serialize resource type ExternalPtr (+0x28)
-    ::Object::SerializeExternal<ComponentDescription>(ser, _field28);   // 0x140002340
+    ::Object::SerializeExternal<ComponentDescription>(ser, _material);   // 0x140002340
 
     // Serialize flag (+0x20) and count (+0x24)
-    ser.Serialize(_field20, nullptr);
-    ser.Serialize(_field24, nullptr);
+    ser.Serialize(_searchOtherStorage, nullptr);
+    ser.Serialize(_maxCount, nullptr);
 }
 
 // ============================================================
 // AbstractImpl (0x1400c7300) — slot 4
 // Complex resource transfer logic.
 // If the destination (+0x38) is null: drops all inventory via SpillAllStorage (0x1400c7570).
-// If resource type (+0x28) is specified: transfer that one type via DropOffExec (0x1400c7620).
+// If resource type (+0x28) is specified: transfer that one type via Deposit (0x1400c7620).
 // If resource type is null: enumerate every stack in the citizen's own storage, build an
-//   array, transfer each via DropOffExec.
-// Returns 1 (needs more work) or 2 (action pushed, e.g. MoveTo for full storage).
+//   array, transfer each via Deposit.
+// Returns 2 when a Deposit found no other storage and dropped the load on the ground, else 1.
 // ============================================================
 int  DropOffRawMaterial::AbstractImpl(ActionStack* actionStack) {
     ActionStack* stack = actionStack;
 
     // If the destination is null, drop all inventory items
-    if (_field38.Get() == nullptr) {
+    if (_destination.Get() == nullptr) {
         SpillAllStorage();   // 0x1400c7570
         return 1;
     }
 
     // The destination's StorageComponent
-    StorageComponent* storage = _field38->FindComponent<StorageComponent>();   // 0x140006270
+    StorageComponent* storage = _destination->FindComponent<StorageComponent>();   // 0x140006270
 
     // If resource type (+0x28) is specified, transfer just that type
-    if (_field28 != nullptr) {
-        uint64_t result = Deposit(stack, &storage, _field28);   // 0x1400c7620
+    if (_material != nullptr) {
+        uint64_t result = Deposit(stack, &storage, _material);   // 0x1400c7620
         if ((int)result == 2) {
             return 2;
         }
@@ -124,7 +124,7 @@ int  DropOffRawMaterial::AbstractImpl(ActionStack* actionStack) {
 
     // Resource type not specified: copy every stack of the carrying citizen's own storage,
     // then transfer each.
-    StorageComponent* parentStorage = _field30->_entity->FindComponent<StorageComponent>();   // 0x140006270
+    StorageComponent* parentStorage = _citizen->_entity->FindComponent<StorageComponent>();   // 0x140006270
 
     // Build dynamic array of (resourceType, count) pairs from the citizen's storage
     StorageComponent::Item* itemArray = nullptr;
@@ -227,11 +227,11 @@ void DropOffRawMaterial::CheckEntity() {
 bool DropOffRawMaterial::GetTarget(ComponentEntity** param) {
     void* target = *param;
 
-    if (target == _field38.Get()) {
+    if (target == _destination.Get()) {
         return true;
     }
 
-    return _field30->_entity.Get() == target;
+    return _citizen->_entity.Get() == target;
 }
 
 // ============================================================
@@ -245,12 +245,12 @@ bool DropOffRawMaterial::GetTarget(ComponentEntity** param) {
 // create 0x140022600 (inlined ctor). The tree's factory zeroed every field above
 // +0x10; kept (not a behaviour change of this step).
 DropOffRawMaterial::DropOffRawMaterial()
-    : _field20(false),
+    : _searchOtherStorage(false),
       _pad21{},
-      _field24(0),
-      _field28(nullptr),
-      _field30(nullptr),
-      _field38(nullptr) {}
+      _maxCount(0),
+      _material(nullptr),
+      _citizen(nullptr),
+      _destination(nullptr) {}
 
 // [3] 0x1400c7b10
 // [4] 0x1400c7300
@@ -276,10 +276,10 @@ DropOffRawMaterial::DropOffRawMaterial()
 // 0x1400c7cd0: +0x20 = p6 (byte) ; +0x24 = p5 ; +0x28 = p4 ; +0x30 = *p2 ; +0x38 = *p3.
 DropOffRawMaterial::DropOffRawMaterial(CitizenComponent* const* citizen, ComponentEntity* const* destination,
                                        ComponentDescription* material, uint32_t count, bool flag)
-    : _field20(flag),
-      _field24(static_cast<int32_t>(count)),
-      _field28(material),
-      _field30(*citizen),
-      _field38(*destination) {}
+    : _searchOtherStorage(flag),
+      _maxCount(static_cast<int32_t>(count)),
+      _material(material),
+      _citizen(*citizen),
+      _destination(*destination) {}
 
 DEFINE_EXE_TYPE(DropOffRawMaterial, "Action")

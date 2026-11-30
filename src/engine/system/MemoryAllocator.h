@@ -29,11 +29,10 @@
 // the dtor, so the Engine object's address IS the allocator singleton.
 //
 // ---------------------------------------------------------------------------
-// THE ALLOCATION HEADER — and a correction to the note in
-// standalone/filename_runtime_hook.cpp
+// THE ALLOCATION HEADER — String's header is not this allocator's
 // ---------------------------------------------------------------------------
-// That file's header says "refcount at ptr-4, user pointer at ptr-8". Verified
-// against the disassembly: that is TRUE, and it describes System::String, NOT
+// "Refcount at ptr-4, user pointer at ptr-8" is verified against the
+// disassembly: that is TRUE, and it describes System::String, NOT
 // this allocator. `System::String::SetLength` (0x1800c8220) is the proof:
 //
 //     U   = MemoryAllocator::Allocate(_singleton, len + 1 + 8, 4);
@@ -95,9 +94,11 @@
 // The log2 loop is the classic binary-search bit scan:
 //     s=32; n=64; do { if (v>>s) { n-=s; v>>=s; } s>>=1; } while (s);
 //     bin = (int)v - n + 0xb6;
-// It leaves v == 1 for every input, so it is exactly 119 + floor(log2(bytes));
-// it is transcribed literally below rather than replaced by a bit scan, so the
-// two builds cannot disagree on a boundary case.
+// It leaves v == 1 for every non-zero input, so it is exactly 119 + floor(log2(bytes))
+// == 0xb6 - clz64(bytes); for 0 it leaves v == 0, n == 64, i.e. 118 == 0xb6 - 64. The
+// port computes it with a count-leading-zeros; tests/unit/allocator_hot_path_test.cpp
+// checks it against the literal loop on every power of two +-2, every value below 2^22
+// and a million random ones.
 //
 // `_minBin` (+0x628) is a search FLOOR, not a hint: GetFreeTagForSize clamps
 // its starting bin UP to _minBin. It starts at 0xbf (191, "everything is
@@ -144,28 +145,25 @@
 //                           `size` argument ever passed to Allocate. Written
 //                           unconditionally at the top of Allocate; nothing
 //                           reads it in retail. Named g_largestRequestedSize
-//                           here; the port maintains it because it is a store
-//                           our shadow oracle can observe.
+//                           here (allocator.cpp); the port maintains it.
 //
 // There is no guard byte, no fill pattern and no leak list. Allocate returns
-// DIRTY memory (already noted in src/game/Game/serialize_arrays.cpp:354).
+// DIRTY memory (already noted in src/game/Game/serialize_arrays.cpp:262).
 //
 // ---------------------------------------------------------------------------
 // PORTABILITY (PLAN.md §4.1)
 // ---------------------------------------------------------------------------
 // This header must not include <windows.h>. The allocator genuinely needs
-// VirtualAlloc/VirtualFree and a recursive mutex, so those five operations are
+// VirtualAlloc/VirtualFree and a recursive mutex, so those ten operations are
 // a function-pointer seam (RtSysMemPlatform below) that the host installs. The
-// Win32 implementation belongs in `src/engine/system/MemoryAllocator_win.cpp`
-// — a file this lane is not allowed to create; its exact contents are given in
-// docs/history/runtime_port/WAVE2_ALLOCATOR.md for the lead to land. Until it is
+// Win32 implementation is `src/platform/win/allocator_win.cpp` (twins in
+// src/platform/posix/ and src/platform/darwin/). Until it is
 // installed the port refuses to arm and says so, which is why nothing here can
 // silently run on a half-built seam.
 //
 // The CRITICAL_SECTION at +0x640 is declared as an opaque 0x28-byte blob. It
 // is 40 bytes on x64 MSVC and the object layout depends on that; the lock/
-// unlock seam operates on its address, which is exactly what
-// standalone/allocator_lock.cpp already does (`self + 0x640`).
+// unlock seam operates on its address (`self + 0x640`).
 // ============================================================================
 
 #include <cstdint>
@@ -190,6 +188,14 @@ static const uint64_t kTagPrevHiMask   = 0xffffc00000000000ull; // bits 46..63
 // listing rather than like a cleaned-up rewrite.
 static const uint64_t kSizeBytesMask   = 0x000007fffffffffcull; // bits 2..42
 static const uint64_t kThisFreeShl2    = 0x0000800000000000ull; // kTagThisFree << 2
+
+// The prevSize field's shift (bits 41..43 above).
+constexpr int32_t  kTagPrevSizeShift = 41;
+// A free-list link delta is stored split: its low 23 bits in the node word's
+// bits 41..63, its high bits (this mask) in the tag's bits 46..63 via << 23.
+constexpr uint64_t kLinkDeltaHiMask  = 0xffffffffff800000ull;
+// The size-class bins (freeLists[192]); minBin starts at the last one, 191.
+constexpr int32_t  kFreeListBinCount = 0xc0;
 
 // ---------------------------------------------------------------------------
 // MemoryTag / FreeTag — the two names the DLL's own mangled signatures use
@@ -226,6 +232,25 @@ static_assert(offsetof(MemoryRange, base) == 0x00, "MemoryRange::base");
 static_assert(offsetof(MemoryRange, end) == 0x08, "MemoryRange::end");
 static_assert(offsetof(MemoryRange, committed) == 0x10, "MemoryRange::committed");
 
+struct RtSysMemPlatform;
+
+// ---------------------------------------------------------------------------
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): ext.heap_slack.
+// Null by default (DESIGN.md §3 hook rule 5). When set, the three places that
+// move a range's committed mark (CommitToPage, ReleaseToPage and Allocate's
+// inlined CommitToPage) still compute and store retail's mark exactly; only the
+// platform call that would follow is handed to the seam, which may keep the
+// pages committed and zero them itself when retail would have received them
+// fresh. `have` / `need` are byte offsets from `base`, page-aligned, as retail
+// computes them. Called with the allocator lock held (the raw members' callers).
+// ---------------------------------------------------------------------------
+struct MemoryAllocatorCommitSeam {
+    // retail: g_plat.commit(base + have, need - have), need > have
+    void (*commit)(const RtSysMemPlatform& plat, uint8_t* base, uint64_t have, uint64_t need);
+    // retail: g_plat.decommit(base + need, have - need), need < have
+    void (*decommit)(const RtSysMemPlatform& plat, uint8_t* base, uint64_t need, uint64_t have);
+};
+
 } // namespace system
 } // namespace rt
 
@@ -236,18 +261,16 @@ namespace System {
 //
 // B3R W0-A0: every exported member is declared here with retail's name and
 // signature (the mangled name and address beside each). The bodies are in
-// src/engine/system/allocator.cpp (the portable half) and allocator_win.cpp
-// (the six Platform* members). Retail's access is noted per member ("retail:
-// private" = the `AEAA`/`AEBA`/`CA` mangling); the port keeps them public
-// because the registration thunks and the shadow oracle in allocator.cpp call
-// them from outside the class.
+// src/engine/system/allocator.cpp (the portable half) and
+// src/platform/win/allocator_win.cpp (the six Platform* members). Retail's
+// access is noted per member ("retail: private" = the `AEAA`/`AEBA`/`CA`
+// mangling); the port keeps them public.
 //
 // NOT DECLARED, ON PURPOSE: the constructor ??0MemoryAllocator@System@@QEAA@XZ
 // (0x1800c79a0) and destructor ??1MemoryAllocator@System@@QEAA@XZ (0x1800c7960).
-// `Engine::Engine::_allocator` (Engine.h) and allocator.cpp's shadow replica
-// hold this class BY VALUE; a user-declared ctor/dtor would run on the shadow
-// at static init / exit (the shadow must never touch `_singleton`) and would
-// make every by-value holder non-trivial. Their bodies stay the free functions
+// `Engine::Engine::_allocator` (Engine.h) holds this class BY VALUE; a
+// user-declared ctor/dtor would make that by-value holder non-trivial. Their
+// bodies stay the free functions
 // `rtalloc::Construct` / `rtalloc::Destruct` (allocator.cpp), reached through
 // the ??0 / ??1 rows in src/engine/engine/singleton_ctors.cpp.
 // ---------------------------------------------------------------------------
@@ -257,8 +280,13 @@ public:
     // ctor (0x1800c79a0), cleared by the dtor (0x1800c7960): non-null exactly
     // while the Engine that embeds the allocator at +0 is alive. Defined in
     // src/engine/system/allocator.cpp. PUBLIC: foreign files read it directly
-    // (the crash log, the engine_funcs snapshot, RunStartupSelfTests).
+    // (the crash log, RunStartupSelfTests).
     static MemoryAllocator* _singleton;
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): ext.heap_slack's commit /
+    // decommit seam, null under the faithful profile. Set only through
+    // RtSystemAllocatorSetCommitSeam (below), under the allocator lock. A static: no layout change.
+    static const rt::system::MemoryAllocatorCommitSeam* _extCommitSeam;
 
     // ---- statics ------------------------------------------------------------
     // ?MemAlloc@MemoryAllocator@System@@SAPEAX_KH@Z   0x1800c7a50
@@ -336,7 +364,12 @@ public:
     uint64_t     totalReserved;  // +0x020 AddNewMemoryRange accumulates
     rt::system::FreeTag* freeLists[192]; // +0x028 the head FreeTag of each bin (null == empty), 0x600 bytes
     int32_t      minBin;         // +0x628 search floor; ctor sets 0xbf
-    int32_t      pad62c;         // +0x62c never written by any retail function
+    // +0x62c: never written by any retail function (retail's pad). NOT RETAIL: the port keeps
+    // a derived index of the bins here, bit g set exactly when one of freeLists[8g .. 8g+7] is
+    // non-null (24 groups of 8 bins). GetFreeTagForSize and UnlinkFreeTag's minBin walk read
+    // it to skip empty bins; it decides nothing the linear scan would not (see "THE BIN
+    // GROUPS" in allocator.cpp). Construct zeroes it with freeLists.
+    uint32_t     binGroups;      // +0x62c
     int64_t      allocatedBytes; // +0x630 GetAllocatedSize
     int32_t      allocCount;     // +0x638 live blocks
     int32_t      freeTagCount;   // +0x63c linked free blocks
@@ -359,6 +392,20 @@ public:
 // Allocate/Free members), so an allocation is instrumented exactly once.
 // No flag of its own (B3R_RULES R9).
 // ---------------------------------------------------------------------------
+// BANISHED_ASAN_HEAP: 1 in a non-Windows AddressSanitizer build (CMakeLists.txt BANISHED_SANITIZE=asan|fuzz),
+// where allocator.cpp arms the seat from the start with the C heap so ASan sees engine allocations.
+#if defined(__SANITIZE_ADDRESS__)
+#define BANISHED_ASAN_ON 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define BANISHED_ASAN_ON 1
+#endif
+#endif
+#if defined(BANISHED_ASAN_ON) && !defined(_WIN32)
+#define BANISHED_ASAN_HEAP 1
+#else
+#define BANISHED_ASAN_HEAP 0
+#endif
 struct MemoryAllocatorInstrument {
     void* (*memAlloc)(uint64_t size, int align);
     void  (*memFree)(void* p);
@@ -381,7 +428,7 @@ namespace system {
 using MemoryAllocator = ::System::MemoryAllocator;
 
 static_assert(sizeof(MemoryAllocator) == 0x670, "MemoryAllocator is 0x670 bytes");
-static_assert(offsetof(MemoryAllocator, pad62c) == 0x62C, "MemoryAllocator::pad62c");
+static_assert(offsetof(MemoryAllocator, binGroups) == 0x62C, "MemoryAllocator::binGroups (retail's pad)");
 static_assert(offsetof(MemoryAllocator, ranges) == 0x000, "ranges");
 static_assert(offsetof(MemoryAllocator, rangeCount) == 0x008, "rangeCount");
 static_assert(offsetof(MemoryAllocator, rangeCapacity) == 0x00c, "rangeCapacity");
@@ -395,7 +442,7 @@ static_assert(offsetof(MemoryAllocator, allocCount) == 0x638, "allocCount");
 static_assert(offsetof(MemoryAllocator, freeTagCount) == 0x63c, "freeTagCount");
 static_assert(offsetof(MemoryAllocator, lock) == 0x640, "lock");
 static_assert(offsetof(MemoryAllocator, pageSize) == 0x668, "pageSize");
-// The by-value holders (Engine::_allocator, the shadow replica) rely on this:
+// The by-value holder (Engine::_allocator) relies on this:
 // no user-declared ctor/dtor, a trivial operator=.
 static_assert(std::is_trivially_copyable<MemoryAllocator>::value &&
               std::is_trivially_default_constructible<MemoryAllocator>::value,
@@ -431,7 +478,7 @@ struct RtSysMemPlatform {
 } // namespace system
 } // namespace rt
 
-// Installed by the host (standalone/) before RtSystemAllocatorArm() runs.
+// Called by each platform's RtSystemAllocatorInstallPlatform(), which RtSystemAllocatorArm() runs.
 // Declared extern "C" so the _win file can be a plain translation unit.
 extern "C" void RtSysMemPlatformInstall(const rt::system::RtSysMemPlatform* p);
 
@@ -451,9 +498,15 @@ extern "C" void RtSystemAllocatorSetCutoverArmer(RtAllocCutoverArmer fn);
 // from RuntimeInit() (src/app/runtime_init.cpp).
 void RtSystemAllocatorArm();
 
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/HEAPSLACK.md): installs (or clears, with null)
+// MemoryAllocator::_extCommitSeam while holding the live allocator's lock, so no commit or
+// decommit is half-way through either policy. src/ext/heap_slack/heap_slack.cpp, once at boot.
+void RtSystemAllocatorSetCommitSeam(const rt::system::MemoryAllocatorCommitSeam* seam);
+
 // (The DLL-present detour-installer and lock-retire seams died with the DLL, ENDGAME A.3.)
 
 // src/platform/win/allocator_win.cpp — installs the Win32 seam and holds the
-// six exported Platform* bodies. The portable half calls this once, under
-// #if defined(_WIN32); a _posix/_sdl twin provides the same symbol.
+// six exported Platform* bodies. RtSystemAllocatorArm() calls it on every
+// platform; src/platform/posix/allocator_posix.cpp and
+// src/platform/darwin/allocator_darwin.cpp provide the same symbol.
 extern "C" void RtSystemAllocatorInstallPlatform();

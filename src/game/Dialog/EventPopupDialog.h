@@ -34,15 +34,15 @@ public:
     void OnOpened() override;                                      // [4] 0x140068c20
     // [5] / [6] / [7]: DialogInstance's bodies, inherited (B38 D3.1).
     void OnElementEvent(Object::InternalPtr<UI::Element>* element,
-                        int32_t a, int32_t b, int32_t c,
+                        UI::EventId a, int32_t b, int32_t c,
                         int32_t d, int32_t e, void* userData) override;  // [8] 0x140068bd0
 
 public:
     int32_t eventIndex;                                            // +0xb8 event-log index
-    int32_t _holeBC;                                               // +0xbc
+    int32_t _padBC;                                               // +0xbc
 };
 
 static_assert(offsetof(EventPopupDialog, eventIndex) == 0xb8, "EventPopupDialog +0xb8");
 static_assert(sizeof(EventPopupDialog) == 0xc0, "EventPopupDialog is 0xc0 (create 0x140011920)");
-static_assert(offsetof(EventPopupDialog, _holeBC) == 0xBC, "EventPopupDialog::_holeBC");
+static_assert(offsetof(EventPopupDialog, _padBC) == 0xBC, "EventPopupDialog::_padBC");
 static_assert(alignof(EventPopupDialog) == 8, "EventPopupDialog is qword-aligned");

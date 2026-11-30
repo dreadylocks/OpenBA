@@ -1,16 +1,16 @@
 // src/game/Dialog/buildrequirementui.cpp
-// Clean reimplementation of BuildRequirementUI::Slot4.
+// Clean reimplementation of BuildRequirementUI::OnCreated (slot 4).
 //
 // BuildRequirementUI (0x60 bytes) — shows building icon, title, and resource requirements.
 // Layout:
-//   +0x10 = datasource description (from DialogController)
+//   +0x10 = config (DialogControllerConfig, from DialogController)
 //   +0x18 = dialog instance (InternalBasePtr, from DialogController)
 //   +0x20 = dialog element (InternalBasePtr, from DialogController)
 //   +0x28 = entity/data source (InternalBasePtr, from DialogController)
 //   +0x30 = resolved description pointer
-//   +0x38 = initial value 1 (unused after init)
+//   +0x38 = sizeMultiplier (initial value 1; SetSizeMultiplier writes it)
 //   +0x40 = label element array ptr (dynamic array)
-//   +0x44 = label count (uint32), +0x48 padding -> actually +0x48 = count, +0x4c = capacity
+//   +0x48 = label count, +0x4c = capacity
 //   +0x50 = requirement data array ptr (dynamic array)
 //   +0x58 = req data count (uint32)
 //
@@ -38,6 +38,7 @@
 #include "Component/BuildDescription.h"   // X::TypeId() (B.3.8 callers)
 #include "Component/ComponentDescription.h"   // X::TypeId() (ENDGAME B.3.9)
 #include "Component/ToolbarDescription.h"   // X::TypeId() (ENDGAME B.3.9)
+#include "ext/toolbar/toolbar.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/ROADUPGRADE.md): ToolTipOpened
 #include "Component/RawMaterialDescription.h"   // X::TypeId() (B.3.8 callers)
 #include "Entity/ComponentEntity.h"   // X::TypeId() (B.3.8 callers)
 #include "Dialog/BuildRequirementUI.h"
@@ -105,6 +106,7 @@ void BuildRequirementUI::OnCreated() {
     //   2. ComponentEntity — its _description
     //   3. UI::Element — its user data, if a ComponentDescription
     Object::Base* dataSource = _dataSource;
+    UI::Element* sourceElement = nullptr;   // EXT SEAM (below): the button the tooltip is for, when it is one
 
     // NULL-datasource guard (standalone): the Runtime's Object::Base::IsDerivedFrom
     // (0x1800c0390) reads `this->vtable[2]()` with NO null check on `this`, so calling
@@ -134,6 +136,7 @@ void BuildRequirementUI::OnCreated() {
             bool isInternal = dataSource && ::Object::IsDerivedFromNullSafe(dataSource, internalTypeId);
             UI::Element* elemPtr = isInternal ? static_cast<UI::Element*>(dataSource) : nullptr;
 
+            sourceElement = elemPtr;
             if (elemPtr) {
                 Object::Base* userData = elemPtr->GetUserData();
                 // Element_GetUserData can return NULL (element carries no user data);
@@ -163,7 +166,7 @@ void BuildRequirementUI::OnCreated() {
         UI::ImageElement* imagePtr =
             static_cast<UI::ImageElement*>(FindDialogElemChecked(dialogInst, "imageIcon"));
 
-        if (imagePtr && buildReqComp) {
+        if (imagePtr) {   // 0x14005e99b; the description is read unguarded (0x14005e9a2)
             // The icon: sprite sheet (+0x20) and sprite name (+0x28)
 #ifdef _DEBUG
             uint8_t sprite[16];
@@ -182,7 +185,7 @@ void BuildRequirementUI::OnCreated() {
         UI::TextElement* textPtr =
             static_cast<UI::TextElement*>(FindDialogElemChecked(dialogInst, "textTitle"));
 
-        if (textPtr && buildReqComp) {
+        if (textPtr) {    // 0x14005ea40; the description is read unguarded (0x14005ea47)
             // The title: string table (+0x30) and key (+0x38)
             UI::String uiStr(Object::ExternalPtr<UI::StringTable>(buildReqComp->_stringTable),
                              buildReqComp->_str1);
@@ -190,10 +193,17 @@ void BuildRequirementUI::OnCreated() {
         }
     }
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ROADUPGRADE.md): a tool button of the toolbar host's
+    // carries the template its tool builds from (the cost shown is that one's) and names its own tool in
+    // the title.
+    if (sourceElement != nullptr) {
+        Ext::Toolbar::ToolTipOpened(sourceElement, dialogInst);
+    }
+
     // --- Find "labelBuildMulti" element, hide initially ---
     UI::Element* labelMulti = FindDialogElem(dialogInst, "labelBuildMulti");
     if (labelMulti) {
-        labelMulti->SetFlagsOnOff(1, 0);  // hide
+        labelMulti->SetFlagsOnOff(UI::kElementFlagHidden, 0);  // hide
     }
 
     // --- Build dynamic label array: find "labelBuild0", "labelBuild1", etc. ---
@@ -206,7 +216,7 @@ void BuildRequirementUI::OnCreated() {
 
     // Find first label element using format "labelBuild%i"
     {
-        System::String fmtBuf = System::String::Format("labelBuild%i", (uint64_t)(uint32_t)labels._size);
+        System::String fmtBuf = System::String::Format("labelBuild%i", (int)(uint32_t)labels._size);
         UI::Element* labelElem = _dialog->FindElement(fmtBuf).Get();
 
         while (labelElem) {
@@ -217,7 +227,7 @@ void BuildRequirementUI::OnCreated() {
             if (!wrappedElem) break;
 
             // Hide the label initially
-            wrappedElem->SetFlagsOnOff(1, 0);
+            wrappedElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 
             // Push into the label array at +0x40.
             // B.3.2: Collection::Array<T>::SetSize — retail 0x1400032e0, stride 8 align 8;
@@ -227,7 +237,7 @@ void BuildRequirementUI::OnCreated() {
             labels._data[newCount - 1] = wrappedElem;
 
             // Find next label
-            fmtBuf = System::String::Format("labelBuild%i", (uint64_t)newCount);
+            fmtBuf = System::String::Format("labelBuild%i", (int)newCount);
             labelElem = _dialog->FindElement(fmtBuf).Get();
         }
     }
@@ -281,19 +291,19 @@ void BuildRequirementUI::OnCreated() {
             }
 
             // Format count as "%i" and set as text parameter 0
-            System::String countStr = System::String::Format("%i", (uint64_t)(uint32_t)entry.quantity);
+            System::String countStr = System::String::Format("%i", (int)(uint32_t)entry.quantity);
             label->SetParameter(0, countStr);
 
             // Show the label
-            label->SetFlagsOnOff(0, 1);
+            label->SetFlagsOnOff(0, UI::kElementFlagHidden);
         }
     }
 
 check_multi:
     // If the BuildDescription's multi-build flag (+0x34) is set, show "labelBuildMulti"
-    if (resourceComp->_b34 != 0) {
+    if (resourceComp->_scaledWithSize != 0) {
         if (labelMulti) {
-            labelMulti->SetFlagsOnOff(0, 1);  // show
+            labelMulti->SetFlagsOnOff(0, UI::kElementFlagHidden);  // show
         }
     }
 }

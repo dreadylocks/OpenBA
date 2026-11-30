@@ -4,11 +4,8 @@
 // IO::Visitor.   Wave 9 lane SERIAL.
 // ============================================================================
 //
-// Lane ENC-2 ported two members of this family (?Serialize@BinaryWriter@IO@@ at
-// 0x1800a8fb0 and 0x1800a8fd0, in binary_writer.cpp) and the framing tail around
-// them. This file is the other 73. Those two stay where they are and are NOT
-// re-registered here — a duplicate registration is last-binding-wins and would
-// silently make one of the two bodies dead code.
+// The two members ?Serialize@BinaryWriter@IO@@ at 0x1800a8fb0 and 0x1800a8fd0
+// are the writer's UInt and Int scalar bodies below, beside the rest.
 //
 // The three classes are the three concrete IO::ReaderWriter implementations the
 // engine produces (src/engine/io/Serializer.h names all three and explains
@@ -51,10 +48,9 @@
 //
 // All eleven agree with `rw_vtbl`, and the BinaryWriter set is byte-identical to
 // the BinaryReader set at the same displacements. That third derivation is worth
-// having written down because the profile build DISAGREES about these offsets
-// (reference_encoding_vtable_offsets_differ_between_builds.md), so a future lane
-// reading a profile decompile will find bool +0x90 / uint +0xb0 / int +0xb8 and
-// needs to know which source won and why.
+// having written down because the profile build DISAGREES about these offsets,
+// so a future lane reading a profile decompile will find bool +0x90 / uint
+// +0xb0 / int +0xb8 and needs to know which source won and why.
 //
 // ----------------------------------------------------------------------------
 // THE FOUR BODY SHAPES — this whole family is four functions and a table
@@ -136,30 +132,30 @@
 //
 // IO::Visitor is NOT a BinaryCodec. It shares the IO::ReaderWriter base (+0x00
 // vtable, +0x08 allowCustomSerialize, +0x10 serializer, +0x18 stream) and then
-// diverges: it has no `word20`/`word24` record framing to carry, so its version
+// diverges: it has no `recordLength`/`recordStart` record framing to carry, so its version
 // lands eight bytes earlier. Three identically-named GetVersion functions where
 // one reads a different offset is exactly the shape that gets "fixed" into
 // uniformity by the next person to tidy this file, so Visitor gets its own
-// struct below rather than borrowing BinaryCodec — the type system is made to
+// struct (VisitorCodec, Serializer.h) rather than borrowing BinaryCodec — the type system is made to
 // carry the fact instead of a comment.
 //
 // ----------------------------------------------------------------------------
 // BinaryReader::Skip vs BinaryWriter::Skip — asymmetric, and the reader's Skip
-// is what finally explains the reader's word20/word24
+// is what finally explains the reader's recordLength/recordStart
 // ----------------------------------------------------------------------------
 //     0x1800a83f0  ?Skip@BinaryReader@IO@@UEAAXXZ
 //         MOV RAX,[RCX+0x18]      ; stream
-//         MOV EDX,[RCX+0x24]      ; word24
-//         ADD EDX,[RCX+0x20]      ; + word20
+//         MOV EDX,[RCX+0x24]      ; recordStart
+//         ADD EDX,[RCX+0x20]      ; + recordLength
 //         MOV R8,[RAX] ; MOV RCX,RAX
 //         JMP [R8+0x20]           ; TAIL JUMP to Stream::SetCurrentPos(pos)
 //
 //     0x1800a8b00  ?Skip@BinaryWriter@IO@@UEAAXXZ      RET
 //
-// So on the reading side `word20 + word24` is the ONE-PAST-THE-END position of
+// So on the reading side `recordLength + recordStart` is the ONE-PAST-THE-END position of
 // the current record, and Skip is "abandon the rest of this record and jump to
 // the next one" — the reader's half of the length-prefixed, magic-bracketed
-// frame whose writing half lane ENC-2 documented in binary_writer.cpp. Serializer.h
+// frame whose writing half is BinaryWriter's constructor and destructor (Serializer.h). Serializer.h
 // describes the reader's +0x20 as "a dword read from the stream" and +0x24 as
 // "stream->vtable[+0x28]()", i.e. the back-patched LENGTH and the position just
 // after it; their sum being the record end is consistent with that and is the
@@ -170,39 +166,21 @@
 // is byte-faithful, not a stub.
 //
 // ----------------------------------------------------------------------------
-// DOOR ARITHMETIC — this lane opens NOTHING, and that is checkable
-// ----------------------------------------------------------------------------
-// Every body here is either a field read or a dispatch through a vtable pointer
-// the caller already handed us (the stream's, for shapes 1-2; our own, for shape
-// 3). **Not one of the 73 calls ResolveExport, the raw export door, ResolveAddr, or
-// RT_EXPORT_ONCE.** There is no MemFree, no vtable name, no helper. So the
-// predicted door set-diff for this file is the empty set in BOTH directions:
-// zero addresses or names OPENED, zero CLOSED. That prediction is recorded in
-// WAVE9_LANE_SERIAL.md before it was measured, and it is falsifiable by grepping
-// this file for `Resolve`.
-//
-// ----------------------------------------------------------------------------
 // WHY MACROS, IN A TREE THAT PREFERS SPELLING THINGS OUT
 // ----------------------------------------------------------------------------
 // Forty-four of these bodies differ from one another only in a type name and a
 // size immediate. Hand-typing forty-four near-identical functions is precisely
-// the situation in which one wrong one hides inside a uniform-looking pass — the
-// failure recorded in reference_uniform_population_is_not_a_verification.md,
-// where a ported inline strcmp returned 0 for every pair sharing a first byte and
+// the situation in which one wrong one hides inside a uniform-looking pass, as
+// when a ported inline strcmp returned 0 for every pair sharing a first byte and
 // read as fully verified. A macro cannot get the eleventh one wrong while the
-// other ten are right: there is one body, instantiated eleven times, and the
-// size immediate is `sizeof(T)` rather than a transcribed number.
-//
-// The registration table below is spelled out in full, because THAT is where a
-// transcription error is possible (a mangled name or an address can be wrong
-// without the compiler noticing) and where the probe cannot help — a
-// mis-registered body would be verified perfectly and then wired to the wrong
-// slot. serialize_family_probe.cpp checks the manglings against the shipped
-// export table for exactly this reason.
+// other ten are right: there is one body per class, instantiated once per type
+// (the reader's Bool pair is written out by hand below), and the size immediate
+// is `sizeof(T)` rather than a transcribed number.
 // ============================================================================
 
 #include <cstdint>
 #include <cstddef>
+#include <cstring>   // memcpy (BinaryReader::SerializeBool)
 
 #include "io/Serializer.h"
 #include "io/Stream.h"   // B3X W0: the stream is called by name
@@ -316,7 +294,6 @@ static bool ReadArrayFromWindows(Stream* s, int count, int32_t elemSize, void* a
     }
 
 RT_RW_READER_BODY(Char,   char)
-RT_RW_READER_BODY(Bool,   bool)
 RT_RW_READER_BODY(Float,  float)
 RT_RW_READER_BODY(UInt64, uint64_t)
 RT_RW_READER_BODY(Int64,  int64_t)
@@ -342,11 +319,45 @@ RT_RW_WRITER_BODY(SChar,  signed char)
 #undef RT_RW_READER_BODY
 #undef RT_RW_WRITER_BODY
 
+// The reader's bool pair: shape 1 / shape 3 like the others, except for one store.
+// NOT RETAIL: retail reads the stream byte straight into the field, so any value
+// 0..255 lands there, and every retail consumer tests it as zero / non-zero. In
+// C++ a bool object holding a byte other than 0 or 1 is an invalid value and
+// loading it is undefined behaviour (review F-048: a mod .rsc or a shared .sav
+// with a flag byte of 2 reached it). The byte is read as retail reads it and
+// stored as `byte != 0`: the same truth value every consumer sees, and the same
+// stream position. A failed read leaves the field as it was, as retail's does.
+void BinaryReader::SerializeBool(bool& v, const char* name) {
+    (void)name;                     // CLOBBERED by retail before use
+    uint8_t byte;
+    std::memcpy(&byte, &v, 1);
+    stream->Read(1, &byte);         // +0x18
+    v = (byte != 0);
+}
+void BinaryReader::SerializeBoolArray(int count, bool* arr, const char* name) {
+    (void)name;                     // dropped, not forwarded
+    if (count <= 0) return;
+    if (ReadArrayFromWindows(stream, count, 1, arr)) {
+        // NOT RETAIL: the batched copy (exact perf body, above) writes raw bytes
+        // into the bools; normalise them as the scalar slot does (F-048).
+        uint8_t* const bytes = reinterpret_cast<uint8_t*>(arr);   // CAST-OK: byte_io
+        for (int32_t i = 0; i < count; ++i)
+            bytes[i] = (bytes[i] != 0) ? 1u : 0u;
+        return;
+    }
+    for (int32_t i = 0; i < count; ++i)
+        this->SerializeBool(arr[i], nullptr);
+}
+
 // ?Skip@BinaryReader@IO@@UEAAXXZ   0x1800a83f0
-// word20 + word24 is the ONE-PAST-THE-END position of the current record, so
+// recordLength + recordStart is the ONE-PAST-THE-END position of the current record, so
 // Skip is "abandon the rest of this record and jump to the next".
 void BinaryReader::Skip() {
-    const int32_t end = word24 + word20;
+    // NOT RETAIL in spelling only (review F-142, signed overflow): recordLength is the record
+    // length read from the stream, and retail's 32-bit ADD wraps; in int the same add is
+    // undefined, so it runs in uint32_t. Same position.
+    const int32_t end = static_cast<int32_t>(static_cast<uint32_t>(recordStart) +
+                                             static_cast<uint32_t>(recordLength));
     stream->SetCurrentPos(end);   // +0x20
 }
 

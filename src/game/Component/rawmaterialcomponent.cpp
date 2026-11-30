@@ -32,7 +32,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "system/Value.h"   // ENDGAME B.3.4b System caller batch
 #include "Component/exe_bodies.h"
-#include "Action/exe_bodies.h"      // ActHunt_MarkEntityRemoval_c2ea0
+#include "Action/exe_bodies.h"
 
 // The exe helpers this file calls, by retail address:
 //   0x140018020 Reimpl_ExternalPtr_Serialize_StringTable (ExternalPtr<Profession>, version >= 2)
@@ -55,35 +55,35 @@
 // old elements, writes the material into the new tail slot, and frees the old buffer.
 void CitizenBehavior::RegisterRawMaterial(ComponentDescription* material) {
     // Scan for existing entry
-    int count = field_0x110._size;
-    ComponentDescription** arr = field_0x110._data;
+    int count = knownRawMaterials._size;
+    ComponentDescription** arr = knownRawMaterials._data;
     for (int64_t i = 0; i < count; i++) {
         if (arr[i] == material) {
             return;
         }
     }
 
-    int oldCount = field_0x110._size;
+    int oldCount = knownRawMaterials._size;
     int newCount = oldCount + 1;
     if (newCount == oldCount) return; // unreachable, matches original guard
 
-    ComponentDescription** oldBuf = field_0x110._data;
-    field_0x110._size = newCount;
+    ComponentDescription** oldBuf = knownRawMaterials._data;
+    knownRawMaterials._size = newCount;
 
-    if (field_0x110._capacity < newCount) {
-        field_0x110._capacity = newCount;
+    if (knownRawMaterials._capacity < newCount) {
+        knownRawMaterials._capacity = newCount;
         if (oldCount != 0) {
-            field_0x110._capacity = newCount * 3;
+            knownRawMaterials._capacity = newCount * 3;
         }
-        field_0x110._data = static_cast<ComponentDescription**>(
-            System::MemoryAllocator::MemAlloc((uint64_t)((int64_t)field_0x110._capacity << 3), 8));
+        knownRawMaterials._data = static_cast<ComponentDescription**>(
+            System::MemoryAllocator::MemAlloc((uint64_t)((int64_t)knownRawMaterials._capacity << 3), 8));
     }
 
     int start = 0;
-    if (oldBuf == field_0x110._data) {
+    if (oldBuf == knownRawMaterials._data) {
         start = oldCount;
     }
-    ComponentDescription** dst = field_0x110._data;
+    ComponentDescription** dst = knownRawMaterials._data;
     for (int i = start; i < newCount; i++) {
         ComponentDescription** slot = dst + i;
         if (slot) {
@@ -95,14 +95,14 @@ void CitizenBehavior::RegisterRawMaterial(ComponentDescription* material) {
         }
     }
 
-    if (oldBuf != field_0x110._data) {
+    if (oldBuf != knownRawMaterials._data) {
         System::MemoryAllocator::MemFree(oldBuf);
     }
 }
 
 // B4 FORWARD: 5 outside callers (debugui.cpp, tradeui_checkout.cpp, starttown.cpp,
-// tradecomponent_dock.cpp, and this file's Startup, whose receiver comes from the
-// untyped GameUpdateLoop::m_citizenList).
+// tradecomponent_dock.cpp, and this file's Startup, whose receiver is
+// GameUpdateLoop::m_citizenList).
 
 // ============================================================
 // RawMaterialDescription::GetPickupCategory (0x140129480): the pickup work's
@@ -226,7 +226,7 @@ void RawMaterialComponent::OnAdded() {
     // Get pickup category from material flags
     uint32_t category = rawMatDesc->GetPickupCategory();
 
-    // Allocate pickup draw item (0x60 bytes)
+    // Allocate the Pickup work (0x60 bytes)
     void* pickupItem = System::MemoryAllocator::MemAlloc(0x60, 8);
 
     Pickup* pickupItemResult = nullptr;
@@ -272,7 +272,7 @@ void RawMaterialComponent::Update(const System::Time* time) {
     if (entity == nullptr) {
         return;
     }
-    if (((entity->_entityFlags >> 10) & 1) != 0) {
+    if ((entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0) {
         return;
     }
     entity->MarkForRemoval();   // 0x1400c2ea0

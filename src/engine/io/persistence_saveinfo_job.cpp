@@ -4,16 +4,16 @@
 //   retail 0x1800b65b0, UNEXPORTED, 1034 bytes / 258 instructions.
 // ============================================================================
 //
-// The fourth of the five address doors `persistence_worker.cpp` opened when
-// it ported the worker's `Run` dispatcher (0x1800b7260). BATCH 5 paid
-// GET-SAVE-LIST (0x1800b6290, persistence_savelist_job.cpp); this pays
-// GET-SAVE-INFO. LOAD (0x1800b6aa0) and DELETE (0x1800b69c0) remain.
+// One of the five job bodies `IO::PersistenceWorker::Run` (0x1800b7260,
+// persistence_worker.cpp) dispatches to. GET-SAVE-LIST (0x1800b6290) is in
+// persistence_savelist_job.cpp, LOAD (0x1800b6aa0) and DELETE (0x1800b69c0) in
+// closure_batch2b.cpp.
 //
 // "Unexported" is MEASURED, not read off a mangling: the retail export
 // directory was walked with pefile for this address before the file was
-// written and returned nothing (reference_aeaa_is_private_not_unexported.md).
-// So this is an ADDRESS row, registered with `RegisterRuntimeAddr` only, and
-// renamed in retail Ghidra to `IO_Persistence_Worker_GetSaveInfoJob`.
+// written and returned nothing.
+// So it has no retail name; it is renamed in retail Ghidra to
+// `IO_Persistence_Worker_GetSaveInfoJob`.
 //
 // ---------------------------------------------------------------------------
 // WHY BATCH 8 DECLINED IT, AND WHAT WAS ACTUALLY MISSING
@@ -23,8 +23,7 @@
 // All three were already in the tree and none of them needed new work:
 //
 //   * `?Open@FileStream@IO@@UEAA_NAEBVFilename@System@@@Z` is EXPORTED
-//     (ordinal 3304) and file_stream.cpp:1270 has ported it since lane FILE;
-//     it is registered at both its name and 0x1800aac70.
+//     (ordinal 3304, 0x1800aac70); its body is in file_stream.cpp.
 //   * the Array is `kSpec_Blk12` — array.cpp:1191 has owned 0x18002a810 since
 //     WAVE 25 lane INTERNAL42, under the name "the Persistence block
 //     directory", which is exactly this array.
@@ -34,10 +33,9 @@
 //     the early "could not open" one) — a scoped override, not a semantic
 //     question.
 //
-// Nothing is ported here that another file already owned. The one door this
-// body opens, `?Compute@CRC@System@@SAIPEBXHI@Z` (0x1800c5490, ordinal 1752),
-// was closed the same day by src/engine/system/crc.cpp; the by-name resolve
-// below now lands on our body through the registry.
+// Nothing is ported here that another file already owned. The CRC callee,
+// `?Compute@CRC@System@@SAIPEBXHI@Z` (0x1800c5490, ordinal 1752), is
+// System::CRC::Compute (src/engine/system/crc.cpp), called by name below.
 //
 // ---------------------------------------------------------------------------
 // WHAT IT DOES — verify a save file's header and checksum without loading it
@@ -129,9 +127,9 @@ namespace {
 
 // ---- CRC-32, reflected table (polynomial 0xEDB88320) ------------------------
 // System::CRC::_crcTable, retail 0x1801f9080, which 0x1800b689f loads by RIP.
-// Generated rather than read out of the DLL so this body survives cutover
-// (PLAN.md §4.1 decision 1); persistence_worker.cpp and type_system.cpp
-// each carry their own generator for the same reason.
+// Generated rather than read out of the DLL (docs/runtime_port/PLAN.md §4.1
+// decision 1); persistence_worker.cpp, src/engine/object/type_reflection.cpp and
+// src/engine/system/crc.cpp each carry their own generator.
 const uint32_t* CrcTable() {
     static uint32_t table[256];
     static bool built = false;
@@ -152,7 +150,7 @@ const uint32_t* CrcTable() {
 // The worker's command-3 body.                              retail 0x1800b65b0
 //
 // `this` is the worker, `Persistence + 0x10`; every offset in the shipped
-// listing is worker-relative, and PersistenceWorker.h pins each field.
+// listing is worker-relative, and Persistence.h pins each field.
 // ============================================================================
 void IO::PersistenceWorker::GetSaveInfoJob() {
     ::IO::FileSystem* const fs = ::IO::FileSystem::_singleton;   // the class static
@@ -184,17 +182,17 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
         }
 
         if (!opened) {
-            _status = 2;                                         // 0x1800b66e0
+            _status = static_cast<int32_t>(Status::Failed);      // 0x1800b66e0
         } else {
             // `headerBytes` is retail's ESI: 4 after the first read, 12 after the
             // optional second one, and it is the term the size check starts from.
-            uint32_t headerBytes = 4;                            // 0x1800b66ed
+            uint32_t headerBytes = RtIo::kSaveHeaderBytesV1;     // 0x1800b66ed
             bool ioFail  = false;
             bool badFile = false;
 
             // ---- 2. the 4-byte file header ------------------------------------
             if (!fs->ReadFile(bfs._file, 4, &_fileHeader)) {
-                _status = 2;
+                _status = static_cast<int32_t>(Status::Failed);
                 ioFail = true;
             } else if (static_cast<uint32_t>(static_cast<uint16_t>(_fileHeader >> 16)) !=
                        static_cast<uint32_t>(_blockCount)) {      // 0x1800b6720
@@ -203,13 +201,13 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
                 // ---- 3. version 2 carries {magic, crc} ------------------------
                 // The 8 bytes land on `_magic` and the adjacent `_crc` (+0x48,
                 // +0x4c): retail reads them in one call from &magic.
-                if (static_cast<uint16_t>(_fileHeader) == 2) {    // 0x1800b672a
+                if (static_cast<uint16_t>(_fileHeader) == RtIo::kSaveFileVersion) {   // 0x1800b672a
                     if (!fs->ReadFile(bfs._file, 8, &_magic)) {
-                        _status = 2;
+                        _status = static_cast<int32_t>(Status::Failed);
                         ioFail = true;
                     } else {
-                        headerBytes = 0xC;                        // 0x1800b675e
-                        if (_magic != 0x80808080u) badFile = true;
+                        headerBytes = RtIo::kSaveHeaderBytesV2;   // 0x1800b675e
+                        if (_magic != RtIo::kSaveFileMagic) badFile = true;
                     }
                 }
 
@@ -229,8 +227,9 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
                     descs->SetSize(static_cast<uint16_t>(_fileHeader >> 16));  // 0x1800b678c
 
                     const int32_t n = descs->_size;               // 0x1800b6791
-                    if (!fs->ReadFile(bfs._file, n * 0xC, descs->_data)) {
-                        _status = 2;
+                    if (!fs->ReadFile(bfs._file, n * static_cast<int32_t>(RtIo::kBlockDescBytes),
+                                      descs->_data)) {
+                        _status = static_cast<int32_t>(Status::Failed);
                         ioFail = true;
                     } else {
                         // ---- 6. the file size must add up ----------------------
@@ -241,23 +240,24 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
                         // SetSize has just made them equal.
                         uint32_t total = headerBytes +
                             static_cast<uint32_t>(
-                                static_cast<uint16_t>(_fileHeader >> 16)) * 0xCu;
+                                static_cast<uint16_t>(_fileHeader >> 16)) * RtIo::kBlockDescBytes;
                         for (int32_t i = 0; i < n; ++i)           // 0x1800b67e1
                             total += descs->_data[i].size;
 
                         if (total != static_cast<uint32_t>(bfs._file.size)) {
                             badFile = true;                       // 0x1800b67f1
-                        } else if (static_cast<uint16_t>(_fileHeader) == 2) {
+                        } else if (static_cast<uint16_t>(_fileHeader) == RtIo::kSaveFileVersion) {
                             // ---- 7. recompute the checksum --------------------
                             // ?Compute@CRC@System@@SAIPEBXHI@Z (ordinal 1752,
                             // retail 0x1800c5490): System::CRC::Compute, by name.
                             uint32_t crc = ::System::CRC::Compute(
-                                        descs->_data, n * 0xC, 0xFFFFFFFFu);  // 0x1800b6811
+                                        descs->_data, n * static_cast<int32_t>(RtIo::kBlockDescBytes),
+                                        0xFFFFFFFFu);  // 0x1800b6811
 
                             // The 0x8000-byte stack buffer at [RBP-0x80]; the
                             // frame is `_chkstk(0x8088)`, so this size is retail's.
-                            static const uint32_t kChunk = 0x8000;
-                            uint8_t buffer[0x8000];
+                            static const uint32_t kChunk = RtIo::kSaveCrcChunkBytes;
+                            uint8_t buffer[RtIo::kSaveCrcChunkBytes];
                             const uint32_t* const table = CrcTable();
 
                             for (int32_t i = 0; i < descs->_size; ++i) { // 0x1800b6830
@@ -266,7 +266,7 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
                                 bfs._file.cursor =
                                     static_cast<int32_t>(d->offset);        // 0x1800b6838
                                 // Loose (-1/-2) only; a packed entry needs no seek.
-                                if (static_cast<uint32_t>(bfs._file.handle) > 0xFFFFFFFDu)
+                                if (!RtIO::FileInfo::IsPackedHandle(bfs._file.handle))
                                     Platform::FileSeek32(                   // SetFilePointer
                                         bfs._file.winHandle,
                                         static_cast<int32_t>(d->offset));
@@ -292,12 +292,12 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
 
             if (!ioFail) {
                 if (badFile) {
-                    _status = 3;                                            // 0x1800b691b
+                    _status = static_cast<int32_t>(Status::BadFile);        // 0x1800b691b
                 } else {
                     // 0x1800b68f9 — retail's own close, BEFORE the teardown's.
-                    if (bfs._file.handle != -1)
+                    if (bfs._file.handle != RtIO::FileInfo::kHandleNone)
                         fs->CloseFile(bfs._file);
-                    _status = 1;                                            // 0x1800b6911
+                    _status = static_cast<int32_t>(Status::Done);           // 0x1800b6911
                 }
             }
         }
@@ -306,7 +306,7 @@ void IO::PersistenceWorker::GetSaveInfoJob() {
         // The failure-to-open arm jumps past the `LEA RSI,[0x1801549a0]` at
         // 0x1800b6923 only because RSI still holds that value from 0x1800b65f9;
         // the teardown itself is the same on both paths.
-        if (bfs._file.handle != -1)
+        if (bfs._file.handle != RtIO::FileInfo::kHandleNone)
             fs->CloseFile(bfs._file);                                       // 0x1800b6942
     }   // ~bfs: ??1BinaryFileStream                                    // 0x1800b694f..
     fs->_platformExistsGate = savedGate;                                // 0x1800b69a3

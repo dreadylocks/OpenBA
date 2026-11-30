@@ -9,18 +9,24 @@
 #include <cstdint>
 
 struct SDL_Window;
+union SDL_Event;
 
 namespace Platform {
 namespace Window {
 
 // The window's pixel density: back-buffer pixels per SDL point (display_sdl.cpp). The ONE
-// place src/platform/sdl asks for it. 1.0 on every host today: no window is created with
-// SDL_WINDOW_HIGH_PIXEL_DENSITY, so SDL points are pixels. A Darwin build that opts a
-// window into high density fills the body in; every coordinate crossing the seam is then
-// scaled by it.
+// place src/platform/sdl asks for it. 1.0 for a window created without
+// SDL_WINDOW_HIGH_PIXEL_DENSITY (Windows, Linux, Android), so SDL points are pixels there; the
+// Darwin build creates its window with it (window_darwin.cpp), and every coordinate crossing
+// the seam is then scaled by it.
+// P7: times the render scale (platform_window_hooks.h RenderScale), 1.0 but on Android.
 float PixelDensity(SDL_Window* window);
 
 namespace Sdl {
+
+// P7: the window's size in ENGINE pixels: SDL_GetWindowSizeInPixels times the render scale
+// (display_sdl.cpp). Every window pixel size the engine is told goes through it; 0 x 0 for null.
+void WindowSizeInEnginePixels(SDL_Window* window, int* w, int* h);
 
 // The one game window window_sdl.cpp's Create made; nullptr before / after.
 SDL_Window* GameWindow();
@@ -50,4 +56,14 @@ void RemoveWindowsMessageHook(void* window);
 
 }  // namespace Sdl
 }  // namespace Window
+}  // namespace Platform
+
+namespace Platform {
+namespace Touch {
+namespace Sdl {
+// touch_sdl.cpp (platform_touch.h): the pump offers every event first; true when it was a finger's and
+// went to the extension's sink (the game sees nothing). False with no sink.
+bool ObservePumpEvent(const SDL_Event& event);
+}  // namespace Sdl
+}  // namespace Touch
 }  // namespace Platform

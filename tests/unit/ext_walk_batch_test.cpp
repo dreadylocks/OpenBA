@@ -4,7 +4,7 @@
 // ============================================================================
 // src/ext/walk_batch/walk_batch_rules.h holds the arithmetic and the decline rule the batched
 // tick runs (walk_batch.cpp composes them around the game types). These tests check:
-//   * the registry rows: walk_batch (class A, formatVersion 0, default off, live under a game's
+//   * the registry rows: walk_batch (class A, formatVersion 0, default on, live under a game's
 //     lock, never a pseudo-mod); walk_batch_grid's row (class B) is ext_walk_batch_grid_test.cpp;
 //   * each rule against a literal copy of its retail body (terrain speed, the cell, the decline
 //     rule's truth table);
@@ -31,6 +31,8 @@
 #include "ext/walk_batch/walk_batch_rules.h"
 #include "ext/registry.h"
 #include "Game/exe_constants.h"
+#include "Action/saved_bounds.h"   // ActionBounds::WorldToCellAxis: moveto.cpp's cell (review F-160)
+#include "crt/msvc_libm.h"   // the tail's trig, the ported CRT sinf / cosf
 
 #include <cmath>
 #include <cstdint>
@@ -98,10 +100,6 @@ void RootOffset(const Walker& k, float* r) {
 }
 // GetTerrainPos's height stand-in (the last iteration's z), a pure function of (x, y).
 float Height(float x, float y) { return 0.25f * std::sin(x * 0.3f) + 0.125f * std::cos(y * 0.2f); }
-void TestSinCos(float x, float* s, float* c) {
-    *s = static_cast<float>(std::sin(static_cast<double>(x)));
-    *c = static_cast<float>(std::cos(static_cast<double>(x)));
-}
 
 // MoveTo::UpdateFacing (0x1400c8d20) stand-in: both worlds call this one function (the batched
 // tick calls the real body). Pure in the walker's position and the waypoint cell.
@@ -121,11 +119,8 @@ void UpdateFacing(const World& wd, Walker& k) {
 // ---- the reference: literal copies of the retail bodies --------------------------------
 int CellRef(int mapSize, float x, float y) {   // moveto.cpp WorldToCell
     float halfMap = (float)(mapSize >> 1);
-    int cx = (int)(x + halfMap), cy = (int)(y + halfMap);
-    if (cx < 0) cx = 0;
-    if (cx >= mapSize) cx = mapSize - 1;
-    if (cy < 0) cy = 0;
-    if (cy >= mapSize) cy = mapSize - 1;
+    int cx = ActionBounds::WorldToCellAxis(x + halfMap, mapSize);
+    int cy = ActionBounds::WorldToCellAxis(y + halfMap, mapSize);
     return mapSize * cy + cx;
 }
 
@@ -156,7 +151,7 @@ void ExecuteRef(const World& wd, Walker& k) {
     float speed;
     if (k.follow) speed = k.desc->f30;
     else if (((terrainType - 1) & 0xFFFFFFF7) == 0) speed = k.desc->f34;
-    else if (terrainType == 0) speed = k.desc->f38;
+    else if (terrainType == ToUnderlying(PathType::Faster)) speed = k.desc->f38;
     else speed = kRdata_14017214c;
     k.c38 = speed * k.mult;
     if (curCell != k.path[k.pathIndex]) return;
@@ -164,7 +159,7 @@ void ExecuteRef(const World& wd, Walker& k) {
     UpdateFacing(wd, k);
 }
 
-// The move tick's tail (citizenai_executor.cpp:314-573), the StillPath block left out (it only
+// The move tick's tail (citizenai_executor.cpp:340-578), the StillPath block left out (it only
 // skips stores of identical bits; STILLPATH proves it), the pushes left out (presentation).
 void TailRef(const World& wd, Walker& k, bool rootOnly) {
     float fx = k.pos[0], fy = k.pos[1], fz = k.pos[2];
@@ -223,7 +218,8 @@ void TailRef(const World& wd, Walker& k, bool rootOnly) {
     fVar14 = fVar14 + k.desc->f24;
     float ang = fVar14 * FromBits(kRdata_1401720cc) * kRdata_140172114;
     float s = 0, c = 0;
-    TestSinCos(ang, &s, &c);
+    s = MsvcLibm::Sinf(ang);
+    c = MsvcLibm::Cosf(ang);
     k.rot[0] = 0.0f; k.rot[1] = 0.0f; k.rot[2] = -s; k.rot[3] = c;
     k.pos[0] = pos[0]; k.pos[1] = pos[1]; k.pos[2] = pos[2];
     k.yaw = fVar14;
@@ -450,12 +446,26 @@ UNIT_TEST(ext_walk_batch_rules_match_retail) {
             const float x = (g.Unit() - 0.5f) * (float)sz * 1.2f, y = (g.Unit() - 0.5f) * (float)sz * 1.2f;
             CHECK_EQ(Ext::WalkBatch::WorldToCell(sz, x, y), CellRef(sz, x, y));
         }
+    // Review F-251 / F-252: a saved MoveTo::destination (or a position) outside int's range, or NaN,
+    // gives moveto.cpp's cell (WorldToCellAxis: 0 on that axis) without an undefined conversion.
+    // The values are volatile so the conversion happens at run time (UBSan's float-cast-overflow).
+    volatile float farOut = 1e10f;
+    volatile float hugeOut = 1e30f;
+    volatile float nanOut = std::nanf("");
+    volatile float infOut = INFINITY;
+    const float outs[] = { farOut, -farOut, hugeOut, -hugeOut, nanOut, infOut, -infOut, 2147483648.0f };
+    for (int sz : sizes)
+        for (float v : outs) {
+            CHECK_EQ(Ext::WalkBatch::WorldToCell(sz, v, 0.0f), CellRef(sz, v, 0.0f));
+            CHECK_EQ(Ext::WalkBatch::WorldToCell(sz, 0.0f, v), CellRef(sz, 0.0f, v));
+            CHECK_EQ(Ext::WalkBatch::WorldToCell(sz, v, v), 0);
+        }
     // The terrain speed (follow clear): road bytes 1 and 9, normal 0, the rest 1.0.
     for (int t = 0; t < 256; ++t) {
         float want;
         const uint8_t tt = (uint8_t)t;
         if (((tt - 1) & 0xFFFFFFF7) == 0) want = 1.5f;
-        else if (tt == 0) want = 0.75f;
+        else if (tt == ToUnderlying(PathType::Faster)) want = 0.75f;
         else want = kRdata_14017214c;
         CHECK_EQ(Bits(Ext::WalkBatch::TerrainSpeed(tt, 1.5f, 0.75f)), Bits(want));
     }

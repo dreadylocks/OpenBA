@@ -25,17 +25,16 @@
 //   if (ser.GetVersion() > 2) { Time::Serialize(self+0xc0, ser); }
 //   if (ser.GetVersion() > 3) { Time::Serialize(self+0xc8, ser); }
 //
-// Sub-callees: all resolved through the shared engine_funcs.h globals already
-// initialized at startup (g_fn_Serializer_Ctor/Dtor/GetVersion, g_fn_Serialize_Int,
-// g_fn_Serialize_Bool, g_fn_Time_Serialize, fn_Time_Ctor_Float, fn_InternalBasePtr_Serialize,
-// fn_IsDerivedFrom) plus the already-ported Component base serialize
+// Sub-callees: IO::Serializer (ctor / dtor / GetVersion / Serialize), System::Time::Serialize,
+// RtSystem_Time_Ctor, Object::InternalBasePtr::Serialize and Object::IsDerivedFromNullSafe,
+// plus the already-ported Component base serialize
 // (Component::Persist, component.cpp — called qualified).
 // No new sub-function ports were required.
 //
 // Validation type for +0x38 (sibling CitizenComponent) is CitizenComponent's own
 // type id, 0x1401c7158 — GRADUATED default-on (see project_citid_graduated memory),
-// so we resolve it the same self-contained way citizenaicomponent.cpp already does
-// for its own sibling-find (GetTypeIdByName, not the raw .rdata global).
+// so it is read as the class's own record, CitizenComponent::TypeId(), not the raw
+// .rdata global.
 
 #include "object/TypeInfo.h"
 #include "Object/factory_registration.h"
@@ -67,18 +66,20 @@ void CitizenAIComponent::Persist(IO::Stream& stream) {
     citizen.Object::InternalBasePtr::Serialize(*s);
     if (citizen) {
         uint32_t tid = CitizenAISer_TidCitizenComponent();
-        if (tid && !citizen->IsDerivedFrom(tid))
+        // NOT RETAIL (F-143): the type test runs on the held Internal*, before any
+        // downcast (`citizen->` was one); the answer is the same.
+        if (tid && !::Object::IsDerivedFromNullSafe(citizen, tid))
             citizen = nullptr;
     }
 
-    s->Serialize(queuedState, nullptr);
+    s->Serialize(reinterpret_cast<int32_t&>(queuedState), nullptr);
 
     int version = s->GetVersion();
     if (version < 5) {
         for (int i = 0; i < 14; ++i)
             timers[i].Serialize(*s);
-        RtSystem_Time_Ctor(&timers[14], 0.0f);
-        RtSystem_Time_Ctor(&timers[15], 0.0f);
+        RtSystem_Time_Ctor(&timers[static_cast<int32_t>(CitizenAIState::EatUrgent)], 0.0f);
+        RtSystem_Time_Ctor(&timers[static_cast<int32_t>(CitizenAIState::WarmUrgent)], 0.0f);
     } else {
         for (int i = 0; i < 16; ++i)
             timers[i].Serialize(*s);
@@ -90,11 +91,11 @@ void CitizenAIComponent::Persist(IO::Stream& stream) {
         s->Serialize(seekingWarmth, nullptr);
     }
     version = s->GetVersion();
-    if (version > 1) s->Serialize(state, nullptr);
+    if (version > 1) s->Serialize(reinterpret_cast<int32_t&>(state), nullptr);
     version = s->GetVersion();
     if (version > 2) leisureTimer.Serialize(*s);   // System::Time (X-G1-1b)
     version = s->GetVersion();
-    if (version > 3) dataC8.Serialize(*s);
+    if (version > 3) carryingTimer.Serialize(*s);
 
     s->~Serializer();
 }

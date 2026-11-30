@@ -45,16 +45,14 @@
 // after it, whose SetSize(n) builds zeroed fresh elements. Nothing here
 // touches a container, a String or an ExternalPtr directly.
 //
-// ENUMS. The .rsc identifiers are the kit's; their values come from the
-// engine's own readers (Element::GetAlignedPosition's row-major 3x3,
-// element.cpp), from the retail accessors (Dialog::IsModal 0x180038800 reads
-// bit 1, PausesGame 0x180038810 bit 0, IsFirstDraw 0x180038840 bit 4) or from
-// the compiled output (LayoutHorizontal LeftToLeft = 1 / LeftToRight = 2,
-// LayoutVertical TopToTop = 1, LabelPosition TextBottom = 3). An identifier
+// ENUMS. The identifier tables are text_enums.cpp's, each row with where its
+// value comes from (the engine's own readers, the retail accessors, the kit's
+// name tables in the profile DLL, or the compiled output). An identifier
 // without a known value is an error, never a guess.
 // ============================================================================
 
 #include "ext/resources/text_reader.h"
+#include "ext/resources/text_enums.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -83,8 +81,6 @@ namespace {
 // ---------------------------------------------------------------------------
 enum class K { Int, UInt, Bool, Float, String, Ext, ExtArray, Records };
 
-enum Enum { kNoEnum, kAlignment, kLabelPosition, kLayoutH, kLayoutV, kDialogFlags };
-
 struct FieldDesc {
     const char*      name;   // the kit's field name ("" = unnamed / not settable from text)
     K                kind;
@@ -102,18 +98,30 @@ const FieldDesc kElement[] = {
     F("_leftPad", Int), F("_rightPad", Int), F("_topPad", Int), F("_bottomPad", Int),
     F("_minWidth", Int), F("_minHeight", Int),
     FE("_alignment", kAlignment),        // +0x40, the ctor's 3 (MidLeft)
-    F("_flags", UInt),                   // +0x44
+    FE("_flags", kElementFlags),         // +0x44, OR'd into Element::_flags by CreateInstance
     F("_color", UInt),                   // +0x3c: the header's `_id`, copied to Element::_color
     F("_tabOrder", Int),
     F("_border", Ext),                   // +0x48 _childDesc
-    F("", Ext),                          // +0x50 the tool-tip Dialog (never set by our text)
+    F("_toolTipDialog", Ext),            // +0x50 the tool-tip Dialog (Dialog/ToolTip.rsc)
     F("_toolTipStringTable", Ext),       // +0x58
     F("_toolTipText", String),           // +0x60
 };
 // UI::TextDescription::Serialize, version 1 (the +0x8c tail is always read by a text encoding).
+// The five tail slots, in stream order (member names of TextDescription.h and TextElement.h):
+//   stream  description  member         element member   meaning
+//   1st     +0x84        _b84           _drawShadow      black +1/+1 pass
+//   2nd     +0x85        _b85           _wrap            word wrap on
+//   3rd     +0x88        _wordWrapSize  _wordWrapSize    the width a wrapped text breaks at (default 200)
+//   4th     +0x80        _u80           _justify         UI::Font::Justify
+//   5th     +0x8c        _i8c           _maxWidth        -1: none; NOT the wrap width (shrinks the box)
+// Both Int slots are the same kind, so swapping them reads fine and writes the wrap width into _maxWidth.
 const FieldDesc kText[] = {
     F("_font", Ext), F("_stringTable", Ext), F("_text", String),
-    F("", Bool), F("", Bool), F("", Int), F("", UInt), F("", Int),
+    F("", Bool),                 // 1st: _drawShadow (not set from text)
+    F("_wordWrap", Bool),        // 2nd: _wrap
+    F("_wordWrapSize", Int),     // 3rd: _wordWrapSize
+    F("", UInt),                 // 4th: _justify (not set from text)
+    F("", Int),                  // 5th: _maxWidth (not set from text)
 };
 // UI::LabelDescription::Serialize: the sprite pair, then the six dwords.
 const FieldDesc kLabel[] = {
@@ -126,7 +134,11 @@ const FieldDesc kButton[] = {
     F("", Ext), F("", Ext), F("", Ext), F("", Ext), F("_content", Ext),
     F("", UInt), F("", UInt), F("", UInt), F("", UInt),
 };
-const FieldDesc kCheck[] = { F("", Ext) };
+const FieldDesc kCheck[] = { F("_check", Ext) };   // the element drawn over the button while it is checked
+// UI::EditDescription::Serialize (editdescription.cpp): the font, the starting text, the typed-character
+// limit, the password mask, and the characters it accepts (empty: any).
+const FieldDesc kEdit[] = { F("_font", Ext), F("_text", String), F("_maxLength", Int), F("_password", Bool),
+                           F("_filter", String) };   // _password named for this fork's ExtensionsLobby.rsc
 const FieldDesc kCombo[] = { F("", Ext), F("", Ext), F("_initialData", Ext) };
 const FieldDesc kTab[]   = { F("_button", Ext), F("_content", Ext) };
 const FieldDesc kTabDesc[] = {
@@ -138,8 +150,14 @@ const FieldDesc kGroup[]  = { F("_elements", ExtArray) };
 // UI::ContainerDescription::Serialize: the requested size (+0x68, +0x6c), the bar size (+0x74), the
 // three parts, the two clamps (ContainerDescription.h).
 const FieldDesc kContainer[] = {
-    F("_requestedWidth", Int), F("_requestedHeight", Int), F("_barSize", Int), F("", Ext), F("", Ext),
-    F("_content", Ext), F("", Bool), F("", Bool),
+    F("_width", Int), F("_height", Int), F("_scrollSpacing", Int),   // +0x68 / +0x6c requested size, +0x74 the scroll bar's gap
+    // _partDescs[0] / [1]: the bars, built as children 2 (horizontal) and 1 (vertical) by
+    // ContainerDescription::CreateInstance. Named so a page of ours can state its vertical bar rather
+    // than inherit it from a game page a mod may have rebuilt without one (issue #96, The North 7).
+    F("_horizontalScroll", Ext), F("_verticalScroll", Ext), F("_content", Ext),
+    // ContainerElement +0xcc / +0xcd: the requested width / height is cut down to the content when the
+    // content is smaller (ContainerElement::ComputeSize); retail's Profession dialogs name the second one.
+    F("_allowShrinkWidth", Bool), F("_allowShrinkHeight", Bool),
 };
 const FieldDesc kLayoutItem[] = {
     F("_element", Ext), F("_name", String), F("_xAnchorTo", String), F("_yAnchorTo", String),
@@ -148,16 +166,11 @@ const FieldDesc kLayoutItem[] = {
 const FieldDesc kLayout[] = { FR("_elements", kLayoutItem) };
 const FieldDesc kTableItem[] = { F("_x", Int), F("_y", Int), F("_element", Ext) };
 const FieldDesc kTable[] = { F("_width", Int), F("_height", Int), F("_spacing", Int), FR("_items", kTableItem) };
-const FieldDesc kImage[] = { F("_spriteSheet", Ext), F("_spriteName", String), F("", Int), F("", Int) };
+// _width / _height: the size the image is drawn at (Map.rsc's imageMap sets them); -1 = the sprite's own.
+const FieldDesc kImage[] = { F("_spriteSheet", Ext), F("_spriteName", String), F("_width", Int), F("_height", Int) };
 const FieldDesc kSlider[] = {
     F("_number", Ext), F("", Ext), F("", String), F("", String), F("", String), F("", String), F("", String),
     F("", Int), F("", Int), F("", Float), F("", Float), F("", Int),
-};
-// UI::EditDescription::Serialize (editdescription.cpp), version 0: the font (+0x68), the initial
-// text (+0x70), the max length (+0x78), the password flag (+0x7c), the allowed characters (+0x80;
-// empty = any). EditElement.h names the copies _font / _text / _maxLength / _password / _filter.
-const FieldDesc kEdit[] = {
-    F("_font", Ext), F("_text", String), F("_maxLength", Int), F("_password", Bool), F("_filter", String),
 };
 // UI::SpinnerDescription::Serialize (spinnerdescription.cpp), version 0: the number box, the up and the
 // down button (three ExternalPtrs), the step. UI::NumberDescription::Serialize (numberdescription.cpp),
@@ -191,6 +204,7 @@ const Level kLevels[] = {
     L("ButtonDescription",    "ElementDescription", kButton),
     L("CheckDescription",     "ButtonDescription",  kCheck),
     L("ComboDescription",     "ButtonDescription",  kCombo),
+    L("EditDescription",      "ElementDescription", kEdit),
     L("TabDescription",       "ElementDescription", kTabDesc),
     L("RibbonDescription",    "ElementDescription", kRibbon),
     L("GroupDescription",     "ElementDescription", kGroup),
@@ -199,7 +213,6 @@ const Level kLevels[] = {
     L("TableDescription",     "ElementDescription", kTable),
     L("ImageDescription",     "ElementDescription", kImage),
     L("SliderDescription",    "ElementDescription", kSlider),
-    L("EditDescription",      "ElementDescription", kEdit),
     L("SpinnerDescription",   "ElementDescription", kSpinner),
     L("NumberDescription",    "ElementDescription", kNumber),
     L("Dialog",               nullptr,              kDialog),
@@ -224,26 +237,6 @@ bool Flatten(const char* type, std::vector<FieldDesc>& out) {
     if (l->parent != nullptr && !Flatten(l->parent, out)) return false;
     out.insert(out.end(), l->fields, l->fields + l->count);
     return true;
-}
-
-struct EnumValue { Enum en; const char* name; uint32_t value; };
-const EnumValue kEnumValues[] = {
-    // Element::GetAlignedPosition (element.cpp): row-major 3x3, 0 = top-left .. 8 = bottom-right.
-    { kAlignment, "TopLeft", 0 },    { kAlignment, "TopCenter", 1 },    { kAlignment, "TopRight", 2 },
-    { kAlignment, "MidLeft", 3 },    { kAlignment, "MidCenter", 4 },    { kAlignment, "MidRight", 5 },
-    { kAlignment, "BottomLeft", 6 }, { kAlignment, "BottomCenter", 7 }, { kAlignment, "BottomRight", 8 },
-    // Dialog::PausesGame / IsModal / IsFirstDraw (retail 0x180038810 / 0x180038800 / 0x180038840).
-    { kDialogFlags, "PauseGame", 1 }, { kDialogFlags, "Modal", 2 }, { kDialogFlags, "FirstDraw", 0x10 },
-    // The compiled output of our own files (EnhancedOptions.rsc:labelEnhanced, Extensions.rsc:entryRow).
-    { kLabelPosition, "TextBottom", 3 },
-    { kLayoutH, "LeftToLeft", 1 }, { kLayoutH, "LeftToRight", 2 },
-    { kLayoutV, "TopToTop", 1 },
-};
-
-bool LookupEnum(Enum en, const std::string& name, uint32_t& value) {
-    for (const EnumValue& e : kEnumValues)
-        if (e.en == en && name == e.name) { value = e.value; return true; }
-    return false;
 }
 
 void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -281,11 +274,23 @@ const char* PrimName(Prim p) {
     }
 }
 
+// Where a Frame stands inside its current slot: a slot answers several Serialize
+// asks in turn. Head is the first ask (String: the length; Ext: the present
+// bool; ExtArray / Records: the count). Value 1 is the next ask and its meaning
+// depends on FieldDesc::kind, hence the aliases.
+enum class SlotPhase : int {
+    Head          = 0,
+    StringChars   = 1,  // K::String: the chars slot
+    ExtPathLength = 1,  // K::Ext, pointer present: the path String's length
+    ArrayElements = 1,  // K::ExtArray / K::Records: element frames pushed (never read back)
+    ExtPathChars  = 2,  // K::Ext: the path String's chars
+};
+
 struct Frame {
     const FieldDesc*  fields;
     int               count;
     int               idx;
-    int               phase;
+    SlotPhase         phase;
     const Block*      ovr;        // the text block overriding this frame's fields (null: none)
     bool              isExtElem;  // an ExtArray element: `fields` is the one implicit Ext slot
     const Token*      extTok;     // ... and its override, or null
@@ -327,7 +332,7 @@ public:
             if (!_stack.empty()) {
                 Frame& p = _stack.back();
                 if (++p.elem < p.elemCount) { Fail("Serialize ended inside the array '%s'", p.fields[p.idx].name); return false; }
-                p.idx++; p.phase = 0;
+                p.idx++; p.phase = SlotPhase::Head;
             }
         }
         return true;
@@ -473,7 +478,7 @@ private:
                 if (_stack.empty()) { Fail("a Serialize slot after the schema's last field"); return; }
                 Frame& parent = _stack.back();
                 if (++parent.elem < parent.elemCount) PushElement(parent);
-                else { parent.idx++; parent.phase = 0; }
+                else { parent.idx++; parent.phase = SlotPhase::Head; }
                 continue;
             }
             const FieldDesc& d = f.fields[f.idx];
@@ -526,20 +531,21 @@ private:
                 // slot, so "the current length" would hand back freed memory. The
                 // keep answer is a ZERO length (bit 31 set): the engine then
                 // skips SetLength and asks for zero chars, and the string stays.
-                if (f.phase == 0) {
+                if (f.phase == SlotPhase::Head) {
                     if (!Expect(p, Prim::UInt, d, slot)) return;
                     _pending.clear(); _pendingSet = false;
                     if (const Token* t = Scalar(Override(f, d), d, true)) {
                         if (!_clearArrays) { _pending = Unescape(t->text); _pendingSet = true; }
                     }
                     *static_cast<uint32_t*>(v) = _pendingSet
-                        ? (static_cast<uint32_t>(_pending.size() + 1) | 0x80000000u) : 0x80000000u;
-                    f.phase = 1;
+                        ? (static_cast<uint32_t>(_pending.size() + 1) | System::String::kSerializedUtf8Flag)
+                        : System::String::kSerializedUtf8Flag;
+                    f.phase = SlotPhase::StringChars;
                     return;
                 }
                 if (!Expect(p, Prim::Chars, d, slot)) return;
                 if (!TakeChars(d, v, count)) return;
-                f.idx++; f.phase = 0;
+                f.idx++; f.phase = SlotPhase::Head;
                 return;
             }
             case K::Ext: {
@@ -551,7 +557,7 @@ private:
                     tok = &o->tokens[0];
                 }
                 if (_clearArrays) tok = nullptr;
-                if (f.phase == 0) {
+                if (f.phase == SlotPhase::Head) {
                     if (!Expect(p, Prim::Bool, d, slot)) return;
                     if (tok != nullptr) *static_cast<bool*>(v) = true;
                     f.extPresent = *static_cast<bool*>(v);
@@ -560,22 +566,23 @@ private:
                     // An absent pointer is the one bool: the engine asks nothing
                     // more for it, so the slot is complete now (not at the next
                     // call, which may never come when it is the last slot).
-                    if (!f.extPresent) { f.idx++; f.phase = 0; }
-                    else f.phase = 1;
+                    if (!f.extPresent) { f.idx++; f.phase = SlotPhase::Head; }
+                    else f.phase = SlotPhase::ExtPathLength;
                     return;
                 }
-                if (f.phase == 1) {
+                if (f.phase == SlotPhase::ExtPathLength) {
                     // The path String: the same keep rule as K::String (a zero
                     // length leaves `path = cur->GetPath()` as the engine built it).
                     if (!Expect(p, Prim::UInt, d, slot)) return;
                     *static_cast<uint32_t*>(v) = _pendingSet
-                        ? (static_cast<uint32_t>(_pending.size() + 1) | 0x80000000u) : 0x80000000u;
-                    f.phase = 2;
+                        ? (static_cast<uint32_t>(_pending.size() + 1) | System::String::kSerializedUtf8Flag)
+                        : System::String::kSerializedUtf8Flag;
+                    f.phase = SlotPhase::ExtPathChars;
                     return;
                 }
                 if (!Expect(p, Prim::Chars, d, slot)) return;
                 if (!TakeChars(d, v, count)) return;
-                f.idx++; f.phase = 0;
+                f.idx++; f.phase = SlotPhase::Head;
                 return;
             }
             case K::ExtArray:
@@ -591,8 +598,8 @@ private:
                 }
                 f.elemCount = *static_cast<int32_t*>(v);
                 f.elem = 0;
-                if (f.elemCount > 0) { f.phase = 1; PushElement(f); }
-                else { f.idx++; f.phase = 0; }
+                if (f.elemCount > 0) { f.phase = SlotPhase::ArrayElements; PushElement(f); }
+                else { f.idx++; f.phase = SlotPhase::Head; }
                 return;
             }
             }

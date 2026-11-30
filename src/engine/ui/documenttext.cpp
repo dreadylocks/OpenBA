@@ -1,10 +1,10 @@
 // ============================================================================
 // src/engine/ui/documenttext.cpp — UI::DocumentTextElement's private text
-// pipeline, plus UI::DocumentTextDescription::CreateInstance
+// pipeline, plus UI::DocumentTextElement::Link::operator=
 // ============================================================================
 //
 // Seven retail bodies, ported leaves-first so the two big ones call our own
-// registered helpers rather than the DLL's:
+// helpers:
 //
 //   0x1800cefd0  ?FindNextWhiteSpace@DocumentTextElement@UI@@AEAAHXZ
 //   0x1800cde00  ?EndLink@DocumentTextElement@UI@@AEAAXXZ
@@ -12,8 +12,10 @@
 //   0x1800cdbc0  ?LayoutRow@DocumentTextElement@UI@@AEAAHXZ
 //   0x1800cdf40  ?GetNextItem@DocumentTextElement@UI@@AEAA_NAEAUDocumentItem@12@@Z
 //   0x1800cf060  ?GenerateItems@DocumentTextElement@UI@@AEAAXXZ
-//   0x1800cf520  ?CreateInstance@DocumentTextDescription@UI@@QEBAXV?$InternalPtr@
-//                    VDocumentTextElement@UI@@@Object@@PEBVDialog@2@@Z
+//   0x18003c760  UI::DocumentTextElement::Link::operator=
+//
+// The CreateInstance applier the ABI-trap note below describes, 0x1800cf520, is
+// defined in src/engine/ui/documenttextdescription.cpp.
 //
 // Offsets live in src/engine/ui/DocumentTextElement.h, which this batch
 // extended (append only); every constant there was read out of one of these
@@ -46,18 +48,18 @@
 //   ^i<digit><name>   a sprite from sheet slot <digit> by name
 //
 // ----------------------------------------------------------------------------
-// ^lo IS A RECURSIVE CALL INTO GetNextItem, AND IT IS THE REASON THIS FILE
-// REGISTERS BY ADDRESS AS WELL AS BY NAME.
+// ^lo IS A RECURSIVE CALL INTO GetNextItem.
 // ----------------------------------------------------------------------------
 // 0x1800ce707 is `CALL 0x1800cdf40` — GetNextItem calling itself. Retail saves
 // eighteen fields of parse state (including an OWNING reference on the open
 // link string), runs one whole nested parse to find out how wide the next item
 // would be, restores all of it, and keeps only the width, which it turns into a
-// hanging indent. Our body recurses directly into itself rather than through
-// the seam, which is what retail does too.
+// hanging indent. Our body recurses directly into itself, which is what
+// retail does too.
 //
 // ----------------------------------------------------------------------------
-// THE ONE ABI TRAP IN THIS BATCH: DocumentTextDescription::CreateInstance.
+// THE ONE ABI TRAP IN THIS BATCH: DocumentTextDescription::CreateInstance
+// (the applier, in src/engine/ui/documenttextdescription.cpp).
 // ----------------------------------------------------------------------------
 // The name is `QEBAX...` — it returns VOID, so there is NO hidden return slot.
 // The `InternalPtr<DocumentTextElement>` is a BY-VALUE PARAMETER, and because
@@ -76,13 +78,12 @@
 // 0x1800cf62b / 0x1800cf631 and is read back with `MOV RAX,qword` at
 // 0x1800cf582 / 0x1800cf5fb / 0x1800cf643, whose full eight bytes are then
 // stored into the element. The upper half is whatever the previous occupant of
-// that slot left behind, and retail reuses ONE slot for all three sites, so
-// this file uses one uninitialised uint64_t for all three. The WIDTH of the
-// store is the faithful part.
+// that slot left behind, and retail reuses ONE slot for all three sites. The
+// WIDTH of the store is the faithful part.
 //
 // ----------------------------------------------------------------------------
-// NOT PORTED HERE, deliberately: ??1DocumentTextElement@UI@@ and
-// ??1DocumentTextDescription@UI@@ are owned elsewhere in this wave.
+// NOT PORTED HERE: ??1DocumentTextElement@UI@@ (documenttextelement.cpp) and
+// ??1DocumentTextDescription@UI@@ (documenttextdescription.cpp).
 // ============================================================================
 #include <cstddef>
 #include <cstdint>
@@ -508,7 +509,14 @@ bool DocumentTextElement::GetNextItem(DocumentItem& item) {
                 _textPos = pos;                  // 1800ce0e0
                 if (pos == len) return false;                  // 1800ce0e6
                 const char d = text[pos];                      // 1800ce0f2
-                if (d >= '0' && d <= '9')                      // 1800ce0f6 / 1800ce0fc
+                // NOT RETAIL: retail stores any digit (1800ce105), and every
+                // later `_fonts._data[_fontIndex]` / `_colors._data[_colorIndex]`
+                // reads past the description's own slots when the digit is not
+                // below their count (a heap out-of-bounds read, then a wild
+                // Font*). ModDetails formats raw mod names into this markup. A
+                // digit past the slots is swallowed like a non-digit.
+                const int32_t slots = (sel == 'f') ? _fonts._size : _colors._size;
+                if (d >= '0' && d <= '9' && d - '0' < slots)   // 1800ce0f6 / 1800ce0fc
                     field = d - '0';                          // 1800ce105
                 _textPos = pos + 1;              // 1800ce10e
             } else if (sel == 'j' || sel == 'v') {             // 1800ce15a / 1800ce204
@@ -606,6 +614,11 @@ bool DocumentTextElement::GetNextItem(DocumentItem& item) {
                         FlushRow(this);                        // 1800cec49..1800cec78
                     ++_textPos;                  // 1800cec7e
 
+                    // NOT RETAIL: retail indexes the frame table with the font
+                    // slot unchecked (1800cec84); a font slot with no bullet
+                    // frame reads past the table (heap out-of-bounds). The
+                    // escape is abandoned instead.
+                    if (_fontIndex >= _frameTable._size) break;
                     const UI::Sprite& entry = _frameTable._data[_fontIndex];   // 1800cec84
                     const int32_t sprite = entry.spriteIndex;
 
@@ -651,7 +664,7 @@ bool DocumentTextElement::GetNextItem(DocumentItem& item) {
                     const int32_t savedPenX  = _penX;
                     const int32_t savedHang  = _hangIndent;
                     const int32_t savedRight = _rightEdge;
-                    const int32_t saved184   = _unknown184;
+                    const int32_t saved184   = _unwrittenPenState;
                     const int32_t savedRowX  = _rowPenX;
                     const int32_t savedRow   = _rowFirstItem;
 
@@ -674,7 +687,7 @@ bool DocumentTextElement::GetNextItem(DocumentItem& item) {
                     _penX          = savedPenX;
                     _hangIndent    = savedHang;
                     _rightEdge     = savedRight;
-                    _unknown184        = saved184;
+                    _unwrittenPenState        = saved184;
                     _rowPenX       = savedRowX;
                     _penY          = savedY;
                     _rowFirstItem  = savedRow;
@@ -809,7 +822,11 @@ bool DocumentTextElement::GetNextItem(DocumentItem& item) {
                     _sourceText.SubString(first, ws - 1);       // 1800ceb4c
                 _textPos = ws;                    // 1800ceb55
 
-                const SpriteSheet* sheet = _sheets._data[slot];
+                // NOT RETAIL: retail loads `_sheets[slot]` unchecked (1800ceb65);
+                // a slot past the description's sheets is a heap out-of-bounds
+                // read and a wild SpriteSheet*. It is treated as a null sheet,
+                // which abandons the escape as retail does for one.
+                const SpriteSheet* sheet = (slot < _sheets._size) ? _sheets._data[slot] : nullptr;
                 int32_t sprite = -1;
                 if (sheet != nullptr) {                         // 1800ceb69
                     sprite = sheet->GetSpriteIndexFromName(name);
@@ -919,16 +936,16 @@ void DocumentTextElement::GenerateItems() {
 // The compiler-generated copy assignment for the 0x18-byte Link record
 // {System::String* @+0x00, int32 @+0x08, int32 @+0x0c, bool @+0x10}.
 //
-//   180013c76a  RAX = self->text
-//   180013c773  if (RAX != src->text) {            <-- the self-assign test
-//   180013c77d      release RAX through the SAME asymmetric arms ReleaseString
+//   18003c76a   RAX = self->text
+//   18003c773   if (RAX != src->text) {            <-- the self-assign test
+//   18003c77d       release RAX through the SAME asymmetric arms ReleaseString
 //                   implements (slot keeps text-8 when the count hits zero,
 //                   slot is NULLED when it does not)
-//   180013c79b      self->text = src->text; if (it) ++refcount
+//   18003c79b       self->text = src->text; if (it) ++refcount
 //               }
-//   180013c7a9  the three trailing fields, ALWAYS — the early jump lands here,
+//   18003c7a9   the three trailing fields, ALWAYS — the early jump lands here,
 //               not at the return
-//   180013c7bc  return self
+//   18003c7bc   return self
 //
 // The String half is `AssignString` verbatim (test, release, adopt), which is
 // why it is called rather than re-inlined: the two must not drift.
@@ -942,9 +959,4 @@ DocumentTextElement::Link& DocumentTextElement::Link::operator=(const Link& src)
 
 }  // namespace UI
 
-// ============================================================================
-// The DOORS — registered names and addresses unchanged, each a one-line
-// delegation to the member (non-virtual, so no qualification is load-bearing;
-// spelled qualified for uniformity).
-// ============================================================================
 using UI::DocumentTextElement;

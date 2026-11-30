@@ -4,7 +4,7 @@
 //
 // `ClearAreaComponent` as a real C++ class with a compiler-generated vtable and its
 // state controller as an EMBEDDED MEMBER (B38_RULES.md D1-D6; there is no
-// multiple inheritance). The engine/types POD is a forwarder to this file.
+// multiple inheritance).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §2 and §6, bytes read 2026-09-26):
 //   reflected "ClearAreaComponent", parent "ControllerComponent", ti 0x1401c71c8
@@ -43,7 +43,7 @@ public:
     // 0x140117f40
     ~ClearAreaComponent() override;                               // [0]  0x1400310c0
     void          Persist(IO::Stream& stream) override;                 // [3]  0x140117ec0
-    int         GetDefaultState() const override { return 0; }  // [16] 0x140003730
+    int         GetDefaultState() const override { return SmId(BuildingState::ClearSite); }  // [16] 0x140003730
     Controller* GetController() override { return &_controller; }  // [17] 0x140004080
 
     // ---- non-virtual members (retail addresses; RCX = this) ----

@@ -5,7 +5,7 @@
 // action-state machine — NOT the building-controller SM).
 //
 // Functions ported (all faithful to the Ghidra decompile + disassembly):
-//   0x14002fe10  SortByPriority                 -> CitizenAI_SortByPriority
+//   0x14002fe10  SortByPriority                 -> CitizenAI_SortByPriority (own file)
 //   0x1401156e0  CitizenComponent::HasSufficientResources
 //   0x1401157f0  CitizenComponent::HasSufficientResources2
 //   0x140115de0  CitizenComponent::CarryCount (Ghidra "GetHappiness")
@@ -15,13 +15,13 @@
 // Field names (B.4 W1 COMP-b, CitizenComponent.h): +0x238 is the HOME (B4_RULES
 // correction 3), +0x208 the school, +0x1e4 clothingLevel, +0x250 the spouse.
 //
-// Sub-callees reused via ResolveAddr (already registered reimpls):
-//   0x140008090  FindComponent_Residence  (Ghidra: "Entity_FindComponent_Storage")
-//   0x140006270  FindComponent_Storage    (Ghidra: same name -- see the typedefs)
-//   0x14012a9d0  Storage_GetResourceCount
-//   0x14012ab00  Storage_GetResourceCount2
-//   0x14012cf10  StorageComponent_QueryCount
-//   0x140115be0  CitizenComponent_CanFindHousing
+// Sub-callees, called by name:
+//   0x140008090  FindComponent<ResidenceComponent>  (Ghidra: "Entity_FindComponent_Storage")
+//   0x140006270  FindComponent<StorageComponent>    (Ghidra: same name -- see the note below)
+//   0x14012a9d0  ResidenceComponent::GetFoodCount
+//   0x14012ab00  ResidenceComponent::GetFuelCount
+//   0x14012cf10  StorageComponent::QueryCount
+//   0x140115be0  CitizenComponent::CanFindHousing
 //   the 14 CitizenAI_State_* handlers (ValidateAndEnterState dispatch)
 //
 
@@ -41,107 +41,15 @@
 #include "Entity/ComponentEntity.h"
 #include "Work/exe_bodies.h"
 #include "Game/exe_constants.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 // ============================================================
-// 1. SortByPriority (0x14002fe10)
-// ------------------------------------------------------------
-// Sorts the 12-byte {id, priority, unused} candidates DESCENDING by priority, in place.
-// Retail's body is the MSVC CRT qsort (qsort.c) instantiated for this record with the
-// comparator inlined: "a sorts after b" <=> a.priority < b.priority. It is NOT stable:
-// candidates of equal priority leave in an order the partition and the shortsort decide,
-// and TransitionState (0x14010db90) enters the first one whose handler takes, so the
-// order among ties picks the state (row 290). The steps, each against the disassembly:
-//   0x14002fe50  size = (hi - lo) / 12 + 1; size <= 8 -> the shortsort:
-//   0x14002fe80    repeatedly find the LOWEST priority in [lo, hi] (the first of equals:
-//                  CMOVG only on strictly lower) and swap it to hi, hi -= 12
-//   0x14002feef  else mid = lo + (size >> 1) * 12; median of three: swap lo/mid,
-//                lo/hi, mid/hi when the second has the higher priority
-//   0x14002ff90  partition: loguy runs up while its priority >= mid's (bounded by mid,
-//                then by hi); higuy runs down while its priority < mid's (bounded by
-//                mid); swap; mid follows the element it named
-//   0x14003000c  higuy skips the run equal to mid's priority (bounded by mid, then lo)
-//   0x14003004c  push the larger side on the 62-entry stack, loop on the smaller
-// The caller only calls it with count > 1 (0x14010f1ba CMP EDX,1; JLE); retail has no test inside.
+// 1. SortByPriority (0x14002fe10): Component/citizenai_sortbypriority.cpp, declared in
+// Component/exe_bodies.h (on its own so tests/unit/citizenai_sort_test.cpp links it).
 // ============================================================
-// (StateCandidate / StateCandidateList: Component/CitizenAIComponent.h.)
-
-static inline bool SortsAfter(const StateCandidate* a, const StateCandidate* b) {
-    return a->priority < b->priority;   // the inlined comparator's "> 0"
-}
-static inline bool SameRank(const StateCandidate* a, const StateCandidate* b) {
-    return a->priority == b->priority;  // the inlined comparator's "== 0"
-}
-static inline void SwapCandidates(StateCandidate* a, StateCandidate* b) {
-    if (a == b) return;
-    StateCandidate t = *a;
-    *a = *b;
-    *b = t;
-}
-
-static void CitizenAI_SortByPriority(StateCandidate* base, int count) {
-    StateCandidate* loStack[62];   // RSP+0x000
-    StateCandidate* hiStack[62];   // RSP+0x1f0
-    int64_t top = 0;
-
-    StateCandidate* lo = base;
-    StateCandidate* hi = base + (count - 1);
-    for (;;) {
-        const int64_t size = (hi - lo) + 1;
-        if (size <= 8) {
-            // shortsort (0x14002fe70)
-            while (hi > lo) {
-                StateCandidate* max = lo;
-                for (StateCandidate* p = lo + 1; p <= hi; ++p)
-                    if (SortsAfter(p, max)) max = p;
-                SwapCandidates(max, hi);
-                --hi;
-            }
-        } else {
-            StateCandidate* mid = lo + (size >> 1);
-            if (SortsAfter(lo, mid)) SwapCandidates(lo, mid);
-            if (SortsAfter(lo, hi)) SwapCandidates(lo, hi);
-            if (SortsAfter(mid, hi)) SwapCandidates(mid, hi);
-
-            StateCandidate* loguy = lo;
-            StateCandidate* higuy = hi;
-            for (;;) {
-                if (mid > loguy) {
-                    do { ++loguy; } while (loguy < mid && !SortsAfter(loguy, mid));
-                }
-                if (mid <= loguy) {
-                    do { ++loguy; } while (loguy <= hi && !SortsAfter(loguy, mid));
-                }
-                do { --higuy; } while (higuy > mid && SortsAfter(higuy, mid));
-                if (higuy < loguy) break;
-                SwapCandidates(loguy, higuy);
-                if (mid == higuy) mid = loguy;
-            }
-
-            ++higuy;
-            if (mid < higuy) {
-                do { --higuy; } while (higuy > mid && SameRank(higuy, mid));
-            }
-            if (mid >= higuy) {
-                do { --higuy; } while (higuy > lo && SameRank(higuy, mid));
-            }
-
-            if ((higuy - lo) >= (hi - loguy)) {
-                if (lo < higuy) { loStack[top] = lo; hiStack[top] = higuy; ++top; }
-                if (loguy < hi) { lo = loguy; continue; }
-            } else {
-                if (loguy < hi) { loStack[top] = loguy; hiStack[top] = hi; ++top; }
-                if (lo < higuy) { hi = higuy; continue; }
-            }
-        }
-        if (--top < 0) return;
-        lo = loStack[top];
-        hi = hiStack[top];
-    }
-}
 
 // ============================================================
-// Resolved sub-callees (all already registered reimpls in standalone).
+// Sub-callees (called by name).
 // ============================================================
 
 // ⚠️ TWO different component finders, both named "Entity_FindComponent_Storage" by
@@ -150,22 +58,16 @@ static void CitizenAI_SortByPriority(StateCandidate* base, int count) {
 // pseudocode cannot tell them apart. Always check the DISASSEMBLY's CALL target:
 //   0x140008090 -> reads [0x1401c7cf0] = ResidenceComponent  (1400080d3: MOV EDI,...)
 //   0x140006270 -> reads [0x1401c7e78] = StorageComponent    (1400062b3: MOV EDI,...)
-// (ownership per standalone/factory_registrations.csv; ResidenceComponent derives
-// from StorageComponent, which is why both feed StorageComponent::QueryCount and
-// the confusion is easy to miss.)
+// (ResidenceComponent derives from ControllerComponent, not from StorageComponent; the
+// shared Ghidra name is why the confusion is easy to miss.)
 //
 // Called by name:
-//   FindComponent_Residence(entity, outIBP) -> InternalBasePtr* (0x140008090)
-//     CitizenComp_Entity_FindComponent_Storage
-//   FindComponent_Storage(entity, outIBP) -> InternalBasePtr* (0x140006270)
-//     WorkBase_FindComponent_6270
-//   Storage_GetResourceCount(storageComp) -> int (0x14012a9d0)
-//     CitizenComp_Storage_GetResourceCount
-//   Storage_GetResourceCount2(storageComp) -> int (0x14012ab00)
-//   StorageComponent_QueryCount(storageComp) -> int (0x14012cf10)
-//     CitizenComp_StorageComponent_QueryCount
-//   CitizenComponent_CanFindHousing(citizenComp) -> char (0x140115be0)
-//     CitizenComp_CanFindHousing
+//   FindComponent<ResidenceComponent>() -> ResidenceComponent* (0x140008090)
+//   FindComponent<StorageComponent>() -> StorageComponent* (0x140006270)
+//   ResidenceComponent::GetFoodCount() -> int (0x14012a9d0)
+//   ResidenceComponent::GetFuelCount() -> int (0x14012ab00)
+//   StorageComponent::QueryCount() -> int (0x14012cf10)
+//   CitizenComponent::CanFindHousing() -> char (0x140115be0)
 // Wander-time .rdata float constants (read by BuildCandidateStateList case 0xc):
 // kRdata_1401721fc (75.0), kRdata_140172234 (300.0), kRdata_140172254 (1800.0, bits).
 static inline float RdataF(uint32_t bits) {
@@ -179,10 +81,10 @@ static inline float RdataF(uint32_t bits) {
 // ------------------------------------------------------------
 // Early-false without a home. Counts the occupied household rows of the home's
 // ResidenceComponent, multiplies by this household's row (residentSlots[homeSlot])
-// and the CitizenDescription _fc4 factor (truncated to int), then compares against
+// and the CitizenDescription foodLevel factor (truncated to int), then compares against
 // the home's edible GetResourceCount.
 //   iVar2 = residentSlots[homeSlot].count      (+8, stride 0x10)
-//   fVar1 = description->_fc4                  -> CVTTSS2SI (trunc to int)
+//   fVar1 = description->foodLevel             -> CVTTSS2SI (trunc to int)
 //   iVar7 = count of rows whose count (+8, stride 0x10) > 0
 //   iVar4 = Storage_GetResourceCount(residence)
 //   return  iVar7 * iVar2 * (int)fVar1 <= iVar4
@@ -203,7 +105,7 @@ int CitizenComponent::HasSufficientResources() {
     // Row 291 (B7 RES): 0x14011575d-0x140115767 and 0x140115791-0x140115798 read both
     // finds' +0x50 / +0x58 with no test; the tree's [STANDALONE GUARD] returns are gone.
     int iVar2 = storageObj->residentSlots[homeSlot]._size;
-    float fVar1 = lVar3desc->_fc4;   // CVTTSS2SI = trunc
+    float fVar1 = lVar3desc->foodLevel;   // CVTTSS2SI = trunc
     int factor = (int)fVar1;
 
     // Row scan over local_res8.
@@ -227,10 +129,10 @@ int CitizenComponent::HasSufficientResources() {
 // 3. CitizenComponent::HasSufficientResources2 (0x1401157f0)
 // ------------------------------------------------------------
 // Like (2) but a single find, uses Storage_GetResourceCount2, a float threshold
-// description->_fd4, and a FLOAT comparison:
+// description->fuelLevel, and a FLOAT comparison:
 //   iVar6 = count of rows where slot count (+8, stride 0x10) > 0
 //   iVar3 = Storage_GetResourceCount2(storage)
-//   return (float)iVar6 * _fd4 <= (float)iVar3       (COMISS / SETNC)
+//   return (float)iVar6 * fuelLevel <= (float)iVar3       (COMISS / SETNC)
 // ============================================================
 int CitizenComponent::HasSufficientResources2() {
     if (home == nullptr) return 0;
@@ -252,7 +154,7 @@ int CitizenComponent::HasSufficientResources2() {
     }
 
     int iVar3 = local_res8->GetFuelCount();
-    float threshold = lVar1desc->_fd4;
+    float threshold = lVar1desc->fuelLevel;
     // Distribution diagnostic (firewood-evenness): per-house fuel sufficiency
     // inputs — occupied roster rows x CitizenDesc+0xd4 vs fuel units on hand.
     { static int n = 0;
@@ -276,7 +178,7 @@ int CitizenComponent::HasSufficientResources2() {
 // haul-to-storage leg.
 //
 // 🐞 The finder here is 0x140006270 (StorageComponent), NOT the 0x140008090
-// (ResidenceComponent) used by (2)/(3) above — see the note at the typedefs. This
+// (ResidenceComponent) used by (2)/(3) above — see the TWO-finders note above. This
 // port originally called 0x140008090, which cannot match on a citizen entity:
 // Template/Citizen.rsc declares `StorageDescription storage` and no residence, so
 // the find always returned null, every citizen read as carrying nothing, state 0xd
@@ -302,7 +204,7 @@ int CitizenComponent::CarryCount() {
 //
 // +0x68 IS THE DISEASE POINTER, NOT A HOUSING LINK (settled 2026-09-06).
 // CitizenComponent::Infect (0x140116b90, ported in citizen_updatehealth.cpp) stores the
-// DiseaseDescription* at +0x68 and then calls FindCareBuilding (0x140111590), which fills
+// Disease* at +0x68 and then calls FindCareBuilding (0x140111590), which fills
 // +0x228; RecoverOrDie clears +0x68 again and AnyCitizenSick (0x1400893c0) scans it.
 // So every `+0x68` test in this function is "is this citizen SICK?":
 //   * early single-candidate branch  = sick AND a care building is linked -> nothing but
@@ -312,7 +214,7 @@ int CitizenComponent::CarryCount() {
 //   * elder arm `+0x68 == 0`         = FindWork only while healthy
 // State 5's handler (0x14010d790) walks to the care building's entity (+0x228 -> +0x10)
 // when one is linked, and otherwise navigates to +0x238. We carry it under the exe-derived
-// name `CitizenAI_State_Work`, but its ONLY entry condition is illness; read it as the
+// name `State_Work` (CitizenAIState::SeekCare), but its ONLY entry condition is illness; read it as the
 // sick-citizen state. No string in Application-x64-profile.exe names it, so the symbol
 // stays as-is rather than being renamed to a guess.
 // ============================================================
@@ -322,12 +224,12 @@ int CitizenComponent::CarryCount() {
 //   uVar15 = old count + 1        (new count)
 //   if (uVar15 == uVar7) return;  // overflow guard (never true for these ranges)
 // The triple to append is {id, prio, 0}.
-static void AppendCandidate(StateCandidateList* L, int id, int prio) {
+static void AppendCandidate(StateCandidateList* L, CitizenAIState id, int prio) {
     uint32_t uVar7  = (uint32_t)L->count;                     // old count
     uint32_t uVar15 = (uint32_t)(L->count + 1);               // new count
     if (uVar15 == uVar7) return;                              // (int)+1==same -> overflow
 
-    StateCandidate local_38 = { id, prio, 0 };
+    StateCandidate local_38 = { static_cast<int32_t>(id), prio, 0 };
 
     StateCandidate* pvVar13 = L->data;                        // old buffer
     L->count = (int32_t)uVar15;                               // store new count
@@ -377,41 +279,41 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
         cz = citizen.Get();
         if (cz->careBuilding != nullptr) {
             // Single candidate {5 (Work), 6, 0}, no shuffle/sort (function returns).
-            AppendCandidate(outList, 5, 6);
+            AppendCandidate(outList, CitizenAIState::SeekCare, 6);
             return;
         }
     }
 
-    // --- hunger (state 0xe, prio 7) : desc _fcc ---
+    // --- hunger (state 0xe, prio 7) : desc starvingLevel ---
     cz = citizen.Get();
     {
         float fv = cz->hunger;
-        float* pf = &cz->description->_fcc;
-        if (*pf <= fv && fv != *pf) AppendCandidate(outList, 0xe, 7);
+        float* pf = &cz->description->starvingLevel;
+        if (*pf <= fv && fv != *pf) AppendCandidate(outList, CitizenAIState::EatUrgent, 7);
     }
 
-    // --- coldness (id 0xf, prio 7) : desc _fec ---
+    // --- coldness (id 0xf, prio 7) : desc freezingLevel ---
     cz = citizen.Get();
     {
         float fv = cz->coldness;
-        float* pf = &cz->description->_fec;
-        if (*pf <= fv && fv != *pf) AppendCandidate(outList, 0xf, 7);
+        float* pf = &cz->description->freezingLevel;
+        if (*pf <= fv && fv != *pf) AppendCandidate(outList, CitizenAIState::WarmUrgent, 7);
     }
 
-    // --- hunger-other (id 0, prio 6) : desc _fc8 ---
+    // --- hunger-other (id 0, prio 6) : desc hungerLevel ---
     cz = citizen.Get();
     {
         float fv = cz->hunger;
-        float* pf = &cz->description->_fc8;
-        if (*pf <= fv && fv != *pf) AppendCandidate(outList, 0, 6);
+        float* pf = &cz->description->hungerLevel;
+        if (*pf <= fv && fv != *pf) AppendCandidate(outList, CitizenAIState::Eat, 6);
     }
 
-    // --- coldness-other (id 1, prio 6) : desc _fe8 ---
+    // --- coldness-other (id 1, prio 6) : desc coldnessLevel ---
     cz = citizen.Get();
     {
         float fv = cz->coldness;
-        float* pf = &cz->description->_fe8;
-        if (*pf <= fv && fv != *pf) AppendCandidate(outList, 1, 6);
+        float* pf = &cz->description->coldnessLevel;
+        if (*pf <= fv && fv != *pf) AppendCandidate(outList, CitizenAIState::Warm, 6);
     }
 
     // --- main branch: HEALTHY (no disease) vs SICK ---
@@ -419,25 +321,25 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
     if (cz->disease == nullptr) {
         // FindHousing (id 2, prio 7) if CanFindHousing
         char canHouse = citizen->CanFindHousing();
-        if (canHouse != '\0') AppendCandidate(outList, 2, 7);
+        if (canHouse != '\0') AppendCandidate(outList, CitizenAIState::FindHousing, 7);
 
         // "Education" (id 3, prio 3) if clothingLevel == 0
         cz = citizen.Get();
-        if (cz->clothingLevel == 0) AppendCandidate(outList, 3, 3);
+        if (cz->clothingLevel == 0) AppendCandidate(outList, CitizenAIState::GetClothing, 3);
 
-        // GrowUp (id 4, prio 3) if desc _f74 is in (health, ..] and (statusFlags>>9 & 1)==0
+        // GrowUp (id 4, prio 3) if desc unhealthyLevel is in (health, ..] and (statusFlags>>9 & 1)==0
         cz = citizen.Get();
         {
-            float fv = cz->description->_f74;
+            float fv = cz->description->unhealthyLevel;
             float work50 = cz->health;
             if ((work50 <= fv && fv != work50) &&
-                ((cz->statusFlags >> 9 & 1) == 0)) {
-                AppendCandidate(outList, 4, 3);
+                ((cz->statusFlags & Bits(CitizenStatus::UsedHealthItem)) == 0)) {
+                AppendCandidate(outList, CitizenAIState::GetHealthItem, 3);
             }
         }
     } else {
         // Sick: state 5 (id 5, prio 6) -- go to the care building
-        AppendCandidate(outList, 5, 6);
+        AppendCandidate(outList, CitizenAIState::SeekCare, 6);
     }
 
     // --- param3 short-circuit: skip leisure/age block ---
@@ -449,8 +351,8 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
     {
         cz = citizen.Get();
         bool leisure = false;
-        // (desc _fb8 in (happiness,..] and AsSeconds(leisureTimer) > DAT_1721fc)
-        float fv1 = cz->description->_fb8;
+        // (desc depressedLevel in (happiness,..] and AsSeconds(leisureTimer) > DAT_1721fc)
+        float fv1 = cz->description->depressedLevel;
         float* pf1 = &cz->happiness;
         float c1721fc = kRdata_1401721fc;
         if ((*pf1 <= fv1 && fv1 != *pf1) &&
@@ -458,9 +360,9 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
             leisure = true;
         }
         if (!leisure) {
-            // OR (desc _fb4 in (happiness,..] and AsSeconds(leisureTimer) > DAT_172234)
+            // OR (desc unhappyLevel in (happiness,..] and AsSeconds(leisureTimer) > DAT_172234)
             cz = citizen.Get();
-            float fv2 = cz->description->_fb4;
+            float fv2 = cz->description->unhappyLevel;
             float* pf2 = &cz->happiness;
             float c172234 = kRdata_140172234;
             if ((*pf2 <= fv2 && fv2 != *pf2) &&
@@ -474,7 +376,7 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
             if (leisureTimer.AsSeconds() > c172254) leisure = true;
         }
         // id 0xc both ways; only the priority differs (2 when tripped, 0 otherwise).
-        AppendCandidate(outList, 0xc, leisure ? 2 : 0);
+        AppendCandidate(outList, CitizenAIState::Leisure, leisure ? 2 : 0);
     }
 
     // --- age / work-need block ---
@@ -488,21 +390,21 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
             // not at school
             cz = citizen.Get();
             if (cz->disease == nullptr) {
-                AppendCandidate(outList, 0xb, 0);   // Wander (id 0xb, prio 0)
+                AppendCandidate(outList, CitizenAIState::Wander, 0);   // Wander (id 0xb, prio 0)
             }
 
             // GatherResources (id 6, prio 4) if !HasSufficientResources
             int hsr = citizen->HasSufficientResources();
-            if ((char)hsr == '\0') AppendCandidate(outList, 6, 4);
+            if ((char)hsr == '\0') AppendCandidate(outList, CitizenAIState::GatherFood, 4);
 
             // GatherResources2 (id 7, prio 4) if !HasSufficientResources2
             int hsr2 = citizen->HasSufficientResources2();
-            if ((char)hsr2 == '\0') AppendCandidate(outList, 7, 4);
+            if ((char)hsr2 == '\0') AppendCandidate(outList, CitizenAIState::GatherFuel, 4);
             // (if hsr2 != 0, original goes to the shuffle/sort tail = LAB_14010f144)
         } else {
             // at school: FindWork (id 10, prio 2) only while healthy
             if (citizen->disease == nullptr) {
-                AppendCandidate(outList, 10, 2);
+                AppendCandidate(outList, CitizenAIState::AttendSchool, 2);
             }
         }
     } else {
@@ -516,14 +418,14 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
                 cz = citizen.Get();
                 if (cz->spouse != nullptr) {
                     CitizenComponent* resv = citizen->spouse.Get();
-                    if (resv->field_0xB0 == 1) reserved6 = true;  // skip to LAB_14010e8e7
+                    if (resv->lastErrand == CitizenErrand::GatherFood) reserved6 = true;  // skip to LAB_14010e8e7
                 }
                 if (!reserved6) {
                     cz = citizen.Get();
                     float fv = cz->hunger;
-                    float* pf = &cz->description->_fcc;
+                    float* pf = &cz->description->starvingLevel;
                     int prio = (*pf <= fv && fv != *pf) ? 6 : 4;
-                    AppendCandidate(outList, 6, prio);
+                    AppendCandidate(outList, CitizenAIState::GatherFood, prio);
                 }
             }
 
@@ -534,14 +436,14 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
                 cz = citizen.Get();
                 if (cz->spouse != nullptr) {
                     CitizenComponent* resv = citizen->spouse.Get();
-                    if (resv->field_0xB0 == 2) reserved7 = true;  // skip to LAB_14010ea39
+                    if (resv->lastErrand == CitizenErrand::GatherFuel) reserved7 = true;  // skip to LAB_14010ea39
                 }
                 if (!reserved7) {
                     cz = citizen.Get();
                     float fv = cz->coldness;
-                    float* pf = &cz->description->_fec;
+                    float* pf = &cz->description->freezingLevel;
                     int prio = (*pf <= fv && fv != *pf) ? 6 : 4;
-                    AppendCandidate(outList, 7, prio);
+                    AppendCandidate(outList, CitizenAIState::GatherFuel, prio);
                 }
             }
         }
@@ -549,24 +451,24 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
         // --- LAB_14010ea39: idle / happiness / long-term-plan tail ---
         cz = citizen.Get();
         if (cz->disease == nullptr) {   // else -> LAB_14010f144 (shuffle/sort)
-            // SeekHappiness (id 8, prio 5) if field_0xAC < 1
+            // SeekHappiness (id 8, prio 5) if toolUses < 1
             cz = citizen.Get();
-            if (cz->field_0xAC < 1) AppendCandidate(outList, 8, 5);
+            if (cz->toolUses < 1) AppendCandidate(outList, CitizenAIState::GetTool, 5);
 
             // Idle (id 9, prio 2)  -- unconditional
-            AppendCandidate(outList, 9, 2);
+            AppendCandidate(outList, CitizenAIState::Idle, 2);
 
             // LongTermPlan (id 0xd) only if the citizen carries something
             int happy = citizen->CarryCount();
             int ltpPrio = 0;
             if (happy >= 1) {
-                // Time t(DAT_172234); prio = (t < dataC8) ? 3 : 1
+                // Time t(DAT_172234); prio = (t < carryingTimer) ? 3 : 1
                 System::Time timeBuf = {};
                 float c172234 = kRdata_140172234;
                 RtSystem_Time_Ctor(&timeBuf, c172234);
-                int64_t acc = dataC8._ticks;
+                int64_t acc = carryingTimer._ticks;
                 ltpPrio = (timeBuf._ticks < acc) ? 3 : 1;
-                AppendCandidate(outList, 0xd, ltpPrio);
+                AppendCandidate(outList, CitizenAIState::LongTermPlan, ltpPrio);
             }
 
         }
@@ -611,27 +513,36 @@ void CitizenAIComponent::BuildCandidateStateList(StateCandidateList* outList, ch
 // ported). Case 0xd runs the CitizenComponent's LongTermPlan.
 // ============================================================
 
-int CitizenAIComponent::ValidateAndEnterState(int id) {
+int CitizenAIComponent::ValidateAndEnterState(CitizenAIState id) {
     // Cooldown gate: timers[id] < 1
-    if (timers[id]._ticks < 1) {
+    if (timers[static_cast<int32_t>(id)]._ticks < 1) {
         uint64_t r = 0;
         switch (id) {
-            case 0:  case 0xe: r = State_AdultTransition(); break;  // 0x14010cd80 EAT/GetFood (Ghidra "AdultTransition"=MISNOMER; +0x44=hunger, drains via msg2->EatFromStorage 0x1401152e0)
-            case 1:  case 0xf: r = State_ElderTransition(); break;  // 0x14010d2c0 WARM (Ghidra "ElderTransition"=MISNOMER; +0x48=coldness)
-            case 2:            r = State_FindHousing(); break;      // 0x14010b340
-            case 3:            r = State_Education(); break;        // 0x14010c360
-            case 4:            r = State_GrowUp(); break;           // 0x14010c890
-            case 5:            r = State_Work(); break;             // 0x14010d790
-            case 6:            r = State_GatherResources(); break;  // 0x14010bc90
-            case 7:            r = State_GatherResources2(); break; // 0x14010b3e0
-            case 8:            r = State_SeekHappiness(); break;    // 0x14010c580
-            case 9:            r = State_Idle(); break;             // 0x14010b2d0
-            case 10:           r = State_FindWork(); break;         // 0x14010d560
-            case 0xb:
+            case CitizenAIState::Eat:
+            case CitizenAIState::EatUrgent:
+                // 0x14010cd80 EAT/GetFood (Ghidra "AdultTransition"=MISNOMER; +0x44=hunger, drains via
+                // msg2->EatFromStorage 0x1401152e0)
+                r = State_AdultTransition();
+                break;
+            case CitizenAIState::Warm:
+            case CitizenAIState::WarmUrgent:
+                // 0x14010d2c0 WARM (Ghidra "ElderTransition"=MISNOMER; +0x48=coldness)
+                r = State_ElderTransition();
+                break;
+            case CitizenAIState::FindHousing:   r = State_FindHousing(); break;      // 0x14010b340
+            case CitizenAIState::GetClothing:   r = State_Education(); break;        // 0x14010c360
+            case CitizenAIState::GetHealthItem: r = State_GrowUp(); break;           // 0x14010c890
+            case CitizenAIState::SeekCare:      r = State_Work(); break;             // 0x14010d790
+            case CitizenAIState::GatherFood:    r = State_GatherResources(); break;  // 0x14010bc90
+            case CitizenAIState::GatherFuel:    r = State_GatherResources2(); break; // 0x14010b3e0
+            case CitizenAIState::GetTool:       r = State_SeekHappiness(); break;    // 0x14010c580
+            case CitizenAIState::Idle:          r = State_Idle(); break;             // 0x14010b2d0
+            case CitizenAIState::AttendSchool:  r = State_FindWork(); break;         // 0x14010d560
+            case CitizenAIState::Wander:
                 // 0x14010a2b0 Wander: returns a bool in the low byte.
                 return State_Wander() ? 1 : 0;
-            case 0xc:          r = State_Leisure(); break;          // 0x14010a560
-            case 0xd: {
+            case CitizenAIState::Leisure:       r = State_Leisure(); break;          // 0x14010a560
+            case CitizenAIState::LongTermPlan: {
                 // 0x140115e60 LongTermPlan: CheckPtr(citizen); citizen->LongTermPlan();
                 // the original returns CONCAT71(.., 1) -> low byte always 1.
                 citizen->LongTermPlan();

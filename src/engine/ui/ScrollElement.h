@@ -7,14 +7,14 @@
 // PARENT `UI::Element` — READ, not inferred:
 //     ?_ParentTypeName@ScrollElement@UI@@CAPEBDXZ @0x18003a820 -> "Element"
 //
-// RULE B5-15 / B6-7 — THE TWO NAME LITERALS, RECORDED, NOT USED (slots 1/2 keep
-// reading the minted `?_typeInfo@ScrollElement@UI@@…`, 0x1801fad98):
+// RULE B5-15 / B6-7 — THE TWO NAME LITERALS (slots 1/2 read the class's own
+// `_typeInfo`, which DEFINE_TYPE builds from them; retail's record 0x1801fad98):
 //     ?_TypeName@ScrollElement@UI@@CAPEBDXZ       @0x18003a810 -> "ScrollElement"
 //     ?_ParentTypeName@ScrollElement@UI@@CAPEBDXZ @0x18003a820 -> "Element"
 //
 // `??_7ScrollElement@UI@@6B@` @ 0x180156400, TWELVE slots (B36_SLOTS.md
 // section 1; sizeof from `MOV EDX,0x178` in slot 0 0x18003adc0):
-//   [0] 0x18003adc0 deleting dtor (row)  [1] 0x18003a850 TypeName
+//   [0] 0x18003adc0 deleting dtor        [1] 0x18003a850 TypeName
 //   [2] 0x18003a830 Type                 [3] Element::Persist INHERITED
 //   [4] 0x18011ad80 ComputeSize          [5] 0x18011af20 ComputeLayout
 //   [6] 0x18011b0b0 Draw                 [7] 0x18011b620 Update
@@ -25,8 +25,7 @@
 // own slot 0 (the vector deleting dtor), a virtual ~ScrollElement holding
 // the retired ??1 door's body, and the factory pair as the class's own statics;
 // every live one wears the COMPILER's table. The minted `??_7ScrollElement@UI@@6B@`,
-// its RT_DELDTOR row 0x18003adc0 and the ctor / dtor / slot doors are retired
-// (tools/rt_mint_retired/ui-b.txt).
+// its RT_DELDTOR row 0x18003adc0 and the ctor / dtor / slot doors are retired.
 // ABSTRACT (slot 0 pure), no real ctor: every live one is built by the
 // `??0ScrollElement` DOOR (scrollelement.cpp) and wears the MINTED table.
 //
@@ -63,8 +62,8 @@ public:
     // then retail's tail stores. +0x15c (_inset) is NOT written.
     ScrollElement() : Element() {
         _vertical       = 1;
-        _barColor       = 0xffffffffu;   // one unaligned qword of -1 ...
-        _unknown158     = 0xffffffffu;   // ... covering both
+        _barColor       = System::kColorWhite;   // one unaligned qword of -1 ...
+        _highlightColor     = 0xffffffffu;           // ... covering both
         _currentValue   = 0.0f;
         _displayPercent = 0.33333334f;   // 0x3eaaaaab
         _maxValue       = 4.0f;          // 0x40800000
@@ -97,8 +96,8 @@ public:
     // Exported, not ported (nothing in the tree calls them): declared, undefined.
     void  SetMaxValue(float value);                               // 0x18003a9d0
     void  SetDisplayPercent(float percent);                       // 0x18003a9f0
-    // PORTED, body in ANOTHER BLOCK'S FILE (element_bodies_b5.cpp,
-    // `RtUi_ScrollElement_GetBarLayout`) — fragment pass. Retail: private.
+    // PORTED, body in ANOTHER BLOCK'S FILE (element_bodies_b5.cpp) — fragment
+    // pass. Retail: private.
     void  GetBarLayout(int32_t& left, int32_t& top,
                        int32_t& right, int32_t& bottom) const;    // 0x18011a2d0
 
@@ -121,7 +120,7 @@ public:
     uint8_t  _vertical;          // +0x150  ctor 1
     uint8_t  _pad151[3];         // +0x151  written by nothing
     uint32_t _barColor;          // +0x154  ctor -1 (one unaligned qword with +0x158); Draw's thumb colour
-    uint32_t _unknown158;        // +0x158  ctor -1; ScrollDescription::CreateInstance writes it; no body reads it
+    uint32_t _highlightColor;        // +0x158  ctor -1; ScrollDescription::CreateInstance writes it; no body reads it
     int32_t  _inset;             // +0x15c  NOT written by the ctor; GetBarLayout recesses the track by it
     float    _currentValue;      // +0x160  ctor 0
     float    _displayPercent;    // +0x164  ctor 0.33333334f; the visible fraction
@@ -129,6 +128,12 @@ public:
     float    _dragAnchor;        // +0x16c  ctor 0 (high half of the +0x168 qword)
     float    _dragValue;         // +0x170  ctor 0
     uint32_t _pad174;            // +0x174  written by nothing
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SLIDERCLAMP.md): fix.slider_drag_clamp -- null by
+    // default, the game side points it at the fix's bool (Ext::Fix(); DESIGN.md hook rule 5). While it
+    // reads true, a drag that leaves the 32-pixel band keeps following the pointer and clamps instead
+    // of snapping back to _dragAnchor. A static member: the layout is unchanged.
+    static const bool* _extFixDragClamp;
 };
 
 static_assert(sizeof(ScrollElement) == 0x178,
@@ -149,7 +154,7 @@ static_assert(offsetof(ScrollElement, _hotMiddle)      == 0x130, "");
 static_assert(offsetof(ScrollElement, _hotEnd)         == 0x140, "");
 static_assert(offsetof(ScrollElement, _vertical)       == 0x150, "");
 static_assert(offsetof(ScrollElement, _barColor)       == 0x154, "");
-static_assert(offsetof(ScrollElement, _unknown158)     == 0x158, "");
+static_assert(offsetof(ScrollElement, _highlightColor)     == 0x158, "");
 static_assert(offsetof(ScrollElement, _inset)          == 0x15c, "");
 static_assert(offsetof(ScrollElement, _currentValue)   == 0x160, "");
 static_assert(offsetof(ScrollElement, _displayPercent) == 0x164, "");

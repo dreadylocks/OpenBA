@@ -14,7 +14,7 @@
 // and therefore take no lock, exactly as retail's do. The instrument seat's pair
 // below composes them with the allocator critical section at self+0x640 (and the
 // ALLOCSTATS record and the teardown heap check). Composing it here rather than
-// inside the port keeps runtime/src free of <windows.h> and free of non-retail
+// inside the port keeps src/engine free of <windows.h> and free of non-retail
 // behaviour. (B3R W2-RES: the composed pair used to be handed back through the
 // cutover armer for registration under ?Allocate@ / ?Free@; the registry is
 // gone, and SwapAllocate, whose one use that was, with it.)
@@ -32,13 +32,13 @@
 #include <cstdint>
 #include <cstdio>
 
-#include "system/MemoryAllocator.h"   // -Iruntime/types
+#include "system/MemoryAllocator.h"   // -Isrc/engine
 #include "options.h"
 #include "alloc_cutover_arm.h"        // RtAllocInstrument_MemAlloc / _MemFree (B3R W2-EZ)
 
 using rt::system::MemoryAllocator;
 
-// allocator_lock.cpp / redzone_alloc.cpp — the diagnostics the composed stub
+// alloc_stats.cpp / redzone_alloc.cpp — the diagnostics the composed stub
 // must keep, in the order the lock's own wrappers ran them.
 extern "C" void RedzoneAlloc_TeardownOp(const char* what);
 extern "C" void AllocStats_RecordAlloc(void* p, uint64_t size, void* caller);
@@ -50,12 +50,15 @@ inline Platform::LockStorage* AllocCs(MemoryAllocator* self) {
     return &self->lock;
 }
 
-// The composed body: lock, the teardown check, the RAW member Allocate (which
-// never consults the instrument seat), the stats record, unlock.
+// The composed body: the teardown check, lock, the RAW member Allocate (which
+// never consults the instrument seat), the stats record, unlock. The teardown
+// check runs BEFORE the allocator lock (review F-287): it takes the redzone
+// g_mutex and then the allocator lock, the order the redzone watchdog and the
+// shim use, so taking the allocator lock first here was an ABBA deadlock.
 void* ComposedAllocate(MemoryAllocator* self, uint64_t size, int align, void* caller) {
     Platform::LockStorage* cs = AllocCs(self);
-    Platform::MutexLock(cs);
     RedzoneAlloc_TeardownOp("teardown-alloc");
+    Platform::MutexLock(cs);
     void* r = self->Allocate(size, align);
     AllocStats_RecordAlloc(r, size, caller);
     Platform::MutexUnlock(cs);
@@ -65,8 +68,8 @@ void* ComposedAllocate(MemoryAllocator* self, uint64_t size, int align, void* ca
 void SwapFree(MemoryAllocator* self, void* p) {
     if (!p) return;                       // retail's TEST RDX,RDX; JZ
     Platform::LockStorage* cs = AllocCs(self);
+    RedzoneAlloc_TeardownOp("teardown-free");   // before the lock: see ComposedAllocate
     Platform::MutexLock(cs);
-    RedzoneAlloc_TeardownOp("teardown-free");
     AllocStats_RecordFree(p);
     self->Free(p);                        // RAW member: never the instrument seat
     Platform::MutexUnlock(cs);

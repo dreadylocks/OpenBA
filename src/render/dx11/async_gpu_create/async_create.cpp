@@ -7,8 +7,8 @@
 // One FIFO of jobs, a small pool of worker threads made at the first deferred create and never
 // destroyed (they sleep on the queue's condition variable), and the set of objects with a job
 // pending. Every lock is this file's one mutex; no D3D11 call is made while it is held, and the
-// workers take nothing else (not the device lock, not the Present mutex: a create never touches
-// the immediate context, and the device is free-threaded, created with flags 0).
+// workers take neither the device lock nor the Present mutex (a create never touches the immediate
+// context, and the device is free-threaded, created with flags 0).
 //
 // Back-pressure: the loader blocks in Push while more than kMaxBytesInFlight of initial data
 // waits, so the deferred copies never grow the working set by more than that.
@@ -21,6 +21,7 @@
 #include "share_gpu_data/share_create.h"   // NOT RETAIL: ext.share_gpu_data (the create-or-share)
 #include "compress_ao/bc4_create.h"        // NOT RETAIL: ext.compress_ao (the conversion on the worker)
 #include "system/MemoryAllocator.h"
+#include "system/annotated_mutex.h"   // Sys::Mutex / Sys::MutexLock (clang -Wthread-safety)
 
 #include <algorithm>
 #include <condition_variable>
@@ -42,6 +43,13 @@ namespace {
 constexpr uint64_t kMaxBytesInFlight = 256ull << 20;
 
 enum class JobKind : uint8_t { Buffer, Texture };
+
+// What the driver answered to D3D11_FEATURE_THREADING, asked once on the first armed bracket.
+enum class DriverThreading : int {
+    NotQueried = -1,   // no device seen yet
+    Serial     = 0,    // no concurrent creates: they stay on the loader
+    Concurrent = 1,    // DriverConcurrentCreates: creates run on the workers
+};
 
 struct Job {
     JobKind       kind;
@@ -67,19 +75,30 @@ struct Job {
     ID3D11SamplerState**            outSampler;
 };
 
-std::mutex                      g_mutex;
-std::condition_variable         g_workCv;       // a job was queued
-std::condition_variable         g_doneCv;       // a job finished (Await / Drain / back-pressure)
-std::deque<Job>                 g_queue;
-std::unordered_set<const void*> g_pendingObjs;  // objects with a queued or running job
-std::set<uint64_t>              g_pendingSeqs;  // seqs of the queued and running jobs
-uint64_t                        g_nextSeq   = 0;
-uint64_t                        g_bytesHeld = 0;
-int                             g_waiters   = 0;
-int                             g_workers   = 0;
+// NOT RETAIL (UB fix, review F-065): IMMORTAL, made at static initialisation and never destroyed. The
+// workers are detached and stay parked in g_workCv.wait for the rest of the run; as namespace-scope
+// objects, exit() destroyed this state under them, and destroying a condition variable that has
+// blocked waiters is undefined ([thread.condition.condvar]; winpthreads is silent about it, glibc
+// hangs in exit()). Same rule as src/platform/common/event_std.cpp.
+// GUARDED_BY: clang's thread-safety analysis (system/thread_annotations.h), as the Vulkan twin. Only a
+// clang build of this backend checks it (the Linux check builds Vulkan, so this file is GCC's alone).
+Sys::Mutex& g_mutex = *new Sys::Mutex;
+// a job was queued
+std::condition_variable& g_workCv = *new std::condition_variable;
+// a job finished (Await / Drain / back-pressure)
+std::condition_variable& g_doneCv = *new std::condition_variable;
+std::deque<Job>& g_queue GUARDED_BY(g_mutex) = *new std::deque<Job>;
+// objects with a queued or running job
+std::unordered_set<const void*>& g_pendingObjs GUARDED_BY(g_mutex) = *new std::unordered_set<const void*>;
+// seqs of the queued and running jobs
+std::set<uint64_t>& g_pendingSeqs GUARDED_BY(g_mutex) = *new std::set<uint64_t>;
+uint64_t                        g_nextSeq GUARDED_BY(g_mutex)   = 0;
+uint64_t                        g_bytesHeld GUARDED_BY(g_mutex) = 0;
+int                             g_waiters GUARDED_BY(g_mutex)   = 0;
+int                             g_workers GUARDED_BY(g_mutex)   = 0;
 
 std::atomic<bool> g_requested{false};
-std::atomic<int>  g_driverConcurrent{-1};   // -1 = not queried yet (no device seen)
+std::atomic<DriverThreading> g_driverThreading{DriverThreading::NotQueried};
 
 thread_local bool t_deferring = false;
 
@@ -120,14 +139,14 @@ void WorkerMain() {
     for (;;) {
         Job j;
         {
-            std::unique_lock<std::mutex> lock(g_mutex);
-            g_workCv.wait(lock, [] { return !g_queue.empty(); });
+            Sys::MutexLock lock(g_mutex);
+            g_workCv.wait(lock.Native(), []() REQUIRES(g_mutex) { return !g_queue.empty(); });
             j = g_queue.front();
             g_queue.pop_front();
         }
         Run(j);
         {
-            std::lock_guard<std::mutex> lock(g_mutex);
+            Sys::MutexLock lock(g_mutex);
             g_pendingObjs.erase(j.obj);
             g_pendingSeqs.erase(j.seq);
             g_bytesHeld -= j.bytes;
@@ -147,7 +166,7 @@ int WorkerCount() {
 }
 
 void Push(Job& j) {
-    std::unique_lock<std::mutex> lock(g_mutex);
+    Sys::MutexLock lock(g_mutex);
     if (g_workers == 0) {
         g_workers = WorkerCount();
         for (int i = 0; i < g_workers; ++i) {
@@ -158,7 +177,8 @@ void Push(Job& j) {
     // Back-pressure: wait for room unless nothing is held (one oversized job always goes through).
     if (g_bytesHeld != 0 && g_bytesHeld + j.bytes > kMaxBytesInFlight) {
         ++g_waiters;
-        g_doneCv.wait(lock, [&] { return g_bytesHeld == 0 || g_bytesHeld + j.bytes <= kMaxBytesInFlight; });
+        g_doneCv.wait(lock.Native(),
+                      [&]() REQUIRES(g_mutex) { return g_bytesHeld == 0 || g_bytesHeld + j.bytes <= kMaxBytesInFlight; });
         --g_waiters;
     }
     j.seq = g_nextSeq++;
@@ -175,21 +195,24 @@ void Push(Job& j) {
 void Begin() {
     t_deferring = false;
     if (!g_requested.load(std::memory_order_acquire)) return;
-    if (g_driverConcurrent.load(std::memory_order_acquire) < 0) {
+    // NotQueried is the only negative value; a sign test keeps the code the int latch compiled to.
+    if (static_cast<int>(g_driverThreading.load(std::memory_order_acquire)) < 0) {
         // The first armed bracket: ask the driver once. A device recreated after a loss is on the
         // same adapter and driver, so the answer stands for the run.
         ID3D11Device* const dev = Dx11Device();
         if (dev == nullptr) return;
         D3D11_FEATURE_DATA_THREADING th = {};
         const HRESULT hr = dev->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th));
-        const int concurrent = (hr == 0 && th.DriverConcurrentCreates) ? 1 : 0;
-        g_driverConcurrent.store(concurrent, std::memory_order_release);
+        const DriverThreading threading = (hr == 0 && th.DriverConcurrentCreates) ? DriverThreading::Concurrent
+                                                                                 : DriverThreading::Serial;
+        g_driverThreading.store(threading, std::memory_order_release);
         std::fprintf(stderr, "[AsyncGpuCreate] driver threading: hr=0x%08lx DriverConcurrentCreates=%d "
                              "DriverCommandLists=%d -> %s\n",
                      static_cast<unsigned long>(hr), th.DriverConcurrentCreates, th.DriverCommandLists,
-                     concurrent ? "creates on workers" : "creates stay on the loader (serial fallback)");
+                     threading == DriverThreading::Concurrent ? "creates on workers"
+                                                              : "creates stay on the loader (serial fallback)");
     }
-    t_deferring = g_driverConcurrent.load(std::memory_order_acquire) == 1;
+    t_deferring = g_driverThreading.load(std::memory_order_acquire) == DriverThreading::Concurrent;
 }
 
 void End() {
@@ -203,18 +226,19 @@ bool Deferring() {
 
 void Drain() {
     if (g_pending.load(std::memory_order_acquire) == 0) return;
-    std::unique_lock<std::mutex> lock(g_mutex);
+    Sys::MutexLock lock(g_mutex);
     const uint64_t ticket = g_nextSeq;
     ++g_waiters;
-    g_doneCv.wait(lock, [&] { return g_pendingSeqs.empty() || *g_pendingSeqs.begin() >= ticket; });
+    g_doneCv.wait(lock.Native(),
+                  [&]() REQUIRES(g_mutex) { return g_pendingSeqs.empty() || *g_pendingSeqs.begin() >= ticket; });
     --g_waiters;
 }
 
 void AwaitSlow(const void* obj) {
-    std::unique_lock<std::mutex> lock(g_mutex);
+    Sys::MutexLock lock(g_mutex);
     if (g_pendingObjs.find(obj) == g_pendingObjs.end()) return;
     ++g_waiters;
-    g_doneCv.wait(lock, [&] { return g_pendingObjs.find(obj) == g_pendingObjs.end(); });
+    g_doneCv.wait(lock.Native(), [&]() REQUIRES(g_mutex) { return g_pendingObjs.find(obj) == g_pendingObjs.end(); });
     --g_waiters;
 }
 
@@ -262,13 +286,16 @@ void EnqueueTexture(const void* obj, ID3D11Device* dev, const D3D11_TEXTURE2D_DE
 
 // ---- the backend-neutral interface (async_gpu_create_backend.h) -----------------------------------
 namespace AsyncGpuCreateBackend {
+BANISHED_RENDER_IMPL_BEGIN
 
 void Request(bool on) {
     VideoDX11::AsyncCreate::g_requested.store(on, std::memory_order_release);
 }
 
 bool Supported() {
-    return VideoDX11::AsyncCreate::g_driverConcurrent.load(std::memory_order_acquire) == 1;
+    return VideoDX11::AsyncCreate::g_driverThreading.load(std::memory_order_acquire) ==
+           VideoDX11::AsyncCreate::DriverThreading::Concurrent;
 }
 
+BANISHED_RENDER_IMPL_END
 }  // namespace AsyncGpuCreateBackend

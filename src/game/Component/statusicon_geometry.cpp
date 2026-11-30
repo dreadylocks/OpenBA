@@ -17,7 +17,7 @@
 
 // video/Context.h FIRST: it pulls src/engine/volume/Volume.h, whose
 // global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once
-// <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// <windows.h> has been seen.  ENDGAME B.3.5 caller batch I2.
 // NOTE: the Geometry SUBCLASS in this file is an EXE-PHASE class, a real
 // subclass of the Runtime's Graphics::Geometry since ENDGAME B.3.8 VIS.
 #include "video/Context.h"
@@ -39,7 +39,7 @@
 #include "Component/StatusIconComponent.h"
 #include "object/Internal.h"   // Object::detail::InternalMemFree
 
-// ---- .rdata float constants (NULL via ResolveAddr in standalone → use literals) ----
+// ---- .rdata float constants (literals) ----
 //   g_fUVScale       0x14017214c = 1.0f
 //   _DAT_1401720c4   0x1401720c4 = 0.01f
 //   DAT_140172114    0x140172114 = 0.5f
@@ -47,7 +47,7 @@ static const float kUVScale   = 1.0f;
 static const float kScale01   = 0.01f;
 static const float kHalf      = 0.5f;
 
-// ---- Resolved Runtime engine functions ----
+// ---- Runtime engine functions ----
 // cc!=0 camera-constant-screen-size projection uses the Math:: classes directly
 // (Transform3::Inverse / AsMatrix, Matrix::operator*(Matrix|Vector4)).
 
@@ -103,7 +103,7 @@ void StatusIconGeometry::Draw(Video::Context& context, const Graphics::Camera& c
     }
 
     // 2) Color = (1,1,1, lerp(geom+0x80, geom+0x7c, t)). geom+0x7c/+0x80 hold the
-    //    settings-derived scale written by OnRemove (used here as the alpha).
+    //    settings-derived opacity written by StatusIconComponent::Tick (used here as the alpha).
     float alpha = (kUVScale - t) * _opacityPrev
                 + t           * _opacity;
     const Math::Vector4 color4(1.0f, 1.0f, 1.0f, alpha);
@@ -175,22 +175,22 @@ void StatusIconGeometry::Draw(Video::Context& context, const Graphics::Camera& c
         vtx[0].x = center[0] - right[0] + up[0];
         vtx[0].y = center[1] - right[1] + up[1];
         vtx[0].z = center[2] - right[2] + up[2];
-        vtx[0].color = 0xffffffffu; vtx[0].u = u0; vtx[0].v = v0;
+        vtx[0].color = System::kColorWhite; vtx[0].u = u0; vtx[0].v = v0;
         // v1 = center + right + up   uv(u1,v0)
         vtx[1].x = center[0] + right[0] + up[0];
         vtx[1].y = center[1] + right[1] + up[1];
         vtx[1].z = center[2] + right[2] + up[2];
-        vtx[1].color = 0xffffffffu; vtx[1].u = u1; vtx[1].v = v0;
+        vtx[1].color = System::kColorWhite; vtx[1].u = u1; vtx[1].v = v0;
         // v2 = center + right - up   uv(u1,v1)
         vtx[2].x = center[0] + right[0] - up[0];
         vtx[2].y = center[1] + right[1] - up[1];
         vtx[2].z = center[2] + right[2] - up[2];
-        vtx[2].color = 0xffffffffu; vtx[2].u = u1; vtx[2].v = v1;
+        vtx[2].color = System::kColorWhite; vtx[2].u = u1; vtx[2].v = v1;
         // v3 = center - right - up   uv(u0,v1)
         vtx[3].x = center[0] - right[0] - up[0];
         vtx[3].y = center[1] - right[1] - up[1];
         vtx[3].z = center[2] - right[2] - up[2];
-        vtx[3].color = 0xffffffffu; vtx[3].u = u0; vtx[3].v = v1;
+        vtx[3].color = System::kColorWhite; vtx[3].u = u0; vtx[3].v = v1;
 
         context.AddVertices(4, vtx);
 
@@ -232,7 +232,7 @@ void StatusIconGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
     const UI::SpriteSheet* sheet = spriteSheet;
     // UI::SpriteSheet +0x30 is its ExternalPtr<MaterialInstance>.
     const Graphics::MaterialInstance* material =
-        sheet ? sheet->m_field30 : nullptr;
+        sheet ? sheet->m_materialInstance : nullptr;
     if (material) {
         // AddDrawItem(geom, material, 0x8000, 0, 0.0, uvScale, 1, null, 0)
         rendererRef.AddDrawItem(this, material, 0x8000, 0, 0.0f, kUVScale, 1, nullptr, 0);

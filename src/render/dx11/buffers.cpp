@@ -42,8 +42,8 @@
 //
 // In the shipped DLL this reads the import slot at VideoDX11 0x1800134b8,
 // which the loader fills with the address of that same Runtime variable — see
-// "The one global" in decomp/videodx11.md. We resolve the Runtime variable
-// directly, which is the same object with one less indirection to get wrong.
+// "The one global" in decomp/videodx11.md. This port reads the class static
+// `Video::Device::_singleton` directly, the same object with one less indirection to get wrong.
 // B5 BUF: through the shared `Dx11Device()` / `Dx11Context()` walk in
 // dx11_backend_access.h (this file's private third copy of it is gone; same
 // chain, same loads, no cache).
@@ -154,8 +154,8 @@ inline ::Video::Device* VideoDeviceObject() {
 // are field-identical). B5 BUF: `_owner` is typed per class, so the shared
 // bodies below are TEMPLATES over the owner type and each instantiation reads its
 // own class's named `size` / `dynamic` — the alias, and the cross-type cast it
-// needed, are gone. `tests/unit/video_device_abi_test.cpp` still restates the
-// field identity at runtime.
+// needed, are gone. The static_asserts below pin `size` / `dynamic` at the same
+// offsets in both classes.
 //
 // Video::ConstantBuffer — ENDGAME B.3.5 block VC, RULE B5-2's duplicate-view
 // collapse. This was the FIFTH view of this one class: a 0x40-byte prefix with its
@@ -219,9 +219,9 @@ static_assert(offsetof(::Video::VertexBuffer, dynamic) == 0x04, "VertexBuffer::d
 // pulling src/engine/io/Serializer.h into the VideoDX11 replacement for one
 // expression — a module-boundary decision, not a caller batch's".
 //
-// B35_RULES §5.5 SETTLES THAT DECISION and block VC acts on it: dx11 now includes
-// seven runtime/types headers, this file four of them, so the boundary argument no
-// longer holds. The body is `IO::Serializer::GetDirection()` (retail 0x180006210,
+// B35_RULES §5.5 SETTLES THAT DECISION and block VC acts on it: dx11 includes
+// runtime/types headers in many files, this file six of them, so the boundary argument
+// does not hold. The body is `IO::Serializer::GetDirection()` (retail 0x180006210,
 // `MOV RAX,[RCX] / MOV EAX,[RAX+8] / RET` — exactly the two loads that were
 // written out here), and that retires a SIXTH duplicate offset view.
 //
@@ -438,7 +438,8 @@ void GpuBuffer_Serialize(Data* self, ::IO::Serializer* serializer) {
     // NOT RETAIL (ext.create_on_demand): no eviction while this reads `buffer`, and a buffer still
     // waiting for its first use is made first.
     CreateOnDemand::UseScope use(self);
-    if (self->buffer == nullptr && SerializerStreamMode(serializer) != 0) CreateOnDemand::Ensure(self);
+    if (::CreateOnDemand::LoadPublished(self->buffer) == nullptr && SerializerStreamMode(serializer) != 0)
+        CreateOnDemand::Ensure(self);
 
     auto* owner = self->_owner;
 
@@ -594,7 +595,8 @@ bool VertexBufferData::Create(uint32_t sizeBytes, uint8_t dynamicByte, const voi
 bool VertexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const void* src) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create)
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (buffer == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(buffer) == nullptr) CreateOnDemand::Ensure(this);
     return GpuBuffer_SetData(_owner, buffer,
                              sizeBytes, offsetBytes, src, /*dstSubresource=*/0);
 }
@@ -603,7 +605,8 @@ bool VertexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const voi
 void* VertexBufferData::Lock(int32_t sizeBytes, int32_t* outByteOffset) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create)
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (buffer == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(buffer) == nullptr) CreateOnDemand::Ensure(this);
     return BufferData_Lock(this, sizeBytes, outByteOffset);
 }
 
@@ -623,7 +626,7 @@ void VertexBufferData::Bind(void* /*context, unused*/, uint32_t startSlot,
     // NOT RETAIL (ext.create_on_demand): the first use of a deferred buffer makes it; a made one
     // pays the null test. The scope stamps the use and keeps an eviction away until the bind is done.
     CreateOnDemand::UseScope use(this);
-    if (buffer == nullptr) CreateOnDemand::Ensure(this);
+    if (::CreateOnDemand::LoadPublished(buffer) == nullptr) CreateOnDemand::Ensure(this);
     // The original passes the addresses of its own R9 home slot (offset) and of
     // stack argument 5 (stride); taking the address of our parameters is the
     // same observable call.
@@ -671,7 +674,8 @@ bool IndexBufferData::Create(uint32_t sizeBytes, uint8_t dynamicByte, const void
 bool IndexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const void* src) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create)
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (buffer == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(buffer) == nullptr) CreateOnDemand::Ensure(this);
     return GpuBuffer_SetData(_owner, buffer,
                              sizeBytes, offsetBytes, src,
                              /*dstSubresource=*/static_cast<UINT>(offsetBytes));
@@ -681,7 +685,8 @@ bool IndexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const void
 void* IndexBufferData::Lock(int32_t sizeBytes, int32_t* outByteOffset) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create)
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (buffer == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(buffer) == nullptr) CreateOnDemand::Ensure(this);
     return BufferData_Lock(this, sizeBytes, outByteOffset);
 }
 
@@ -713,7 +718,8 @@ void IndexBufferData::Unlock() {
 void IndexBufferData::Bind(void* /*context, never read*/) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create): one relaxed load when idle
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
-    if (buffer == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(buffer) == nullptr) CreateOnDemand::Ensure(this);
     Dx11Context()->IASetIndexBuffer(buffer, DXGI_FORMAT_R16_UINT, 0);
 }
 

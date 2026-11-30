@@ -6,11 +6,6 @@
 //   +0x60 ExternalPtr treeType
 //
 // Vtable at 0x14015a180. Persist (0x140051de0) serializes the slot array.
-//
-// LEFT (B.4 COMP-d): GameUpdateLoop m_game / m_dayCounter are void* (W0 header) and
-// the Map's 0x30-byte cell record (array at +0x80, +0x08 = the entity on the cell)
-// has no type yet (GAME-b); the StateMachine at StateMachineComponent+0x48 is a void*
-// (COMP-e's header); WorkPlaceComponent_SetAccepting takes an int64_t (COMP-f).
 
 #include "Component/OrchardComponent.h"
 #include <cstdint>
@@ -20,6 +15,7 @@
 #include "Component/FruitDescription.h"
 #include "Component/OrchardDescription.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"
 #include "Component/WorkComponent.h"
 #include "Component/WorkPlaceComponent.h"
 #include "system/Value.h"
@@ -28,7 +24,7 @@
 #include "Game/Map.h"              // Map::cells (GameUpdateLoop::m_game)
 #include "Game/Calendar.h"         // GameUpdateLoop::m_dayCounter
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
-#include "Game/exe_bodies.h"     // Reimpl_ExternalPtr_Serialize_StringTable
+#include "Game/exe_bodies.h"
 #include "Game/exe_constants.h"  // kRdata_*
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch A
 #include "io/Stream.h"      // ENDGAME B.3.4 callers batch H: IO::Stream::GetDirection
@@ -44,7 +40,7 @@
 //   0x140051830 OrchardComponent::ValidateRefs  -- validate entity references in orchard
 //   0x140009f80 OrchardComponent::SetSlotCount  -- resize the slot array at +0x50
 //   0x14000a230 SerializeSlots                  -- serialize the slot array entries
-//   0x140002340 Reimpl_ExternalPtr_Serialize_StringTable -- serialize the ExternalPtr at +0x60
+//   0x140002340 ::Object::SerializeExternal     -- serialize the ExternalPtr at +0x60
 
 
 // ============================================================
@@ -64,7 +60,7 @@
 // that use it — the ref serializer (0x14000a230) and ValidateRefs (0x140051830) — read
 // `dword [0x1401c5d70]` = ComponentEntity, verified from the disassembly. The old global is
 // a real, registered, NON-ZERO id of the wrong class, so every null check passed and the
-// filter simply rejected everything: reference_wrong_but_nonzero_typeid. The slot the two
+// filter simply rejected everything. The slot the two
 // sites test is a tile record's +0x08, which holds the ENTITY standing on the tile (dc20
 // stores the owner IBP from MapComponent+0x10) — an entity is never a MapComponent.
 
@@ -108,24 +104,24 @@ static void SerializeSlots(IO::Serializer& ser, int count, OrchardSlot* slot) {
     if (count <= 0) return;
     for (int i = 0; i < count; ++i, ++slot) {
         ser.Serialize(slot->tile, nullptr);
-        ser.Serialize(slot->state, nullptr);
+        ser.Serialize(reinterpret_cast<int32_t&>(slot->state), nullptr);
 
         // LEFT: InternalBasePtr has no typed view of a bare pointer member.
         slot->tree.InternalBasePtr::Serialize(ser);
         if (slot->tree != nullptr &&
-            !(::Object::IsDerivedFromNullSafe(slot->tree.Get(), ComponentEntity::TypeId())))
+            !(::Object::IsDerivedFromNullSafe(slot->tree, ComponentEntity::TypeId())))
             slot->tree = nullptr;
 
         // LEFT: as above.
         slot->resource.InternalBasePtr::Serialize(ser);
         if (slot->resource != nullptr &&
-            !(::Object::IsDerivedFromNullSafe(slot->resource.Get(), NaturalResourceComponent::TypeId())))
+            !(::Object::IsDerivedFromNullSafe(slot->resource, NaturalResourceComponent::TypeId())))
             slot->resource = nullptr;
 
         // LEFT: as above.
         slot->fruit.InternalBasePtr::Serialize(ser);
         if (slot->fruit != nullptr &&
-            !(::Object::IsDerivedFromNullSafe(slot->fruit.Get(), FruitComponent::TypeId())))
+            !(::Object::IsDerivedFromNullSafe(slot->fruit, FruitComponent::TypeId())))
             slot->fruit = nullptr;
 
         ser.Serialize(slot->picked, nullptr);
@@ -140,7 +136,7 @@ void OrchardComponent::ValidateRefs() {
     const int count = slotCount;
     for (int i = 0; i < count; ++i) {
         OrchardSlot& slot = slots[i];
-        if (slot.state != 1) continue;
+        if (slot.state != OrchardSlotState::Planted) continue;
 
         const int32_t tile = slot.tile;
         ComponentEntity* live = cells[tile].occupant.Get();   // the entity standing on the cell
@@ -169,8 +165,8 @@ void OrchardComponent::ValidateRefs() {
                 std::fflush(stderr);
             }
         }
-        // Stale -> mark removed (kind=2) and null the 3 IBP slots.
-        slot.state    = 2;
+        // Stale -> mark removed (Hole, kind=2) and null the 3 IBP slots.
+        slot.state    = OrchardSlotState::Hole;
         slot.tree     = nullptr;
         slot.resource = nullptr;
         slot.fruit    = nullptr;
@@ -221,9 +217,9 @@ float OrchardComponent::GetGrowth() const {
         if (entity->FindComponent<NaturalResourceComponent>() == nullptr) continue;   // 0x1400052c0
 
         if (entity != slot.tree.Get()) continue;
-        if (slot.state != 1) continue;
+        if (slot.state != OrchardSlotState::Planted) continue;
 
-        if (!slot.fruit) continue;   // SA: retail derefs unguarded; state 1 implies it
+        if (!slot.fruit) continue;   // SA: retail derefs unguarded; state 1 (Planted) implies it
         float g = slot.fruit->ripeness;
         if (g > maxGrowth) g = maxGrowth;
         total += g;
@@ -235,10 +231,10 @@ float OrchardComponent::GetGrowth() const {
 
 // ============================================================
 // OrchardComponent::OnMessage — primary vtable idx15 (+0x78), retail 0x140051990.
-// ABI confirmed by src/game/Action/sendcomponentmessage.cpp:231, which dispatches
+// ABI confirmed by src/game/Action/sendcomponentmessage.cpp, which dispatches
 // vtable+0x78 as (comp, msgId, srcEntityRef, p1, p2). p1 is the SLOT INDEX.
 //
-// This is the writer the whole planting loop was missing. PlantOrchard::Slot4 skips any
+// This is the writer the whole planting loop was missing. PlantOrchard::Execute skips any
 // slot whose tree already holds an entity and marks its own validity byte, and
 // PlantOrchard::OnComplete clears that byte again on completion — so with nothing ever
 // writing slot.tree the orchardist replanted the same cell forever (measured: 29 executed
@@ -246,8 +242,8 @@ float OrchardComponent::GetGrowth() const {
 //
 //   msg 0 "planted"  — read the tile the slot points at, take the entity standing on it,
 //                      and bind {entity, NaturalResourceComponent, FruitComponent} into the
-//                      slot with state 1. If ANY of the three is missing the slot goes to
-//                      state 2 (removed/unusable) instead — retail's own failure branch.
+//                      slot with state 1 (Planted). If ANY of the three is missing the slot goes to
+//                      state 2 (Hole: removed/unusable) instead — retail's own failure branch.
 //   msg 1 "harvested" — flag the slot (picked) and reset the fruit component's yield
 //                      (+0x30 = 0, +0x34 = 1).
 //   msg 2 "boost"    — advance the tree's fruit growth by the orchard description's rate.
@@ -255,8 +251,7 @@ float OrchardComponent::GetGrowth() const {
 // ⚠ Two faithful landmines kept verbatim: msg 2 reads the boost rate through a pointer that
 // retail nulls when IsDerivedFrom fails, and BoostFruit does the same with the fruit
 // description's rate. Both are load-bearing — they only fire if a type-id global is unfilled,
-// which is a bug to fix at the registration, not to paper over here (see
-// reg_orchard_typeid.cpp / reg_component_fruit.cpp).
+// which is a bug to fix at the registration, not to paper over here.
 // ============================================================
 
 // 0x14000a0b0 is FindComponent<FruitComponent>. 0x140172234 = 300.0f (kRdata_140172234).
@@ -282,20 +277,13 @@ static void BoostFruit(FruitComponent* fruit, float scale) {
 // ============================================================
 // Slot indices verified from the vtable BYTES at 0x14015a180: +13*8 = 0x14015a1e8 reads
 // {0x140051c90, 0x140051ba0, 0x140051990, 0x1400026c0} — and the last two are the
-// addresses this file already cites for OnMessage (idx15) and GetDefaultState (idx16),
-// which is what pins the indexing.
-//
-// WHY THEY WERE MISSING: neither slot was ever assigned, so both kept the shared inert
-// stub MakeInertTyped installs — "returns 0 for every non-dtor slot". CanCommand
-// returning 0 unconditionally is exactly the reported symptom: every orchard panel
-// button renders disabled regardless of state, and a click dies at the first hop. This
-// is the same trap the slot-15 comment below documents, so the wiring hangs off the
-// same PopulateFn hook.
+// addresses this file cites for OnMessage (idx15) and OrchardComponent.h cites for
+// GetDefaultState (idx16), which is what pins the indexing.
 namespace {
 
 // Finders called here: 0x140003ea0 FindComponent<StateMachineComponent>, 0x140003050
 // FindComponent<WorkComponent>, 0x140002e10 FindComponent<WorkPlaceComponent>; leaves
-// 0x14012ead0 WorkComponent_CheckWorkSlot, 0x14012fc00 WorkPlaceComponent_SetAccepting.
+// 0x14012ead0 WorkComponent::IsWorkPosted, 0x14012fc00 WorkPlaceComponent::SetAccepting.
 
 // The SM's current state id: +0x52 (pending), falling back to +0x50 when negative.
 // NB these are offsets on the StateMachineComponent, and the `sm` the state handlers
@@ -311,8 +299,9 @@ int OrchardPlantedCount(const OrchardComponent* s) {
     const OrchardSlot* slots = s->slots;
     int n = 0;
     for (int i = 0; slots && i < count; ++i) {
-        const int st = slots[i].state;
-        if (st != 0 && st == 1) ++n;      // retail's redundant pair, kept verbatim
+        const OrchardSlotState st = slots[i].state;
+        // retail's redundant pair, kept verbatim
+        if (st != OrchardSlotState::Empty && st == OrchardSlotState::Planted) ++n;
     }
     return n;
 }
@@ -356,8 +345,9 @@ void TraceCanCommand(int cmdId, int curState, int planted, int slotCount, bool h
     const char* why = "enabled";
     if (result == 0) {
         if (!hasType)                    why = "no tree type selected";
-        else if (cmdId == 1 && curState != 10) why = "not in state 10 (tend) — harvest only "
-                                                     "offered on a grown orchard";
+        else if (cmdId == 1 && curState != SmId(BuildingState::Tend))
+                                         why = "not in state 10 (tend) — harvest only "
+                                               "offered on a grown orchard";
         else if (cmdId == 1)             why = "already harvested this year (+0x4c == curYear)";
         else if (cmdId == 3 && planted == 0)   why = "nothing planted";
         else if (cmdId == 3)             why = "already clearing (state 20)";
@@ -461,8 +451,8 @@ void OrchardComponent::Persist(IO::Stream& stream) {
 // [4] 0x140051dd0: `MOV qword [RCX+0x60],0` — one store, nothing else.
 void OrchardComponent::Startup() { treeType = nullptr; }
 
-// [13] 0x140051c90 / [14] 0x140051ba0 / [15] 0x140051990 below; the extern "C" doors
-// of [13]/[14] stay above (src/diag/orchard_cut_harness.cpp calls them).
+// [13] 0x140051c90 / [14] 0x140051ba0 / [15] 0x140051990 below; src/diag/orchard_cut_harness.cpp
+// calls [13]/[14] (CommandMask / Command).
 // idx13 CanCommand — retail 0x140051c90. Returns the button's enabled state.
 //   id 0 WORK    : (no work slot held && planted < slots) || slots == 0, ANDed with hasType
 //   id 1 HARVEST : state == 10 && lastHarvestYear != current year, ANDed with hasType
@@ -489,7 +479,7 @@ uint32_t OrchardComponent::CommandMask(int cmdId) {
         break;
     }
     case 1: {
-        if (curState != 10) break;
+        if (curState != SmId(BuildingState::Tend)) break;
         if (lastHarvestYear == OrchardYearOrZero()) break;
         result = hasType ? 1 : 0;
         break;
@@ -500,7 +490,7 @@ uint32_t OrchardComponent::CommandMask(int cmdId) {
             (hasType ? 1u : 0u));
         break;
     case 3:
-        result = (planted > 0 && curState != 20) ? 1 : 0;
+        result = (planted > 0 && curState != SmId(BuildingState::OrchardClear)) ? 1 : 0;
         break;
     default:
         break;
@@ -522,9 +512,9 @@ void OrchardComponent::Command(int cmdId) {
 
     int eventId;
     switch (cmdId) {
-    case 0: eventId = 3; break;
-    case 1: eventId = 4; break;
-    case 3: eventId = 5; break;
+    case 0: eventId = SmId(BuildingEvent::Plant); break;
+    case 1: eventId = SmId(BuildingEvent::Harvest); break;
+    case 3: eventId = SmId(BuildingEvent::Clear); break;
     case 2: {
         // Toggle the master switch and mirror it onto the workplace. Retail returns here:
         // no event is posted for this command.
@@ -582,25 +572,26 @@ void OrchardComponent::OnMessage(int msgId, void* /*srcEntityRef*/, uint32_t slo
         FruitComponent* fruit = entity->FindComponent<FruitComponent>();   // 0x14000a0b0
 
         {   // msg 0 is the ONLY writer of the slot's {entity, natRes, fruit} triple, and its
-            // two outcomes — bound (state 1) and unusable (state 2) — are indistinguishable
+            // two outcomes — bound (state 1 Planted) and unusable (state 2 Hole) — are indistinguishable
             // from the slot histogram alone. Say which of the three came back null.
             if (s_orchardMsg0Traced.fetch_add(1, std::memory_order_relaxed) < 8) {
                 std::fprintf(stderr, "[OrchardMsg]   msg0 slot=%u tile=%d -> entity=%p "
                              "natRes=%p fruit=%p => state %d\n", slotIdx, (int)slot.tile,
                              static_cast<void*>(entity), static_cast<void*>(natRes),
                              static_cast<void*>(fruit),
-                             (entity && natRes && fruit) ? 1 : 2);
+                             static_cast<int>((entity && natRes && fruit) ? OrchardSlotState::Planted
+                                                                          : OrchardSlotState::Hole));
                 std::fflush(stderr);
             }
         }
         if (entity != nullptr && natRes != nullptr && fruit != nullptr) {
-            slot.state    = 1;          // planted
+            slot.state    = OrchardSlotState::Planted;
             slot.tree     = entity;
             slot.resource = natRes;
             slot.fruit    = fruit;
             return;
         }
-        slot.state = 2;                 // unusable
+        slot.state = OrchardSlotState::Hole;   // unusable
         return;
     }
 

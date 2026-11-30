@@ -10,8 +10,8 @@
 //   0x180108160  ??1SunLight@Graphics@@UEAA@XZ                        (dtor)
 //
 // SIZE. 0x108, from `MemAlloc(0x108, 8)` at the two exe call sites that build
-// one (src/game/Game/menudialogloopt.cpp:733 and
-// src/game/Game/gameupdateloop_load.cpp:1209). Consistent with the last field
+// one (src/game/Game/menudialogloopt.cpp and
+// src/game/Game/gameupdateloop_load.cpp). Consistent with the last field
 // the ctor writes, `+0x100`.
 //
 // THE INHERITANCE CHAIN, and why `Light` contributes no bytes. The ctor calls
@@ -31,9 +31,8 @@
 // +0xEC IS A HOLE AND IS NEVER WRITTEN BY ANY OF THE THREE BODIES. The ctor
 // goes +0xe8 -> +0xf0 and skips it; `Set` writes +0xc0..+0xe8 and stops. It is
 // almost certainly the tail padding of the 12-byte `_ambient`/16-byte alignment
-// pair. Any oracle over this class MUST exclude it
-// (reference_oracle_must_not_compare_unwritten_bytes.md) — and the probe in
-// sunlight.cpp does.
+// pair. Any oracle over this class MUST exclude it — and InitFields in
+// sunlight.cpp leaves it unwritten.
 //
 // A CORRECTION TO WAVE9_LANE_GFX.md §6.5, which named the two buffers the other
 // way round ("depth ImageBuffer* +0xf0, colour ImageBuffer* +0xf8"). Read off
@@ -83,11 +82,8 @@
 //   [9] +0x48  0x180106bc0  ?DrawShadowMap@…            lights_vtable.cpp
 //  [10] +0x50  0x1801067b0  ?Draw@…HHHH@Z  -> DrawLight lights_vtable.cpp
 //
-// The POD above keeps its name and its users; this class describes the same
-// bytes with `Light` as a real base and is cross-asserted against it field for
-// field. The field NAMES are the POD's, deliberately: the bodies in
-// `sunlight.cpp`, `sun_camera.cpp` and `wave28_lane_partsys.cpp` read
-// `_dirX` / `_sunR` / `_ambientA` and move onto these members unchanged.
+// The bodies are in `sunlight.cpp`, `sun_camera.cpp`, `wave28_lane_partsys.cpp`
+// and `lights_vtable.cpp`.
 // ############################################################################
 
 namespace Graphics {
@@ -102,8 +98,9 @@ public:
     // class itself (table copy 0x14015e290, MenuScene / MainMenuDialog,
     // `MemAlloc(0x108)`). Geometry(), the Light stamp and the SunLight stamp
     // are the compiler's; InitFields is the rest of retail's body. ENDGAME
-    // B.3.9 pilot: the ??0/??1 doors and `DoorBody` are gone -- the exe's one
-    // builder spells `::new (p) Graphics::SunLight()` (B39_RULES D1).
+    // B.3.9 pilot: the ??0/??1 doors and `DoorBody` are gone -- the exe's two
+    // builders (menudialogloopt.cpp, gameupdateloop_load.cpp) spell
+    // `::new (p) Graphics::SunLight()` (B39_RULES D1).
     SunLight() : _direction(0.0f, 0.0f, -1.0f), _sun(1.0f, 1.0f, 1.0f, 1.0f),
                  _ambient(0.0f, 0.0f, 0.0f, 1.0f) { InitFields(); }
 
@@ -147,21 +144,33 @@ public:
     // recorded the declaration as a comment because a by-value return needs the
     // COMPLETE type and `Graphics::Camera` was still a POD; the class exists now
     // and `Light.h` (included above) includes `Camera.h`. NON-VIRTUAL, so the
-    // by-value return is correct C++; the door keeps retail's
-    // `(this, ret, renderer)` order and placement-news the prvalue.
+    // by-value return is correct C++.
     Camera GetSunCamera(Renderer& renderer) const;   // 0x180107010
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md §9): the engine end of ext.eye_camera's shadow-fit view.
     // Null always, except for the span
-    // of the one Renderer::Draw call the eye camera makes in its seam at
-    // GameUpdateLoop::Draw step 7 (the selection is there; src/engine does not
-    // include src/ext). While set, AddDrawItems fits the shadow camera to this
+    // of the one Renderer::Draw call the eye camera or the town screenshot makes
+    // in its seam at GameUpdateLoop::Draw step 7 (the selection is there;
+    // src/engine does not include src/ext). While set, AddDrawItems fits the shadow camera to this
     // view instead of draw group 0's camera: GetSunCamera's fit assumes a view
     // that looks DOWN at the ground (its box half-size is scaled by
     // sqrt(|forward.z|) and an upward corner ray is extruded 1000 units), so a
     // level eye-height view shrinks the box to nothing around the eye. A data
     // pointer, not a hook: no indirect call, GetSunCamera itself unchanged.
     static const Camera* _extShadowFitView;
+
+    // EXT SEAM (NOT RETAIL, ext.camera_angle, docs/extensions/handins/CAMERAANGLE.md section 6): null by
+    // default and under the faithful profile; otherwise src/ext/registry_boot.cpp points it at the row's
+    // live bool. While it points at true, GetSunCamera's box is as deep along the sun as the view's
+    // sphere needs (retail: a fixed 256), so far ground on the side away from the sun is shadow-tested
+    // instead of reading as shadowed past the far plane. A view that fits retail's box is unchanged.
+    static const bool* _extDeepSunBox;
+
+    // EXT SEAM (NOT RETAIL, fix.shadow_zoom_pulse, docs/retail_bugs.md section 33): null by default and
+    // under the faithful profile; otherwise src/ext/registry_boot.cpp points it at the fix's bool. While
+    // it points at true, GetSunCamera rounds the box's half size up to ShadowZoom::SteadyHalf's ladder, so
+    // a zoom does not move the shadow grid on every frame.
+    static const bool* _extSteadySunBox;
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAA-SHADOW.md): the engine end of ext.max_shadow_res
     // (FOLIAGE_AA.md §7). Null by default
@@ -178,6 +187,31 @@ public:
     // under the faithful profile; read only while `_extMaxShadowRes` points at true. An 8192 map
     // the device cannot create falls back to 4096 (one stderr line; the key is left as set).
     static const int32_t* _extMaxShadowSize;
+    // NOT RETAIL -- ext.max_shadow_zoom (SHADOWZOOM.md section 6, graphics/shadow_zoom.h): 1 = the
+    // casters are drawn into a corner of the map sized to the view (full size up close, half when
+    // zoomed out at the default tilt), 0 = the whole map. Null by default and under the faithful
+    // profile; read only while `_extMaxShadowRes` points at true.
+    static const int32_t* _extShadowZoom;
+    // The shift GetSunCamera snaps with and AddDrawItems scales the sun projection by (0 = the
+    // whole map, retail). 0 unless the row and the key are on. Main thread (pass 1).
+    static int32_t ExtShadowZoomShift();
+
+    // EXT SEAM (NOT RETAIL, issue #253): the engine end of ext.staggered_passes' shadow hold
+    // (graphics/stagger_hold.h). Null by default and while the row is off (retail: the map is
+    // rendered every frame); otherwise src/ext/staggered_passes/ points it at
+    // ext.staggered_passes_shadow (1 .. 4). While it points at N > 1, AddDrawItems may hold the
+    // map for up to N - 1 frames on a near-still view: it still adds the light and opens the
+    // shadow draw group, with the sun camera the held map was rendered with as its cull camera
+    // (DrawLight builds the sampling matrix from it), and gathers no casters. Main thread.
+    static const int32_t* _extStaggerEvery;
+    // Main thread: whether the Draw whose pass 1 just ran held the map, and reset. The pass-2
+    // side passes it to ExtShadowHoldEmit: the faithful Renderer::Draw directly, ext.render_pipe
+    // through its Packet (the render thread may still be emitting the previous frame).
+    static bool ExtTakeShadowHeld();
+    // The thread running pass 2: true while the frame being emitted holds the map, so
+    // DrawShadowMap neither clears nor redraws it. Thread-local: render_pipe emits on its own
+    // thread while the main thread runs the next pass 1.
+    static void ExtShadowHoldEmit(bool held);
 
     // NOT RETAIL (ext.max_shadow_res): the row's toggle, called by the registry between frames on the
     // main thread. Runs the same descriptor rewrite + Device::settingsChanged as the per-frame sync
@@ -214,7 +248,7 @@ public:
     Math::Vector3 _direction;   // +0xC0  ctor (0, 0, -1)
     Math::Vector4 _sun;         // +0xCC  ctor (1, 1, 1, 1)
     Math::Vector4 _ambient;     // +0xDC  ctor (0, 0, 0, 1)
-    uint32_t _holdEC;          // +0xEC  NEVER WRITTEN by ctor, Set or dtor
+    uint32_t _padEC;          // +0xEC  NEVER WRITTEN by ctor, Set or dtor
     // B.4: the three pointers carry their classes (the bytes are unchanged).
     Video::ImageBuffer*  _colourTarget;  // +0xF0  (capability-gated)
     Video::ImageBuffer*  _depthTarget;   // +0xF8  (always built)
@@ -230,7 +264,7 @@ static_assert(alignof(SunLight) == 8, "qword aligned (the vptr)");
 static_assert(offsetof(SunLight, _direction)    == 0xC0,  "SunLight::_direction @ +0xC0 (??0 0x1801081f0; .z = -1.0f @ +0xC8)");
 static_assert(offsetof(SunLight, _sun)          == 0xCC,  "SunLight::_sun @ +0xCC (Set arg 2)");
 static_assert(offsetof(SunLight, _ambient)      == 0xDC,  "SunLight::_ambient @ +0xDC (Set arg 3; .w @ +0xE8)");
-static_assert(offsetof(SunLight, _holdEC)       == 0xEC,  "SunLight::+0xEC is never written by any of the three bodies");
+static_assert(offsetof(SunLight, _padEC)       == 0xEC,  "SunLight::+0xEC is never written by any of the three bodies");
 static_assert(offsetof(SunLight, _colourTarget) == 0xF0,  "SunLight::_colourTarget @ +0xF0 (Usage 0 = render target)");
 static_assert(offsetof(SunLight, _depthTarget)  == 0xF8,  "SunLight::_depthTarget @ +0xF8 (Usage 1 = depth)");
 static_assert(offsetof(SunLight, _renderBuffer) == 0x100, "SunLight::_renderBuffer @ +0x100");

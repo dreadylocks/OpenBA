@@ -24,9 +24,11 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <time.h>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 
 namespace Platform {
 
@@ -54,13 +56,47 @@ void Release(ThreadObject* t) {
     }
 }
 
+// An alternate signal stack for this thread, as the crash handler installs for the main
+// thread (src/diag/posix/crash_handler_posix.cpp): a new pthread starts without one, and
+// with none a stack overflow's SIGSEGV cannot be delivered to the SA_ONSTACK handler, so the
+// process dies with no standalone_crash.log (review F-277). A thread that already has one
+// (bionic gives every thread its own) keeps it. Returns the stack to free, or null.
+constexpr size_t kAltStackSize = 64u * 1024u;
+
+void* InstallAltStack() {
+    stack_t cur{};
+    if (sigaltstack(nullptr, &cur) != 0 || (cur.ss_flags & SS_DISABLE) == 0) return nullptr;
+    void* mem = std::malloc(kAltStackSize);
+    if (mem == nullptr) return nullptr;
+    stack_t ss{};
+    ss.ss_sp = mem;
+    ss.ss_size = kAltStackSize;
+    if (sigaltstack(&ss, nullptr) != 0) {
+        std::free(mem);
+        return nullptr;
+    }
+    return mem;
+}
+
+void RemoveAltStack(void* mem) {
+    if (mem == nullptr) return;
+    stack_t off{};
+    off.ss_flags = SS_DISABLE;
+    sigaltstack(&off, nullptr);
+    std::free(mem);
+}
+
 void* Trampoline(void* p) {
     ThreadObject* t = static_cast<ThreadObject*>(p);  // CAST-OK: user_data
     pthread_mutex_lock(&t->latchLock);
     while (!t->resumed) pthread_cond_wait(&t->latchCond, &t->latchLock);
     const bool run = !t->abandoned;
     pthread_mutex_unlock(&t->latchLock);
-    if (run) t->entry(t->arg);
+    if (run) {
+        void* altStack = InstallAltStack();
+        t->entry(t->arg);
+        RemoveAltStack(altStack);
+    }
     Release(t);
     return nullptr;
 }
@@ -104,8 +140,15 @@ bool ThreadSetNormalPriority(ThreadHandle) { return true; }
 // NOT RETAIL (CPULIMIT): a no-op (platform_thread.h says why); the path workers run at the
 // default priority on Linux.
 bool ThreadSetBelowNormalPriority(ThreadHandle) { return false; }
+bool ThreadBackgroundMode(bool) { return false; }   // NOT RETAIL: platform_thread.h
 
+// NOT RETAIL (review F-132): a null handle (a failed pthread_create) fails these three
+// calls the way Win32 fails them on a null HANDLE, instead of dereferencing it.
+// System::Thread keeps retail's unchecked sequence (thread.cpp InitFields /
+// ReleaseFields), which on Windows survives a failed _beginthreadex: ResumeThread
+// returns (DWORD)-1, WaitForSingleObject WAIT_FAILED and CloseHandle FALSE.
 uint32_t ThreadResume(ThreadHandle t) {
+    if (t == nullptr) return 0xFFFFFFFFu;   // ResumeThread's failure value
     pthread_mutex_lock(&t->latchLock);
     const uint32_t previous = t->resumed ? 0u : 1u;   // ResumeThread: the previous suspend count
     t->resumed = true;
@@ -115,6 +158,7 @@ uint32_t ThreadResume(ThreadHandle t) {
 }
 
 uint32_t ThreadJoin(ThreadHandle t) {
+    if (t == nullptr) return 0xFFFFFFFFu;   // WAIT_FAILED
     if (!t->joined) {
         pthread_join(t->thread, nullptr);
         t->joined = true;
@@ -123,6 +167,7 @@ uint32_t ThreadJoin(ThreadHandle t) {
 }
 
 bool ThreadClose(ThreadHandle t) {
+    if (t == nullptr) return false;         // CloseHandle(NULL) fails
     pthread_mutex_lock(&t->latchLock);
     if (!t->resumed) {
         t->abandoned = true;
@@ -149,5 +194,7 @@ uint32_t CurrentThreadId() {
     if (t_threadId == 0) t_threadId = __atomic_fetch_add(&g_nextThreadId, 1u, __ATOMIC_RELAXED);
     return t_threadId;
 }
+
+bool DispatchSentMessages() { return false; }   // NOT RETAIL: platform_thread.h (review F-224)
 
 }  // namespace Platform

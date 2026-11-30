@@ -12,11 +12,12 @@
 // - Orchard cells are the OrchardComponent's slots (+0x50, 0x28 stride)
 // - Calls OrchardComponent::ValidateRefs (0x140051830) to refresh orchard slot state
 // - OnComplete/OnCancel deal with single cell (param4 is plain int, not packed)
-// - Validate marks cells with 0 (not available) instead of 1
+// - Validate marks cells with 0 (available) instead of 1
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Work/PlantOrchard.h"
+#include "Work/work_rules.h"   // review F-199..F-206: the shared Execute decisions
 #include "object/Internal.h"
 #include "object/TypeInfo.h"
 #include "Game/exe_bodies.h"
@@ -44,7 +45,7 @@
 
 // Diagnostics-only counters (src/diag/orchard_diag.cpp). No-op unless
 // BANISHED_ORCHARD_DIAG is set; never change behaviour.
-#include "orchard_diag.h"   // standalone/: the orchard diagnostic counters
+#include "orchard_diag.h"   // src/diag/: the orchard diagnostic counters
 
 // ============================================================
 // Sub-functions, called by name (B3R; the module exe_bodies.h headers)
@@ -84,8 +85,8 @@ static WorkCellSetNode* FindCell(WorkCellSetNode* node, int key) {
     return nullptr;
 }
 
-// LEFT (every slot below): the set bodies 0x140029a40 / 0x14001ca60 / 0x140029de0
-// keep their C signature (outside callers): the set as uintptr_t*.
+// LEFT (every slot below): the set bodies 0x140029a40 / 0x140029de0 keep their C signature
+// (outside callers): the set as uintptr_t*; 0x14001ca60 is the template in Work/CellBst.h.
 
 
 // ============================================================
@@ -103,8 +104,8 @@ static WorkCellSetNode* FindCell(WorkCellSetNode* node, int key) {
 //
 int PlantOrchard::Execute(CitizenComponent** citizenRef, System::Time* /*context*/) {
     // Step 1: Find components
-    WorkComponent* workComp = field_10->FindComponent<WorkComponent>();          // 0x140003050
-    OrchardComponent* orchard = field_10->FindComponent<OrchardComponent>();     // 0x140005440
+    WorkComponent* workComp = _entity->FindComponent<WorkComponent>();          // 0x140003050
+    OrchardComponent* orchard = _entity->FindComponent<OrchardComponent>();     // 0x140005440
 
     // Step 2: Refresh orchard slot state
     orchard->ValidateRefs();   // 0x140051830
@@ -115,7 +116,7 @@ int PlantOrchard::Execute(CitizenComponent** citizenRef, System::Time* /*context
         int maxWorkers = workComp->CalcMaxWorkers();
         workComp->workState = maxWorkers;
     }
-    if (treeCount >= workComp->workState) {
+    if (WorkRules::OverWorkerCap(treeCount, workComp->workState)) {   // 0x1400f4b70 CMP; JLE
         return 1;
     }
 
@@ -136,11 +137,11 @@ int PlantOrchard::Execute(CitizenComponent** citizenRef, System::Time* /*context
     uint32_t citizenGridCell = (uint32_t)(mapSz * citizenCellY + citizenCellX);
 
     // Step 5: Iterate orchard cells
-    int fieldCellCount = field_58._size;
+    int fieldCellCount = _claimedSlots._size;
 
     if (fieldCellCount > 0) {
         for (int i = 0; i < fieldCellCount; i++) {
-            bool* validityArray = field_58._data;
+            bool* validityArray = _claimedSlots._data;
 
             // Orchard uses inverted validity: 0 = available, 1 = planted
             if (validityArray[i] != 0) {
@@ -161,19 +162,19 @@ int PlantOrchard::Execute(CitizenComponent** citizenRef, System::Time* /*context
             int srcCellIdx = orchard->slots[i].tile;
 
             // Check pathfinding
-            int nearestCell = mapGrid->FindCell(srcCellIdx, citizenGridCell, 0xe0f);
+            int nearestCell = mapGrid->FindCell(srcCellIdx, citizenGridCell, PathBits::Walk & ~PathBits::Obstacle);
             if (nearestCell < 0) {
                 continue;
             }
 
-            bool canPath = static_cast<uint8_t>(mapGrid->ValidateCell(0xe1f, citizenGridCell, nearestCell));   // the door read AL
+            bool canPath = static_cast<uint8_t>(mapGrid->ValidateCell(PathBits::Walk, citizenGridCell, nearestCell));   // only AL is read
             if (!canPath) {
                 continue;
             }
 
             // Valid spot found -- create orchard planting action
             uint32_t typeConstVal = OrchardComponent::TypeId();  // DAT_1401c46b0
-            ComponentEntity* entityRef = field_10.Get();
+            ComponentEntity* entityRef = _entity.Get();
 
             float halfOffset = (float)(map->size >> 1) - kRdata_140172114;
             Math::Vector3 targetPos(
@@ -190,32 +191,32 @@ int PlantOrchard::Execute(CitizenComponent** citizenRef, System::Time* /*context
             // Call FUN_1400be6e0 orchard planting action ctor
             WorkAct_PlantWorkCtor_be6e0(
                 &citizenBuf,                      // RCX: citizenIBP
-                field_20,                         // EDX: priority
-                field_68,                         // R8: the tree type (ExternalPtr)
+                _workId,                         // EDX: priority
+                _treeType,                         // R8: the tree type (ExternalPtr)
                 0,                                // R9D: 0
                 pathPos,                          // [RSP+0x20]: position
                 srcCellIdx,                       // [RSP+0x28]: srcCellIdx
                 (uint32_t)i,                      // [RSP+0x30]: cellIdx (integer, EBX)
-                &entityRef,                       // [RSP+0x38]: entity ref from field_10
+                &entityRef,                       // [RSP+0x38]: entity ref from _entity
                 &typeConstVal,                    // [RSP+0x40]: type constant
                 0,                                // [RSP+0x48]: unused
                 (uint32_t)i                       // [RSP+0x50]: cellIdx again (integer, EBX)
             );
 
             // Assign work
-            int priority = field_20;
+            int priority = _workId;
             CitizenComponent* citizenEnt = *citizenRef;
 
             // Slot 10 (GetTarget): the workplace's Profession
             Profession* workEnt = nullptr;
             GetTarget(&workEnt);
 
-            citizenEnt->statusFlags |= 4;
-            citizenEnt->field_0x30 = priority;
-            citizenEnt->field_0xB0 = 0;
+            citizenEnt->statusFlags |= Bits(CitizenStatus::TaskDone);
+            citizenEnt->lastWorkId = priority;
+            citizenEnt->lastErrand = CitizenErrand::None;
 
             if (workEnt == citizenEnt->profession && priority >= 0) {
-                citizenEnt->happinessFlags |= 0x20000;
+                citizenEnt->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
             }
 
             // Insert into the set: {cell, citizen}.
@@ -264,7 +265,7 @@ int PlantOrchard::OnComplete(CitizenComponent** /*param2*/, ComponentEntity** /*
     }
 
     // Mark cell as available (validity = 0 for orchard)
-    bool* validityArray = field_58._data;
+    bool* validityArray = _claimedSlots._data;
     validityArray[param4] = 0;
     return 0;
 }
@@ -289,7 +290,7 @@ int PlantOrchard::OnCancel(CitizenComponent** /*param2*/, ComponentEntity** /*pa
     }
 
     // Mark cell as available
-    bool* validityArray = field_58._data;
+    bool* validityArray = _claimedSlots._data;
     validityArray[param4] = 0;
     return 0;
 }
@@ -384,7 +385,7 @@ int PlantOrchard::Validate() {
             }
 
             // Mark cell available (orchard uses 0 for available)
-            bool* validityArray = field_58._data;
+            bool* validityArray = _claimedSlots._data;
             validityArray[node->element.cell] = 0;
         }
 
@@ -440,7 +441,7 @@ cleanup:
 // ============================================================
 Profession** PlantOrchard::GetTarget(Profession** outPtr) {
     // 0x140002e10 = FindComponent<WorkPlaceComponent>.
-    WorkPlaceComponent* workplace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workplace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workplace->profession;
     return outPtr;
 }
@@ -465,15 +466,15 @@ void PlantOrchard::Persist(IO::Stream& stream) {
 
     WorkCellBST_Serialize_9de0(&_cells, &ser);
 
-    int cellCountBuf[2] = { field_58._size, 0 };
+    int cellCountBuf[2] = { _claimedSlots._size, 0 };
     ser.Serialize(cellCountBuf[0], nullptr);
 
     // 0x14000a590 == Collection::Array<bool>::SetSize.
     if (static_cast<int>(ser.GetDirection()) == 0) {   // IO::Serializer::GetDirection, retail 0x180006210
-        field_58.SetSize(cellCountBuf[0]);
+        _claimedSlots.SetSize(cellCountBuf[0]);
     }
 
-    // Serialize validity array through the BOOL-ARRAY door.
+    // Serialize validity array through the bool-array overload.
     //
     // ENDGAME B.3.4a closing — same alias bug, same retail proof as
     // plantarea.cpp and harvestarea.cpp. PlantOrchard::Serialize
@@ -486,9 +487,9 @@ void PlantOrchard::Persist(IO::Stream& stream) {
     //     1400f4fd1  CALL qword ptr [0x140151458]   ; the bool-array door
     // The local pointer was aliased onto 0x140152ac8, the three-parameter
     // `Serialize(int&)` scalar door, and called with four arguments.
-    ser.Serialize(cellCountBuf[0], field_58._data, nullptr);   // 0x140151458 = the bool-array overload
+    ser.Serialize(cellCountBuf[0], _claimedSlots._data, nullptr);   // 0x140151458 = the bool-array overload
 
-    ::Object::SerializeExternal<ComponentDescription>(ser, field_68);
+    ::Object::SerializeExternal<ComponentDescription>(ser, _treeType);
 }   // ~Serializer
 
 
@@ -497,7 +498,7 @@ void PlantOrchard::Persist(IO::Stream& stream) {
 // The stamps and the `~Internal` call are the compiler's chain.
 // ============================================================
 PlantOrchard::~PlantOrchard() {
-    // The +0x58 flags are the `field_58` member's ~Array (MemFree, then +0x58 = +0x60 = 0),
+    // The +0x58 flags are the `_claimedSlots` member's ~Array (MemFree, then +0x58 = +0x60 = 0),
     // then the +0x48 set's Clear is the `_cells` member's ~Set: reverse declaration order
     // after this empty body (0x1400f5010).
 
@@ -512,7 +513,7 @@ PlantOrchard::~PlantOrchard() {
 // factory ctor did the same).
 PlantOrchard::PlantOrchard()
     : Work(),
-      field_68(nullptr) {
+      _treeType(nullptr) {
     OrchardDiag_NotePlantConstructed();
 }
 

@@ -18,22 +18,17 @@
 //     site (BuildStructure_ConstructForSite → the faithful full ctor sizes the build-position
 //     byte array from the site footprint) and drive its Execute when idle. Execute assigns the
 //     citizen a build position and enqueues the timed-labor action chain. A labor-progress
-//     bridge (BANISHED_BUILD_SYNC_LABOR, default on) credits BuildComp+0x48 toward target each
+//     bridge (CreditBuildProgress) credits BuildComp+0x48 toward target each
 //     tick — standing in for the PerformWork→component-message the SA executor never reaches —
 //     so State8Update advances the mesh frames and requests 8 → 2. The phase switches on the
 //     sub_8630 "all materials in site storage" predicate (HaveAllMaterials).
-//
-// DELIVERED-SYNC: GatherRawMaterials credits delivered (field_48) from its OnComplete, which
-// fires from the citizen's DropOff→CompleteTask action — a node the standalone CitizenAI
-// executor doesn't yet reach. So we force BANISHED_BUILD_SYNC_DELIVERED on (gatherrawmaterials.cpp
-// re-syncs field_48 from the live site storage each Execute), which lets the gather advance
-// through materials as they are physically delivered without the deep executor completion.
 //
 // CRASH SAFETY: single observable subject; refuse to drive until deps resolve; all foreign
 // reads go through ForceWork's VirtualQuery-backed probes.
 
 
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: atoi on BANISHED_* text
 #include <new>
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
@@ -85,7 +80,7 @@ static void CreditBuildProgress(BuildComponent* bc) {
     // matComp is the component's description (Component +0x18), a BuildDescription.
     const Description* matComp = bc->_description;
     int base = ForceWork::Readable(matComp, 0x34)
-                   ? static_cast<const BuildDescription*>(matComp)->_i30 : 0;   // +0x30
+                   ? static_cast<const BuildDescription*>(matComp)->_workRequired : 0;   // +0x30
     int mult = bc->costMultiplier;   // +0x4c
     if (mult <= 0) mult = 1;
     int target = base * mult;
@@ -94,7 +89,7 @@ static void CreditBuildProgress(BuildComponent* bc) {
     static int rampFrames = -1;
     if (rampFrames < 0) {
         const char* e = Opt().buildDemoFrames;
-        rampFrames = (e && e[0]) ? std::atoi(e) : 600;
+        rampFrames = (e && e[0]) ? ClampedAtoi(e) : 600;
         if (rampFrames < 1) rampFrames = 600;
     }
     int inc = target / rampFrames;
@@ -155,18 +150,18 @@ extern "C" bool StartTown_ForcePushConstructionWork(CitizenComponent* citizen) {
     }
 
     if (!s_buildPhase) {
-        // ---- PHASE GATHER (state 1) ----
-        // One-time readiness gate: refuse to drive until every GatherRawMaterials::Execute
-        // dependency resolves, else Execute would null-deref a sub-fn / type-id.
-        static int s_verified = -1;   // -1 unchecked, 0 unusable, 1 usable
-        if (s_verified < 0) {
+        // ---- PHASE GATHER (state 1, BuildingState::GatherMaterials) ----
+        // One-time readiness gate: refuse to drive until GatherRawMaterials_DepsReady() holds
+        // (GameUpdateLoop::_singleton is set).
+        static ForceWork::DepsCheck s_verified = ForceWork::DepsCheck::Unchecked;
+        if (static_cast<int>(s_verified) < 0) {   // DepsCheck::Unchecked
             bool ok = GatherRawMaterials_DepsReady();
-            s_verified = ok ? 1 : 0;
+            s_verified = ok ? ForceWork::DepsCheck::Usable : ForceWork::DepsCheck::Unusable;
             fprintf(stderr, "[ForceConstruct] site=%p depsReady=%d -> %s\n", site, (int)ok,
-                    s_verified ? "will drive" : "report-only (deps missing)");
+                    s_verified == ForceWork::DepsCheck::Usable ? "will drive" : "report-only (deps missing)");
             fflush(stderr);
         }
-        if (s_verified != 1) return true;
+        if (s_verified != ForceWork::DepsCheck::Usable) return true;
 
         // Construct the site GatherRawMaterials ONCE and keep it (its per-material slot arrays
         // @+0x48/+0x58 must survive across drives). Faithful site ctor seeds the slots.
@@ -189,17 +184,17 @@ extern "C" bool StartTown_ForcePushConstructionWork(CitizenComponent* citizen) {
         return true;
     }
 
-    // ---- PHASE BUILD (state 8) ----
-    // One-time readiness gate for BuildStructure::Execute (shares the engine_funcs globals).
-    static int s_buildVerified = -1;
-    if (s_buildVerified < 0) {
+    // ---- PHASE BUILD (state 8, BuildingState::Construct) ----
+    // One-time readiness gate for BuildStructure::Execute.
+    static ForceWork::DepsCheck s_buildVerified = ForceWork::DepsCheck::Unchecked;
+    if (static_cast<int>(s_buildVerified) < 0) {   // DepsCheck::Unchecked
         bool ok = BuildStructure_DepsReady();
-        s_buildVerified = ok ? 1 : 0;
+        s_buildVerified = ok ? ForceWork::DepsCheck::Usable : ForceWork::DepsCheck::Unusable;
         fprintf(stderr, "[ForceBuild] site=%p depsReady=%d -> %s\n", site, (int)ok,
-                s_buildVerified ? "will drive" : "report-only (deps missing)");
+                s_buildVerified == ForceWork::DepsCheck::Usable ? "will drive" : "report-only (deps missing)");
         fflush(stderr);
     }
-    if (s_buildVerified != 1) return true;
+    if (s_buildVerified != ForceWork::DepsCheck::Usable) return true;
 
     // Construct the site BuildStructure ONCE (its build-position byte array @+0x50/+0x58 must
     // survive across drives). The faithful full ctor sizes it from the site footprint.

@@ -1,11 +1,12 @@
 // src/game/Component/wellcomponent.cpp
 // Clean reimplementation of WellComponent lifecycle methods from Application-x64.exe.
 //
-// WellComponent (0x48 bytes) extends ControllerComponent. No additional fields.
+// WellComponent (0x48 bytes) extends ControllerComponent; its one field is the embedded
+// controller at +0x28.
 // Vtable at 0x14015ae90, read from the BYTES:
 //   [ 3] 0x14005cfa0  Shutdown/Serialize — two empty serializer blocks
 //   [ 7] 0x14005cf60  OnRemove           — UNregister the water source
-//   [16] 0x1400026c0  GetDefaultState    — return 2
+//   [16] 0x1400026c0  GetDefaultState    — return 2 (BuildingState::Built)
 //   [17] 0x140004080  CreateState        — self + 0x28
 // Slots 16/17 are the same two functions ResidenceComponent uses, i.e. this is a
 // state-machine controller whose default state is 2.
@@ -13,7 +14,7 @@
 // ⚠ SLOT 7 IS OnRemove, NOT OnCreate. It calls 0x140091ba0, which SCANS FOR AND
 // CLEARS the entity from the water-source array — a removal, not a registration.
 // This file used to call it OnCreate (the standing Ghidra OnCreate/OnRemove
-// off-by-one, see reference_ghidra_oncreate_onremove_mislabel), which is part of why
+// off-by-one), which is part of why
 // the missing REGISTER half went unnoticed for so long: the file looked complete.
 //
 
@@ -62,7 +63,7 @@ void CitizenBehavior::RemoveCellEntry(int x, int y, int value) {
     GameUpdateLoop* world = GameUpdateLoop::_singleton;
     if (!world) return;
     int width = world->m_game->size >> 3;   // Map +0x00
-    Collection::Array<int32_t>& cell = field_0x140._data[(width * (y >> 3)) + (x >> 3)];
+    Collection::Array<int32_t>& cell = coarseWaterIndex._data[(width * (y >> 3)) + (x >> 3)];
     int count = cell._size;
     if (count <= 0) return;
 
@@ -146,13 +147,13 @@ void CitizenBehavior::UnregisterWell(Object::InternalPtr<WellComponent>* well) {
 // Reimpl of FUN_140088a80 — the coarse-cell index push_back.
 // The exact mirror of RemoveCellEntry above: same addressing
 //     cellIdx = (mapWidth >> 3) * (y >> 3) + (x >> 3)
-//     record  = field_0x140[cellIdx] = { int* data; int count; int cap }
+//     record  = coarseWaterIndex[cellIdx] = { int* data; int count; int cap }
 // but it APPENDS `value` instead of compacting it out. This is the array the FireWork
 // spiral search reads, so without this call the buckets stay empty however many wells
 // the town has.
 // ============================================================
 void CitizenBehavior::AddCellEntry(int x, int y, int value) {
-    // This helper is shared: CitizenList_PostLoad_8f580 (0x14008f580) calls it for
+    // This helper is shared: CitizenBehavior::PostLoad (0x14008f580) calls it for
     // every residence cell on a LOAD, long before any well reaches its state-2 enter.
     // The singleton read unguarded, as retail 0x140088a95 ([0x1401c3dd8] +0xf8):
     // every caller runs inside a game (row 1310; the port's `if (!world) return;`
@@ -160,7 +161,7 @@ void CitizenBehavior::AddCellEntry(int x, int y, int value) {
     GameUpdateLoop* world = GameUpdateLoop::_singleton;
     const int mapW = world->m_game->size;   // Map +0x00
     const int64_t cellIdx = static_cast<int64_t>((mapW >> 3) * (y >> 3) + (x >> 3));
-    Collection::Array<int32_t>& rec = field_0x140._data[cellIdx];
+    Collection::Array<int32_t>& rec = coarseWaterIndex._data[cellIdx];
 
     int* oldData = rec._data;
     const int count = rec._size;
@@ -201,9 +202,9 @@ void CitizenBehavior::AddCellEntry(int x, int y, int value) {
 // save (Serialize) and the buckets from PostLoad 0x14008f580.
 // ============================================================
 void CitizenBehavior::AddWaterAccess(int cell, int waterCell) {
-    const int index = field_0x130._size;
+    const int index = waterAccessPairs._size;
     const WaterCellPair pair{cell, waterCell};
-    field_0x130.SetSize(index + 1, pair);
+    waterAccessPairs.SetSize(index + 1, pair);
     const int mapW = GameUpdateLoop::_singleton->m_game->size;
     AddCellEntry(cell % mapW, cell / mapW, index);   // 0x140088a80
 }
@@ -327,14 +328,14 @@ static void WellComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = WellCtrlDispatch::table;
     if (t.count != 0) return;                      // idempotent
-    TableRegisterState(t, 2, &WellComponent_EnterBuiltState,
+    TableRegisterState(t, BuildingState::Built, &WellComponent_EnterBuiltState,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableRegisterState(t, 3, &WellComponent_EnterDemolishState,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableRegisterState(t, BuildingState::Demolish, &WellComponent_EnterDemolishState,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
 }
 static const bool s_wellStateTableBuilt = (WellComponent_PopulateStateTable(), true);
 

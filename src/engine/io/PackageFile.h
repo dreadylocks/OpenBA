@@ -11,9 +11,8 @@
 // `src/engine/io/package_file.cpp`'s constructor writes. This header is
 // written FROM THAT CONSTRUCTOR, which is the strongest source a layout can
 // have: `??0PackageFile@IO@@QEAA@XZ` (retail 0x1800b4440) writes the WHOLE
-// 0xf0-byte object, store by store, and `src/engine/io/package_file.cpp`'s
-// `PackageFileCtorBody` already carries every one of those stores with the
-// address of the instruction it reproduces.
+// 0xf0-byte object, store by store, and the constructor below carries those
+// stores with the addresses of the instructions it reproduces.
 //
 // Every field below is pinned by a `static_assert` against either that store or
 // the one-instruction accessor that reads it. Where the constructor's store
@@ -69,34 +68,8 @@
 // with the note "so `Construct` is ExternalList's OWN new virtual: External's
 // table stops at eight". This header does the same thing for the same reason.
 //
-// ----------------------------------------------------------------------------
-// IT GETS NO REAL CONSTRUCTOR AND NO REAL DESTRUCTOR — B34_RULES §4.3
-// ----------------------------------------------------------------------------
-// `IO::PackageFile` is constructed TWO ways, and neither is ours to take over:
 //
-//   * a `standalone/rt_factories_io.*` object-creation replay row (an
-//     `RtFactOp::Call` into `??0PackageFile@IO@@QEAA@XZ`), and
-//   * `src/engine/io/filesystem_packages.cpp`'s `MemAlloc(0xF0)` followed by
-//     the same ctor door.
-//
-// Both leave the object wearing the MINTED `??_7PackageFile@IO@@6B@`, whose
-// nine rows are LIVE (B34_RULES §4.2: not one of the nineteen IO minted rows
-// and not one of the fourteen IO deleting-dtor registrations may retire in this
-// step). A real C++ constructor would stamp GCC's table instead and swap the
-// table under the replay.
-//
-// THE SHAPE THAT ENFORCES IT is B34_BRIEFS §A.4's: slot 0 is re-declared
-// `override = 0`, so **the class is ABSTRACT and nothing can construct one**.
-// That is not a workaround, it is the honest statement: slot 0's body lives in
-// `src/engine/object/deleting_dtor.cpp` as
-// `RT_DELDTOR(0x1800259d0, …, 0x0f0, "IO::PackageFile")`, which is also what
-// FILLS slot 0 of the live minted table, and §4.2 forbids retiring it. The
-// destructor (0x1800b4540, `src/engine/io/package_file_dtor.cpp`) stays a
-// transcribed body for the same reason: it performs retail's base->derived->base
-// vptr restamp BY HAND, and a compiler-generated destructor chain would do
-// something different with a table other code still reads.
-//
-// The class is therefore NOT marked `final`: unlike `IO::BinaryReader` and
+// The class is NOT marked `final`: unlike `IO::BinaryReader` and
 // friends, its slot ORDER has to be pinned by a concrete probe subclass in
 // `tests/unit/`, and `final` would make that impossible.
 //
@@ -144,13 +117,16 @@ namespace IO {
 
 class PackageFile : public Object::External {
 public:
+    // The package header word (ReadPackfile, package_file_read.cpp): bit 31 says
+    // the directory is compressed, bits 0..30 are its offset.
+    static constexpr uint32_t kHeaderCompressedBit  = 0x80000000u;   // BT 31
+    static constexpr uint32_t kHeaderOffsetMask     = 0x7fffffffu;   // BTR 31
+    static constexpr int32_t  kDefaultPriority      = 0x2710;        // 10000, the ctor's / uncompressed default
+    static constexpr uint32_t kPlaceholderIconPixel = 0xff000000u;   // the 1x1 opaque-black default icon
     // ---- ENDGAME B.3.9 IO: CONCRETE ------------------------------------------
-    // The two banners above ("NO REAL CONSTRUCTOR", "NO DESTRUCTOR
-    // DECLARATION") describe B.3.4. In B.3.9 the minted ??_7PackageFile row,
-    // its RT_DELDTOR row, the FACTREST replay and the ??0 / ??1 / slot doors
-    // are retired; every PackageFile is built by this constructor
-    // (LoadPackages, CreateNewObject / CreateInPlaceObject, Construct,
-    // Reconstruct) and wears the compiler's table.
+    // Every PackageFile is built by this constructor (LoadPackages,
+    // CreateNewObject / CreateInPlaceObject, Construct, Reconstruct) and wears
+    // the compiler's table.
     //
     // ??0PackageFile@IO@@QEAA@XZ 0x1800b4440: External() (Base's and
     // External's stores; the vptrs are the compiler's), then retail's stores
@@ -165,7 +141,7 @@ public:
     PackageFile()
         : Object::External(),
           _version(0), _userVersion(0),                         // 1800b44ad (one qword)
-          _priority(0x2710), _platform(0),                      // 1800b44b1 (one qword 0x2710)
+          _priority(kDefaultPriority), _platform(0),            // 1800b44b1 (one qword 0x2710)
           _iconData(),                                          // 1800b44b9 / 1800b44c0
           _previewData(),                                       // 1800b44c7 / 1800b44ce
           // B.4 Z LAST IO: the last four are members constructed in
@@ -200,25 +176,19 @@ public:
     // [4] 0x1800b6090 — PackageFile's OWN override, NOT External's inherited
     // 0x1800066e0. `MOV EAX,0x1 ; RET`: a package is never "compiled", so the
     // slot reports the same result whatever Filename it is handed and the
-    // parameter is genuinely unread. Its body is ported but has NEVER been
-    // registered (there is no `?Compile@PackageFile@IO@@` row anywhere in the
-    // tree, by name or by address); that is unchanged here, because this commit
-    // adds no registration.
+    // parameter is genuinely unread. Its body is in package_file.cpp.
     CompileResult Compile(const System::Filename& path) override;  // [4] 0x1800b6090
-    // [5] 0x1800b60a0. The parameter is `IO::Stream&` in retail
-    // (`?Serialize@PackageFile@IO@@UEAA_NAEAVStream@2@@Z`) and `void*` here
-    // because `Object::External` declares the slot that way until STREAMS
-    // lands `IO::Stream`. Changing it is block 4's job, on the base, and this
-    // override follows it for free.
+    // [5] 0x1800b60a0. The parameter is `IO::Stream&`, as retail's
+    // `?Serialize@PackageFile@IO@@UEAA_NAEAVStream@2@@Z` spells it.
     bool          Serialize(IO::Stream& stream) override;             // [5] 0x1800b60a0
     Object::External* Reconstruct() override;                   // [6] 0x1800252d0
     void          Destruct() override;                          // [7] 0x180025300
     // [8] — PackageFile's OWN new virtual. See the banner for the four pieces
     // of evidence that it is declared HERE and not on an unmodelled class
     // between `Object::External` and this one. Its body is a bare
-    // `TEST RCX,RCX / JNZ ??0PackageFile` tail jump, so the null branch is
-    // real and not defensive: the factory calls it on whatever the allocator
-    // returned, including nullptr.
+    // `TEST RCX,RCX / JNZ ??0PackageFile` tail jump. Apart from its export entry,
+    // its only reference is this vtable slot (0x180155740); CreateNewObject
+    // (0x180025240) calls ??0PackageFile itself, so the null branch is never taken.
     virtual Object::External* Construct();                      // [8] 0x1800252f0
 
     // ---- the non-virtual exported members ---------------------------------
@@ -236,7 +206,7 @@ public:
     int32_t  GetIconWidth() const;    // 0x180025510  MOV EAX,[RCX+0x78]
     int32_t  GetIconHeight() const;   // 0x180025520  MOV EAX,[RCX+0x7c]
     uint32_t GetCRC() const;          // 0x180025500  MOV EAX,[RCX+0xa8]
-    int32_t  GetFileCount() const;    // 0x1800254d0  MOV EAX,[RCX+0xb8]
+    int32_t  GetFileCount() const;    // 0x180025440  MOV EAX,[RCX+0xb8]
 
     // 0x1800254f0 is `MOVZX EAX,byte ptr [RCX+0xac]` — a ZERO extension of the
     // byte. The field is the one LoadPackages' index pass tests, so a wrong
@@ -267,10 +237,8 @@ public:
     bool ReadPackfile(const System::Filename& path);
 
     // ---- ENDGAME B.3.4a closing: the last two PackageFile bodies ----------
-    // Both lived in FileSystem's files (filesystem_openfile.cpp,
-    // filesystem_packages.cpp) because that is where their CALLERS are, not
-    // because they are FileSystem's. Their doors stay in those files with their
-    // names and registrations; only the bodies moved here.
+    // Both are defined in filesystem_packages.cpp; they are PackageFile's, not
+    // FileSystem's.
     //
     // ?GetFileInfo@PackageFile@IO@@QEBA?AUFileInfo@FileSystem@2@XZ 0x180025400
     // Returns the EMBEDDED `_file` at +0xc0 BY VALUE — a copy ctor into the
@@ -284,10 +252,9 @@ public:
     // GetFileCount and a guard here would skip work rather than restore it.
     System::Filename GetFileName(int index) const;
 
-    // Retail's factory pair (B39_RULES D2), declared by DECLARE_TYPE above,
-    // replacing the FACTREST replay row: MemAlloc(0xf0, 8) + the ctor, and the
-    // null-tested in-place ctor. Defined and registered (name + VA) in
-    // package_file.cpp.
+    // Retail's factory pair (B39_RULES D2), declared by DECLARE_TYPE above:
+    // MemAlloc(0xf0, 8) + the ctor, and the null-tested in-place ctor. Defined
+    // in package_file.cpp.
 
     // ---- the 0xd0 bytes PackageFile adds, from +0x20 ----------------------
     // PUBLIC, like `Object::External`'s and `IO::Serializer`'s, because the
@@ -299,20 +266,20 @@ public:
     // MEANING is unknown and is NOT invented here: `package_file_serialize.cpp`
     // refuses to name them on the argument that "a Serialize pins a field's
     // TYPE and its POSITION IN THE RECORD STREAM and says nothing about its
-    // meaning", which is the same argument FileSystem.h:101 makes for
+    // meaning", which is the same argument FileSystem.h:106 makes for
     // +0x58/+0x60. What IS known: the serializer writes each as
     // count-then-elements through `StringArraySerialize`, and sizes the array
     // from the count on the reading side only.
-    Collection::Array<System::String> _stringArray20;  // +0x20  ctor 0x1800b4489, dtor 0x1800b4666
-    Collection::Array<System::String> _stringArray30;  // +0x30  ctor 0x1800b4491, dtor 0x1800b465c
+    Collection::Array<System::String> _includeList;  // +0x20  ctor 0x1800b4489, dtor 0x1800b4666
+    Collection::Array<System::String> _excludeList;  // +0x30  ctor 0x1800b4491, dtor 0x1800b465c
 
     // The five refcounted Strings ~PackageFile releases, in the order the
     // three getters and the serializer name them (see the banner).
     System::String _name;         // +0x40
     System::String _author;       // +0x48
     System::String _description;  // +0x50
-    System::String _string58;     // +0x58 — purpose unknown; type from ~PackageFile
-    System::String _string60;     // +0x60 — purpose unknown; type from ~PackageFile
+    System::String _icon;     // +0x58 — purpose unknown; type from ~PackageFile
+    System::String _preview;     // +0x60 — purpose unknown; type from ~PackageFile
 
     int32_t  _version;      // +0x68
     int32_t  _userVersion;  // +0x6c
@@ -321,7 +288,7 @@ public:
     // (0x1800264a0's whole comparator is `CMP dword ptr [RCX+0x70],EAX`).
     int32_t  _priority;     // +0x70
     int32_t  _platform;     // +0x74
-    // The only two fields the CONSTRUCTOR does not initialise: its store list
+    // Two fields the CONSTRUCTOR does not initialise: its store list
     // jumps +0x70 -> +0x80. That is retail leaving them to ReadPackfile, not a
     // gap in the transcription.
     int32_t  _iconWidth;    // +0x78
@@ -385,8 +352,8 @@ public:
 };
 
 // ---- the layout pins ------------------------------------------------------
-// The size is not a guess: `RT_DELDTOR(0x1800259d0, 0x1800b4540, 0x0f0,
-// "IO::PackageFile")` carries it, and the constructor's last store is the
+// The size is not a guess: the vector deleting dtor 0x1800259d0 carries it
+// (`MOV EDX,0xf0`), and the constructor's last store is the
 // FileInfo's +0x18 at object offset 0xd8, inside a 0x30-byte member starting at
 // 0xc0 — 0xc0 + 0x30 == 0xf0 exactly.
 static_assert(sizeof(PackageFile) == 0xf0,
@@ -396,17 +363,17 @@ static_assert(offsetof(PackageFile, _padAd) == 0xAD, "PackageFile::_padAd");
 static_assert(sizeof(Object::External) == 0x20,
               "PackageFile's own fields start where External's end");
 
-static_assert(offsetof(PackageFile, _stringArray20)      == 0x20, "ctor 1800b4489 PutQ(0x20,0)");
-static_assert(offsetof(PackageFile, _stringArray20) + offsetof(Collection::Array<System::String>, _size) == 0x28,
+static_assert(offsetof(PackageFile, _includeList)      == 0x20, "ctor 1800b4489 PutQ(0x20,0)");
+static_assert(offsetof(PackageFile, _includeList) + offsetof(Collection::Array<System::String>, _size) == 0x28,
               "Serialize 1800b6153 reads the count at +0x28");
-static_assert(offsetof(PackageFile, _stringArray30)      == 0x30, "ctor 1800b4491 PutQ(0x30,0)");
-static_assert(offsetof(PackageFile, _stringArray30) + offsetof(Collection::Array<System::String>, _size) == 0x38,
+static_assert(offsetof(PackageFile, _excludeList)      == 0x30, "ctor 1800b4491 PutQ(0x30,0)");
+static_assert(offsetof(PackageFile, _excludeList) + offsetof(Collection::Array<System::String>, _size) == 0x38,
               "Serialize 1800b6193 reads the count at +0x38");
 static_assert(offsetof(PackageFile, _name)        == 0x40, "GetName 0x18002532a MOV RAX,[RCX+0x40]");
 static_assert(offsetof(PackageFile, _author)      == 0x48, "GetAuthor 0x18002536a");
 static_assert(offsetof(PackageFile, _description) == 0x50, "GetDescription 0x1800253aa");
-static_assert(offsetof(PackageFile, _string58)    == 0x58, "~PackageFile 0x1800b45c0 releases [RBX+0x58]");
-static_assert(offsetof(PackageFile, _string60)    == 0x60, "~PackageFile 0x1800b4599 releases [RBX+0x60]");
+static_assert(offsetof(PackageFile, _icon)    == 0x58, "~PackageFile 0x1800b45c0 releases [RBX+0x58]");
+static_assert(offsetof(PackageFile, _preview)    == 0x60, "~PackageFile 0x1800b4599 releases [RBX+0x60]");
 static_assert(offsetof(PackageFile, _version)     == 0x68, "GetVersion 0x1800253d0");
 static_assert(offsetof(PackageFile, _userVersion) == 0x6c, "GetUserVersion 0x1800253e0");
 static_assert(offsetof(PackageFile, _priority)    == 0x70, "sort 0x1800264a0 CMP dword [RCX+0x70],EAX");
@@ -435,7 +402,7 @@ static_assert(sizeof(RtIO::FileInfo) == 0x30, "the embedded FileInfo is what mak
 // are gone with the POD; the pins above are the class's own.)
 
 // The class IS polymorphic and that is the point — unlike `IO::Serializer`
-// and `IO::Modification`, this one has a live nine-row minted
+// and `IO::Modification`, this one has a nine-slot
 // vtable. What must not drift is the SLOT COUNT, and nothing a header can
 // assert covers that; `tests/unit/io_vtable_abi_test.cpp`'s
 // `package_file_adds_exactly_one_virtual_at_slot_8_over_External` is the guard.

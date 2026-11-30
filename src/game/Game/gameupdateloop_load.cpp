@@ -1,31 +1,22 @@
 // src/game/Game/gameupdateloop_load.cpp
 // GameUpdateLoop::Load (exe 0x140096b00) — the in-game WORLD BUILD (M5).
 //
-// This is the Stage-C cliff from project_newgame_path_roadmap: the loader chain
+// This is the first world build on the New Game path: the loader chain
 // reaches GameUpdateLoop::Load on "New Game → OK", and this function constructs
 // the ~28 in-game subsystems that GameUpdateLoop::{Startup,Update,Draw} operate on.
 // Until it ran, m_game (+0xF8) was null and those methods held behind a guard.
 //
-// FIRST SLICE (milestone 5a): build every subsystem object so m_game is non-null
-// and the loop runs. DEFERRED to later slices:
-//   - the Object::ExternalList::Find resource loads (Material/Environment/MusicList/
-//     SkyMesh/StringTables) — left null; consumers guarded. (exe-typed ones are
-//     factory-cascade landmines; Runtime-typed ones are cheap to re-add once the
-//     skeleton is proven.) See project_gameupdateloop_load_map.
-//     NO LONGER deferred: Diseases (step 1, +0xA8), Profession (step 2, +0xB0),
-//     HelpTopics (step 4, +0xA0) — each behind its own env gate.
-//   - the SkyMesh MeshInstance (+0x108, step 28) — needs vtable 0x14015e240 registered.
-//   - the deep worldgen (step 31): FUN_1400b0230 / CreateNaturalResource_impl_ef20 /
-//     FUN_1400a3300 — real terrain + citizens; milestone 5b.
+// It builds every subsystem object so m_game is non-null and the loop runs. The
+// resource loads (Diseases, Profession, UI material, HelpTopics, Environment,
+// MusicTracks, the sky mesh, the event StringTables) go through
+// ExternalFactory::FindOrLoad. On a new game the worldgen and the start town run
+// (step 31); a load runs SaveRestore.
 //
 // All subsystem ctor bodies below were verified against Ghidra disassembly
 // (m5-load-ctor-drafts workflow, 2026-05-30) — exact field offsets in comments.
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Graphics::{Camera,Scene,Geometry,
-// MeshInstance,SunLight} are real classes. These go AHEAD of "resolve.h" and the
-// explicit <windows.h> below — <wingdi.h> declares a global `Rectangle` FUNCTION
-// that hides `Volume::Rectangle`'s class name inside Volume.h's own
-// static_asserts (Camera.h and Geometry.h include Volume.h).
+// MeshInstance,SunLight} are real classes.
 #include "graphics/Camera.h"
 #include "Component/still_terrain.h"   // STILLTERRAIN: StillTerrain::Bump (the terrain epoch)
 #include "graphics/Scene.h"
@@ -49,10 +40,12 @@
 #include "WorkScheduler.h"           // m_tutorial's class (B.4 GAME-a)
 #include "EventLog.h"                // m_eventNotifier's class (B.4 GAME-a)
 #include "MusicPlayer.h"             // m_musicPlayer's class (B.4 GAME-a)
+#include "Game/MusicList.h"          // step 27's Find type gate (MusicList::TypeId)
 #include "Minimap.h"                 // m_imageCapture's class (B.4 GAME-a)
 #include "MapGenerator.h"            // m_mapConfig's class (B.4 GAME-a)
-#include "Game/TerrainGenerator.h"     // m_terrainConfig->_field80
+#include "Game/TerrainGenerator.h"     // m_terrainConfig->sizeRows
 #include "Game/TerrainHeightfield.h"  // TerrainSizeRow
+#include "ext/custom_maps/world_seam.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md)
 #include <type_traits>
 #include <new>
 #include "Game/game.h"   // B3R STORAGE: g_gameContainer
@@ -88,13 +81,19 @@
 // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): Ext::SaveTail::ResetAllState, a
 // class C extension's state
 #include "ext/savetail.h"
+#include "ext/show_grid/show_grid.h"   // EXT SEAM (NOT RETAIL, SHOWGRID.md): Ext::ShowGrid::OnGameStart
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): Ext::MapOverlays::OnGameStart
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/CITIZENSKINS.md): Ext::CitizenSkins::OnGameStart
+#include "ext/citizen_skins/citizen_skins.h"
+#include "ext/better_clouds/better_clouds.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCLOUDS.md): Ext::BetterClouds::SkyLoaded
 #include "ext/fast_paths/fast_paths.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/FASTPATHS.md): Ext::FastPaths::SelectForGame
 #include "ext/path_workers/path_workers.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/PATHWORKERS.md): Ext::PathWorkers::SelectForGame
+#include "ext/stable_order/weather_noise.h"   // FIX SEAM (NOT RETAIL, docs/retail_bugs.md §36): Ext::StableOrder::SeedWeatherNoise
 #include "ext/neighbour/neighbour.h"   // EXT SEAM (NOT RETAIL, docs/fork/NEIGHBOUR_TOWNS.md): Neighbour::ResetForGame / SelectForGame
 #include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
 
 // ============================================================
-// Externs from sibling reimpl TUs (already registered/defined)
+// Externs from sibling reimpl TUs (defined there)
 // ============================================================
 extern "C" void  WorldGen_BuildTerrain(WorldGeometry* wg, TerrainGenerator* gen, int sizeIdx, uint32_t seed); // worldgen.cpp (M5 5b)
 extern "C" void  MapTileGrid_Build(Map* game, int dim);  // maptilegrid.cpp (M5 5c — tile grid Game+0x80)
@@ -105,7 +104,7 @@ extern "C" void  StartTown_ComputeCamera(MapGenerator* startConfig, Map* game, f
 extern "C" void  StartTown_SpawnEntities(MapGenerator* startConfig, GameUpdateLoop* world);                  // starttown.cpp (M5 5c — ECS spawn)
 
 // ============================================================
-// Load-specific Runtime resolves not yet in engine_funcs.h
+// Load-specific Runtime calls (by name) and sibling-TU externs
 // ============================================================
 
 // --- Step 32 (AchievementInstance) -----------------------------------------
@@ -129,7 +128,7 @@ extern "C" void GameUpdateLoop_SaveRoundtripCheck(GameUpdateLoop* self, Save::Sa
 extern "C" void EventLog_OnAchievementAwarded(int achievementId);
 
 // ============================================================
-// Step 2 — ProfessionList load (WaveH2; env BANISHED_LIVE_PROFESSIONLIST)
+// Step 2 — ProfessionList load (WaveH2)
 // ============================================================
 // The original GameUpdateLoop::Load (step 2, @0x140096baa) loads the ProfessionList
 // from "Game/Profession/Profession.rsc" via Object::ExternalList::Find and stores it
@@ -168,8 +167,8 @@ static void LoadProfessionList_Step2(GameUpdateLoop* self) {
     self->m_professionList = static_cast<ProfessionList*>(profList);   // unchecked, as before
 
     ProfessionList* profs = self->m_professionList;
-    Profession* defProf  = profs ? profs->field_0x30 : nullptr;
-    Profession* profRef2 = profs ? profs->field_0x38 : nullptr;
+    Profession* defProf  = profs ? profs->laborerProfession : nullptr;
+    Profession* profRef2 = profs ? profs->builderProfession : nullptr;
     fprintf(stderr, "[GUL::ProfList] gw+0xb0=%p defaultProf(+0x30)=%p profRef2(+0x38)=%p\n",
             profList, defProf, profRef2);
     fflush(stderr);
@@ -195,7 +194,7 @@ static void LoadProfessionList_Step2(GameUpdateLoop* self) {
 // ============================================================
 // Retail step 3 FindOrLoads the no-blend UI material and stores the
 // ExternalPtr<Material> at gw+0xB8. It was the last deferred step 1-4 Find.
-// Sole consumer today is GUL::Draw step 8 — SaveLoad::Draw(ctx, material) —
+// Its consumers are GUL::Draw step 8 and ext.render_pipe's copy of it — SaveLoad::Draw(ctx, material) —
 // which only runs while a save/load operation is active; with the slot null,
 // SaveLoad::Draw crashed in SpriteContext::Flush -> MaterialInstance::Setup
 // (read of 0+0x28) the frame after an autosave started (2026-08-27).
@@ -257,10 +256,10 @@ static void LoadHelpTopics_Step4(GameUpdateLoop* self) {
 // "Game/Disease/Diseases.rsc", ExternalList typeId) and stores the result at +0xA8.
 // The string is in the exe at 0x14015e428. That store was deferred with the rest of
 // the step 1-4 Finds, and it is the SINGLE reason no citizen can ever fall ill:
-// CitizenComponent::CatchDisease (0x140112620, citizen_updatehealth.cpp:378-379)
+// CitizenComponent::CatchDisease (0x140112620, citizen_updatehealth.cpp:467-468)
 // reads gw+0xA8 and returns immediately when it is null. Everything downstream —
 // CatchDisease -> Infect -> SpreadDisease -> FindCareBuilding -> RecoverOrDie — is
-// already ported, registered and wired; it has simply never had a disease to draw.
+// already ported and wired; it has simply never had a disease to draw.
 // DebugUI's citizen-plague trigger (0x14005ff30) reads the same slot.
 //
 // Modelled on LoadHelpTopics_Step4 rather than LoadProfessionList_Step2: gw+0xA8 is
@@ -303,7 +302,7 @@ static void LoadDiseaseList_Step1(GameUpdateLoop* self) {
     // Per-entry tuning dump. Disease+0x40 is the RECIPROCAL mortality — RecoverOrDie
     // computes (1/x)/careMult, so a zero here is an infinite death chance (every sick
     // citizen dies the instant the illness runs out). The factory default IS 0
-    // (disease.cpp:82), so an entry reading 0 means the .rsc never wrote the field.
+    // (disease.cpp:46), so an entry reading 0 means the .rsc never wrote the field.
     // Report it; do not clamp it — that would hide a real load failure.
     if (isList && count > 0) {
         ::Object::External** arr = self->m_diseaseList->_resources;   // list+0x20
@@ -314,9 +313,9 @@ static void LoadDiseaseList_Step1(GameUpdateLoop* self) {
             fprintf(stderr, "[GUL::DiseaseList]   [%d] %p spreadMonths(+0x30)=%.3f "
                     "contagion(+0x34)=%.3f radius(+0x38)=%.3f weight(+0x3c)=%.3f "
                     "recipMortality(+0x40)=%.3f%s\n",
-                    i, (const void*)d, d->_field30, d->_field34,
-                    d->_field38, d->_field3C, d->_field40,
-                    (d->_field40 == 0.0f) ? "  <== ZERO: deathChance is INFINITE" : "");
+                    i, (const void*)d, d->_spreadIntervalMonths, d->_contagion,
+                    d->_spreadRadius, d->_catchWeight, d->_deathOdds,
+                    (d->_deathOdds == 0.0f) ? "  <== ZERO: deathChance is INFINITE" : "");
         }
     }
     fflush(stderr);
@@ -363,9 +362,9 @@ void CopyCamView(PlayerCameraView* d, const PlayerCameraView* s) {
     d->position.x = s->position.x;   // +0x00
     d->position.y = s->position.y;   // +0x04
     d->position.z = s->position.z;   // +0x08
-    d->field_0x0C = s->field_0x0C;
-    d->field_0x10 = s->field_0x10;
-    d->field_0x14 = s->field_0x14;
+    d->yaw = s->yaw;
+    d->pitch = s->pitch;
+    d->distance = s->distance;
     d->used = s->used;               // +0x18, the raw byte
 }
 void ZeroCamView(PlayerCameraView* d) {
@@ -373,9 +372,9 @@ void ZeroCamView(PlayerCameraView* d) {
     d->position.x = 0.0f;
     d->position.y = 0.0f;
     d->position.z = 0.0f;
-    d->field_0x0C = 0.0f;
-    d->field_0x10 = 0.0f;
-    d->field_0x14 = 0.0f;
+    d->yaw = 0.0f;
+    d->pitch = 0.0f;
+    d->distance = 0.0f;
     d->used = false;
 }
 void AssignCamView(uint8_t* d, const uint8_t* s) {
@@ -467,12 +466,12 @@ Map::Map()
       regionGraph(nullptr),
       regionPairCache(nullptr),
       cells(),
-      field_0xA2(1),
+      zonesStale(1),
       cellQueue() {
-    field_0xE8.root = nullptr;                // +0xE8 qword 0
-    field_0xE8.count = 0;                     // +0xF0 dword 0
+    pendingRoadCells.root = nullptr;                // +0xE8 qword 0
+    pendingRoadCells.count = 0;                     // +0xF0 dword 0
     for (int i = 0; i < 9; ++i)               // +0x90 / +0x98 qwords, +0xA0 word
-        field_0x90[i] = 0;
+        influenceTotals[i] = 0;
 }
 
 // 0x1400f9180 — the WorkScheduler ctor's body (+0x118, 0x138).
@@ -498,15 +497,15 @@ void WeatherSimulation::Bind(EnvironmentDescription* env, ClimateGenerator* clim
     }
     if (climateGen) {
         float v = climateGen->temperatureBase;   // climate+0x34
-        field_0x2C = v;
-        field_0x30 = v;
+        meanTemperature = v;
+        meanTemperatureTarget = v;
     }
 }
 
 // FUN_1400182b0 - CharacterGrid ctor (+0x88, 0x60). A loose Morton (Z-order)
 // quadtree over characters, NOT a SkyMesh transform (that older name came from a
 // wrong plate comment on retail Load; corrected 2026-08-30 - see
-// engine/types/GameUpdateLoop.h +0x88).
+// src/game/Game/GameUpdateLoop.h +0x88).
 // Retail zeroes +0x04..+0x5F with qword stores (the five Arrays' ctors and the centre
 // pair), then stores worldSize, levels = 8 and the centre (param2 * 0.5).
 CharacterGrid::CharacterGrid(float param2)
@@ -560,30 +559,30 @@ void PlayerController::UpdateCamera(float fovY, float nearZ, float farZ) {
 // (+0x00, +0x28) are declared as plain pointers (H5); their null ctor is the
 // null store.
 PlayerToolManager::PlayerToolManager() {
-    field_0x00 = nullptr;
+    toolDialog = nullptr;
     toolRegistry.root = nullptr;
     toolRegistry.count = 0;
-    field_0x20 = 0;
+    activeToolGroup = 0;
     // +0x28 currentTool: the member's InternalPtr ctor stores the null (0x1401025fe).
     paused = false;
-    field_0x34 = 1;
-    field_0x38 = false;
-    field_0x3C = 0.0f;                        // +0x3c / +0x40: one qword store (H7: two stores)
-    field_0x40 = 0.0f;
-    field_0x44 = 0.75f;
-    field_0x48 = 0;
-    field_0x50.root = nullptr;
-    field_0x50.count = 0;
-    field_0x60.root = nullptr;
-    field_0x60.count = 0;
+    gameSpeed = 1;
+    followActive = false;
+    zoomTarget = 0.0f;                        // +0x3c / +0x40: one qword store (H7: two stores)
+    pitchTarget = 0.0f;
+    manualPitch = 0.75f;
+    tickSoundCooldown = 0;
+    pinnedToolDialogs.root = nullptr;
+    pinnedToolDialogs.count = 0;
+    trackedEntities.root = nullptr;
+    trackedEntities.count = 0;
     // +0x70: the Array member's own ctor zeroes data / count / capacity.
-    field_0x80 = false;
-    field_0x88 = nullptr;
-    field_0x90 = nullptr;
-    field_0x98 = -1;                          // +0x98 / +0x9c: one qword store of -1
-    field_0x9C = -1;
-    field_0xA0 = -1;
-    field_0xA4 = false;
+    tutorialRestricted = false;
+    tutorialTool = nullptr;
+    tutorialSelectTarget = nullptr;
+    tutorialStartCell = -1;                          // +0x98 / +0x9c: one qword store of -1
+    tutorialEndCell = -1;
+    tutorialRotation = -1;
+    cameraMoveActive = false;
     cameraViews.SetSize(5);   // 0x14002e000
 }
 
@@ -620,10 +619,10 @@ static inline T* AllocSub(uint64_t size, int align) {
 // RT blue mean ~0.18 vs retail ~0.68), so the water — whose shader is
 // sky-reflection-dominated on the tilted camera — renders dark navy. Adding the
 // sky as a Scene global object (step-33 tail) feeds the reflection pass for
-// free, exactly like retail. Opt out for A/B with BANISHED_NO_SKYMESH=1.
+// free, exactly like retail.
 // LOADER THREAD: no function-local resolve cache (B6-5) — the ctor is the
-// class's, and Time(float) is engine_funcs' boot-resolved fn_Time_Ctor_Float
-// (the same export, `??0Time@System@@QEAA@M@Z`).
+// class's, and Time(float) is RtSystem_Time_Ctor (system/Value.h, the port of
+// `??0Time@System@@QEAA@M@Z`).
 static void BuildSkyMesh_Step28(GameUpdateLoop* self) {
     void* mem = AllocSub<void>(0x120, 8);
     if (!mem) {
@@ -674,7 +673,7 @@ static void BuildSkyMesh_Step28(GameUpdateLoop* self) {
 // ============================================================
 
 // World-build completion signal. GameUpdateLoop::Load runs on the Runtime
-// Engine::Loader thread spawned inside fn_DialogLoaderLoopT_Startup -- the
+// Engine::Loader thread spawned inside Engine::DialogLoaderLoopT::Startup -- the
 // only dispatcher there is (see the guard below). The loading-screen loop
 // (splash_loop_stubs.cpp) polls GameUpdateLoop_IsWorldBuilt(next) to hold the
 // loading screen up until the build genuinely finishes, so GameUpdateLoop::Draw
@@ -740,6 +739,12 @@ void GameUpdateLoop::Load() {
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): a class C extension's per-town state
     // starts empty; a load's tail record decodes it
     Ext::SaveTail::ResetAllState();
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SHOWGRID.md): ext.show_grid (class A) starts every
+    // game with its grid hidden.
+    Ext::ShowGrid::OnGameStart();
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays (class C) starts every
+    // game on retail's map; its history was emptied by the reset above (a load's tail record refills it)
+    Ext::MapOverlays::OnGameStart();
     // ext.fast_paths (class B) reads the lock here; final for a new game, a
     // load's manifest replaces it in SaveRestore and the second call below
     // re-reads it (src/ext/fast_paths/fast_paths.h).
@@ -747,14 +752,18 @@ void GameUpdateLoop::Load() {
     Ext::PathWorkers::SelectForGame();   // ext.path_workers (class B), the same rule
     Neighbour::ResetForGame(this);  // ext.neighbour (class C): the last game's room state goes
 
-    // Steps 1-4: resource Finds (Diseases/Profession/Material/Help). Only step 3
-    // (UI material) is still DEFERRED (left null; consumers guarded).
-    //   step 1 Diseases    → +0xA8, opt-in BANISHED_LIVE_DISEASELIST (unblocks citizen illness)
-    //   step 2 Professions  → +0xB0, the citizen-economy keystone (BANISHED_LIVE_PROFESSIONLIST)
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CITIZENSKINS.md): ext.citizen_skins (class A) joins the
+    // mounted citizen skin strips and patches the character program, once per process, before any citizen
+    // exists.
+    Ext::CitizenSkins::OnGameStart();
+
+    // Steps 1-4: resource Finds (Diseases/Profession/Material/Help).
+    //   step 1 Diseases    → +0xA8 (unblocks citizen illness)
+    //   step 2 Professions  → +0xB0, the citizen-economy keystone
     //   step 4 HelpTopics   → +0xA0, consumed only by the help dialog
     LoadTime::Stamp("gul.resources");   // NOT RETAIL: print-only (steps 1-4: the resource Finds)
-    LoadDiseaseList_Step1(this);       // step 1 → +0xA8 (diseases); env-gated, else null
-    LoadProfessionList_Step2(this);    // step 2 → +0xB0 (professions); env-gated, else null
+    LoadDiseaseList_Step1(this);       // step 1 → +0xA8 (diseases)
+    LoadProfessionList_Step2(this);    // step 2 → +0xB0 (professions)
     LoadUIMaterial_Step3(this);        // step 3 → +0xB8 (UI material — SaveLoad::Draw overlay)
     LoadHelpTopics_Step4(this);        // step 4 → +0xA0 (help topics)
     LoadTime::Stamp("gul.subsystems");   // NOT RETAIL: print-only (steps 5-27: the subsystem objects)
@@ -762,10 +771,10 @@ void GameUpdateLoop::Load() {
     // Step 5 — the gameplay Random (+0xD8, 0x9c4) seeded from gameLoop+0x30.
     //
     // ⚠ CORRECTED 2026-07-31: this said "seeded with mapSizeIndex (+0x30)". WRONG, and it
-    // cost real time. `+0x30` is THE MAP SEED — `newgamedialog.cpp:718` writes the seed
-    // there and `:719` writes terrainSize to `+0x34`. So the full chain is
-    //   BANISHED_SEED -> seed UI element (newgamedialog.cpp:229-236)
-    //                 -> gameLoop+0x30   (newgamedialog.cpp:718)
+    // cost real time. `+0x30` is THE MAP SEED — `newgamedialog.cpp:696` passes the seed to
+    // the GameUpdateLoop ctor, which stores it there and terrainSize at `+0x34`. So the full chain is
+    //   BANISHED_SEED -> seed UI element (newgamedialog.cpp:234-238)
+    //                 -> gameLoop+0x30   (newgamedialog.cpp:696, the ctor's m_seed)
     //                 -> Random(seed) at gw+0xD8   (here)
     // The gameplay RNG IS seeded. Do NOT "fix" this by pinning gw+0xD8 — it is already
     // pinned, and an investigation was launched on the belief that it wasn't.
@@ -868,6 +877,10 @@ void GameUpdateLoop::Load() {
         void* mem = AllocSub<void>(0x78, 8);
         WeatherSimulation* weather = mem ? ::new (mem) WeatherSimulation() : nullptr;   // 0x140093f60
         m_weather = weather;
+        // FIX stable_order (NOT RETAIL, docs/retail_bugs.md §36): the ctor's temperature noise is seeded
+        // from the wall clock; with the row on it is rebuilt from the map seed (weather_noise.h).
+        if (weather != nullptr && Ext::Fix().stable_order)
+            Ext::StableOrder::SeedWeatherNoise(*weather, static_cast<uint32_t>(m_seed));
     }
 
     // Step 16 — env config: bind (envRes, climateGen) into the weather sim.
@@ -992,18 +1005,27 @@ void GameUpdateLoop::Load() {
         m_imageCapture = minimap;
     }
 
-    // Step 27 — MusicTracks struct (+0x80, 0x18): {idx=-1, res=null (Find deferred), 0}.
+    // Step 27 — MusicPlayer (+0x80, 0x18): {effect -1, the MusicTracks list, 0}.
+    // Retail 0x1400972a1..0x14009732e: MemAlloc(0x18, 4); Find("Game/MusicTracks.rsc")
+    // (0x1400972bb string, 0x1400972ef the Find); IsDerivedFrom(MusicList) (0x140097307),
+    // null on a mismatch; +0x00 = -1, +0x08 = the list, +0x10 = 0. Every Load does the
+    // Find, so each new game's player has its list (review F-188: the port deferred it to
+    // a once-per-process static in MusicPlayer::Update, and later games had no music).
     {
         void* mem = AllocSub<void>(0x18, 4);
         MusicPlayer* player = mem ? new (mem) MusicPlayer : nullptr;
         if (player) {
+            MusicList* list = nullptr;
+            if (::Object::ExternalFactory::_singleton) {
+                System::Filename fname("Game/MusicTracks.rsc");
+                ::Object::External* found =
+                    ::Object::ExternalFactory::_singleton->FindOrLoadAs<::Object::External>(fname);
+                if (found && ::Object::IsDerivedFromNullSafe(found, MusicList::TypeId()))
+                    list = static_cast<MusicList*>(found);
+            }
             player->effect = 0xFFFFFFFFu;         // -1
-            player->trackList = nullptr;          // MusicTrackList - DEFERRED.
-            // BLOCKER for porting MusicPlayer::Update (0x1400a40e0): that
-            // function reads *(int*)(musicPlayer[+0x08] + 0x28) as the track
-            // count with no null check, so it MUST NOT be wired until this
-            // Find("Game/MusicTracks.rsc") is done. See LANE1 report row 39.
-            player->field_0x10 = 0;
+            player->trackList = list;
+            player->lastTrack = 0;
         }
         m_musicPlayer = player;
     }
@@ -1011,13 +1033,16 @@ void GameUpdateLoop::Load() {
     // Step 28 — SkyMesh MeshInstance (+0x108): the sky `_clear_` dome (helper above).
     LoadTime::Stamp("gul.skymesh");   // NOT RETAIL: print-only (steps 28-30)
     BuildSkyMesh_Step28(this);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCLOUDS.md): ext.better_clouds remembers the
+    // sky's materials and bakes its noise once; its per-frame call swaps their passes while the row is on.
+    Ext::BetterClouds::SkyLoaded(m_skyMesh);
 
     // Step 29 — Seasons/Events StringTables. Fill the +0x138 event-log struct's
     // StringTable slots: +0x00 = events (message templates, indexed by eventType),
     // +0x08 = seasons. AddEvent (FUN_140095580) formats every event's text from
     // these tables, so leaving them null yields empty event text AND risks a
     // null-deref in the season/date formatter (FUN_140095230 dereferences +0x08).
-    // Load via ExternalFactory::FindOrLoad (m_resourceList is empty in standalone),
+    // Load via ExternalFactory::FindOrLoad,
     // mirroring the Environment/SkyMesh finds above. The ":events"/":seasons"
     // suffix selects the named sub-resource within Dialog/StringTable.rsc.
     {
@@ -1057,20 +1082,13 @@ void GameUpdateLoop::Load() {
 
     // Step 30 — AchievementManager::SetEventHandler (retail 0x14009752e).
     //
-    // The old note here said the singleton slot 0x1401514f0 was "not yet registered in
-    // standalone, so g_ppAchievementManager is null → skip cleanly". That has not been
-    // true since the slot was wired (engine_funcs.cpp) — the Achievements dialog reads
-    // the same manager through it. The handler retail installs is exe 0x140096960, the
-    // award TOAST (it formats the achievement title into an event-log entry, type 0x19).
-    // PORTED 2026-09-06 (exe close-out lane C): src/game/Game/eventlog_achievement.cpp,
-    // registered by standalone/reg_closeout_lane_c.cpp. Until then the handler was left
-    // null, which cost only the on-screen announcement — Runtime's award bookkeeping and
-    // the "Ach" registry value never depended on it.
+    // The handler retail installs is exe 0x140096960, the award TOAST (it formats the
+    // achievement title into an event-log entry, type 0x19), ported in
+    // src/game/Game/eventlog_achievement.cpp.
     //
     // Retail: RAX = *0x1401514f0 (AchievementManager::_singleton storage);
     //         RCX = *RAX; RDX = 0x140096960; CALL SetEventHandler.
-    // We call our port directly rather than through ResolveAddr — the address IS
-    // registered for any retail-shaped caller, but this is the only call site.
+    // We call our port directly; this is the only call site.
     {
         Achievement::AchievementManager* achMgr = ::Achievement::AchievementManager::_singleton;
         if (achMgr) {
@@ -1091,13 +1109,11 @@ void GameUpdateLoop::Load() {
     // with whatever the .sav held — the id the SCENARIO DIALOG chose has to survive.
     const int achievementId = m_scenarioIndex;
 
-    // Step 31 — worldgen (new-game branch, savedState==0). M5 5b first-light:
-    // build the terrain mesh (base perlin island) + the gameplay tile-grid map
-    // arrays + the TownManager coarse cell index (0x1400975c7). DEFERRED to later 5b slices:
-    // CreateNaturalResource (trees/stone — spawns worker threads), and
-    // FUN_1400a3300 start-town + initial-citizen spawn (which also sets the
-    // camera position — until then the camera stays at the ctor default, framing
-    // the map centre at the origin). See src/game/Game/worldgen.cpp.
+    // Step 31 — worldgen (new-game branch, savedState==0): the terrain mesh
+    // (WorldGen_BuildTerrain), the TownManager coarse cell index (0x1400975c7), the
+    // gameplay tile-grid map arrays, the map create (MapTileGrid_Build), then the
+    // start-town camera (StartTown_ComputeCamera) and its FUN_1400a3300 spawn
+    // (StartTown_SpawnEntities). See src/game/Game/worldgen.cpp and src/game/Game/starttown.cpp.
     // Step 30b — AchievementManager::Reset (retail 0x14009757d), the ELSE arm of the
     // same `if (self+0x58)` branch worldgen sits in: a NEW GAME resets the manager, a
     // load-from-save restores it through AchievementManager::Persist instead
@@ -1139,6 +1155,8 @@ void GameUpdateLoop::Load() {
             // Map dimension from the terrain size-table row (sizeRow[0]).
             const TerrainSizeRow* sizeTable = terrainGen->sizeRows._data;   // +0x80, 0x44-byte rows
             uint32_t dim = sizeTable ? sizeTable[sizeIdx].mapSize : 0;
+            // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a picked map's own size
+            dim = Ext::CustomMaps::LoadedSize(dim);
 
             // Retail call site 0x1400975c7, immediately after the map dimension is
             // read and BEFORE the +0x148 tile arrays: size the TownManager's coarse
@@ -1159,12 +1177,12 @@ void GameUpdateLoop::Load() {
                 CitizenBehavior* townMgr = m_citizenList;
                 if (townMgr && dim > 0) {
                     const int coarse = (int)dim >> 3;
-                    townMgr->field_0x140.SetSize(coarse * coarse);   // 0x140017640
+                    townMgr->coarseWaterIndex.SetSize(coarse * coarse);   // 0x140017640
                     fprintf(stderr, "[TownMgr] coarse cell index sized: dim=%u coarse=%d "
                             "buckets=%d base=%p (FireWork water search indexes this; a "
                             "null base faults at coarseCell*0x10)\n",
                             dim, coarse, coarse * coarse,
-                            townMgr->field_0x140._data);
+                            townMgr->coarseWaterIndex._data);
                     fflush(stderr);
                 }
             }
@@ -1199,14 +1217,14 @@ void GameUpdateLoop::Load() {
             // CharacterComponent::OnAdd allocates each citizen's char-index out of this; that
             // index (CharacterComponent+0x40 >= 0) is what un-gates the move-tick transform
             // tail. Reads GW/map itself, so no args. Runs before the citizen ECS spawn below,
-            // so each citizen's Startup-time OnAdd finds a live manager. Same env gate.
+            // so each citizen's Startup-time OnAdd finds a live manager.
             CharManager_Seed();
 
             // M5 5c — camera: spiral-search the buildable tile grid for the
             // start-town spawn tile and frame it. Writes the look-at target to
             // PlayerController+0x1c/+0x20/+0x24, exactly as Load does after
-            // FUN_1400a3300 (call site 0x14009761d). The ECS spawn at the same
-            // tile is deferred. See src/game/Game/starttown.cpp.
+            // FUN_1400a3300 (call site 0x14009761d), then the ECS spawn at the same
+            // tile. See src/game/Game/starttown.cpp.
             {
                 MapGenerator* startCfg = m_mapConfig;   // mapGen
                 PlayerController* playerCtrl = m_playerController;
@@ -1246,10 +1264,9 @@ void GameUpdateLoop::Load() {
                 }
             }
 
-            // [M5 5c DIAG] Start-town (FUN_1400a3300) prerequisite probe. Dumps the
-            // state of startConfig (mapGen = loop+0x40), the Game tile grid (Game+0x80),
-            // and the camera target, WITHOUT calling FUN_1400a3300 yet. Remove once
-            // start-town is implemented. See project_newgame_path_roadmap / task #6/#7.
+            // [M5 5c DIAG] Start-town (FUN_1400a3300) state probe, after the spawn above.
+            // Dumps startConfig (mapGen = loop+0x40), the Game tile grid (Game+0x80),
+            // the WorldGeometry grid size and a few terrain heights.
             {
                 MapGenerator* mapGen = m_mapConfig;   // startConfig (MapGenerator rsc)
                 Map* game       = m_game;
@@ -1259,15 +1276,15 @@ void GameUpdateLoop::Load() {
                         mapGen, game, wgeom, pctrl);
                 if (mapGen) {
                     fprintf(stderr, "[startTown::DIAG]   mapGen+0x3c(townSize)=%d\n",
-                            mapGen->subdivisions);
+                            mapGen->startAreaSize);
                     fprintf(stderr, "[startTown::DIAG]   pools: a0=%p a8(cnt)=%d | b0=%p b8(cnt)=%d | "
                             "c0=%p c8(cnt)=%d | d0=%p d8(cnt)=%d | e0=%d e4=%d e8=%d\n",
-                            mapGen->refArray4._data, mapGen->refArray4._size,
-                            mapGen->refArray5._data, mapGen->refArray5._size,
-                            mapGen->refArray6._data, mapGen->refArray6._size,
-                            mapGen->refArray7._data, mapGen->refArray7._size,
-                            mapGen->paramE0, mapGen->paramE4,
-                            mapGen->paramE8);
+                            mapGen->initialVisibleList._data, mapGen->initialVisibleList._size,
+                            mapGen->initialPlantList._data, mapGen->initialPlantList._size,
+                            mapGen->initialTreeList._data, mapGen->initialTreeList._size,
+                            mapGen->initialLivestockList._data, mapGen->initialLivestockList._size,
+                            mapGen->plantCount, mapGen->treeCount,
+                            mapGen->livestockCount);
                 }
                 if (game) {
                     int gdim = game->size;
@@ -1279,7 +1296,7 @@ void GameUpdateLoop::Load() {
                         int hist[16] = {0};
                         int total = gdim * gdim;
                         for (int i = 0; i < total; ++i) {
-                            uint8_t t = cells[i].terrainType;
+                            uint8_t t = static_cast<uint8_t>(cells[i].terrainType);
                             hist[t < 16 ? t : 0]++;
                         }
                         fprintf(stderr, "[startTown::DIAG]   tiles: buildable(2)=%d shore(7)=%d "
@@ -1289,7 +1306,7 @@ void GameUpdateLoop::Load() {
                 }
                 if (wgeom)
                     fprintf(stderr, "[startTown::DIAG]   worldGeom+0xc0(dim)=%d\n", wgeom->_gridSize);
-                // Keystone sanity: sample terrain height via Reimpl_MapGetTerrainPos
+                // Keystone sanity: sample terrain height via Map::GetTerrainPos
                 // (FUN_14009f3e0) at map centre + a few offsets. Banished valley => centre
                 // should be low/buildable, edges higher.
                 {
@@ -1333,6 +1350,11 @@ void GameUpdateLoop::Load() {
         RtSave_SavedState_Dtor(savedState);
         System::MemoryAllocator::MemFree(savedState);
         m_savedState = nullptr;
+        // FIX stable_order (NOT RETAIL, docs/retail_bugs.md §36): the noise is not in the save, and step 15
+        // ran with the load loop's seed (0); now that the save has restored the map seed, rebuild it from
+        // that, as the new game did (weather_noise.h).
+        if (m_weather != nullptr && Ext::Fix().stable_order)
+            Ext::StableOrder::SeedWeatherNoise(*m_weather, static_cast<uint32_t>(m_seed));
         fprintf(stderr, "[GUL::Load] LOAD-FROM-SAVE done\n");
         fflush(stderr);
 
@@ -1357,7 +1379,7 @@ void GameUpdateLoop::Load() {
                         for (int c = 32000; c <= 35000; c += 500)
                             fprintf(stderr, " [%d]=%u/kind%u", c,
                                     tiles[c].zone,
-                                    tiles[c].terrainType);
+                                    static_cast<uint8_t>(tiles[c].terrainType));
                     fprintf(stderr, "\n"); fflush(stderr);
                 }
             }
@@ -1389,8 +1411,7 @@ void GameUpdateLoop::Load() {
     // the comment "SKIPPED on new game (achievementId == -1)" — true of a new game, but
     // it skipped unconditionally, so the scenario/tutorial path got no instance either.
     //
-    // The block is inert on a new game (id == -1), which is why it is default-on;
-    // BANISHED_LIVE_SCENARIO_GOALS=0 is the kill switch for an A/B run.
+    // The block is inert on a new game (id == -1).
     m_scenarioInstance = nullptr;
     if (achievementId >= 0) {
         const uint32_t achTypeId = Achievement::Achievement::TypeId();
@@ -1463,10 +1484,9 @@ void GameUpdateLoop::Load() {
             // M5 5b lighting: add the SunLight so the directional light + ambient
             // light the terrain in the main render pass (Renderer::Draw dispatches the
             // light's vtable+0x50 SunLight::Draw → Context::SetLight + DrawItemList).
-            // The crashing shadow pass (SunLight::DrawShadowMap, vtable+0x48) is gated by
-            // renderer+0x3c, which GameUpdateLoop::Draw step 6 forces to 0 in standalone
-            // ("Shadows: Off") — the shadow draw never runs, so the terrain renders lit
-            // without the unwired shadow shader/render-target. Verified against the
+            // The shadow pass (SunLight::DrawShadowMap, vtable+0x48) is gated by
+            // renderer+0x3c, which GameUpdateLoop::Draw step 6 copies from
+            // Video::Configuration::shaderDetail (+0x30) each frame. Verified against the
             // proven menu path (which adds its SunLight the same way) + the Runtime
             // decompiles (Renderer::Draw 0x180104bb0, SunLight::Draw 0x1801067b0,
             // DrawShadowMap 0x180106bc0, AddScene 0x180105700).

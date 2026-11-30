@@ -30,6 +30,7 @@
 #include "Entity/ComponentEntity.h"   // X::TypeId() (B.3.8 callers)
 #include "Component/DestroyComponent.h"       // B4 DLG-a: by-name reads
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"
 #include "Component/StorageComponent.h"
 #include "Component/ComponentDescription.h"
 #include "Dialog/exe_bodies.h"   // SA_DialogEntityAlive
@@ -60,7 +61,7 @@ static int8_t DestroyUI_StateByte(const StateMachineComponent* buildState) {
 // ============================================================
 // DestroyComponent_CanReclaim (0x14011e690)
 // ============================================================
-// Returns true if the StateMachine's state byte is 6 (damaged) or 7.
+// Returns true if the StateMachine's state byte is 6 (Collapse) or 7 (Rubble).
 static bool DestroyComponent_CanReclaim_Impl(DestroyComponent* destroyComp)
 {
     if (!destroyComp) return false;
@@ -71,10 +72,10 @@ static bool DestroyComponent_CanReclaim_Impl(DestroyComponent* destroyComp)
 
     int8_t stateByte = DestroyUI_StateByte(buildState);
 
-    if (stateByte != 6) {
+    if (stateByte != StateByte(BuildingState::Collapse)) {
         // Check again (second pass from decompile)
         stateByte = DestroyUI_StateByte(buildState);
-        if (stateByte != 7) return false;
+        if (stateByte != StateByte(BuildingState::Rubble)) return false;
     }
     return true;
 }
@@ -116,7 +117,7 @@ static bool DestroyComponent_CanRebuild_Impl(DestroyComponent* destroyComp)
 // ============================================================
 // DestroyComponent action helpers (common pattern)
 // ============================================================
-// fn_FindComponent_BuildState is FUN_140003ea0, the STATEMACHINECOMPONENT finder.
+// DestroyUI_FindStateMachine is FUN_140003ea0, the STATEMACHINECOMPONENT finder.
 //
 // Reclaim/Rebuild/Destroy all POST AN EVENT on the state machine at SMC+0x48:
 //   the current node's Controller::PostEvent (slot 2) (&SMC[0x48], current_sub_state, eventId)
@@ -124,7 +125,7 @@ static bool DestroyComponent_CanRebuild_Impl(DestroyComponent* destroyComp)
 // +0x00 is the CURRENT node (StateMachine_Tick re-points it to the deepest active
 // node each pass) and +0x51 is its sub-state index — so for a collapsed building
 // this lands on the DestroyComponent's node in state 7. The handlers for events 0
-// and 1 there are Destroy_State7Event0_Rebuild_d2a0 / Destroy_State7Event1_Remove_d1a0
+// and 1 there are DestroyComponent::State7Rebuild / State7Remove (0x14011d2a0 / 0x14011d1a0)
 // in destroycomponent_states.cpp.
 //
 // Reclaim (14011e400): also calls the component's slot 4 (Startup)
@@ -139,7 +140,7 @@ static void DestroyComponent_Reclaim_Impl(DestroyComponent* destroyComp)
 
     int8_t stateFrom = buildState->stateMachine.activeState;
     ControllerComponent::Controller* node = buildState->stateMachine.current;
-    node->PostEvent(&buildState->stateMachine, (int)stateFrom, 0);
+    node->PostEvent(&buildState->stateMachine, (int)stateFrom, SmId(BuildingEvent::Cancel));
 
     // Also call the component's slot 4 — the "Reclaim" notification
     destroyComp->Startup();
@@ -152,7 +153,7 @@ static void DestroyComponent_Rebuild_Impl(DestroyComponent* destroyComp)
 
     int8_t stateFrom = buildState->stateMachine.activeState;
     ControllerComponent::Controller* node = buildState->stateMachine.current;
-    node->PostEvent(&buildState->stateMachine, (int)stateFrom, 0);
+    node->PostEvent(&buildState->stateMachine, (int)stateFrom, SmId(BuildingEvent::Rebuild));
 }
 
 static void DestroyComponent_Destroy_Impl(DestroyComponent* destroyComp)
@@ -162,19 +163,19 @@ static void DestroyComponent_Destroy_Impl(DestroyComponent* destroyComp)
 
     int8_t stateFrom = buildState->stateMachine.activeState;
     ControllerComponent::Controller* node = buildState->stateMachine.current;
-    node->PostEvent(&buildState->stateMachine, (int)stateFrom, 1);
+    node->PostEvent(&buildState->stateMachine, (int)stateFrom, SmId(BuildingEvent::Remove));
 }
 
 // ============================================================
 // 0x14011dfa0 state-machine driver — moved (2026-07-20)
 // ============================================================
-// The authoritative, disasm-verified port is RemovalCalc_StateMachine_dfa0 in
-// src/game/Player/keystone_a_removalcalcpath.cpp, registered for 0x14011dfa0;
-// UpgradeUI_OnRemove calls it by name.
+// The authoritative, disasm-verified port is DestroyComponent::RunStateMachine in
+// src/game/Player/keystone_a_removalcalcpath.cpp (0x14011dfa0);
+// UpgradeUI::OnElementEvent calls it by name.
 //
 // StateMachine state bytes (StateMachineComponent +0x50..+0x53):
-//   +0x50 previousState, +0x51 currentSubState,
-//   +0x52 targetState (-1 = needs processing), +0x53 transitionTarget
+//   +0x50 currentInput, +0x51 activeState,
+//   +0x52 pendingState (-1 = nothing pending), +0x53 transitionState
 
 // Helper: Find element by name in the dialog's container
 static UI::Element* FindElemByName(UI::Element* dialogElem, const char* name) {
@@ -253,7 +254,7 @@ void DestroyUI::OnCreated() {
 
     if (canReclaim || compFlag) {
         // Hide the reclaim button (SetFlagsOnOff: set flag 1 = hidden)
-        buttonReclaim->SetFlagsOnOff(1, 0);
+        buttonReclaim->SetFlagsOnOff(UI::kElementFlagHidden, 0);
     }
 }
 
@@ -295,12 +296,12 @@ void DestroyUI::OnUpdateLayout() {
         // --- Building is being demolished: show reclaim, update progress ---
 
         // Hide rebuild, destroy buttons and textDamage
-        if (buttonRebuild) buttonRebuild->SetFlagsOnOff(1, 0);
-        buttonDestroy->SetFlagsOnOff(1, 0);
-        if (textDamage) textDamage->SetFlagsOnOff(1, 0);
+        if (buttonRebuild) buttonRebuild->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        buttonDestroy->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textDamage) textDamage->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 
         // Show reclaim button
-        buttonReclaim->SetFlagsOnOff(0, 1);
+        buttonReclaim->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
         // --- Update storage removal progress bar ---
         if (smComp != nullptr) {
@@ -320,14 +321,13 @@ void DestroyUI::OnUpdateLayout() {
             progressRemove->_currentValue = fillRatio;
 
             // Format and set percentage text
-            System::String strObj = System::String::Format("%i", (uint64_t)(uint32_t)(int)fillPercent);
+            System::String strObj = System::String::Format("%i", (int)(uint32_t)(int)fillPercent);
             progressRemove->SetProgressTextParameter(0, strObj);
         }
 
         // --- Update destruction progress bar ---
         int destroyDone = destroyComp->progress;   // COMP-c named +0x54 (merge fix)
-        // LEFT: DestroyComponent +0x58 is declared void* in COMP-c's header; the
-        // demolition target is its low dword.
+        // DestroyComponent +0x58 (progressTarget): the demolition target.
         int destroyTotal = destroyComp->progressTarget;   // COMP-c named +0x58 (merge fix)
 
         float destroyRatio;
@@ -341,15 +341,15 @@ void DestroyUI::OnUpdateLayout() {
 
         progressDestruct->_currentValue = destroyRatio;
 
-        System::String strObj2 = System::String::Format("%i", (uint64_t)(uint32_t)(int)destroyPercent);
+        System::String strObj2 = System::String::Format("%i", (int)(uint32_t)(int)destroyPercent);
         progressDestruct->SetProgressTextParameter(0, strObj2);
 
         // --- Show/hide progress bars based on destruction state ---
         bool isDestroying = (destroyRatio != 0.0f);
         if (isDestroying) {
-            progressRemove->SetFlagsOnOff(1, 0);   // hide storage bar
+            progressRemove->SetFlagsOnOff(UI::kElementFlagHidden, 0);   // hide storage bar
         } else {
-            progressRemove->SetFlagsOnOff(0, 1);   // show storage bar
+            progressRemove->SetFlagsOnOff(0, UI::kElementFlagHidden);   // show storage bar
         }
         progressDestruct->SetFlagsOnOff(
                                  isDestroying ? 0 : 1,
@@ -359,20 +359,20 @@ void DestroyUI::OnUpdateLayout() {
         // The component's target description against the entity's own
         if (destroyComp->upgradeTarget == destroyComp->_entity->_description) {
             // Building state matches target → show "fixing" text
-            if (textFixing) textFixing->SetFlagsOnOff(0, 1);
-            if (textRemove) textRemove->SetFlagsOnOff(1, 0);
+            if (textFixing) textFixing->SetFlagsOnOff(0, UI::kElementFlagHidden);
+            if (textRemove) textRemove->SetFlagsOnOff(UI::kElementFlagHidden, 0);
             hideAtEnd = textUpgrade;
         } else {
             // Check if building can be rebuilt (upgraded)
             bool canRebuild = DestroyComponent_CanRebuild_Impl(destroyComp);
             if (!canRebuild) {
                 // Regular removal: show textRemove
-                if (textUpgrade) textUpgrade->SetFlagsOnOff(1, 0);
-                if (textRemove) textRemove->SetFlagsOnOff(0, 1);
+                if (textUpgrade) textUpgrade->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+                if (textRemove) textRemove->SetFlagsOnOff(0, UI::kElementFlagHidden);
             } else {
                 // Can rebuild: show textUpgrade
-                if (textRemove) textRemove->SetFlagsOnOff(1, 0);
-                if (textUpgrade) textUpgrade->SetFlagsOnOff(0, 1);
+                if (textRemove) textRemove->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+                if (textUpgrade) textUpgrade->SetFlagsOnOff(0, UI::kElementFlagHidden);
             }
             hideAtEnd = textFixing;
         }
@@ -386,33 +386,33 @@ void DestroyUI::OnUpdateLayout() {
         // Read state byte: prefer +0x52, fall back to +0x50 if negative
         int8_t stateByte = DestroyUI_StateByte(buildState);
 
-        // Element slot 8 (Enable) on buttonRebuild: enabled when state != 6
-        buttonRebuild->Enable(stateByte != 6);
+        // Element slot 8 (Enable) on buttonRebuild: enabled when state != Collapse
+        buttonRebuild->Enable(stateByte != StateByte(BuildingState::Collapse));
 
-        // Retail finds the StateMachineComponent again for buttonDestroy
-        // (the result is not read)
-        (void)DestroyUI_FindStateMachine(compEntity);
-        buttonDestroy->Enable(true);
+        // Retail finds the StateMachineComponent again for buttonDestroy and runs the
+        // same test (0x140065c1d..0x140065c48: CMP CL,0x6 / SETNZ DL / CALL [RAX + 0x40])
+        int8_t destroyStateByte = DestroyUI_StateByte(DestroyUI_FindStateMachine(compEntity));
+        buttonDestroy->Enable(destroyStateByte != StateByte(BuildingState::Collapse));
 
         // Show rebuild and destroy buttons
-        buttonRebuild->SetFlagsOnOff(0, 1);
-        buttonDestroy->SetFlagsOnOff(0, 1);
+        buttonRebuild->SetFlagsOnOff(0, UI::kElementFlagHidden);
+        buttonDestroy->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
         // Show textDamage
-        if (textDamage) textDamage->SetFlagsOnOff(0, 1);
+        if (textDamage) textDamage->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
         // Hide everything else
-        if (textFixing) textFixing->SetFlagsOnOff(1, 0);
-        if (textRemove) textRemove->SetFlagsOnOff(1, 0);
-        if (textUpgrade) textUpgrade->SetFlagsOnOff(1, 0);
-        progressRemove->SetFlagsOnOff(1, 0);
-        progressDestruct->SetFlagsOnOff(1, 0);
+        if (textFixing) textFixing->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textRemove) textRemove->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        if (textUpgrade) textUpgrade->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        progressRemove->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        progressDestruct->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 
         hideAtEnd = buttonReclaim;
     }
 
     // Hide the last element (buttonReclaim when reclaim active, or a text element)
-    if (hideAtEnd) hideAtEnd->SetFlagsOnOff(1, 0);
+    if (hideAtEnd) hideAtEnd->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 }
 
 // ============================================================
@@ -425,10 +425,10 @@ void DestroyUI::OnUpdateLayout() {
 // Original: 0x140066080.
 
 // [9] 0x140066080
-void DestroyUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4,
+void DestroyUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4,
                                int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     if (!SA_DialogEntityAlive(this)) return;
-    if (param3 != 0x12) return;
+    if (param3 != UI::EventId::Activated) return;
 
     // Get entity
     ComponentEntity* entity = DestroyUI_Entity(_dataSource);
@@ -451,20 +451,9 @@ void DestroyUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, in
 // Standalone promotion — real DestroyUI vtable (2026-07-20)
 // ============================================================
 // Retail vtable @ 0x14015bb00 (11 slots): overrides 0,1,2,4,7,9; slots
-// 3,5,6,8,10 are inherited UI::DialogController base thunks in the exe. In
-// standalone the refresh is driven from slot 8 (OnUpdate) — element cache is
-// built once (OnCreated, guarded on +0x30 still null), then the visibility state
-// machine (OnUpdateLayout) runs every frame.
-
-// [8] STANDALONE DEVIATION (retail inherits the base slot) — the tree's wiring, kept.
-void DestroyUI::OnUpdate(const System::Time& /*time*/) {
-    if (!SA_DialogEntityAlive(this)) return;
-    if (progressRemove == nullptr) {
-        DestroyUI::OnCreated();
-        if (progressRemove == nullptr) return;  // build failed
-    }
-    DestroyUI::OnUpdateLayout();
-}
+// 3,5,6,8,10 are inherited UI::DialogController base thunks in the exe. The
+// visibility state machine (OnUpdateLayout, slot 7) runs every frame through
+// DialogInstance::OnUpdateLayout, as in retail.
 
 
 // create 0x140011130: MemAlloc(0x78, 8), then the ctor (DialogController ->

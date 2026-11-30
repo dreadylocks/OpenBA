@@ -5,11 +5,10 @@
 // additional fields. Registers entity as a storage location in the game world.
 //
 // Vtable at 0x140164880. Two non-trivial overrides:
-//   Shutdown  (0x14012d2a0) — Component_Serialize + two empty Serializer blocks
-//   OnCreate  (0x14012d270) — register entity with game world storage location list.
-//             (Its standalone port StorageLocationComponent_OnCreate had no caller and
-//             was deleted in B3R G-CompD; the live registration is the state-2 enter
-//             below, TownRegistry_RegisterStorageLocation.)
+//   Persist   (0x14012d2a0) — Component_Serialize + two empty Serializer blocks
+//   OnRemove  (0x14012d270) — remove the entity from the town's storage-location list.
+//             (The registration is the state-2 enter below,
+//             Component::RegisterStorageLocation, 0x14012d230.)
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
@@ -18,7 +17,7 @@
 #include "object/TypeInfo.h"
 #include "Component/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Entity/CitizenBehavior.h"   // CitizenBehavior::field_0x00 (the storage-location list)
+#include "Entity/CitizenBehavior.h"   // CitizenBehavior::storageLocations (the storage-location list)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -89,7 +88,7 @@ static char StorageLoc_State3Enter(StorageLocationComponent* data, StateMachine*
     if (!townMgr) return 0;
     StorageLocationComponent* self = data;   // the dispatcher's [node+0x18]
     ComponentEntity* entityRef = self->_entity.Get();
-    townMgr->field_0x00.Remove(entityRef);
+    townMgr->storageLocations.Remove(entityRef);
     return 0;
 }
 
@@ -101,7 +100,7 @@ static char StorageLoc_State3Enter(StorageLocationComponent* data, StateMachine*
 // this component (ctor flag bit 1), so a stockpile / barn marked for demolition leaves
 // the list at mark time, whatever state its controller is in.
 void StorageLocationComponent::OnRemove() {
-    GameUpdateLoop::_singleton->m_citizenList->field_0x00.Remove(_entity.Get());
+    GameUpdateLoop::_singleton->m_citizenList->storageLocations.Remove(_entity.Get());
 }
 
 // Built ONCE at static-init time, as retail's SetupCrossRefs does (B38 D6/D7).
@@ -109,14 +108,14 @@ static void StorageLocationComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = StorageCtrlDispatch::table;
     if (t.count != 0) return;  // idempotent
-    TableRegisterState(t, 2, &StorageLoc_State2Enter,
+    TableRegisterState(t, BuildingState::Built, &StorageLoc_State2Enter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableRegisterState(t, 3, &StorageLoc_State3Enter,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableRegisterState(t, BuildingState::Demolish, &StorageLoc_State3Enter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
 }
 static const bool s_storageStateTableBuilt = (StorageLocationComponent_PopulateStateTable(), true);
 

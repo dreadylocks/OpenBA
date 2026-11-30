@@ -1,11 +1,10 @@
 // src/game/Action/action_pf_roots_misc.cpp
 // PF porter wave 3 — three Cluster-C "root" sub-helpers (large, all sub-callees
-// already registered). Faithful 1:1 ports from the Ghidra decompile, cross-checked
+// called by name). Faithful 1:1 ports from the Ghidra decompile, cross-checked
 // against disassemble_function for the intricate index math.
 //
 // None are exercised on the autostart path, so a wrong port is undetectable silent
-// corruption — strictly worse than leaving the addr unregistered. Transcribed
-// literally; no "improvements". Registration in standalone/reg_pf_roots_misc.cpp.
+// corruption. Transcribed literally; no "improvements".
 #include "Action/exe_bodies.h"
 //
 //   0x14009bd40  FindPlacementCell — expanding Chebyshev-ring spiral cell search
@@ -20,10 +19,11 @@
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Game/exe_constants.h"   // kRdata_* (B3R Leftovers: the .rdata constants)
-#include "Game/exe_bodies.h"   // Reimpl_MapGetTerrainPos
+#include "Game/exe_bodies.h"
 #include "math/Math.h"
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "Component/HerdDescription.h"
 #include "Component/AnimalComponent.h"
@@ -43,9 +43,9 @@
 namespace {
 
 // ---- exe sub-callees, called by name (B3R) ----
-//   9f3e0 Reimpl_MapGetTerrainPos (f3e0)     18dd0 Pf_QuadtreeInit_18dd0
-//   18880 Pf_QuadtreeSubdivide_18880          053ca0 Pf_PastureTargetPick_53ca0
-//   003110 ActHunt_DynArraySetCount_3110      0c2ea0 ActHunt_MarkEntityRemoval_c2ea0
+//   9f3e0 Map::GetTerrainPos (f3e0)          18dd0 CharacterGridWalker::Init
+//   18880 CharacterGridWalker::Subdivide      053ca0 PopulationComponent::PickTargetCell
+//   003110 removalList.SetSize                0c2ea0 ComponentEntity::MarkForRemoval
 
 // ---- Math / Volume engine exports (Runtime-x64.dll) -------------------------
 // Math::Vector3 ctor(x,y,z) / splat ctor / Dot and Math::Scalar::Abs are now direct
@@ -70,7 +70,7 @@ static inline bool InlBoxIsect(const float* p, const float* q) {
 //   DAT_140172114 = 0x3f000000 = 0.5f       (half-cell offset)
 //   DAT_140172174 = 0x40000000 = 2.0f
 //   DAT_140172280 = 0xbf800000 = -1.0f
-//   g_fUVScale (0x14017214c) = 1.0f         (extern in engine_funcs.h)
+//   g_fUVScale (0x14017214c) = 1.0f         (kRdata_14017214c, Game/exe_constants.h)
 static inline float C_1000() { uint32_t b = 0x447a0000u; float f; __builtin_memcpy(&f,&b,4); return f; }
 static inline float C_097()  { uint32_t b = 0x3f7851ecu; float f; __builtin_memcpy(&f,&b,4); return f; }
 static inline float C_half() { return 0.5f; }
@@ -89,14 +89,14 @@ static inline float C_neg1() { return -1.0f; }
 // Chebyshev distance component equals the ring radius are tested (abs(dRow)==r ||
 // abs(dCol)==r). A candidate cell must: be in-bounds; have no occupant; either no blocker
 // OR (allow set AND the blocker is it); have a terrain type with neither bit 1 nor 2 set
-// AND field_0x2A == 0xff; and NOT be present in the skip tree at field_0xE8 (key = cell
+// AND field_0x2A == 0xff; and NOT be present in the skip tree at pendingRoadCells (key = cell
 // index). If param_3==0: additionally validate the cell's terrain position against the
 // terrain (the two f3e0 samples must agree within 1000.0 and the growth >= 0.97). If
 // param_3!=0: require the walkability bit (param_5 >> (terrainType&0x1f) & 1). On success
 // returns the matching cell index; else -1 after 7 rings.
 //
 // Literal transcription of the decompile, node/flag offsets disasm-verified.
-int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* allow, uint32_t param_5) {
+int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* allow, PathBits param_5) {
     const float fHalf = C_half();    // DAT_140172114
     const float fMinGrowth = C_097(); // DAT_14017213c
     const float fTol = C_1000();     // DAT_140172248
@@ -104,8 +104,11 @@ int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* al
     int iVar20 = -1;
     int iVar23 = 0;
     int local_e8 = -1;
-    uint64_t uVar13 = (uint64_t)((int64_t)param_2 / (int64_t)size);
-    uint64_t uVar19 = (uint64_t)((int64_t)param_2 % (int64_t)size);
+    // Retail divides in 64 bits (CDQE; IDIV r64). Both operands are ints and size is the map
+    // dimension (>= 1), so the 32-bit quotient and remainder are the same values (only
+    // INT_MIN / -1 differs), sign-extended the same way.
+    uint64_t uVar13 = (uint64_t)(int64_t)(param_2 / size);
+    uint64_t uVar19 = (uint64_t)(int64_t)(param_2 % size);
     uint64_t uVar15 = uVar19 & 0xffffffff;
     uint32_t uVar6 = (uint32_t)uVar13;
     uint32_t local_f8 = (uint32_t)uVar19;
@@ -130,9 +133,9 @@ int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* al
                 if (iVar20 <= (int)uVar15) {
                     uint32_t uVar24 = uVar22;
                     do {
-                        // ring-membership: abs(dRow)==r OR abs(dCol)==r (abs via shift trick)
-                        int abs9  = (int)(((int)uVar9  ^ ((int)uVar9  >> 0x1f)) - ((int)uVar9  >> 0x1f));
-                        int abs24 = (int)(((int)uVar24 ^ ((int)uVar24 >> 0x1f)) - ((int)uVar24 >> 0x1f));
+                        // ring-membership: abs(dRow)==r OR abs(dCol)==r (retail's shift-xor abs)
+                        int abs9  = std::abs((int)uVar9);
+                        int abs24 = std::abs((int)uVar24);
                         bool onRing = (abs9 == iVar23) || (abs24 == iVar23);
                         bool inBounds = false;
                         if (onRing && (-1 < iVar20) && (-1 < iVar18)) {
@@ -150,11 +153,12 @@ int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* al
                                 }
                                 if (occOk) {
                                     const MapCell& cell = cells.GetData()[lVar10];
-                                    uint32_t uVar8 = 1u << (cell.terrainType & 0x1f);
-                                    if (((uVar8 & 2) == 0) &&
-                                        (((uVar8 & 1) == 0) && (cell.field_0x2A == 0xff))) {
-                                        // the skip tree at field_0xE8 (key = cell index)
-                                        const AvlNode28* piVar2 = field_0xE8.root;
+                                    PathBits uVar8 = PathBitOf(cell.terrainType);
+                                    if (!Any(uVar8 & PathBits::Fast) &&
+                                        (!Any(uVar8 & PathBits::Faster)
+                                         && (cell.roadType == MapCell::kNoRoadBatch))) {
+                                        // the skip tree at pendingRoadCells (key = cell index)
+                                        const AvlNode28* piVar2 = pendingRoadCells.root;
                                         bool skip = false;
                                         while (piVar2 != nullptr) {
                                             if (iVar7 < piVar2->key) {
@@ -177,7 +181,8 @@ int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* al
                                                 if ((iVar20 < iVar14) && (iVar18 < iVar14)) {
                                                     iVar12 = iVar14 * iVar18 + iVar20;
                                                     const MapCell& at = cells.GetData()[iVar12];
-                                                    if (((1u << (at.terrainType & 0x1f) & 0xfffffffbU) == 0) &&
+                                                    // retail 0xfffffffb: every type but Normal
+                                                    if (!HasType(~PathBits::Normal, at.terrainType) &&
                                                         ((at.blocker == nullptr) &&
                                                          (at.footprintCount == 0))) {
                                                         // ext = (local_d0[2], local_c8) contiguous height-sample buffer.
@@ -197,7 +202,8 @@ int Map::FindPlacementCell(int param_2, char param_3, ComponentEntity* const* al
                                                         }
                                                     }
                                                 }
-                                            } else if ((param_5 >> (cell.terrainType & 0x1f) & 1) != 0) {
+                                            } else if ((Bits(param_5) >> (static_cast<uint8_t>(cell.terrainType) & 0x1f)
+                                                        & 1) != 0) {
                                                 return iVar7;  // break -> success
                                             }
                                         }
@@ -409,6 +415,14 @@ void VerifyNearest(const CharacterGrid* grid, CharacterComponent* fast, const fl
 
 void CharacterGrid::QueryNearestCharacter(CharacterComponent** best, const float* point,
                            const Math::Scalar* radius, int typeId, CharacterComponent* const* exclude) const {
+    // LEAFWALK: with every character in a leaf cell, the hit leaves are found directly and
+    // scored in Query's order (charactergrid_nearest.h QueryLeaves); otherwise the walk.
+    if (AllLinkedAtLeaves() &&
+        CharGridNearest::QueryLeaves<GridPolicy>(best, point, radius->v, typeId, exclude, slots._data,
+                                                 cellHead._data, cellOccupancy._data, worldSize, levels)) {
+        if (g_verifyOn) VerifyNearest(this, *best, point, radius, typeId, exclude);
+        return;
+    }
     if (!CharGridNearest::Query<GridPolicy>(best, point, radius->v, typeId, exclude, slots._data,
                                             cellHead._data, cellOccupancy._data, worldSize, levels)) {
         QueryNearestCharacterRetail(best, point, radius, typeId, exclude);
@@ -449,7 +463,7 @@ void HerdComponent::StartMigration() {
                 ComponentEntity* local_res8 = members[0]->_entity.Get();
                 EntityList* list = GameUpdateLoop::_singleton->m_entityList;
                 if (local_res8 != nullptr) {
-                    if ((local_res8->_entityFlags >> 10 & 1) == 0) {
+                    if ((local_res8->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
                         local_res8->MarkForRemoval();   // 0x1400c2ea0
                         list->removalList.SetSize(list->removalList._size + 1, local_res8);   // 0x140003110
                     }
@@ -495,10 +509,3 @@ void HerdComponent::StartMigration() {
         } while ((int)memberIdx < members._size);
     }
 }
-
-// ===========================================================================
-// B4 FORWARD: the C spellings other blocks' files still call, one line each.
-// ===========================================================================
-
-
-// B4 FORWARD: outside callers Component/herdcomponent.cpp, Action/huntanimal.cpp

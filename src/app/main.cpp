@@ -3,8 +3,8 @@
 // engine: neither Runtime-x64.dll nor VideoDX11-x64.dll is ever loaded, and
 // the game loop runs entirely on our reimplemented code.
 //
-// Build with: make standalone
-// Deploy to: C:/GOG Games/Banished/Application-x64.exe (rename original first!)
+// Build with: tools/build.sh build
+// Deploy to the game dir (BANISHED_DIR) with: tools/build.sh deploy
 //
 
 
@@ -14,12 +14,12 @@
 #include "video/Context.h"
 #include "video/Device.h"   // ENDGAME B.3.9 SS2: Video::Device / Configuration::_singleton
 #include "options.h"
+#include "log_redirect.h"   // RedirectLogStream (review F-135)
 #include "io/settings_file.h"     // Phase D.4 SETTINGS E.4: the harness guard
 #include "io/settings_store.h"    //   and DumpVideoSettings read settings.cfg
 #include "runtime_init.h"
-#if defined(_WIN32)
-#include "VideoDX11Plugin.h"   // B5 DEV-A: VideoDX11::Dx11SwapChain (the two swap-chain probes)
-#endif
+#include "render_backend.h"   // Render::DumpSwapChainState / BootedExclusiveFullscreen (the two swap-chain probes)
+#include "ext/render_backend/render_backend.h"   // EXT SEAM (NOT RETAIL): Ext::RenderBackend::SeedFreshInstall
 #include "video_interface.h"
 #include "renderdoc_integration.h"
 #include "stall_debug.h"
@@ -37,29 +37,27 @@
 #include "Game/game_main.h"
 #include "platform/common/cpu/topology.h"     // block CPULIMIT: Cpu::Boot (sys.cpu_limit, before any thread)
 #include "Object/factory_registration.h"
-#include "Goal/StatGoal.h"             // ENDGAME B.3.9 EXA: StatGoal::Vtable() for the self-test
+#include "Goal/StatGoal.h"             // StatGoal::GetTypeInfo() for the self-test
 #include "object/TypeInfo.h"           // ENDGAME B.3.9 RF: BaseTypeInfo::_firstTypeInfo for the self-test
 #include "platform_window.h"   // Phase D.4 SDL W6: the pump observer
 #include "platform_app.h"      // Platform::App: the lifecycle hooks around SDL_Init / SDL_Quit
+#include "game_data_check.h"   // issue #72: WinData present before the loader mounts anything
 #include "platform_settings.h" // Platform::SetUserDirOverride (BANISHED_USER_DIR, tools/game_dirs.sh)
 #include "engine/MainLoop.h"   // ENDGAME B.3.9 SS2: Engine::MainLoop::_singleton
-// WAVE 11 follow-up 5 (lane TINFO): the BaseTypeInfo::factoryFn dispatch census.
-
-// Wave 9 lane N's work-scheduler probe tally (src/game/Action/action_base_complete.cpp).
-// Declared here rather than in a header: it has exactly one caller, the crash handler.
 #include <cstdio>
-#include <cstdlib>   // atoi (the harness guard)
+#include <cstdlib>
+#include "clamped_atoi.h"   // ClampedAtoi (the harness guard; review F-087)
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #if defined(_WIN32)
 #include <io.h>      // _get_osfhandle, _fileno
 #include <windows.h>
-#include <dxgi.h>    // IDXGISwapChain / DXGI_SWAP_CHAIN_DESC (the swap-chain probes)
 #include <dbghelp.h>
 #else
 // Phase D.4 LINUX-1: dladdr for the active vtable's module (DumpVideoState). The swap-chain
-// probes stay Windows-only (plans/RENDER.md C.5), so no Windows or DXGI header is read here.
+// probes stay Windows-only (docs/runtime_port/phase_d/plans/RENDER.md C.5), so no Windows or
+// DXGI header is read here.
 #include <dlfcn.h>
 #include <string>
 #endif
@@ -76,7 +74,6 @@
 #include "ext/crash_report/crash_report.h"   // ext.crash_reports: KeepLastCrash, before the logs reopen
 #include "ext/auto_update/auto_update.h"     // ext.auto_update: AtLaunch first, AtExit last
 
-// WAVE 14 LANE SAVEMETA -- src/engine/save/saveload_meta.cpp.
 // ============================================================
 // GPU preference exports (match original exe)
 // ============================================================
@@ -88,21 +85,6 @@ extern "C" {
 #endif  // the two exports are read by the NVIDIA / AMD Windows drivers only
 
 
-// ============================================================
-// Reset Video* settings to known-safe values BEFORE Engine::Startup.
-//
-// Retail stored all settings under HKCU\Software\Shining Rock Software LLC
-// \Banished; this exe stores them in <Documents>\Banished\settings.cfg
-// (Phase D.4 SETTINGS). The standalone's incomplete shutdown path writes garbage back —
-// VideoWindowWidth/Height end up as 0, VideoSettings flips to "true" — which
-// makes ValidateConfiguration override the swap-chain dims to 120x0 on the
-// next boot. DX11 then fails to create a B8G8R8A8 color buffer of that size,
-// Engine::Startup returns 0, and we never reach the loader thread.
-//
-// Resetting WindowWidth/Height/X/Y to -1 ("skip override") and VideoSettings
-// to "false" each boot breaks the cycle without touching Persistence::Save.
-// Once standalone has a real shutdown path, this can go away.
-// ============================================================
 // Log the show-state the process was launched with. Video::Device::PlatformStartup
 // (VideoDX11 slot 2) calls ShowWindow(hwnd, SW_SHOWDEFAULT), and SW_SHOWDEFAULT
 // means "use STARTUPINFO.wShowWindow from whoever called CreateProcess". So the
@@ -211,8 +193,8 @@ static void DumpVideoSettings(const char* tag) {
 //
 // The one case it does not survive is ours: during development we kill the
 // process constantly, which looks exactly like a crash and leaves the bit set.
-// An automated run (make sa-run / sa-run-menu) would then block forever on a
-// modal Win32 dialog nobody is there to click.
+// An automated run (tools/build.sh run) would then boot down Half B's
+// ValidateConfiguration instead of Half A.
 //
 // So when — and only when — a harness env var says this run is unattended, we
 // assert what we already know ("the previous run was ended deliberately") by
@@ -264,7 +246,7 @@ static void HarnessGuardUnattendedBoot() {
         const IO::SettingsFile::Entry* e = FindSetting(entries, name);
         if (e == nullptr)
             return false;
-        *out = atoi(e->value.c_str());
+        *out = ClampedAtoi(e->value.c_str());   // not atoi: out of range is UB (review F-087)
         return true;
     };
 
@@ -310,8 +292,7 @@ static void HarnessGuardUnattendedBoot() {
         printf("[Standalone] HarnessGuard: FAILED to write %s\n", path.c_str());
 }
 
-// Forward decl — defined alongside the focus-event message hook, used from
-// RunStartupSelfTests and CallWndProcHook.
+// Forward decls — defined below, used from RunStartupSelfTests.
 static void DumpSwapChainState(const char* tag);
 static void CaptureBootFullscreenMode();
 
@@ -331,13 +312,14 @@ struct FieldCheck {
     const char* name;
 };
 
-// `expectedVtable` is the class's COMPILER table (`X::Vtable()`): the test asks
-// "did the factory build THIS class", an identity question (B38_RULES D5). It
-// used to take the retail table address and read it back through the address
-// registry, which only served the compiler table because a RegisterExeAddr row
-// existed for this test alone (ENDGAME B.3.9 EXA deleted it).
+// `expected` is the class's own record (`X::GetTypeInfo()`): the test asks "did the
+// factory build THIS class", and the built object's slot 2 (`Type()`) answers with its
+// class's type id. Factory::Startup has written the ids by now; a record still holding
+// the 0xFFFFFFFF sentinel fails the test instead of matching every unstarted class. (It
+// compared the vptr with the class's compiler vtable until 2026-10-26, and before
+// ENDGAME B.3.9 EXA the retail table read back through the address registry.)
 static bool RunFactorySelfTest(const char* typeName,
-                               const void* expectedVtable,
+                               const ::Object::BaseTypeInfo& expected,
                                size_t expectedSize,
                                const FieldCheck* fields, size_t fieldCount) {
     printf("\n[SelfTest %s] start\n", typeName);
@@ -370,14 +352,15 @@ static bool RunFactorySelfTest(const char* typeName,
     }
     printf("[SelfTest %s]   factory returned %p\n", typeName, (void*)obj);
 
-    // Validate vtable
-    void* actualVt = *(void**)obj;   // the object's vtable word (an identity check)  // CAST-OK: crash_walk
-    if (actualVt != expectedVtable) {
-        printf("[SelfTest %s] FAIL: vtable %p != expected %p (the class's compiler table)\n",
-               typeName, actualVt, expectedVtable);
+    // Validate the class
+    const uint32_t actualType = obj->Type();
+    if (expected.typeId == 0xFFFFFFFFu || actualType != expected.typeId) {
+        printf("[SelfTest %s] FAIL: type id 0x%08x != expected 0x%08x (the class's record)\n",
+               typeName, actualType, expected.typeId);
+        delete obj;
         return false;
     }
-    printf("[SelfTest %s]   vtable OK (%p)\n", typeName, actualVt);
+    printf("[SelfTest %s]   type id OK (0x%08x)\n", typeName, actualType);
 
     // Validate field defaults
     bool allOk = true;
@@ -399,13 +382,14 @@ static bool RunFactorySelfTest(const char* typeName,
             allOk = false;
         }
     }
+    // The object goes back through its virtual dtor and the root operator delete, as every
+    // factory-made object does (review 2026-11-03, F-010: LSan saw the 0x80-byte StatGoal
+    // leaked here). A freshly constructed StatGoal owns nothing else.
+    delete obj;
     if (!allOk) return false;
 
     printf("[SelfTest %s] PASS (sizeof=%zu, %zu fields verified)\n",
            typeName, expectedSize, fieldCount);
-    // Object intentionally leaked — one-shot startup test, OS reclaims at exit.
-    // Calling the dtor would require the full Goal::~Goal/String chain to be
-    // valid, which is out of scope for the factory test.
     return true;
 }
 
@@ -416,9 +400,8 @@ static bool RunFactorySelfTest(const char* typeName,
 //   - Device::_singleton[+0x100]:    active DeviceData pointer (read by ImageBuffer::PlatformConstruct)
 //   - Device plugin slots (HMODULEs) at +0xb0, +0xc8, +0xe0
 //
-// The active DeviceData's vtable will reveal the actual renderer in use:
-// pointers in VideoDX11-x64.dll vs. VideoDX9-x64.dll. This pins down the
-// "DX9 or DX11" question that drives the +0x267E crash.
+// The active DeviceData's vtable names the module the renderer lives in;
+// it must be this exe (OpenBA.exe, or OpenBA on POSIX).
 // ============================================================
 static void DumpVideoState() {
     ::Video::Device* device = ::Video::Device::_singleton;
@@ -457,7 +440,7 @@ static void DumpVideoState() {
         printf("[VideoProbe]   +0x20 windowH   = %d%s\n", cfgWinH,
                cfgWinH <= 0 ? "   <-- POISONED (AdjustDisplay latched an externally-forced size)" : "");
         printf("[VideoProbe]   +0x40 fullscreen= %d  +0x41 vsync=%d  +0x42 skipShow=%d\n",
-               config->fullscreen, config->vsync, config->field42);
+               config->fullscreen, config->vsync, config->hideWindow);
     }
 
     printf("[VideoProbe] Device::_singleton        = %p\n", (void*)device);
@@ -491,14 +474,6 @@ static void DumpVideoState() {
                 printf("[VideoProbe]   active vtable lives in: %s\n", nm);
 
                 // The active vtable must be one of ours, i.e. in this exe.
-                //
-                // The failure this catches: if Video::Device cannot bring up the
-                // configured interface it falls back to interface 0 and loads
-                // VideoDX9-x64.dll, and the game then renders correctly on a
-                // completely original DX9 plugin. Verified 2026-07-24; the only
-                // sign in a 10k-line log was one "seam not installed" line,
-                // which is not enough to stop someone A/B-ing our port against
-                // a run that never used it.
                 const char* expected = "OpenBA.exe";
                 if (rtcrt::StrICmp(nm, expected) != 0) {
                     fprintf(stderr,
@@ -539,7 +514,7 @@ static void DumpVideoState() {
 }
 
 // Called from game_main.cpp after Engine::Startup completes (so that the
-// MemoryAllocator singleton is populated). Linked via the extern decl below.
+// MemoryAllocator singleton is populated). Linked via the extern decl in game_main.cpp.
 extern "C" void RunStartupSelfTests() {
     printf("\n[Standalone] === Running factory self-tests ===\n");
 
@@ -554,7 +529,7 @@ extern "C" void RunStartupSelfTests() {
         { 0x78, 0x20, 4, "statFlags" },
         { 0x7c, 1,    4, "statSubType" },
     };
-    RunFactorySelfTest("StatGoal", StatGoal::Vtable(), 0x80,
+    RunFactorySelfTest("StatGoal", StatGoal::GetTypeInfo(), 0x80,
                        statGoalFields, sizeof(statGoalFields)/sizeof(*statGoalFields));
 
     DumpVideoState();
@@ -577,70 +552,11 @@ extern "C" void RunStartupSelfTests() {
 // firing AND whether SetFullscreenState(TRUE) succeeds on refocus.
 // ============================================================
 
-// The swap-chain probes call IDXGISwapChain by name (dxgi.h): GetFullscreenState is
-// vtable +0x58, GetDesc +0x60. DXGI_SWAP_CHAIN_DESC is 72 bytes (OutputWindow at 48,
-// Windowed at 56), the layout the probes' former local copy asserted.
-#if defined(_WIN32)
-static_assert(sizeof(DXGI_SWAP_CHAIN_DESC) == 72,
-              "DXGI_SWAP_CHAIN_DESC layout mismatch (expected 72 bytes)");
-static_assert(offsetof(DXGI_SWAP_CHAIN_DESC, OutputWindow) == 48,
-              "OutputWindow offset mismatch");
-static_assert(offsetof(DXGI_SWAP_CHAIN_DESC, Windowed) == 56,
-              "Windowed offset mismatch");
-#endif
-
+// The probe bodies live with the backend that owns the swap chain
+// (src/render/dx11/swap_probe_dx11.cpp; the Vulkan and Metal backends print one
+// "not probed" line): src/render/common/render_backend.h.
 static void DumpSwapChainState(const char* tag) {
-#if defined(_WIN32)
-    if (!::Video::Device::_singleton) {
-        printf("[SwapProbe %s] device singleton not populated\n", tag);
-        return;
-    }
-    ::Video::Device* device = ::Video::Device::_singleton;
-    ::Video::DeviceData* activeDD = device->deviceData;   // +0x100
-    if (!activeDD) {
-        printf("[SwapProbe %s] activeDeviceData NULL (Device+0x100)\n", tag);
-        return;
-    }
-    // B5 DEV-A (B5_RULES D7): the swap chain is a field of the DX11 DeviceData
-    // subclass (+0x18), not of Video::DeviceData; dx11 hands it out by name.
-    IDXGISwapChain* swapChain = VideoDX11::Dx11SwapChain();
-    if (!swapChain) {
-        printf("[SwapProbe %s] swapChain NULL (activeDD+0x18)\n", tag);
-        return;
-    }
-    [[maybe_unused]] void* vt = *reinterpret_cast<void**>(swapChain);   // the vtable word, logged only  // CAST-OK: crash_walk
-
-    BOOL fullscreen = -1;
-    IDXGIOutput* output = nullptr;
-    long hr1 = swapChain->GetFullscreenState(&fullscreen, &output);   // vtable +0x58
-
-    DXGI_SWAP_CHAIN_DESC desc{};
-    long hr2 = swapChain->GetDesc(&desc);                              // vtable +0x60
-
-    HWND hwnd = desc.OutputWindow;
-    RECT cr{}, wr{};
-    if (hwnd) { GetClientRect(hwnd, &cr); GetWindowRect(hwnd, &wr); }
-    BOOL visible = hwnd ? IsWindowVisible(hwnd) : FALSE;
-    BOOL minimized = hwnd ? IsIconic(hwnd) : FALSE;
-
-    printf("[SwapProbe %s] sc=%p vt=%p\n", tag, swapChain, vt);
-    printf("[SwapProbe %s]   GetFullscreenState hr=0x%08lX fs=%d output=%p\n",
-           tag, hr1, fullscreen, output);
-    printf("[SwapProbe %s]   GetDesc hr=0x%08lX Windowed=%d %ux%u fmt=%u "
-           "BufferCount=%u SwapEffect=%u Flags=0x%X\n",
-           tag, hr2, desc.Windowed, desc.BufferDesc.Width, desc.BufferDesc.Height,
-           desc.BufferDesc.Format, desc.BufferCount, desc.SwapEffect, desc.Flags);
-    printf("[SwapProbe %s]   hwnd=%p visible=%d iconic=%d "
-           "client=%ldx%ld window=%ld,%ld %ldx%ld\n",
-           tag, (void*)hwnd, visible, minimized,
-           cr.right - cr.left, cr.bottom - cr.top,
-           wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
-    fflush(stdout);
-#else
-    // POSIX (Phase D.4 LINUX-1): the probe reads the swap chain through DXGI and the window
-    // through Win32; it stays Windows-only (plans/RENDER.md C.5: a diagnostic).
-    printf("[SwapProbe %s] not probed on this platform (Windows-only diagnostic)\n", tag);
-#endif
+    Render::DumpSwapChainState(tag);
 }
 
 // ============================================================
@@ -682,23 +598,14 @@ static const char* WMNameForFocus(uint32_t m) {
 static bool g_bootedExclusiveFullscreen = false;
 
 static void CaptureBootFullscreenMode() {
-#if defined(_WIN32)
-    if (!::Video::Device::_singleton) return;
-    ::Video::Device* device = ::Video::Device::_singleton;
-    ::Video::DeviceData* activeDD = device->deviceData;   // +0x100
-    if (!activeDD) return;
-    // B5 DEV-A (B5_RULES D7): the DX11 DeviceData's swap chain (+0x18), by name.
-    IDXGISwapChain* swapChain = VideoDX11::Dx11SwapChain();
-    if (!swapChain) return;
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (swapChain->GetDesc(&desc) == 0) {                              // vtable +0x60
-
-        g_bootedExclusiveFullscreen = (desc.Windowed == 0);
+    // DX11 reads its swap chain's Windowed flag; the other backends answer false
+    // (no DXGI exclusive fullscreen under SDL's Vulkan / Metal surfaces).
+    g_bootedExclusiveFullscreen = Render::BootedExclusiveFullscreen();
+    if (::Video::Device::_singleton && ::Video::Device::_singleton->deviceData) {
         printf("[Standalone] Boot mode: %s\n",
                g_bootedExclusiveFullscreen ? "DXGI EXCLUSIVE FULLSCREEN"
                                            : "borderless/windowed");
     }
-#endif  // POSIX: the flag stays false (no DXGI exclusive fullscreen under dxvk-native's WSI)
 }
 
 // Recovery for the DXGI-exclusive-fullscreen focus-loss bug: on refocus
@@ -740,13 +647,21 @@ static void WndMsgObserver([[maybe_unused]] void* hwnd, uint32_t message, uint64
     // then in VideoWindowWidth/Height. Decode them so a collapse to a minimum-size
     // window is attributable to the message that caused it. (The WM_WINDOWPOSCHANGING
     // decode went with the WH_CALLWNDPROC hook: no SDL event carries it.)
-    if (message == 0x0005 /*WM_SIZE*/) {
+    if (message == Platform::Window::kMsgSize) {
         printf("[WndMsg] WM_SIZE               hwnd=%p type=%llu %ux%u\n",
                hwnd, (unsigned long long)wParam,
                (unsigned)(lParam & 0xFFFF),
                (unsigned)((lParam >> 16) & 0xFFFF));
         fflush(stdout);
     }
+    // EXT SEAM (NOT RETAIL, review S-002 / S-010): ext.render_pipe joins its render thread before
+    // a WM_ACTIVATE reaches the reset below and the engine's DeviceData_OnActivate, which rebuild
+    // the swap chain and reset the Video::Context an overlapped emit may be drawing with. The pump
+    // runs inside the steps, which an emit may run beside. Null while the extension is off.
+    ::Engine::MainLoop* const loop = ::Engine::MainLoop::_singleton;
+    if (message == Platform::Window::kMsgActivate && ::Engine::MainLoop::_extFrame != nullptr &&
+        loop != nullptr)
+        ::Engine::MainLoop::_extFrame(*loop, ::Engine::MainLoop::kExtBeforeActivate, 0.0f, 0.0f);
     if (const char* name = WMNameForFocus(message)) {
         printf("[WndMsg] %-20s hwnd=%p w=%llx l=%llx\n",
                name, hwnd,
@@ -759,7 +674,7 @@ static void WndMsgObserver([[maybe_unused]] void* hwnd, uint32_t message, uint64
         // frame rather than waiting until WM_SETFOCUS. Our Reset clears
         // Video::Context's cached state, which the engine does not touch, so by
         // the next frame both sides are fresh.
-        if (message == 0x0006 /*WM_ACTIVATE*/ && (wParam & 0xFFFF) != 0) {
+        if (message == Platform::Window::kMsgActivate && (wParam & 0xFFFF) != 0) {
             ForceVideoContextReset("WM_ACTIVATE(refocus)");
         }
         fflush(stdout);
@@ -801,6 +716,50 @@ static void InstallWndMsgHook() {
 }
 
 // ============================================================
+// The game-data check (NOT RETAIL, issue #72; src/app/game_data_check.h)
+// ============================================================
+// True when the boot must stop: the WinData folder SetupDirectories will name is missing, empty
+// of packages or without data0.pkg. The boot state then reads NO_GAME_DATA (written at once, and
+// again by Platform::App::Shutdown's BootState::Stop), one box names the folder and what to copy
+// there, and the caller exits with GameData::kExitNoGameData. An unattended run
+// (Opt().unattendedBoot) gets no box: nobody would click it. Runs before Init(), so before the
+// crash handler, the watchdog and everything the loader needs.
+static bool StopForMissingGameData(const char* cmdLine) {
+    const GameData::ProbeResult r = GameData::Probe(cmdLine);
+    if (r.skipped) {
+        fprintf(stderr, "[GameData] not checked: the command line or cmd.txt moves the packages "
+                        "(default folder %s)\n", r.folder.c_str());
+        return false;
+    }
+    if (r.verdict == GameData::Verdict::Present) {
+        fprintf(stderr, "[GameData] present: %s\n", r.folder.c_str());
+        return false;
+    }
+    const std::string detail = std::string(GameData::VerdictName(r.verdict)) + " " + r.folder;
+    fprintf(stderr, "[BootState] NO_GAME_DATA %s (exit code %d)\n", detail.c_str(),
+            GameData::kExitNoGameData);
+    BootState::SetExitState(BootState::BootStateName(BootState::BootStateId::NoGameData), detail.c_str());
+    if (!Opt().unattendedBoot) {
+        const std::string text = GameData::MessageText(r, Platform::App::MissingGameDataHelp());
+        // The label is padded: SDL's Android box sizes the button to its text, and a bare "OK" is a
+        // small target on a phone. Windows' buttons have a minimum width the padding stays inside.
+        SDL_MessageBoxButtonData ok{};
+        ok.flags = SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+        ok.buttonID = 0;
+        ok.text = "        OK        ";
+        SDL_MessageBoxData box{};
+        box.flags = SDL_MESSAGEBOX_ERROR;
+        box.title = "Banished game data not found";
+        box.message = text.c_str();
+        box.numbuttons = 1;
+        box.buttons = &ok;
+        int pressed = 0;
+        SDL_ShowMessageBox(&box, &pressed);
+    }
+    return true;
+}
+
+// ============================================================
 // Initialization sequence
 // ============================================================
 static bool Init() {
@@ -813,9 +772,9 @@ static bool Init() {
     Sampler_Init();   // BANISHED_SAMPLE=<hz>: sim-thread sampling profiler
 
     // 1a. Open the dedicated crash log NOW (before any pure-virtual /
-    //     terminate handler can be hit). Re-opens are no-ops because
-    //     CREATE_ALWAYS truncates and CrashHandler_OpenLog is also called below
-    //     for normal flow — explicit early call here so the pure-virtual
+    //     terminate handler can be hit). WinMain / main already called
+    //     CrashHandler_OpenLog before Init(), and a re-open is a no-op (OpenCrashLog
+    //     returns when the log is open) — explicit call here so the pure-virtual
     //     override has somewhere to write if it fires during init.
     CrashHandler_OpenLog();
 
@@ -829,6 +788,9 @@ static bool Init() {
     //     engine reads comes from settings.cfg via Persistence::ReadSettings and
     //     Video::Configuration::Startup.
     DumpVideoSettings("AT-BOOT");
+    // EXT SEAM (NOT RETAIL, src/ext/render_backend/render_backend.h): a fresh install of the dual exe
+    // (no settings.cfg, nothing to import) starts on Vulkan (maintainer ruling 2026-11-08). No-op otherwise.
+    Ext::RenderBackend::SeedFreshInstall();
     HarnessGuardUnattendedBoot();
     // Start publishing boot state BEFORE Engine::Startup: a modal dialog inside Startup
     // (an error box; the launcher dialog itself is gone since SETTINGS E.5) keeps the
@@ -866,7 +828,7 @@ static bool Init() {
     StallDebug::Mark("dx11 plugin");
 
     // 4a. Optional heap-overflow detector (BANISHED_REDZONE env var). Wraps
-    //     fn_MemAlloc/fn_MemFreeStatic with tail-canary redzones so an OOB
+    //     RtAllocInstrument_MemAlloc / _MemFree with tail-canary redzones so an OOB
     //     write in the menu/geometry deserialize is caught at the source via
     //     RedzoneAlloc_ValidateAll() checkpoints, instead of crashing later in
     //     the allocator free-list. No-op unless the env var is set.
@@ -882,7 +844,7 @@ static bool Init() {
     // 4d. THE MENU CRASH FIX (session 5) used to install here as a pair of DLL
     //     byte patches. It now lives in the ported bodies themselves: the
     //     recursive CS is src/app/res_load_lock.cpp, taken by
-    //     ExternalFactory::FindOrLoad and External::Load directly. See the
+    //     RtObject_ExternalFactory_ExpandRelativePath (src/engine/io/external_path.cpp). See the
     //     banner in src/app/res_load_lock.h for why an install site was the
     //     wrong home for it.
     StallDebug::Mark("redzone/alloc-lock/diagnostic installers");
@@ -899,9 +861,9 @@ static bool Init() {
     //    VideoSettings is false, which a clean Engine::Shutdown now stores —
     //    see HarnessGuardUnattendedBoot for the whole mechanism.
 
-    // 8. Install thread-local CALLWNDPROC hook so we can see WM_ACTIVATE /
-    //    WM_KILLFOCUS / WM_SETFOCUS messages reaching the engine WindowProc.
-    //    Diagnoses fullscreen focus-loss black-screen issue.
+    // 8. Install the window-message observer (Platform::Window::SetMessageObserver)
+    //    so we can see WM_ACTIVATE / WM_KILLFOCUS / WM_SETFOCUS messages reaching
+    //    the engine WindowProc. Diagnoses fullscreen focus-loss black-screen issue.
     InstallWndMsgHook();
 
     // 9. Latch the BANISHED_AUTOSTART env var. When set, the menu update loop
@@ -946,8 +908,7 @@ static void PrintExitSummaries() {
     // Wave 23 lane GFXBODY: attendance for the four FrameCopyImageBuffer bodies
     // and AnimationManager::Update. Always on and unconditional, because the
     // number this lane needs is the ZERO — a run that never entered a ported
-    // body must SAY so rather than stay silent
-    // (reference_uncalled_port_is_not_verified.md). `Generate` reports its BLIT
+    // body must SAY so rather than stay silent. `Generate` reports its BLIT
     // count separately from its entry count: its whole body sits behind one
     // equality test, so an entry count cannot tell you the copy happened.
     { extern void RtGraphicsWave23GfxbodySummary(); RtGraphicsWave23GfxbodySummary(); }
@@ -958,7 +919,7 @@ static void PrintExitSummaries() {
     // and must be printed rather than inferred from silence.
     { extern void RtGraphicsWave27GfxpartSummary(); RtGraphicsWave27GfxpartSummary(); }
     // Wave 28 lane PARTSYS. UNCONDITIONAL, so the expected zeros are PRINTED
-    // rather than inferred from silence (reference_uncalled_port_is_not_verified.md).
+    // rather than inferred from silence.
     { extern void RtGraphicsWave28PartsysSummary(); RtGraphicsWave28PartsysSummary(); }
     // WAVE 29 LANE VERIFY — defect #7 from the Wave 28 ledger, FIXED HERE.
     //
@@ -971,7 +932,7 @@ static void PrintExitSummaries() {
     //
     // A zero from an unreached printf and a zero from an unentered body are the
     // same character in a log. That is the defect: the instrument could not
-    // express the difference (reference_diagnostic_field_cannot_express_the_answer.md).
+    // express the difference.
     // Reachability of every *Summary/*Report/*Census in the tree is now a screen
     // of its own, recorded in docs/history/runtime_port/WAVE29_LANE_VERIFY.md §2.
     { extern void RtGraphicsWave24GfxmatSummary();  RtGraphicsWave24GfxmatSummary(); }
@@ -982,7 +943,7 @@ static void PrintExitSummaries() {
     // makes a zero mean "never printed" rather than "never called" and made a
     // lane unable to read its own BRANCH counters at all. This lane's doc
     // reports that these lines were SEEN TO PRINT before any zero in them was
-    // believed (reference_uncalled_port_is_not_verified.md).
+    // believed.
     { extern void RtGraphicsWave29GfxbodySummary(); RtGraphicsWave29GfxbodySummary(); }
     // Wave 11 follow-up 3 lane AVL: ExternalFactory::SerializeReferenceTable's
     // attendance counters and its MUTATION A post-condition. Printed here, from
@@ -1011,16 +972,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int) {
         const int updateExit = AutoUpdate::AtLaunch(0, nullptr);
         if (updateExit >= 0) return updateExit;
     }
-    // NOT RETAIL (ext.crash_reports): a crashed run's logs are kept before they are reopened.
+    // The working directory the logs below are opened in (platform_app.h: Android moves to its
+    // data folder; every other platform runs where it was launched).
+    Platform::App::EnterRunDirectory();
+    // NOT RETAIL (ext.crash_reports): a crashed run's logs are kept before they are reopened (in the
+    // run directory, so after EnterRunDirectory).
     CrashReport::KeepLastCrash();
-    freopen("standalone_debug.log", "w", stdout);
-    freopen("standalone_error.log", "w", stderr);
+    // Review F-135: a log that cannot be opened (an unwritable run directory) leaves its stream
+    // as it was instead of closed (log_redirect.h).
+    const bool debugLog = RedirectLogStream("standalone_debug.log", "w", stdout);
+    const bool errorLog = RedirectLogStream("standalone_error.log", "w", stderr);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    if (!debugLog || !errorLog)
+        fprintf(stderr, "[Log] cannot open %s in the run directory\n",
+                !debugLog ? "standalone_debug.log" : "standalone_error.log");
     LoadTime::Stamp("main");   // NOT RETAIL: print-only (the logs are open)
 
     // ENDGAME C.3: the ONE read of the environment. Every BANISHED_* flag lands
-    // in the Options struct here and nothing else in standalone/ calls getenv.
+    // in the Options struct here and nothing else in the tree calls getenv.
     // It also expands BANISHED_STRESS=1 into its bundle (autostart, medium map,
     // uncapped, pinned camera, demo buildings, in-game quit), which is why it
     // must come before every other reader — HarnessGuardUnattendedBoot below
@@ -1130,6 +1100,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int) {
     SDL_SetEventEnabled(SDL_EVENT_DROP_TEXT, false);
     Platform::App::PostSdlInit();
 
+    if (StopForMissingGameData(lpCmdLine ? lpCmdLine : "")) {
+        Platform::App::Shutdown();
+        SDL_Quit();
+        SDL_UnregisterApp();
+        return GameData::kExitNoGameData;
+    }
+
     if (!Init()) {
         // Phase D.4 SDL W6: was MessageBoxA(nullptr, ..., MB_OK | MB_ICONERROR).
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Banished Standalone - Init Failed",
@@ -1160,8 +1137,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int) {
 // ============================================================
 // Entry point, POSIX (Phase D.4 LINUX-1): WinMain's sequence for a process that has no
 // HINSTANCE, no command line string and no console to lose. What it keeps, in WinMain's
-// order: the two log files in the working directory (unbuffered), the crash log opened
-// first, the ONE read of the environment (OptionsInit), the stress / stall / RenderDoc
+// order: the two log files in the working directory (unbuffered), the ONE read of the
+// environment (OptionsInit), Cpu::Boot, the crash log, the stress / stall / RenderDoc
 // set-up, SDL_SetMainReady + SDL's video subsystem with the same hints, Init(), GameMain,
 // the exit summaries, SDL_Quit.
 //
@@ -1175,19 +1152,34 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int) {
 // the program name as one string; argv[1..] joined by single spaces is the same string for
 // any argument without embedded spaces. The platform handle is null: Engine::Engine stores
 // it for Application::PlatformStartup, whose window is SDL's (Phase D.4 SDL W3).
+//
+// Android (P12): libmain.so is built with hidden visibility (CMakeLists.txt), so `main`, the one
+// symbol SDL's activity looks up by name (SDL_android.c nativeRunMain: dlsym), is exported here.
 // ============================================================
+#if defined(__ANDROID__)
+__attribute__((visibility("default")))
+#endif
 int main(int argc, char** argv) {
     // NOT RETAIL (ext.auto_update): as in WinMain, first.
     {
         const int updateExit = AutoUpdate::AtLaunch(argc, argv);
         if (updateExit >= 0) return updateExit;
     }
-    // NOT RETAIL (ext.crash_reports): a crashed run's logs are kept before they are reopened.
+    // The working directory the logs below are opened in (platform_app.h: Android moves to its
+    // data folder; every other platform runs where it was launched).
+    Platform::App::EnterRunDirectory();
+    // NOT RETAIL (ext.crash_reports): a crashed run's logs are kept before they are reopened (in the
+    // run directory, so after EnterRunDirectory).
     CrashReport::KeepLastCrash();
-    freopen("standalone_debug.log", "w", stdout);
-    freopen("standalone_error.log", "w", stderr);
+    // Review F-135: a log that cannot be opened (an unwritable run directory) leaves its stream
+    // as it was instead of closed (log_redirect.h).
+    const bool debugLog = RedirectLogStream("standalone_debug.log", "w", stdout);
+    const bool errorLog = RedirectLogStream("standalone_error.log", "w", stderr);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    if (!debugLog || !errorLog)
+        fprintf(stderr, "[Log] cannot open %s in the run directory\n",
+                !debugLog ? "standalone_debug.log" : "standalone_error.log");
     LoadTime::Stamp("main");   // NOT RETAIL: print-only (the logs are open)
 
     // The one environment read, then the user-dir override, before Cpu::Boot reads
@@ -1228,6 +1220,18 @@ int main(int argc, char** argv) {
     SDL_SetEventEnabled(SDL_EVENT_DROP_TEXT, false);
     Platform::App::PostSdlInit();
 
+    std::string cmdLine;
+    for (int i = 1; i < argc; ++i) {
+        if (i > 1) cmdLine += ' ';
+        cmdLine += argv[i];
+    }
+
+    if (StopForMissingGameData(cmdLine.c_str())) {
+        Platform::App::Shutdown();
+        SDL_Quit();
+        return GameData::kExitNoGameData;
+    }
+
     if (!Init()) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Banished Standalone - Init Failed",
             "Failed to initialize. Check standalone_debug.log for details.", nullptr);
@@ -1237,12 +1241,6 @@ int main(int argc, char** argv) {
     }
 
     printf("\n[Standalone] === INIT SUCCESS ===\n");
-
-    std::string cmdLine;
-    for (int i = 1; i < argc; ++i) {
-        if (i > 1) cmdLine += ' ';
-        cmdLine += argv[i];
-    }
 
     printf("\n[Standalone] === ENTERING GameMain ===\n");
     int rc = Game::RunGameMain(nullptr, cmdLine.c_str());

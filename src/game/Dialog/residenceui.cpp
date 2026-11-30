@@ -1,4 +1,4 @@
-// engine/src/ui/residenceui.cpp
+// src/game/Dialog/residenceui.cpp
 // Clean reimplementation of ResidenceUI game logic.
 //
 // ResidenceUI (0x40 bytes) — residence info panel.
@@ -40,7 +40,7 @@
 #include "Component/StorageComponent.h"     // fix.residence_goto faithful arm (finder 0x140006270)
 #include "ext/registry.h"                   // Ext::Fix().residence_goto
 #include "Entity/ComponentEntity.h"   // X::TypeId() (B.3.8 callers)
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"
 #include "Game/exe_constants.h"   // B3R: kRdata_*
 #include "Dialog/ResidenceUI.h"
 #include "Game/Profession.h"
@@ -51,11 +51,8 @@
 #include "Component/AttendanceComponent.h"   // B4 S4 RT2: InternalPtr<AttendanceComponent>::Get() needs the class complete
 #include "Game/PlayerToolManager.h"   // CenterOnEntity 0x140103040 (row 452)
 
-// ResidenceUI::Slot7 is the per-frame roster refresh (driven via the +0x40 W_OnUpdate
-// hack in standalone). Its _DEBUG bring-up logs used to fflush an unbuffered log once
-// per resident EVERY frame — the dominant cost that tanked the framerate once a second
-// entity panel could stay pinned open. Gate them behind BANISHED_DIALOG_TRACE (cached
-// once). Kept inside _DEBUG so release builds are unchanged.
+// ResidenceUI::Slot7 is the per-frame roster refresh: the framework's layout pass runs it
+// once a frame (DialogInstance::ComputeLayout 0x180113d90 -> OnUpdateLayout 0x1801153a0).
 #ifdef _DEBUG
 #endif
 
@@ -98,7 +95,7 @@ static bool DataSourceAlive(ResidenceUI* self) {
     // Marked-for-removal (entity+0x40 bit 0x400): the entity survives until the
     // EntityList drain, but its components/roster may already be torn down —
     // reading them crashed live 2026-07-20 (garbage into IsDerivedFrom).
-    if ((static_cast<ComponentEntity*>(e)->_entityFlags >> 10) & 1)
+    if (static_cast<ComponentEntity*>(e)->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))
         return false;
     return true;
 }
@@ -119,7 +116,6 @@ static bool DataSourceAlive(ResidenceUI* self) {
 
 // [4] 0x1400b5850
 void ResidenceUI::OnCreated() {
-    if (!residenceui_sa::Ready()) return;
     UI::Element* dialogElem = _container;
 
     // Try "residenceTable" first, fall back to "residenceLongTable"
@@ -183,24 +179,16 @@ void ResidenceUI::OnCreated() {
 }
 
 // ============================================================
-// ResidenceUI::Slot9 (vtable +0x48) — Button dispatch
-// ============================================================
-// Handles resident row button clicks. Each row has element ID = 300 + index.
-// Clicking navigates camera to that resident citizen.
-//
-// Original: 0x1400B5820.
-
-// ============================================================
 // ResidenceUI::Slot7 (vtable +0x38) — Update resident display
 // ============================================================
-// Iterates storage component rooms to display resident info per row.
+// Iterates the ResidenceComponent's families to display resident info per row.
 // For each occupied slot: show gender icons, set name/age/profession text.
 // For unused rows beyond active count: hide and clear.
 //
-// Storage layout: +0x50 = room array ptr (0x10-byte entries: ptr, count),
-//                 +0x58 = room count.
+// ResidenceComponent layout: +0x50 = family array ptr (0x10-byte entries: ptr, count),
+//                            +0x58 = family count.
 // Each resident ptr -> citizen entity with name at +0x28, gender at +0x38,
-// age at +0x3c, profession at +0x1f0, description at +0x288, death at +0x208.
+// age at +0x3c, profession at +0x1f0, description at +0x288, school at +0x208.
 //
 // Original: 0x1400B51F0.
 
@@ -302,9 +290,9 @@ void ResidenceUI::OnUpdateLayout() {
                     UI::Element* imageFemale = row.imageFemale;
                     if (imageFemale) {
                         if (isMale) {
-                            imageFemale->SetFlagsOnOff(1, 0);
+                            imageFemale->SetFlagsOnOff(UI::kElementFlagHidden, 0);
                         } else {
-                            imageFemale->SetFlagsOnOff(0, 1);
+                            imageFemale->SetFlagsOnOff(0, UI::kElementFlagHidden);
                         }
                     }
                     UI::Element* imageMale = row.imageMale;
@@ -321,15 +309,15 @@ void ResidenceUI::OnUpdateLayout() {
 
                     // Set age text: (int)(age * 5.0f) formatted as "%i"
                     int ageYears = (int)(citizen->age * ageMul);
-                    System::String ageStr = System::String::Format("%i", (uint64_t)(uint32_t)ageYears);
+                    System::String ageStr = System::String::Format("%i", (int)(uint32_t)ageYears);
                     UI::TextElement* textAge = row.textAge;
                     if (textAge) textAge->SetParameter(0, ageStr);
 
                     // Determine profession text. Faithful to retail 0x1400B51F0:
-                    //   if (age < desc.childThreshold(+0x44) || job(+0x208) != 0):
-                    //       job == 0 -> ProfessionList+0x40 (child/student label)
-                    //       job != 0 -> ProfessionList+0x48 (employed label)
-                    //   else (adult, no job) -> the citizen's own profession (+0x1f0)
+                    //   if (age < desc.adultAge(+0x44) || school(+0x208) != 0):
+                    //       school == 0 -> ProfessionList+0x40 (child label)
+                    //       school != 0 -> ProfessionList+0x48 (student label)
+                    //   else (adult, not at school) -> the citizen's own profession (+0x1f0)
                     // (The prior port had these branches scrambled and read +0x208 as a
                     //  "dead" flag; corrected here.) Every deref is range-guarded so a
                     // standalone citizen with a garbage description cache can't fault.
@@ -349,13 +337,13 @@ void ResidenceUI::OnUpdateLayout() {
                                           ? static_cast<const CitizenDescription*>(descPtr)->adultAge : 1e30f;
 
                     // UI::String ctor needs 3 args: (retbuf, externalPtr at +0x20,
-                    // stringName at +0x30). fn_UIString_Ctor passes all three; the
-                    // Ghidra decompile drops R8 (the +0x30 name) on the call.
+                    // stringName at +0x30); the Ghidra decompile drops R8 (the +0x30
+                    // name) on the call.
                     UI::String uiStr;
                     bool builtProf = false;
                     if (age < oldAgeThreshold || jobEntity != nullptr) {
-                        // Child (no job) -> ProfessionList::childProfession (+0x40);
-                        // employed -> ProfessionList::studentProfession (+0x48).
+                        // Child (not at school) -> ProfessionList::childProfession (+0x40);
+                        // at school -> ProfessionList::studentProfession (+0x48).
                         GameUpdateLoop* world = GameUpdateLoop::_singleton;
                         ProfessionList* profList = world ? world->m_professionList : nullptr;
                         if (RUI_OkPtr(profList)) {
@@ -398,9 +386,9 @@ void ResidenceUI::OnUpdateLayout() {
 
             // Hide both gender icons
             UI::Element* imageMale = row.imageMale;
-            if (imageMale) imageMale->SetFlagsOnOff(1, 0);
+            if (imageMale) imageMale->SetFlagsOnOff(UI::kElementFlagHidden, 0);
             UI::Element* imageFemale = row.imageFemale;
-            if (imageFemale) imageFemale->SetFlagsOnOff(1, 0);
+            if (imageFemale) imageFemale->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 
             // Clear name text
             {
@@ -502,12 +490,12 @@ void ResidenceUI::GoToCitizen(int citizenIndex) {
 }
 
 // [9] 0x1400b5820
-void ResidenceUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg, int32_t id,
+void ResidenceUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId msg, int32_t id,
                                  int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     (void)element;
     if (!residenceui_sa::Ready() || !residenceui_sa::DataSourceAlive(this)) return;
 
-    if (msg != 0x12) return;
+    if (msg != UI::EventId::Activated) return;
 
     int count = rows._size;
     if (id >= 300 && id < 300 + count) {
@@ -531,26 +519,15 @@ void ResidenceUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, int3
 //   +0x00 (idx0) ScalarDtor (0x140020fc0)  +0x10 (idx2) GetTypeId (0x140020f40)
 //   +0x20 (idx4) Slot4  (0x1400b5850) — build+cache the per-row element array (+0x30/+0x38)
 //   +0x38 (idx7) Slot7  (0x1400b51f0) — populate rows from the ResidenceComponent roster
-//   +0x40 (idx8)        (0x14003a96c)  — base DialogController::OnUpdate (per-frame). We
-//               drive the refresh here: build once (until +0x38 row count is set), then
-//               re-populate every frame so the roster stays live as residents change.
+//   +0x40 (idx8)        (0x14003a96c)  — base DialogController::OnUpdate, inherited (a RET).
+//               The rows are built once by Slot4 at creation and re-populated every frame
+//               by Slot7, which the framework's layout pass runs.
 //   +0x48 (idx9) Slot9  (0x1400b5820) — resident-row click dispatch (id 300+index)
 
 
 // ~ResidenceUI (0x140020fc0): the row array at +0x30 is freed by `rows`' own
 // dtor (MemFree + zero data / count / capacity, as the tree's teardown did);
 // the compiler then chains ~DialogController -> ~Internal.
-
-
-
-// [8] STANDALONE DEVIATION (retail inherits the base slot) — the tree's wiring, kept.
-void ResidenceUI::OnUpdate(const System::Time& /*time*/) {
-    if (!residenceui_sa::Ready() || !residenceui_sa::DataSourceAlive(this)) return;
-    if (rows._size == 0) {
-        ResidenceUI::OnCreated();
-    }
-    ResidenceUI::OnUpdateLayout();
-}
 
 
 // create 0x140020f60: MemAlloc(0x40, 8), then the ctor (DialogController ->

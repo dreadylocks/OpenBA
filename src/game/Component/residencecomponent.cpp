@@ -29,7 +29,7 @@
 #include "Component/ModelComponent.h"
 #include "Component/AmbientEmitterComponent.h"   // what Entity::FindAudioComponent (0x140002280) returns
 #include "Entity/ComponentEntity.h"
-#include "Entity/CitizenBehavior.h"   // CitizenBehavior::field_0x20 (the residence list)
+#include "Entity/CitizenBehavior.h"   // CitizenBehavior::residences (the residence list)
 #include "Component/firecomponent_funcs.h"
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
@@ -39,7 +39,7 @@
 #include "math/Math.h"
 #include "audio/Audio.h"       // ENDGAME B.3.7 callers (K4)
 #include <cstdio>
-#include <cstdlib>   // qsort
+#include "rt_libm.h"   // RtCrt_Qsort_18007f050: the MSVC CRT qsort (the exe's 0x14003ae10)
 #include <new>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "system/Value.h"   // ENDGAME B.3.4b System caller batch
@@ -78,7 +78,7 @@ void ResidenceComponent::EvictAndUnregister() {
     CitizenBehavior* worldMgr = GameUpdateLoop::_singleton->m_citizenList;
 
     // Unregister the entity from the town's residence entity list (+0x20)
-    worldMgr->field_0x20.Remove(entityPtr);   // 0x140002cc0
+    worldMgr->residences.Remove(entityPtr);   // 0x140002cc0
 }
 
 // Resident per-family member-array copy on grow.
@@ -214,12 +214,14 @@ void ResidenceComponent::SerializeFamilies(IO::Serializer& ser, int count, Famil
 //   removes it from this roster — the loop re-reads the count until it is 0.
 // ============================================================
 void ResidenceComponent::EvictResidents() {
-    // Mesh flags 6 and 7 — clear two MeshInstance status/skin flags on the house.
-    // STANDALONE: skipped. In standalone the house's ModelComponent mesh was force-set
-    // to the completed-build variant (starttown.cpp StartTown_SpawnStructures); this
-    // SetMeshFlag op manipulates the same MeshInstance and, with our partial/inert mesh
-    // state, hides the building (it assumes the real game's fully-live mesh pipeline).
-    // The registration below (push into townMgr+0x20) is the part standalone needs.
+    // Clear the "no food" (6) and "no firewood" (7) status icons (review F-178).
+    // 0x140002f90 is FindComponent<StatusIconComponent> and 0x14012c3f0 is
+    // StatusIconComponent::SetFlag, not a mesh op (residence_heattick.cpp). Retail
+    // finds the component twice and derefs it unguarded (0x140129f1a-0x140129f68).
+    StatusIconComponent* icon = _entity->FindComponent<StatusIconComponent>();   // 0x140002f90
+    icon->SetFlag(6, 0);                                                          // 0x14012c3f0
+    icon = _entity->FindComponent<StatusIconComponent>();                         // 0x140002f90
+    icon->SetFlag(7, 0);                                                          // 0x14012c3f0
 
     // Evict each family's residents (+0x50, count +0x58, stride 0x10)
     int slotCount = residentSlots._size;
@@ -263,9 +265,9 @@ inline Audio::Scene* AudioScene() {
 
 // ------------------------------------------------------------
 // qsort comparator — faithful port of CitizenComponent_helper_9e20 (0x140129e20).
-// Elements are raw 8-byte citizen-component pointers. Ranks by "has-guardian"
-// (+0x258 == 0 -> +0x1000) and "is-child/education-state==1" (+0x38 == 1 -> +0x100),
-// preferring guardianed adults toward the front. CheckPtr resolves each lazy ptr on a
+// Elements are raw 8-byte citizen-component pointers. Ranks by "no parent"
+// (+0x258 null -> +0x1000) and gender (+0x38 == 1 -> +0x100); the higher rank
+// sorts toward the front. CheckPtr resolves each lazy ptr on a
 // stack copy before the field reads (exactly as the original does).
 // ------------------------------------------------------------
 int RosterCompare_9e20(const void* pa, const void* pb) {   // LEFT: qsort's comparator signature (int (*)(const void*, const void*)); each points at a CitizenComponent* slot
@@ -306,8 +308,9 @@ uint32_t ResidenceComponent::CountResidents() const {
 //   family     = the household slot
 //   citizenIBP = InternalBasePtr wrapping the citizen component to remove
 // Roster bookkeeping (find + compact + decrement) is the faithful core and runs
-// unconditionally. When the house goes fully empty, the exe tears down the status
-// icon + 3D audio emitter — that whole branch is inert and guarded here.
+// unconditionally. When the house goes fully empty, the exe clears the status
+// icons, refreshes the model and tears down the 3D audio emitter (the icon and the
+// audio scene are null-tested here).
 // ============================================================
 void ResidenceComponent::RemoveResident(int family, Object::InternalPtr<CitizenComponent>* citizenIBP) {
 
@@ -344,7 +347,7 @@ void ResidenceComponent::RemoveResident(int family, Object::InternalPtr<CitizenC
     }
     rec->_size = cnt - 1;   // DEC dword[rec+8] — unconditional, as in the original.
 
-    // --- Inert: house became empty -> clear status icon + tear down audio emitter. ---
+    // --- House became empty -> clear status icon + tear down audio emitter. ---
     if (CountResidents() == 0) {
         // Status-icon toggles (flags 6 and 7 off). The icon may be absent.
         for (int flag = 6; flag <= 7; ++flag) {
@@ -378,18 +381,18 @@ void ResidenceComponent::RemoveResident(int family, Object::InternalPtr<CitizenC
 // ============================================================
 // ResidenceComponent::AddResident (0x14012a710) — ADD a citizen to a family.
 //   family / citizenIBP as above.
-// Material reservation (guarded) + inert audio reposition (guarded) run first; the
-// FAITHFUL CORE is: model refresh when the family was empty (guarded), then
+// The posted-work cancel (guarded) + the audio reposition run first; the
+// FAITHFUL CORE is: model refresh when the family was empty, then
 // grow-array append of the citizen ptr, then qsort the family when it now holds >1.
 // ============================================================
 void ResidenceComponent::AddResident(int family, Object::InternalPtr<CitizenComponent>* citizenIBP) {
-    // --- Material reserve (guarded; the WorkComponent may be absent). ---
+    // --- Cancel a posted work (guarded; the WorkComponent may be absent). ---
     WorkComponent* work = _entity->FindComponent<WorkComponent>();   // 0x140003050
     if (work && work->IsWorkPosted()) {
         work->CancelWork();
     }
 
-    // --- Inert: house was empty -> move emitter to model position + set volume. ---
+    // --- House was empty -> move emitter to model position + set volume. ---
     if (CountResidents() == 0) {
         // 0x14012a764: FindComponent<AmbientEmitterComponent> (0x140002280). The first
         // resident moves the house's emitters to the model's position and starts slot
@@ -451,14 +454,14 @@ void ResidenceComponent::AddResident(int family, Object::InternalPtr<CitizenComp
     // Re-read count (3110 updated it) and sort the family when it holds >1 member.
     int newCount = rec->_size;
     if (newCount > 1)
-        qsort(rec->_data, static_cast<size_t>(newCount), 8, &RosterCompare_9e20);
+        RtCrt_Qsort_18007f050(rec->_data, static_cast<size_t>(newCount), 8, &RosterCompare_9e20);   // CALL 0x14003ae10
 }
 
-// ===== Standalone factory (Foundation D → Keystone D states) =====
-// Inert-but-valid ResidenceComponent: size 0x60 + Object::Internal base + capability
+// ===== The slots and the state table =====
+// ResidenceComponent: size 0x60 + Object::Internal base + capability
 // flags +0x20=0x82 (from ResidenceComponent_Ctor) + zeroed body.
 //
-// LIVE bring-up (BANISHED_LIVE_RESIDENCE, default ON via the default-on table):
+// The slots and the state table:
 //   * vtable index 4 (+0x20, 0x14012a120, Serialize/Startup) — resizes the resident
 //     array at +0x50 from the description capacity (desc+0x20). Dispatched at spawn
 //     by the ComponentEntity StartupComponents pass (FUN_1400c30a0), gated on entity
@@ -497,7 +500,7 @@ void ResidenceComponent::AddResident(int family, Object::InternalPtr<CitizenComp
 char ResidenceComponent::EnterBuilt() {
     ComponentEntity* entity = _entity.Get();
     CitizenIbpList<ComponentEntity>& residences =
-        GameUpdateLoop::_singleton->m_citizenList->field_0x20;
+        GameUpdateLoop::_singleton->m_citizenList->residences;
     residences.SetSizeFill(residences._size + 1, &entity);
     return 0;
 }
@@ -533,15 +536,15 @@ static void ResidenceComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = ResidenceCtrlDispatch::table;
     if (t.count != 0) return;  // idempotent
-    TableRegisterState(t, 2, &ResidenceEnterBuilt,
+    TableRegisterState(t, BuildingState::Built, &ResidenceEnterBuilt,
                        nullptr, &ResidenceHeatTick,
                        nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableRegisterState(t, 3, &ResidenceEnterDemolish,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableRegisterState(t, BuildingState::Demolish, &ResidenceEnterDemolish,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
 }
 static const bool s_residenceStateTableBuilt = (ResidenceComponent_PopulateStateTable(), true);
 

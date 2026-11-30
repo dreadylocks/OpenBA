@@ -15,10 +15,10 @@
 // GCC emits a class's vtable in the translation unit that defines its KEY
 // FUNCTION (the first non-inline, non-pure virtual), and for these classes that
 // is `src/engine/io/memory_stream.cpp`, `file_stream.cpp`,
-// `compressedstream.cpp` and `text_file_stream.cpp` — files that stand on
-// the port registry, the allocator and <windows.h> and cannot link into a host
-// test (tests/unit/README.md, B31_RULES rule 6). memory_stream.cpp no longer
-// does and is linked (package_header_test.cpp), so its stubs are gone.
+// `compressedstream.cpp` and `text_file_stream.cpp`. `memory_stream.cpp` and
+// `compressedstream.cpp` are linked (tests/unit/sources.cmake); `file_stream.cpp`
+// and `text_file_stream.cpp` are not, so their bodies are stubbed here
+// (tests/unit/README.md, B31_RULES rule 6).
 //
 // THE CLASS IS STILL THE REAL ONE. What is stubbed here is only the BODY of
 // each member: the declarations, their order and their signatures come from
@@ -60,11 +60,14 @@ namespace {
 namespace IO {
 
 // ---- IO::MemoryStream (src/engine/io/memory_stream.cpp) -------------------
-// The real bodies are linked (sources.cmake, for package_header_test.cpp:
-// ReadPackfile reads a package's directory through one). Their stubs are gone.
+// Retail slot 0 is the class's own virtual destructor (B3X W1; ENDGAME B.3.9 IO).
+// The six slot bodies are the real ones: memory_stream.cpp stands on Stream.h
+// alone and is linked (tests/unit/sources.cmake) for package_file_read_test.cpp
+// and compressed_stream_bounds_test.cpp, and save_metadata_hardening_test.cpp (with Open /
+// Create in compressedstream.cpp).
 
 // ---- IO::FileStream (src/engine/io/file_stream.cpp + file_stream_write.cpp) --
-// Slot 0 is PURE on this class, so there is nothing to stub for it.
+// Slot 0 (~FileStream) is with the lifecycle bodies below.
 System::String FileStream::GetSource() const     { StubReached("FileStream::GetSource"); }
 bool     FileStream::Write(int, const void*)     { StubReached("FileStream::Write"); }
 bool     FileStream::Read(int, void*)            { StubReached("FileStream::Read"); }
@@ -74,59 +77,34 @@ uint32_t FileStream::GetSize() const             { StubReached("FileStream::GetS
 bool     FileStream::Open(const System::Filename&) { StubReached("FileStream::Open"); }
 
 // ---- IO::BinaryFileStream --------------------------------------------------
-// Its ONE override, slot 0, whose real body is the registered thunk at
-// 0x180023d80 in file_stream.cpp.
+// Its ONE override, slot 0 (retail's deleting dtor 0x180023d80).
 // ENDGAME B.3.9 IO: BinaryFileStream's slot 0 is its own destructor now (retail's
 // vector deleting dtor). The three out-of-line lifecycle bodies below are
-// file_stream.cpp's, which stands on the FileSystem singleton and the port
-// registry; the host versions touch no file. ~FileStream's host body releases
+// file_stream.cpp's, which stands on the FileSystem singleton; the host
+// versions touch no file. ~FileStream's host body releases
 // nothing because no probe opens a file or names one. The TextFileStream
 // ctor makes retail's own-field stores but installs NO encoding and skips
 // SetObject (the probes read neither).
 FileStream::~FileStream() {}
 TextFileStream::TextFileStream(const System::String&, const System::String&, int)
-    : _objectName(), _objectType(), _requestedFormat(6),
-      _activeEncoding(6), _buffer(nullptr), _bufSize(0), _bufCursor(0) {}
+    : _objectName(), _objectType(), _requestedFormat(Text::Format::Detect),
+      _activeEncoding(Text::Format::Detect), _buffer(nullptr), _bufSize(0), _bufCursor(0) {}
 TextFileStream::~TextFileStream() {}
 
-// ---- IO::CompressedStream (compressed_stream_{write,read}.cpp) -------------
-// Slot 0 is PURE on CompressedStream and inline on CompressedFileStream /
-// CompressedMemoryStream (B.3.9 IO), so none of them needs one.
-bool     CompressedStream::Write(int, const void*) { StubReached("CompressedStream::Write"); }
-// CompressedStream::Read is the real body (compressed_stream_read.cpp, linked for
-// decode_exact_test.cpp); so are SetWindow / GetAvailableWindow / DecompressFromSource.
-// The write path they reach only when WRITING stays a stub, and the ext hook is null.
-void     CompressedStream::CompressWindow(int)     { StubReached("CompressedStream::CompressWindow"); }
-// compressed_stream_write.cpp. ReadPackfile's teardown names it behind a guard the
-// read path never passes (package_file_read.cpp section 70: Open sets direction 0).
-void     CompressedStream::Commit()                { StubReached("CompressedStream::Commit"); }
-CompressedStream::ExtAsyncCompressFn CompressedStream::_extAsyncCompress = nullptr;
-bool     CompressedStream::SetCurrentPos(int)      { StubReached("CompressedStream::SetCurrentPos"); }
-uint32_t CompressedStream::GetCurrentPos() const   { StubReached("CompressedStream::GetCurrentPos"); }
-uint32_t CompressedStream::GetSize() const         { StubReached("CompressedStream::GetSize"); }
-void     CompressedStream::Close()                 { StubReached("CompressedStream::Close"); }
-void     CompressedStream::PreCommit()             { StubReached("CompressedStream::PreCommit"); }
-
-// ---- the two subclasses' overrides ----------------------------------------
-void CompressedMemoryStream::Close()     { StubReached("CompressedMemoryStream::Close"); }
-void CompressedMemoryStream::PreCommit() { StubReached("CompressedMemoryStream::PreCommit"); }
-void CompressedFileStream::Close()       { StubReached("CompressedFileStream::Close"); }
-
-// ENDGAME B.3.9 IO: the two out-of-line destructors (compressed_stream_release.cpp,
-// file_stream.cpp) stand on Release / Commit / the FileSystem singleton and the
-// port registry. No probe writes a header, opens a file or grows an array, so
-// the host bodies have nothing to release; ~Stream still frees the encoding.
-CompressedStream::~CompressedStream() {}
+// ---- IO::CompressedStream / CompressedMemoryStream -------------------------
+// The real bodies are linked (compressed_stream_{open,read,write,release}.cpp and
+// compressedstream.cpp, since save_metadata_hardening_test.cpp drives
+// LoadMetaData). CompressedFileStream's destructor stands on file_stream.cpp (the
+// FileSystem singleton); no probe opens a file, so its host
+// body has nothing to release.
 CompressedFileStream::~CompressedFileStream() {}
-// ENDGAME B.3.9 IO (W2): CompressedMemoryStream is concrete; its destructor
-// (the Close guard + Commit, the member's virtual Close) and the two
-// non-virtual Open / Create live in compressedstream.cpp on the port registry.
-CompressedMemoryStream::~CompressedMemoryStream() {}
-bool CompressedMemoryStream::Open()   { StubReached("CompressedMemoryStream::Open"); }
-bool CompressedMemoryStream::Create() { StubReached("CompressedMemoryStream::Create"); }
+
+// compressed_stream_write.cpp's CompressedFileStream::Close reaches the FileSystem
+// singleton and FileSystem::CloseFile (filesystem.cpp, not linked): both come from
+// package_file_read_test.cpp's in-memory FileSystem fake; no metadata test closes a file.
 
 // ---- IO::TextFileStream (src/engine/io/text_file_stream.cpp) ----------
-// Slot 0 is PURE on this class. Slots 1 and 7 are FileStream's, above. What is
+// Slot 0 is ~TextFileStream, above. Slots 1 and 7 are FileStream's, above. What is
 // left is the seven this class overrides or adds — note that slot 8 is
 // `OpenWithFormat`, NOT a second `Open`: retail overloads `Open` across the
 // base/derived boundary and B34_RULES section 1.3 gives the derived one its own
@@ -136,16 +114,16 @@ bool     TextFileStream::Read(int, void*)        { StubReached("TextFileStream::
 bool     TextFileStream::SetCurrentPos(int)      { StubReached("TextFileStream::SetCurrentPos"); }
 uint32_t TextFileStream::GetCurrentPos() const   { StubReached("TextFileStream::GetCurrentPos"); }
 uint32_t TextFileStream::GetSize() const         { StubReached("TextFileStream::GetSize"); }
-bool     TextFileStream::OpenWithFormat(const System::Filename&, int32_t) {
+bool     TextFileStream::OpenWithFormat(const System::Filename&, Text::Format) {
     StubReached("TextFileStream::OpenWithFormat");
 }
-bool     TextFileStream::Create(const System::Filename&, int32_t, int32_t) {
+bool     TextFileStream::Create(const System::Filename&, Text::Format, Text::Format) {
     StubReached("TextFileStream::Create");
 }
 
 // ---- IO::VisitorStream (src/engine/io/iobase_vtables.cpp) -----------------
-// The null sink. Slot 0 is PURE and slot 1 is IO::Stream's own GetSource, so
-// these five are the whole class.
+// The null sink. Slot 0 is the inline defaulted destructor and slot 1 is
+// IO::Stream's own GetSource, so these five are the whole class.
 bool     VisitorStream::Write(int, const void*) { StubReached("VisitorStream::Write"); }
 bool     VisitorStream::Read(int, void*)        { StubReached("VisitorStream::Read"); }
 bool     VisitorStream::SetCurrentPos(int)      { StubReached("VisitorStream::SetCurrentPos"); }
@@ -155,7 +133,7 @@ uint32_t VisitorStream::GetSize() const         { StubReached("VisitorStream::Ge
 // ---- IO::PackageFile (src/engine/io/package_file*.cpp) --------------------
 // ENDGAME B.3.9 IO: the class is concrete, so the b39_io_packagefile test
 // builds the REAL class and the link needs its vtable (key function
-// GetFileVersion, in package_file.cpp, which stands on the port registry). The
+// GetFileVersion, in package_file.cpp, which is not linked here). The
 // constructor and slot 0 are inline and real; the destructor's host body
 // releases nothing because a freshly built package holds nothing. Slots 1/2
 // are DECLARE_TYPE's inline bodies over the class's record (ENDGAME B.3.9
@@ -169,14 +147,5 @@ Object::External* PackageFile::Reconstruct()            { StubReached("PackageFi
 void          PackageFile::Destruct()                   { StubReached("PackageFile::Destruct"); }
 Object::External* PackageFile::Construct()              { StubReached("PackageFile::Construct"); }
 PackageFile::~PackageFile() {}
-// filesystem_packages.cpp. FileSystem::ReadFile's PACKED arm calls it; the host
-// tests mount no package, so every read takes the loose arm.
-RtIO::FileInfo PackageFile::GetFileInfo() const { StubReached("PackageFile::GetFileInfo"); }
-
-// ---- IO::FileSystem (src/engine/io/filesystem.cpp) -------------------------
-// The class static, defined in filesystem.cpp, which stands on the package
-// system. package_header_test.cpp points it at an empty FileSystem for the
-// length of one ReadPackfile (filesystem_openfile.cpp is linked).
-FileSystem* FileSystem::_singleton = nullptr;
 
 }  // namespace IO

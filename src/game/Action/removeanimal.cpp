@@ -8,14 +8,14 @@
 //
 // Vtable (10 slots):
 //   [0] +0x00 ScalarDtor    = 0x140022ee0
-//   [1] +0x08 VectorDtor    = 0x140022e60 (returns type ptr, unhookable)
-//   [2] +0x10 BaseDtor      = 0x140022e50 (returns TypeInfo, unhookable)
+//   [1] +0x08 TypeName      = 0x140022e60
+//   [2] +0x10 Type          = 0x140022e50
 //   [3] +0x18 Serialize     = 0x1400ca870
-//   [4] +0x20 AbstractImpl  = 0x1400ca7f0  (DISABLED: RIP-relative MOV)
+//   [4] +0x20 AbstractImpl  = 0x1400ca7f0
 //   [5] +0x28 Execute       = 0x1400c4a90  (base Action, returns 0)
 //   [6] +0x30 Enter         = 0x1400c4b90  (base Action, void nop)
 //   [7] +0x38 Exit          = 0x1400c4ba0  (base Action, void nop)
-//   [8] +0x40 CheckEntity   = 0x1400ca760  (DISABLED: RIP-relative CALL)
+//   [8] +0x40 CheckEntity   = 0x1400ca760
 //   [9] +0x48 GetTarget     = 0x1400ca720
 //
 // Decompiled from Application-x64.exe using Ghidra.
@@ -23,7 +23,7 @@
 #include "RemoveAnimal.h"
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"   // MarkEntityForRemoval, the 0x140003110 forwarder
+#include "Action/exe_bodies.h"
 #include "Component/AnimalComponent.h"
 #include "Entity/ComponentEntity.h"
 #include "Entity/EntityList.h"
@@ -61,31 +61,30 @@ void RemoveAnimal::Persist(IO::Stream& stream) {
 
     // Serialize entity ref at +0x20
     IO::Serializer ser(stream, 0);
-    _field20.InternalBasePtr::Serialize(ser);
+    _animal.InternalBasePtr::Serialize(ser);
 
     // Type-check: a loaded ref that is not a ComponentEntity is cleared
     // (0x1400ca8d8 TEST / 0x1400ca8e1 MOV EDX,[0x1401c5d70] / 0x1400ca8f1 store 0).
-    ComponentEntity* entityRef = _field20.Get();
-    if (entityRef != nullptr) {
-        if (!entityRef->IsDerivedFrom(ComponentEntity::TypeId())) {
-            _field20 = nullptr;
+    // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+    // downcast to ComponentEntity*; the answer is the same.
+    if (!_animal.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(_animal, ComponentEntity::TypeId())) {
+            _animal = nullptr;
         }
     }
 }
 
 // ============================================================
-// Slot 4: AbstractImpl (0x1400ca7f0) -- DISABLED hook (RIP-relative MOV in prologue)
+// Slot 4: AbstractImpl (0x1400ca7f0)
 // Marks the animal entity at +0x20 for removal, queues it on the removal list.
 // Returns 0 (action complete).
 // ============================================================
 int  RemoveAnimal::AbstractImpl(ActionStack* actionStack) {
     (void)actionStack;
-    ComponentEntity* entityRef = _field20.Get();
+    ComponentEntity* entityRef = _animal.Get();
 
-    // ~310 kills produced ZERO component dumps below, and the dump sits inside the
-    // `entityRef != nullptr` arm — so "RemoveAnimal never ran" and "RemoveAnimal ran with
-    // no animal" look identical from there. Count at the TOP, before any branch, and
-    // report both arms.
+    // NOT RETAIL (docs/known_port_issues.md row 1423): two call counters that nothing
+    // reads. 0x1400ca7f0 has no counters.
     {
         static long long s_calls = 0, s_null = 0;
         ++s_calls;
@@ -101,7 +100,7 @@ int  RemoveAnimal::AbstractImpl(ActionStack* actionStack) {
 
         // Check bit 10 of the entity flags (already marked for removal?)
         uint32_t flags = localRef->_entityFlags;
-        if (((flags >> 10) & 1) == 0) {
+        if ((flags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
 
             // Mark entity for removal
             localRef->MarkForRemoval();   // 0x1400c2ea0
@@ -114,12 +113,12 @@ int  RemoveAnimal::AbstractImpl(ActionStack* actionStack) {
 }
 
 // ============================================================
-// Slot 8: CheckEntity (0x1400ca760) -- DISABLED hook (RIP-relative CALL in prologue)
+// Slot 8: CheckEntity (0x1400ca760)
 // Clears the "in use" bit (bit 20) of the animal's AnimalComponent flags.
 // If the low 16 bits of flags changed, notifies the owning entity.
 // ============================================================
 void RemoveAnimal::CheckEntity() {
-    AnimalComponent* animal = _field20->FindComponent<AnimalComponent>();   // 0x140005500
+    AnimalComponent* animal = _animal->FindComponent<AnimalComponent>();   // 0x140005500
 
     uint32_t flagsOld = animal->_flags;
 
@@ -141,7 +140,7 @@ void RemoveAnimal::CheckEntity() {
 // Returns true if *param matches the entity at +0x20.
 // ============================================================
 bool RemoveAnimal::GetTarget(ComponentEntity** param) {
-    return *param == _field20.Get();
+    return *param == _animal.Get();
 }
 
 // ============================================================
@@ -155,12 +154,12 @@ bool RemoveAnimal::GetTarget(ComponentEntity** param) {
 // create 0x140022e70 (inlined ctor). The tree's factory zeroed every field above
 // +0x10; kept (not a behaviour change of this step).
 RemoveAnimal::RemoveAnimal()
-    : _field20(nullptr) {}
+    : _animal(nullptr) {}
 
 // Retail has no out-of-line RemoveAnimal ctor: 0x1400bbea0 inlines it
 // (Internal(), Action stamp, +0x10/+0x18 = 0, RemoveAnimal stamp, +0x20 = animal).
 RemoveAnimal::RemoveAnimal(ComponentEntity* animal)
-    : _field20(animal) {}
+    : _animal(animal) {}
 
 // [3] 0x1400ca870
 // [4] 0x1400ca7f0

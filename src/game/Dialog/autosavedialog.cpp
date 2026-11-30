@@ -28,25 +28,19 @@
 // [4] AutoSaveDialog::OnOpened (0x14005E110) — vtable +0x20
 // ============================================================
 // 5-byte JMP thunk to 0x14005E120 (timer setup).
-// Stops the current timer, reads game speed setting, picks an
-// autosave interval multiplier, and starts a new timer.
+// Stops the current timer, reads the autosave-interval setting, picks an
+// autosave interval in minutes, and starts a new timer.
 //
 
-//   0 → 60.0f,  1 → 120.0f,  2 → 300.0f,  3 → 480.0f,
-//   4 → 600.0f, 5 → 900.0f,  6 → 1800.0f, 7 → 3600.0f
-// Final interval = multiplier * 3600.0f (seconds).
+//   0 → 1.0f,  1 → 5.0f,   2 → 10.0f, 3 → 15.0f,
+//   4 → 20.0f, 5 → 30.0f,  6 → 45.0f, 7 → 60.0f   (minutes)
+// Final interval = multiplier * 60.0f (seconds).
 //
 // Original: 0x14005E110 → 0x14005E120.
 
-// UI::DialogInstance::StopTimer / StartTimer live in the Runtime DLL
-// (0x180113730 / 0x1801137c0). The exe reaches them through the .rdata dispatch
-// slots 0x140151618 / 0x140151620, and NEITHER of those is registered in
-// standalone - so the previous `*(void**)ResolveAddr(...)` here dereferenced NULL
-// and this function crashed the moment it ran. Resolve them from the Runtime DLL
-// instead, preferring the export name and falling back to the verified entry
-// address. Fixed 2026-08-30 (LANE1 rows 13/14).
-// ENDGAME B.3.6 (K2): both are now direct UI::DialogInstance member calls; the
-// two by-name caches went with their last callers.
+// UI::DialogInstance::StopTimer / StartTimer (Runtime 0x180113730 / 0x1801137c0; the exe
+// reaches them through the .rdata dispatch slots 0x140151618 / 0x140151620) are direct
+// UI::DialogInstance member calls.
 // Time::Time(float) is the import slot 0x140152b00: RtSystem_Time_Ctor, called by
 // name (B3R).
 
@@ -103,9 +97,9 @@ void AutoSaveDialog::OnOpened() {
 // Original: 0x14005E0F0.
 
 void AutoSaveDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/,
-                                    int32_t param3, int32_t /*param4*/, int32_t /*c*/,
+                                    UI::EventId param3, int32_t /*param4*/, int32_t /*c*/,
                                     int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (param3 != 0x13)
+    if (param3 != UI::EventId::Timer)
         return;
 
     // 0x14005DEC0, the autosave body (a tail JMP in retail). Wired 2026-08-30
@@ -119,7 +113,7 @@ void AutoSaveDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*
 // Triggered by OnElementEvent on timer event 0x13. If the game is not paused and
 // not in the bit-10 "blocked" state, and no save/load operation is already in
 // progress, kicks off an autosave: 1s min-display time, the container's
-// SaveLoadEmpty sprite, the localized "Autosave" name, then SetOperation(4, -4).
+// SaveLoadEmpty sprite, the localized "Autosave" name, then SetOperation(kOpSave, -4).
 
 // 0x140099d40: the localized "Autosave" name — UI::String over the container's
 // globalNames string table (+0xD8).
@@ -141,10 +135,10 @@ void AutoSaveDialog::Autosave() {
     uint32_t gwFlags = GameUpdateLoop::_singleton->m_gameFlags;
     if ((gwFlags >> 10) & 1) { AsBail("gameWorld+0xd0 bit10 set", (int32_t)gwFlags); return; }
 
-    // Only when no operation is already in progress (Operation::None == 0).
+    // Only when no operation is already in progress (kOpNone).
     Save::SaveLoad* saveLoad = ::Save::SaveLoad::_singleton;
-    { int op = saveLoad->GetOperation();
-      if (op != 0) { AsBail("SaveLoad busy, Operation", (int32_t)op); return; } }
+    { Save::SaveLoad::Operation op = saveLoad->GetOperation();
+      if (op != Save::SaveLoad::kOpNone) { AsBail("SaveLoad busy, Operation", (int32_t)op); return; } }
 
     // Min operation-display time = 1.0s.
     System::Time minTime;
@@ -159,24 +153,24 @@ void AutoSaveDialog::Autosave() {
     System::String sysStr = AutosaveName(g_gameContainer);
     saveLoad->SetSaveName(sysStr, 2);
 
-    // Kick off the save operation (Operation 4, param -4).
+    // Kick off the save operation (kOpSave, param -4).
     saveLoad->SetOperation(Save::SaveLoad::kOpSave, -4);
 }
 
 // [6] AutoSaveDialog::OnUpdateLayout (0x14005DFC0) — Draw
-// Checks SaveLoad operation type. If operation==4 (load), shows load indicator
-// and hides save indicator; otherwise shows save and hides load.
+// Checks SaveLoad operation type. If operation==kOpSave (save), flips the indicators
+// one way; any other operation flips them the other way.
 // Applies rotation to the visible indicator.
 void AutoSaveDialog::OnUpdateLayout() {
     Save::SaveLoad* saveLoad = ::Save::SaveLoad::_singleton;
     if (!saveLoad)
         return;
 
-    int operation = saveLoad->GetOperation();
+    Save::SaveLoad::Operation operation = saveLoad->GetOperation();
 
-    // operation==4 means "load"; otherwise it's a save
-    uint32_t hideFlags = (uint32_t)(operation != 4);
-    uint32_t showFlags = (uint32_t)(operation == 4);
+    // kOpSave is the save; any other operation flips the flags the other way
+    uint32_t hideFlags = (uint32_t)(operation != Save::SaveLoad::kOpSave);
+    uint32_t showFlags = (uint32_t)(operation == Save::SaveLoad::kOpSave);
 
     if (savingImage) {
         savingImage->SetFlagsOnOff(hideFlags, showFlags);
@@ -248,9 +242,8 @@ AutoSaveDialog::AutoSaveDialog(UI::UserInterface* ui, const UI::Dialog* dialog,
 
 DEFINE_EXE_TYPE(AutoSaveDialog, "UI::DialogInstance")
 
-// The slot-4 DOOR, reached by address: reg_autosave.cpp registers it at
-// 0x14005e120 / 0x14005e110 and OptionsDialog's apply path calls it through
-// fn_UpdateAutoSaveTimer (engine_funcs.cpp). A QUALIFIED member call.
+// The slot-4 body 0x14005e120 / 0x14005e110: OptionsDialog's apply path
+// (optionsdialog.cpp) calls it on each open AutoSaveDialog. A QUALIFIED member call.
 void AutoSaveDialog_Slot4(AutoSaveDialog* self) {
     self->AutoSaveDialog::OnOpened();
 }

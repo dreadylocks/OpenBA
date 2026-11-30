@@ -24,13 +24,9 @@
 //
 // STANDALONE notes:
 //  - Fresh-load assumption (Init zeroed the array header): the exe resize helper
-//    FUN_14000da70 collapses to "alloc count*0x10 + zero each element". Mirrors
-//    MapGenerator's MG_AllocArray.
-//  - The per-element ExternalRef serialize (FUN_140002340) is not mapped; we
-//    reuse the proven generic ExternalPtr serialize reimpl
-//    (Reimpl_ExternalPtr_Serialize_StringTable). The typeId only drives an
-//    IsDerivedFrom validation that Object::IsDerivedFromOrTrust no-ops in
-//    standalone, so the body is stream-identical.
+//    FUN_14000da70 collapses to "alloc count*0x10 + zero each element".
+//  - The per-element ExternalRef serialize (FUN_140002340) is
+//    ::Object::SerializeExternal<ComponentDescription> (object/External.h).
 //
 // Decompiled from Application-x64.exe (READ-ONLY recon).
 //
@@ -58,8 +54,8 @@
 BuildDescription::BuildDescription()
     : Description(),
       _costs(nullptr),
-      _i30(0),
-      _b34(false) {}
+      _workRequired(0),
+      _scaledWithSize(false) {}
 
 // dtor (slot 0 0x14002f460 minus the stamps): frees the cost array buffer.
 // The compiler then chains ~Description -> ~External.
@@ -129,8 +125,8 @@ bool BuildDescription::Serialize(IO::Stream& stream) {
         ::Object::SerializeExternal<ComponentDescription>(ser, e->material);   // ref  @ elem+0x00
     }
 
-    ser.Serialize(_i30, nullptr);   // int +0x30
-    ser.Serialize(_b34, nullptr);   // bool +0x34
+    ser.Serialize(_workRequired, nullptr);   // int +0x30
+    ser.Serialize(_scaledWithSize, nullptr);   // bool +0x34
 
     // Commit, keeping a populated array over an empty re-load. (The tree ran this
     // after ~Serializer; it touches only this object's memory, so ending the

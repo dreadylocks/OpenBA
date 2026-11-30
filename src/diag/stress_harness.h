@@ -24,12 +24,16 @@
 //                                  (barn volume caps what lands; the town is kept fed by
 //                                  the harness food top-up pass, FoodPass, not by this)
 //   BANISHED_STRESS_STAFF=0        skip the staffing pass (everyone stays a laborer)
-//   BANISHED_STRESS_COMPPROF=0     skip the per-component-type Update profile
+//   BANISHED_STRESS_FULL_STAFF=1   the staffing pass seats each workplace's _maxWorkerCount
+//                                  (tools/stress_run.sh --full-staff), default off
+//   BANISHED_STRESS_HOUSES=1       the housing pass: completed houses for the households
+//                                  FindHome would move (tools/stress_run.sh --houses), default off
+//   BANISHED_STRESS_COMPPROF=N     per-component-type Update profile level, default 0 (off)
 //   BANISHED_STRESS_CSV=<path>     CSV output path, default standalone_stress.csv
 //
 // Anything the harness sets by default (map size, climate, seed, FPS cap, camera pin, the
 // water-sited demo buildings, …) can be overridden by setting that env var yourself:
-// StressHarness_Init only fills in variables that are UNSET.
+// ApplyStressDefaults (src/app/options.cpp) only fills in fields that are UNSET.
 #pragma once
 #include <cstdint>
 
@@ -38,7 +42,8 @@ namespace Object { class Base; }
 
 extern "C" {
 
-// WinMain, before anything reads env vars: applies the default env bundle.
+// WinMain (and the POSIX main), after OptionsInit: reads the stress fields from Opt() and logs
+// the [Stress] banner.
 void StressHarness_Init();
 bool StressHarness_Enabled();
 
@@ -68,6 +73,11 @@ void StressHarness_PipePacketBegin();
 void StressHarness_PipePacketEnd();
 void StressHarness_PipeEmitBegin();
 void StressHarness_PipeEmitEnd();
+// HITCH_TAIL: the main thread's time inside ext.render_pipe's two MainLoop::Frame hooks, per
+// Draw-to-Draw period (the hitch rows' fence_ms / pipe_tail_ms): seg 0 = THE FENCE
+// (kExtBeforeSteps), seg 1 = the Frame tail (kExtFrameTail: main half + join + publish).
+void StressHarness_PipeSegBegin(int seg);
+void StressHarness_PipeSegEnd(int seg);
 
 // Per-component-type Update profile. g_compProfOn is the ONLY thing the hot loop in
 // EntityList_Update reads when the profile is off (one predictable branch).
@@ -140,10 +150,10 @@ extern PathGraphCostCounts g_pathGraphCost;
 void StressHarness_PathGraphDrain(int pairs, long long reassignTicks, long long assignTicks,
                                   int costCalls, int cacheHits, int cacheMisses, int direct,
                                   int differ);
-// RESERVED for ext.fast_paths's shadow mode (worker thread): one paired comparison of
-// retail's grid.Run and the extension's body on the same request. Costs are the sum of
-// step costs along each path's cells; sameCells = 1 when the cells match exactly. The
-// pf_shadow_* columns stay 0 until something calls this.
+// ext.fast_paths's shadow mode (worker thread, FastPaths_ShadowHook in fast_paths.cpp): one
+// paired comparison of retail's grid.Run and the extension's body on the same request. Costs
+// are the sum of step costs along each path's cells; sameCells = 1 when the cells match exactly.
+// The pf_shadow_* columns stay 0 while the shadow mode is off (BANISHED_STRESS_COMPPROF=3 arms it).
 void StressHarness_PathShadow(long long retailTicks, long long extTicks,
                               int retailExpanded, int extExpanded,
                               long long retailCost, long long extCost, int sameCells);

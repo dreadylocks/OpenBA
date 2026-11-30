@@ -25,21 +25,21 @@
 //   0x14002ccf0  InsertBucket                — bucket-tree insert-or-find.
 //   0x14002ceb0  CopyBucketNode              — bucket node copy-ctor.
 //   0x14002cfb0  CopyIdSubtree               — recursive id-subtree deep copy, used by ceb0.
-//   0x140018020  Reimpl_ExternalPtr_Serialize_StringTable (ExternalPtr<Profession>)
-//   0x14001a8c0 / 0x140013480 / 0x140014b40  the three rebalance drivers (C forwarders)
+//   0x140018020  ::Object::SerializeExternal<Profession>
+//   0x14001a8c0 / 0x140013480 / 0x140014b40  the three rebalance drivers (AvlRebalance / Avl38Retrace)
 //   0x14001ca60  WorkCellBST_Remove_ca60     — 0x30-node erase
 //   0x14001a6e0  WorkBST_BSTRemove_a6e0      — 0x28-node erase
-//   0x140014c30 / 0x14000e320  WorkBase_TreeNodeFree_14c30 / _e320 — post-order frees
+//   0x140014c30 / 0x14000e320  WorkBase_TreeNodeFree — post-order frees
 //
 // Byte-faithful port — every branch, walk, and rebuild step mirrors the decompile. In-order BST
 // walks (Ghidra's coalesced goto-successor idiom) are rewritten as clean iterator loops via the
 // Leftmost / Next templates below; this is a structural cleanup only (the classic parent-pointer
 // in-order successor algorithm), not a logic change.
 //
-// B.4 GAME-b: every node and the scheduler are read by NAME. The casts left are the arguments of
-// the C declarations other blocks own (the rebalance drivers, Action/exe_bodies.h and
-// Player/exe_bodies.h; the two erases, Work/exe_bodies.h): each takes the tree as an integer
-// pointer. They are funnelled through the four Rebalance / Erase wrappers below.
+// B.4 GAME-b: every node and the scheduler are read by NAME. The tree primitives other blocks
+// own (the rebalance drivers, Action/PathAvl.h and Player/exe_bodies.h; the two erases,
+// Work/CellBst.h and Work/KeyBst.h) are templates over the node type; they are funnelled
+// through the five Rebalance / Erase wrappers below.
 
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // GameUpdateLoop::_singleton
@@ -51,6 +51,8 @@
 #include "Work/Work.h"                // Work::TypeId() -- cell 0x1401c6cf8 (ENDGAME B.3.9 RF)
 #include <cstdint>
 #include <cstdio>
+#include "ext/registry.h"                                   // Ext::Fix().priority_after_load
+#include "ext/priority_after_load/priority_after_load.h"   // fix.priority_after_load (docs/retail_bugs.md section 34)
 #include <cstdlib>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch B
@@ -60,18 +62,17 @@
 #include "Entity/EntityList.h"
 #include <new>
 #include "Game/exe_bodies.h"
-#include "Action/exe_bodies.h"   // Pf_AvlRebalanceA_a8c0
+#include "Action/exe_bodies.h"
 #include "Action/PathAvl.h"      // AvlRebalance (0x140013480)
 #include "Player/exe_bodies.h"   // Avl38Retrace (0x140014b40)
-#include "Work/exe_bodies.h"     // WorkBST / WorkCellBST removes, WorkBase_TreeNodeFree_*
+#include "Work/exe_bodies.h"     // WorkBST / WorkCellBST removes, WorkBase_TreeNodeFree
 
 
 namespace {
 
 // ============================================================
-// The C declarations of other blocks' tree primitives take the tree header and the cursor as
-// integers. LEFT: their headers (Action/exe_bodies.h ACT-a, Player/exe_bodies.h, Work/
-// exe_bodies.h WORK-a) are not this block's.
+// Wrappers over the other blocks' tree primitives (Action/PathAvl.h, Player/exe_bodies.h,
+// Work/CellBst.h, Work/KeyBst.h), one per tree and operation.
 // ============================================================
 void RebalanceIdTree(WorkSchedulerIdNode** root, WorkSchedulerIdNode* from) {        // 0x140013480
     AvlRebalance(root, &from);
@@ -453,15 +454,18 @@ void WorkScheduler::Serialize(IO::Stream& stream) {
     int32_t slotCount = (version > 2) ? 0xf : 0xe;
 
     SerializeIdTrees(ser, slotCount, trees);
-    SerializeBucketTree(&field_0x120, &field_0x128, ser);
+    SerializeBucketTree(&professionBucketRoot, &professionBucketCount, ser);
 
-    ser.Serialize(field_0x00, nullptr);
-    ser.Serialize(field_0x04, nullptr);
+    ser.Serialize(lastWorkId, nullptr);
+    ser.Serialize(nextQueueOrder, nullptr);
     ser.Serialize(stepCount, nullptr);
 
     bool loading = (static_cast<int>(stream.GetDirection()) == 0);   // IO::Stream::GetDirection, retail 0x180006200
     if (loading) {
-        WorkSchedulerCountNode* workCountRoot = field_0x10.root;
+        WorkSchedulerCountNode* workCountRoot = queueOrderTree.root;
+        // FIX priority_after_load: decided once, above the walk.
+        const bool rebuildFromSavedKeys =
+            Ext::PriorityAfterLoad::RebuildsFromSavedKeys(Ext::Fix().priority_after_load, ser.GetVersion());
 
         // --- Stage 1: walk the id tree (+0x30), notify each Work (slot 12), and for
         // version==2 entries build the +0x10 tree keyed by the running counter at +0x18. ---
@@ -475,16 +479,29 @@ void WorkScheduler::Serialize(IO::Stream& stream) {
 
                 int32_t ver = ser.GetVersion();
                 if (ver == 2) {
-                    int32_t counter = field_0x10.count;
-                    uint32_t workId = static_cast<uint32_t>(node->work->field_20);
+                    int32_t counter = queueOrderTree.count;
+                    uint32_t workId = static_cast<uint32_t>(node->work->_workId);
                     bool inserted = false;
                     CountTreeInsert(&workCountRoot, counter, workId, &inserted);
                     if (inserted) {
-                        field_0x10.count = counter + 1;
+                        queueOrderTree.count = counter + 1;
+                    }
+                } else if (rebuildFromSavedKeys) {
+                    // FIX priority_after_load (NOT RETAIL, docs/retail_bugs.md section 34): the job goes
+                    // back into the queue-order tree under the key it was saved with.
+                    bool inserted = false;
+                    CountTreeInsert(&workCountRoot, node->work->_queueOrder,
+                                    static_cast<uint32_t>(node->work->_workId), &inserted);
+                    if (inserted) {
+                        queueOrderTree.count += 1;
                     }
                 }
             }
-            field_0x10.root = workCountRoot;
+            queueOrderTree.root = workCountRoot;
+            if (rebuildFromSavedKeys) {
+                fprintf(stderr, "[PriorityAfterLoad] queue-order tree rebuilt: %d key(s)\n",
+                        static_cast<int>(queueOrderTree.count));
+            }
         }
 
         // --- Stage 2: re-walk the id tree; for Works whose entity (+0x10) is set, collect the
@@ -498,7 +515,7 @@ void WorkScheduler::Serialize(IO::Stream& stream) {
         {
             for (WorkSchedulerIdNode* node = Leftmost(trees[0].root); node; node = Next(node)) {
                 Work* work = node->work.Get();
-                if (work->field_10 != nullptr) {
+                if (work->_entity != nullptr) {
                     bool inserted = false;
                     CountTreeInsert(&localFound.root, node->key, 0, &inserted); // key only; upper 32 unused by retail
                     if (inserted) {
@@ -552,11 +569,11 @@ void WorkScheduler::Serialize(IO::Stream& stream) {
                     }
 
                     Work* work = idTreeNode->work.Get();
-                    int32_t orderKey = work->field_24;
+                    int32_t orderKey = work->_queueOrder;
 
-                    WorkSchedulerCountNode* wcMatch = FindByKey(field_0x10.root, orderKey);
+                    WorkSchedulerCountNode* wcMatch = FindByKey(queueOrderTree.root, orderKey);
                     if (wcMatch != nullptr) {
-                        EraseCountNode(&field_0x10, wcMatch);   // RCX = R13+0x10 (0x1400f9896 / 0x1400f989a)
+                        EraseCountNode(&queueOrderTree, wcMatch);   // RCX = R13+0x10 (0x1400f9896 / 0x1400f989a)
                     }
 
                     // Slot 10 writes the Work's target Profession into the return slot (every
@@ -566,7 +583,7 @@ void WorkScheduler::Serialize(IO::Stream& stream) {
 
                     // The keys compare as unsigned qwords (pointer order).
                     Profession* const targetKey = target[0];
-                    WorkSchedulerBucketNode* cNode = field_0x120;
+                    WorkSchedulerBucketNode* cNode = professionBucketRoot;
                     while (cNode != nullptr) {
                         Profession* const nodeKey = cNode->bucket.key;
                         if (targetKey < nodeKey) {

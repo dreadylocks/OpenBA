@@ -1,9 +1,9 @@
-// engine/src/ui/consumeproduceui.cpp
+// src/game/Dialog/consumeproduceui.cpp
 // Clean reimplementation of ConsumeProduceUI game logic.
 //
 // ConsumeProduceUI (0x40 bytes) — production progress panel.
-// Extends DialogController. data30 = combo element InternalPtr,
-// data38 = progress element InternalPtr.
+// Extends DialogController. +0x30 comboProduct = combo element,
+// +0x38 progressRemaining = progress element.
 //
 // Decompiled from Application-x64.exe.
 
@@ -12,7 +12,7 @@
 #include "object/TypeInfo.h"
 #include "Entity/exe_bodies.h"
 #include "Dialog/exe_bodies.h"
-#include "Action/exe_bodies.h"   // PickConsumeRecipe (0x140119470)
+#include "Action/exe_bodies.h"
 #include "Object/factory_registration.h"
 #include "system/String.h"
 #include <cstdint>
@@ -34,6 +34,8 @@
 #include "Component/ConsumeProduceComponent.h"   // B4 DLG-a: by-name reads
 #include "Component/ComponentDescription.h"
 #include "Dialog/ConsumeProduceUI.h"
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the item limit row
+#include "ext/item_limits/item_limits.h"
 
 // ConsumeProduceUI: PROMOTED from a bare UI_DIALOG_STUB 2026-08-24. The Tavern panel
 // rendered its authored layout -- worker spinner, Inventory, "Alcohol Limit 500",
@@ -42,7 +44,7 @@
 // src/game/Dialog/consumeproduceui.cpp were fully ported and wired into NOTHING: the
 // stub vtable left 4/7/9 as no-ops, so the combo was never populated (Slot4), the
 // progress bar never moved (Slot7) and a selection could never be written back to the
-// component (Slot9). Same shape as CemeteryUI directly above.
+// component (Slot9). Same shape as CemeteryUI (cemeteryui.cpp).
 //
 // This is also what kept HappinessComponent's GOODS arm untestable: a tavern with no
 // product makes no ale, IsActive's desc+0x25 arm never finds a matching good, and the
@@ -215,6 +217,10 @@ void ConsumeProduceUI::OnCreated() {
         // Set the progress maximum to 1.0f
         progressRemaining->_maxValue = 1.0f;
     }
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the item limit
+    // row under the category limit
+    Ext::ItemLimits::PanelOpened(this);
 }
 
 // ============================================================
@@ -232,6 +238,10 @@ void ConsumeProduceUI::OnUpdateLayout() {
     // IsDerivedFrom below runs on a dying entity (crash class 2026-07-21).
     if (!SA_DialogEntityAlive(this)) return;
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the row follows
+    // the combo and the item's town-wide limit
+    Ext::ItemLimits::PanelLayout(this);
+
     // The progress element
     UI::ProgressElement* progressElem = progressRemaining;
     if (!progressElem) return;
@@ -244,7 +254,7 @@ void ConsumeProduceUI::OnUpdateLayout() {
 
     // Calculate production ratio: 1.0 - currentTicks / totalTicks
     int currentTicks = component->consumeState;
-    int totalTicks = cpComp->_i48;
+    int totalTicks = cpComp->_maximumProduction;
     float ratio = 1.0f - (float)currentTicks / (float)totalTicks;
 
     // Store ratio as the progress value
@@ -252,7 +262,7 @@ void ConsumeProduceUI::OnUpdateLayout() {
 
     // Format as integer percentage: (int)(ratio * 100.0 + 0.5)
     int percent = (int)(ratio * 100.0f + 0.5f);
-    System::String str = System::String::Format("%i", (uint64_t)(uint32_t)percent);
+    System::String str = System::String::Format("%i", (int)(uint32_t)percent);
 
     // Set on progress element
     progressRemaining->SetProgressTextParameter(0, str);
@@ -268,9 +278,13 @@ void ConsumeProduceUI::OnUpdateLayout() {
 // Original: 0x14005F330.
 
 // [9] 0x14005f330
-void ConsumeProduceUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4,
+void ConsumeProduceUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4,
                                       int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (param3 != 0x14 || param4 != 22000) return;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the item limit
+    // row's check box and spinner
+    if (Ext::ItemLimits::PanelEvent(this, param3, param4)) return;
+
+    if (param3 != UI::EventId::SelectionChanged || param4 != 22000) return;
 
     // Find component
     ConsumeProduceComponent* component = CPUI_FindComponent(_dataSource);

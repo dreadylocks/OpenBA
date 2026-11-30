@@ -9,7 +9,7 @@
 //   reflected "OptionsDialog", parent literal "public UI::DialogInstance"
 //   (sic — B38_RULES section 1.3), ti 0x1401c5360
 //   create 0x140012df0 (MemAlloc(0x1c0, 8)), createInPlace 0x140012e30
-//   ctors 0x140075150 (the door the tree registers), 0x140075280
+//   ctors 0x140075150 (the one the tree ports), 0x140075280
 //   table 0x14015ceb0, 10 slots:
 //     [0] 0x140012f30 scalar deleting dtor  [1] TypeName  [2] Type
 //     [3] DialogInstance::Persist (import)  [4] 0x1400742d0 OnOpened
@@ -44,7 +44,7 @@ public:
     void OnClosed() override;                                      // [5] 0x140073480 RET
     // [6] / [7]: DialogInstance's bodies, inherited (B38 D3.1).
     void OnElementEvent(Object::InternalPtr<UI::Element>* element,
-                        int32_t a, int32_t b, int32_t c,
+                        UI::EventId a, int32_t b, int32_t c,
                         int32_t d, int32_t e, void* userData) override;  // [8] 0x140072f20
 
 private:

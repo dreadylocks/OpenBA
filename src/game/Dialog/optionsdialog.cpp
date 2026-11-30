@@ -33,8 +33,8 @@
 #include "Dialog/ui_dialogs.h"
 #include "input/Device.h"   // ENDGAME B.3.9 SS2: Input::Device::_singleton
 // ENDGAME B.3.5 batch K1: video/Device.h FIRST. It pulls no Volume.h itself, but the
-// house rule (a runtime type header ahead of anything that reaches <windows.h> through
-// resolve.h, whose <wingdi.h> `Rectangle()` hides Volume.h's global `struct Rectangle`)
+// house rule (a runtime type header ahead of anything that reaches <windows.h>,
+// whose <wingdi.h> `Rectangle()` hides Volume.h's global `struct Rectangle`)
 // is kept here too so a later include change cannot break it silently.
 #include "video/Device.h"       // Video::Device, Video::Configuration
 #include "options.h"
@@ -49,7 +49,11 @@
 #include "object/External.h"   // ENDGAME B.3.3 step 6A
 #include "io/Persistence.h"   // ENDGAME B.3.4 caller batch P
 #include "ext/enhanced_tab/enhanced_tab.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/AOMENU.md): the Enhanced tab
+#include "ext/fullscreen_mode/fullscreen_mode.h"   // EXT SEAM (NOT RETAIL): the Video tab's Off / Exclusive / Borderless
+#include "ext/render_backend/render_backend.h"   // EXT SEAM (NOT RETAIL): the Video tab's DirectX 11 / Vulkan
 #include "graphics/SunLight.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAA-MENU.md): ExtRequestMaxShadowResSync
+#include "ext/phone_menu/phone_menu.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): UI scale minimum
+#include "ext/render_pipe/render_pipe.h"   // EXT SEAM (NOT RETAIL, review S-028): SettleBeforeStepWrite
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -64,7 +68,7 @@
 #include "Dialog/exe_bodies.h"
 #include "Game/exe_bodies.h"      // B3R: GameSettings_Save / _Load
 #include "Game/inputbindings.h"   // B3R: Game::RegisterDefaultInputBindings
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 
 // ============================================================
 // Element IDs assigned in Startup, dispatched in OnEvent
@@ -125,7 +129,7 @@ enum OptionsElementId {
 //   +0x2C: shadow res, +0x30: shadow quality, +0x34: reflection quality
 //   +0x38: refresh num, +0x3C: refresh den, +0x40: fullscreen, +0x41: vsync
 //
-// g_pGameSettingsPtr -> int32_t* (pointer at 0x1401c3de0 to actual settings array):
+// g_gameSettings -> GameSettings (Game/GameSettings.h; the pointer cell at 0x1401c3de0):
 //   [0]=uiScale, [1]=autosave, [2]=statusIconDist, [3]=statusIconEnabled
 //   [4]=statusIconScale, [5]=edgeScroll, [6]=autopause, [7]=lastTab
 //   Byte: +0x14=edgeScroll, +0x15=showCelsius, +0x16=showWeather, +0x17=autoslow, +0x18=autopause
@@ -155,14 +159,12 @@ static inline void SetCheckState(UI::CheckElement* elem, uint8_t val) {
 // order: copy five UI sound-effect pointers out of the game container into the
 // UserInterface's sound table, hand the container's white sprite (+0xA8) to
 // UI::UserInterface::SetFullscreenFadeSprite, then write the UI scale ratio
-// (settings[0] / 100.0f) to UserInterface::_uiScale — which edittool.cpp:674 reads back.
+// (settings[0] / 100.0f) to UserInterface::_uiScale — which edittool.cpp reads back.
 //
 // Retail callers: 0x140098fa0 GameLoadDialogLoopT::Startup (splash_loop_stubs.cpp),
 // 0x1400727d0 OptionsDialog::RestoreVideoSettings (below), 0x140097c00
 // GameUpdateLoop::Startup and 0x14009b930 MenuDialogLoopT::Startup (the four code
 // xrefs). Retail null-checks neither parameter.
-// B4: stays free — it reads the GameContainer (game.h, block GAME-a) through its
-// first argument; not a member of a class this block owns.
 void GameContainer::ApplyKeyMapToUI(UI::UserInterface* userInterface) {
     // 0x140099260 tests neither RCX (the container) nor RDX (the UI) nor the settings global.
     userInterface->_sounds[2] = beginDragEffect.Get();   // +0xA8 BeginDrag
@@ -174,7 +176,12 @@ void GameContainer::ApplyKeyMapToUI(UI::UserInterface* userInterface) {
         UI::Sprite sprite = spriteWhite;
         userInterface->SetFullscreenFadeSprite(&sprite);
     }
-    userInterface->_uiScale = (float)g_gameSettings->uiScale / 100.0f;   // [0x1401c3de0], 0x1400992ba
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): ext.phone_menu raises a UI scale
+    // below the lowest at which its menus fit (a settings.cfg written before that floor existed).
+    g_gameSettings->uiScale = Ext::PhoneMenu::ClampUiScale(g_gameSettings->uiScale);
+    // NOT RETAIL (P9, ui_render_scale.h): the setting is in screen units; at render scale 100 (every
+    // desktop) this is retail's uiScale / 100.0f ([0x1401c3de0], 0x1400992ba).
+    userInterface->_uiScale = Platform::Display::UiScaleRatio(g_gameSettings->uiScale);
 }
 
 // Helper: get input key name as UI::String (replaces FUN_140099c20)
@@ -257,10 +264,9 @@ static const UI::StringTable* LoadStringTable(const char* path) {
 // match by ratio (Runtime @ 0x1800f7370). If `*p6` (savedRefreshDen) is 0 we
 // hit `idiv 0` -> SIGFPE. That can only happen if the Configuration singleton
 // wasn't populated with refresh defaults before the dialog opened — which in
-// turn only happens if g_pVideoConfigSingleton was NULL at Startup time (so
-// the saved-* fields stayed zero-initialized). In standalone we now fall back
-// to the Runtime DLL's _singleton slot in EngineFuncsInit, but keep this
-// guard as belt-and-braces so a future regression here can't crash the game.
+// turn only happens if Video::Configuration::_singleton was NULL at Startup time (so
+// the saved-* fields stayed zero-initialized). This guard is belt-and-braces so a
+// future regression here can't crash the game.
 void OptionsDialog::ValidateVideoConfig() {
     if (savedRefreshDen == 0) {
         // Defaults from Video::Configuration ctor (Runtime @ 0x1800f6f10): 60/1.
@@ -269,7 +275,7 @@ void OptionsDialog::ValidateVideoConfig() {
         savedRefreshNum = 60;
         savedRefreshDen = 1;
     }
-    // THE DOOR DECIDES THE OVERLOAD. `Video::Device` has TWO
+    // `Video::Device` has TWO
     // `ValidateConfiguration`s at adjacent ordinals; this call is
     // `?ValidateConfiguration@Device@Video@@QEAAXAEAH0000000@Z` (0x1800f7370, the EIGHT
     // `int&` out-parameter one), NOT `…QEAA_NXZ` (0x1800f8830, no arguments). Eight
@@ -525,7 +531,7 @@ void OptionsDialog::PopulateVideoComboBoxes() {
 // each major init block is wrapped behind a `static bool s_enable*` flag
 // (default ON, trivially flippable).
 // To localize the per-frame KeyMap::Pressed crash, flip flags to false one
-// at a time. See `docs/history/notes/NOTES030126.md` and the project memory for context.
+// at a time. See `docs/history/notes/old/NOTES030126.md` and the project memory for context.
 void OptionsDialog::OnOpened() {
     // Bisect knobs — flip these to narrow down the standalone Slot4 crash.
     // Order mirrors the original Startup body.
@@ -613,6 +619,9 @@ void OptionsDialog::OnOpened() {
             this->savedFilter     = vidCfg->textureFilter;
         }
         PopulateVideoComboBoxes();
+        // EXT SEAM (NOT RETAIL, src/ext/render_backend/render_backend.h): the dual exe's Renderer combo
+        // lists one item per backend in slot 1's place. Retail's items otherwise.
+        Ext::RenderBackend::OpenVideoRow(this, this->comboRenderer);
     }
 
     // --- Shadow/reflection combos ---
@@ -638,6 +647,14 @@ void OptionsDialog::OnOpened() {
         this->checkSoftwareMouse = FindElementAs<UI::CheckElement>(this, "checkSoftwareMouse");
         if (inputCfg) SetCheckState(this->checkSoftwareMouse, inputCfg->_mouseDisplay);
     }
+    // EXT SEAM (NOT RETAIL, docs/android/P8_INPUT_OPTIONS.md): ext.phone_menu on a fixed surface
+    // (Android) hides the Video rows that change nothing there and keeps VSync on; retail elsewhere.
+    Ext::PhoneMenu::FitVideoRows(this, this->comboResolution, this->comboRefresh, this->checkFullscreen,
+                                 this->checkVSync);
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): ext.fullscreen_mode puts the combo
+    // Off / Exclusive / Borderless in the Fullscreen checkbox's cell (the checkbox kept, hidden). Retail
+    // elsewhere, and on a renderer without an exclusive mode.
+    Ext::FullscreenMode::OpenVideoRow(this, this->checkFullscreen);
 
     // --- Input bind list (prime suspect for the per-frame KeyMap::Pressed crash) ---
     if (s_enableInputList) {
@@ -668,6 +685,10 @@ void OptionsDialog::OnOpened() {
         float uiScaleMin = 75.0f;
         float uiScaleMax = 150.0f;
         Platform::Display::UiScaleSliderRange(&uiScaleMin, &uiScaleMax);   // unchanged at density 1
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/PHONEMENU.md): ext.phone_menu moves the
+        // minimum to the lowest scale at which its menus fit on this screen (35 % on the S25), or to
+        // 25 % on a screen narrower than the menus' backdrop; retail's 75 with the row off.
+        uiScaleMin = Ext::PhoneMenu::UiScaleSliderMinimum(uiScaleMin);
         SetSliderRange(this->sliderUIScale, uiScaleMin, uiScaleMax);
         if (g_gameSettings != nullptr)
             SetSliderValue(this->sliderUIScale, (float)g_gameSettings->uiScale);
@@ -711,10 +732,10 @@ void OptionsDialog::OnOpened() {
     if (s_enableTabRestore) {
         this->tabOptions = FindElementAs<UI::TabElement>(this, "tabOptions");
         if (this->tabOptions) {
-            // EXT SEAM (NOT RETAIL, docs/extensions/handins/AOMENU.md): ext.ambient_occlusion's fifth tab "Enhanced", added
-            // BEFORE the restore below so a saved lastOption of 4 lands on it. Offered whenever
-            // the build has the extension (not gated on the row: the tab is where the player
-            // turns it on); absent under the gate's /profile:faithful (menus stay retail's).
+            // EXT SEAM (NOT RETAIL, docs/extensions/handins/AOMENU.md): the fifth tab "Enhanced"
+            // (src/ext/enhanced_tab/), added BEFORE the restore below so a saved lastOption of 4
+            // lands on it. Not gated on a row (the tab is where the player turns the extensions
+            // on); absent under the gate's /profile:faithful (menus stay retail's).
             Ext::EnhancedTab::Open(this, this->tabOptions);
             int lastTab = (g_gameSettings != nullptr) ? g_gameSettings->lastOption : 0;
             // The port's guard, not retail's: 0x1400750db..0x1400750fb passes settings[7]
@@ -729,9 +750,11 @@ void OptionsDialog::OnOpened() {
 // ============================================================
 // Shutdown (vtable +0x28, exe 0x140073480): RET 0 (3 bytes)
 // ============================================================
-// No-op shutdown; nothing to clean up.
+// Retail's body is a no-op; the port's only closes the three EXT SEAMs below.
 void OptionsDialog::OnClosed() {
     Ext::EnhancedTab::Close(this);   // EXT SEAM (NOT RETAIL, docs/extensions/handins/AOMENU.md): forget the Enhanced tab's elements
+    Ext::FullscreenMode::CloseVideoRow(this);   // EXT SEAM (NOT RETAIL): forget the Video tab's combo
+    Ext::RenderBackend::CloseVideoRow(this);    // EXT SEAM (NOT RETAIL): forget the Renderer combo's backends
 }
 
 // ============================================================
@@ -840,7 +863,8 @@ void OptionsDialog::ApplyGameSettings() {
     g_gameContainer->ApplyKeyMapToUI(userInterface);   // = the inline of 0x140099260's body
 
     // Set UI scale: uiScale is a percentage, divide by 100.0f to get the ratio
-    userInterface->_uiScale = (float)gs->uiScale / 100.0f;
+    // (P9: in screen units, Platform::Display::UiScaleRatio; retail's division at render scale 100)
+    userInterface->_uiScale = Platform::Display::UiScaleRatio(gs->uiScale);
 
     // Notify game world of settings change (virtual call at vtable+0x18)
     GameUpdateLoop* gameWorld = GameUpdateLoop::_singleton;
@@ -861,10 +885,6 @@ void OptionsDialog::ApplyGameSettings() {
 // applies changes via Video::Device (shutdown/startup or apply changed),
 // and saves video config on success. Restores on failure.
 void OptionsDialog::ApplyVideoSettings() {
-    // Diagnostic trace for the video-apply path (default quiet). The dialog
-    // logic itself is verified correct — see notes: ApplyChangedSettings runs
-    // and returns success; the standalone gap is the render backend not
-    // recreating the M5 scene targets with the new sample count.
     ::Video::Device* vidDev = ::Video::Device::_singleton;
     ::Video::Configuration* vidCfg = ::Video::Configuration::_singleton;
     if (!vidDev || !vidCfg) return;
@@ -924,12 +944,21 @@ void OptionsDialog::ApplyVideoSettings() {
     int newShadowQ = comboShadowQuality->_currentItem;
     int newReflQ = comboReflectionQuality->_currentItem;
 
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): ext.fullscreen_mode's combo writes
+    // its choice into the hidden checkbox read below; Exclusive <-> Borderless keeps VideoFullscreen at 1,
+    // so the "nothing changed" test also asks whether that choice changed. False without the row.
+    const bool fullscreenModeChanged = Ext::FullscreenMode::ReadVideoRow(this);
+    // EXT SEAM (NOT RETAIL, src/ext/render_backend/render_backend.h): the dual exe's Renderer combo names
+    // the other backend behind the same interface; a renderer change for the test below. False without
+    // the row.
+    const bool backendChanged = Ext::RenderBackend::ReadVideoRow(this);
+
     // Fullscreen / VSync checkboxes
     uint8_t newFullscreen = checkFullscreen->_checked;
     uint8_t newVsync = checkVSync->_checked;
 
     // Check if anything changed. If nothing changed, return early.
-    bool rendererChanged = (oldRenderer != newRenderer);
+    bool rendererChanged = (oldRenderer != newRenderer) || backendChanged;
     bool adapterChanged = (oldAdapter != newAdapter);
     bool needsFullRestart = rendererChanged || adapterChanged;
 
@@ -937,7 +966,8 @@ void OptionsDialog::ApplyVideoSettings() {
     if (!rendererChanged) {
         // Same renderer — check if resolution/antialias/fullscreen match
         if (oldWidth == newWidth && oldHeight == newHeight &&
-            oldAntialias == newAntialias && oldFullscreen == newFullscreen) {
+            oldAntialias == newAntialias && oldFullscreen == newFullscreen &&
+            !fullscreenModeChanged) {
             if (!adapterChanged) {
                 // Same adapter — check all remaining settings
                 if (oldRefreshN == newRefreshN && oldRefreshD == newRefreshD &&
@@ -949,6 +979,11 @@ void OptionsDialog::ApplyVideoSettings() {
             }
         }
     }
+
+    // EXT SEAM (NOT RETAIL, review S-028): ext.render_pipe -- the video settings and the sun map's
+    // descriptors below are read by an emit's pass 2 that P13_OVERLAP runs beside the steps: join it
+    // first. A no-op unless that emit is in flight (never under the faithful profile).
+    Ext::RenderPipe::SettleBeforeStepWrite();
 
     // A video setting actually changed → arm a RenderDoc capture ~8 frames out
     // so we capture a steady-state frame AFTER the engine's deferred swapchain/
@@ -965,6 +1000,13 @@ void OptionsDialog::ApplyVideoSettings() {
         vidDev->ReleaseDynamic();
         vidDev->Shutdown();
     }
+
+    // EXT SEAM (NOT RETAIL, src/ext/fullscreen_mode/fullscreen_mode.h): ext.fullscreen_borderless follows the
+    // combo before the reset below reads it (DX11's swap chain and window size).
+    Ext::FullscreenMode::CommitVideoRow(this);
+    // EXT SEAM (NOT RETAIL, src/ext/render_backend/render_backend.h): with the device shut down, the
+    // picked backend is selected and the adapters listed again before Startup below.
+    Ext::RenderBackend::CommitVideoRow(this);
 
     // Write new settings to video config
     vidCfg->interfaceIndex = newRenderer;
@@ -1008,6 +1050,23 @@ void OptionsDialog::ApplyVideoSettings() {
     if (success) {
         // Save the new config
         vidCfg->Save();
+        // EXT SEAM (NOT RETAIL, src/ext/render_backend/render_backend.h): a backend change listed the
+        // adapters again (the other backend's list), so the combos the dialog keeps open after Apply are
+        // filled again from it, as OnOpened fills them. Retail's lists never change while it runs. A start
+        // that fell back to the other backend is saved (ext.render_api) and refills them too.
+        const bool fellBack = Ext::RenderBackend::SaveFallback();
+        if (backendChanged || fellBack) {
+            savedRenderer   = vidCfg->interfaceIndex;
+            savedAdapter    = vidCfg->adapterIndex;
+            savedWidth      = vidCfg->width;
+            savedHeight     = vidCfg->height;
+            savedRefreshNum = vidCfg->refreshNumerator;
+            savedRefreshDen = vidCfg->refreshDenominator;
+            savedAntialias  = vidCfg->multisample;
+            savedFilter     = vidCfg->textureFilter;
+            PopulateVideoComboBoxes();
+            Ext::RenderBackend::OpenVideoRow(this, this->comboRenderer);
+        }
     } else {
         // Rollback to old config
         vidCfg->adapterIndex = oldAdapter;
@@ -1023,6 +1082,8 @@ void OptionsDialog::ApplyVideoSettings() {
         vidCfg->shadowScalar = oldShadowRes;
         vidCfg->shaderDetail = oldShadowQ;
         vidCfg->reflectionDetail = oldReflQ;
+        Ext::FullscreenMode::RollbackVideoRow(this);   // EXT SEAM (NOT RETAIL): the borderless choice too
+        Ext::RenderBackend::RollbackVideoRow(this);    // EXT SEAM (NOT RETAIL): the renderer choice too
     }
 }
 
@@ -1133,9 +1194,9 @@ void OptionsDialog::OnCancel() {
 // OnEvent (0x140072f20): Handle options changes
 // ============================================================
 
-void OptionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+void OptionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
 
-    if (eventType == 0x12) {
+    if (eventType == UI::EventId::Activated) {
         // --- Button click ---
         if (eventData == kButton_Ok) {
             OnOk();
@@ -1171,7 +1232,7 @@ void OptionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
         return;
     }
 
-    if (eventType == 0x14) {
+    if (eventType == UI::EventId::SelectionChanged) {
         // --- Combo selection change (the item data are indices: ptr_int) ---
         if (eventData == kCombo_Renderer) {
             int curItem = this->comboRenderer->_currentItem;
@@ -1248,7 +1309,7 @@ void OptionsDialog::OnElementEvent(Object::InternalPtr<UI::Element>* element, in
         return;
     }
 
-    if (eventType == 0x17) {
+    if (eventType == UI::EventId::SliderChanged) {
         // --- Slider value change ---
         ::Audio::Configuration* audioCfg = ::Audio::Configuration::_singleton;
         if (!audioCfg) return;

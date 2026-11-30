@@ -13,6 +13,7 @@
 
 #include "math/Math.h"
 #include "object/Internal.h"
+#include "object/class_vptr.h"   // Object::ClassVptr (the vptr hint)
 #include "Action/Action.h"
 #include "Action/MoveTo.h"
 #include "Component/CharacterComponent.h"
@@ -32,6 +33,35 @@ namespace WalkBatch {
 long long g_batchedTicks = 0;
 long long g_profTicks = 0;
 long long g_profCalls = 0;
+long long g_census[kCensusCount] = {};
+CensusTypeRow g_censusTypes[kCensusTypeMax] = {};
+int g_censusTypeCount = 0;
+long long g_censusTypeOverflow = 0;
+
+const char* CensusName(int why) {
+    switch (why) {
+    case kCensusBatch:      return "batched";
+    case kCensusIdle:       return "idle";
+    case kCensusUnplaced:   return "unplaced";
+    case kCensusNullTop:    return "nulltop";
+    case kCensusNotMoveTo:  return "notmoveto";
+    case kCensusNotEntered: return "notentered";
+    case kCensusChained:    return "chained";
+    case kCensusOtherChar:  return "otherchar";
+    case kCensusPathWait:   return "pathwait";
+    case kCensusInDestCell: return "indestcell";
+    case kCensusShortPath:  return "shortpath";
+    case kCensusPathDone:   return "pathdone";
+    case kCensusFollow:     return "follow";
+    default:                return "?";
+    }
+}
+
+void CensusReset() {
+    for (int i = 0; i < kCensusCount; ++i) g_census[i] = 0;
+    g_censusTypeCount = 0;
+    g_censusTypeOverflow = 0;
+}
 
 namespace {
 
@@ -51,10 +81,10 @@ bool TraceOn() {
 struct Fields {
     Math::Vector3 pos;   // model +0x158
     float yaw;           // model +0x168
-    float char38;        // CharacterComponent +0x38 (the speed Execute stores)
-    bool  char28;        // +0x28 (UpdateFacing clears it)
+    float speed;        // CharacterComponent +0x38 (the speed Execute stores)
+    bool  steering;        // +0x28 (UpdateFacing clears it)
     Math::Vector3 dir;   // +0x2C (UpdateFacing)
-    float char3C;        // +0x3C (UpdateFacing)
+    float targetHeading;        // +0x3C (UpdateFacing)
     int32_t pathIndex;   // MoveTo +0x60
 };
 
@@ -62,10 +92,10 @@ Fields Read(const CharacterComponent* self, const ModelComponent* model, const M
     Fields f;
     f.pos = model->transform.translation;
     f.yaw = model->yaw;
-    f.char38 = self->field_0x38;
-    f.char28 = self->field_0x28;
-    f.dir = self->field_0x2C;
-    f.char3C = self->field_0x3C;
+    f.speed = self->moveSpeedScale;
+    f.steering = self->steeredByMover;
+    f.dir = self->moveDirection;
+    f.targetHeading = self->targetHeading;
     f.pathIndex = mv->pathIndex;
     return f;
 }
@@ -73,10 +103,10 @@ Fields Read(const CharacterComponent* self, const ModelComponent* model, const M
 void Write(CharacterComponent* self, ModelComponent* model, MoveTo* mv, const Fields& f) {
     model->transform.translation = f.pos;
     model->yaw = f.yaw;
-    self->field_0x38 = f.char38;
-    self->field_0x28 = f.char28;
-    self->field_0x2C = f.dir;
-    self->field_0x3C = f.char3C;
+    self->moveSpeedScale = f.speed;
+    self->steeredByMover = f.steering;
+    self->moveDirection = f.dir;
+    self->targetHeading = f.targetHeading;
     mv->pathIndex = f.pathIndex;
 }
 
@@ -85,35 +115,111 @@ inline uint32_t Bits(float v) { uint32_t b; std::memcpy(&b, &v, sizeof b); retur
 // The decision. Returns the MoveTo whose walking branch this tick is, or null (the real tick
 // runs). Every test reads what the executor / Execute would read first, in their order, and
 // nothing a declined tick would not read.
-MoveTo* Eligible(CharacterComponent* self, int* curCellOut, int* destCellOut) {
+// kWhy (the COMPPROF=2 census only, CensusTick below): *why = the Census reason of the
+// exit taken. Eligible<false> is the batched tick's decision, with no store.
+template <bool kWhy = false>
+MoveTo* Eligible(CharacterComponent* self, int* curCellOut, int* destCellOut, int* why = nullptr) {
     // The move tick's head: the executor runs only for a non-empty stack, and the tail only
     // for a placed character. Neither an idle character nor an unplaced one is batched.
     const int32_t cur = self->actionStack.current;
-    if (cur < 0) return nullptr;
-    if (self->characterIndex < 0) return nullptr;
+    if (cur < 0) {
+        if constexpr (kWhy) *why = kCensusIdle;
+        return nullptr;
+    }
+    if (self->characterIndex < 0) {
+        if constexpr (kWhy) *why = kCensusUnplaced;
+        return nullptr;
+    }
     // The executor's top entry (ActionStack::Execute): a null slot pops, a node not yet
     // entered runs its precheck, a chain runs every node -- all real ticks. Batched: one
     // entered MoveTo, alone, that moves this character.
     Action* top = self->actionStack.actions[cur].Get();
-    if (top == nullptr) return nullptr;
-    if (*reinterpret_cast<const void* const*>(top) != MoveTo::Vtable()) return nullptr;  // CAST-OK: vslot (MoveTo is final: the vptr names the class)
+    if (top == nullptr) {
+        if constexpr (kWhy) *why = kCensusNullTop;
+        return nullptr;
+    }
+    if (*reinterpret_cast<const void* const*>(top) != Object::ClassVptr<MoveTo>::Get()) {  // CAST-OK: vslot (MoveTo is final: the vptr names the class)
+        if constexpr (kWhy) *why = kCensusNotMoveTo;
+        return nullptr;
+    }
     MoveTo* mv = static_cast<MoveTo*>(top);
-    if (!mv->_status) return nullptr;
-    if (mv->_next.Get() != nullptr) return nullptr;
-    if (mv->character.Get() != self) return nullptr;
+    if (!mv->_status) {
+        if constexpr (kWhy) *why = kCensusNotEntered;
+        return nullptr;
+    }
+    if (mv->_next.Get() != nullptr) {
+        if constexpr (kWhy) *why = kCensusChained;
+        return nullptr;
+    }
+    if (mv->character.Get() != self) {
+        if constexpr (kWhy) *why = kCensusOtherChar;
+        return nullptr;
+    }
     // MoveTo::Execute's own branch tests (walk_batch_rules.h DecideWalk).
     const int32_t pathIndex = mv->pathIndex;
-    if (pathIndex < 0) return nullptr;   // kPathWait (read before the map, as Execute)
+    if (pathIndex < 0) {   // kPathWait (read before the map, as Execute)
+        if constexpr (kWhy) *why = kCensusPathWait;
+        return nullptr;
+    }
     const Map* map = GameUpdateLoop::_singleton->m_game;
     const Math::Vector3& at = self->modelComponent->transform.translation;
     const int mapSize = map->size;
     const int destCell = WorldToCell(mapSize, mv->destination.x, mv->destination.y);
     const int curCell = WorldToCell(mapSize, at.x, at.y);
-    if (DecideWalk(pathIndex, mv->pathCount, curCell, destCell, mv->field_0x474) != kBatch)
+    const Decline d = DecideWalk(pathIndex, mv->pathCount, curCell, destCell, mv->isFollowing);
+    if (d != kBatch) {
+        if constexpr (kWhy) *why = kCensusPathWait + (d - kPathWait);
         return nullptr;
+    }
+    if constexpr (kWhy) *why = kCensusBatch;
     *curCellOut = curCell;
     *destCellOut = destCell;
     return mv;
+}
+
+static_assert(kCensusFollow - kCensusPathWait == kFollow - kPathWait &&
+              kCensusCount - kCensusPathWait == kDeclineCount - kPathWait,
+              "Census's last rows are Decline's, in its order");
+
+// The census (COMPPROF=2): the reason of this intermediate tick, read before the tick as
+// the batched decision reads it, and for a declined top that is not one lone MoveTo the type
+// of the node that declined it (the top, or a chained MoveTo's next node).
+void CensusType(uint32_t typeId, int why, bool walkChain) {
+    for (int i = 0; i < g_censusTypeCount; ++i) {
+        if (g_censusTypes[i].typeId == typeId && g_censusTypes[i].why == why) {
+            ++g_censusTypes[i].ticks;
+            if (walkChain) ++g_censusTypes[i].walkChain;
+            return;
+        }
+    }
+    if (g_censusTypeCount >= kCensusTypeMax) {
+        ++g_censusTypeOverflow;
+        return;
+    }
+    CensusTypeRow& r = g_censusTypes[g_censusTypeCount++];
+    r.typeId = typeId;
+    r.why = why;
+    r.ticks = 1;
+    r.walkChain = walkChain ? 1 : 0;
+}
+
+void CensusTick(CharacterComponent* self) {
+    int curCell = -1, destCell = -1, why = kCensusBatch;
+    Eligible<true>(self, &curCell, &destCell, &why);
+    ++g_census[why];
+    if (why != kCensusNotMoveTo && why != kCensusChained && why != kCensusNotEntered) return;
+    const Action* top = self->actionStack.actions[self->actionStack.current].Get();
+    // walkChain: the chain holds a traversing MoveTo (char_prof.h's walk class).
+    bool walkChain = false;
+    const uint32_t tidMoveTo = MoveTo::TypeId();
+    for (const Action* n = top; n; n = n->_next.Get()) {
+        if (n->Type() == tidMoveTo) {
+            walkChain = static_cast<const MoveTo*>(n)->pathIndex >= 0;
+            break;
+        }
+    }
+    const Action* named = (why == kCensusChained) ? top->_next.Get() : top;
+    CensusType(named->Type(), why, walkChain);
 }
 
 // One batched tick: MoveTo::Execute's walking branch, then the move tick's tail with the
@@ -126,25 +232,25 @@ void Step(CharacterComponent* self, MoveTo* mv, int curCell) {
     // ---- MoveTo::Execute 0x1400c8570, case 2, not in the destination cell -------------
     const uint8_t terrainType = TerrainSidecar::Get(map->cells.GetData(), map->cells.GetSize(), curCell);
     const CharacterDescription* mdesc = mv->description;   // MoveTo +0x30
-    const float cellSpeed = TerrainSpeed(terrainType, mdesc->_f34, mdesc->_f38);
-    self->field_0x38 = cellSpeed * mv->speedMultiplier;    // character->+0x38 (character == self)
+    const float cellSpeed = TerrainSpeed(terrainType, mdesc->_fastSpeed, mdesc->_fastestSpeed);
+    self->moveSpeedScale = cellSpeed * mv->speedMultiplier;    // character->+0x38 (character == self)
     const int32_t pathIndex = mv->pathIndex;
     if (curCell == mv->path[pathIndex]) {
         mv->pathIndex = pathIndex + 1;
         mv->UpdateFacing();                                // 0x1400c8d20, the real body
     }
-    // ---- the tail, rootOnly set (citizenai_executor.cpp:314-375, 436-493) -------------
+    // ---- the tail, rootOnly set (citizenai_executor.cpp:340-409, 470-577) -------------
     ModelComponent* model = self->modelComponent.Get();
     const float fx = model->transform.translation.x;
     const float fy = model->transform.translation.y;
     const float fz = model->transform.translation.z;
     const CharacterDescription* desc = self->characterDescription;
-    float fVar14 = Heading(self->field_0x3C, model->yaw, desc->_f24, desc->_slowSpeed);
+    float fVar14 = Heading(self->targetHeading, model->yaw, desc->_headingOffset, desc->_turnFilter);
     const Math::Vector3 root = model->meshInstance.RootAnimationOffset();
-    const float speed = RootSpeed(root.x, root.y, root.z, self->field_0x38);
-    const Pos p = StepPos(fx, fy, fz, speed, self->field_0x2C.x, self->field_0x2C.y,
-                          self->field_0x2C.z, desc->_b3c, desc->_f40);
-    fVar14 = fVar14 + desc->_f24;
+    const float speed = RootSpeed(root.x, root.y, root.z, self->moveSpeedScale);
+    const Pos p = StepPos(fx, fy, fz, speed, self->moveDirection.x, self->moveDirection.y,
+                          self->moveDirection.z, desc->_forceHeight, desc->_height);
+    fVar14 = fVar14 + desc->_headingOffset;
     model->transform.translation.x = p.x;
     model->transform.translation.y = p.y;
     model->transform.translation.z = p.z;
@@ -230,9 +336,9 @@ bool TickShadow(CharacterComponent* self, const System::Time* time) {
     if (!(dx <= tol && dx >= -tol) || !(dy <= tol && dy >= -tol) || !(dz <= tol && dz >= -tol))
         detail |= 1;
     if (std::memcmp(&real.pos, &batched.pos, sizeof real.pos) != 0) detail |= 2;
-    if (Bits(real.yaw) != Bits(batched.yaw) || Bits(real.char38) != Bits(batched.char38) ||
+    if (Bits(real.yaw) != Bits(batched.yaw) || Bits(real.speed) != Bits(batched.speed) ||
         std::memcmp(&real.dir, &batched.dir, sizeof real.dir) != 0 ||
-        Bits(real.char3C) != Bits(batched.char3C) || real.char28 != batched.char28 ||
+        Bits(real.targetHeading) != Bits(batched.targetHeading) || real.steering != batched.steering ||
         real.pathIndex != batched.pathIndex)
         detail |= 4;
     StressHarness_Verify("WalkBatchSim", detail == 0, detail);
@@ -267,6 +373,7 @@ template <bool kPlace>
 template <bool kPlace>
 [[gnu::always_inline]] inline void TickCharacterImpl(CharacterComponent* self, const System::Time* time) {
     if (g_compProfOn >= 2) {
+        CensusTick(self);   // the decline census, before the tick and outside its bracket
         // As entitylist.cpp's TickOneComponent profiling arm (same brackets, same order).
         const int slot = CompProf_BeginKind(self, 1);
         const int charTok = CharProf_Begin(self, slot);

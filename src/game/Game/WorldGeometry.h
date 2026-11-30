@@ -27,6 +27,7 @@
 #include "Action/PathSearch.h"   // RawArray<T>, RawArrayFree (the arrays at +0xD8 and +0x1A0)
 #include "Action/PathAvl.h"      // AvlTreeHead, AvlNode28 (the +0xE8 set)
 #include "Game/WorldGeometryElements.h"   // TerrainVertex, GeometryBatch(_DestroyRange), GeometryDrawRange
+#include "Game/WorldDrawKey.h"            // WorldDrawKey (DrawKey; standalone for the ext unit tests)
 class TerrainGenerator;       // Game/TerrainGenerator.h
 struct TerrainHeightfield;    // Game/TerrainHeightfield.h
 namespace Video { class ImageBuffer; }
@@ -72,6 +73,11 @@ static_assert(sizeof(DirtyChunkSet) == 0x10, "DirtyChunkSet is the Set header {r
 
 class WorldGeometry final : public Graphics::Geometry {
 public:
+    // The item key AddDrawItems (0x1400AE490) hands Renderer::AddDrawItem and Draw
+    // (0x1400AEA10) decodes: the mode in bits 13-15, the index in the rest
+    // (Game/WorldDrawKey.h, standalone for the ext unit tests).
+    using DrawKey = WorldDrawKey;
+
     WorldGeometry();                                                  // 0x1400b00e0
 
     // body 0x1400aed50
@@ -84,7 +90,7 @@ public:
                       Graphics::Renderer& renderer) const override;   // [3] 0x1400ae490
 
     // 0x1400aad50: the dirty-chunk rebuild slot 1 JMPs to (a non-virtual member;
-    // also reached by address through the Reimpl_GeometryChunkUpdate door).
+    // body in serialize_heightmap_mesh.cpp).
     void RebuildDirtyChunks();
     void RemoveDecal(int decalId);                                   // 0x1400b0d00 (defined in Component/decalcomponent.cpp)
     // B.4 ACT-a (bodies in Action/action_pf_road.cpp)
@@ -99,6 +105,42 @@ public:
     void FillTerrainVertices(int colStart, int rowStart, int width, int height,
                              TerrainVertex* out) const;               // 0x1400ac880
     Math::Vector3 TerrainNormal(int col, int row) const;              // 0x1400ae270
+    // The +0x140 height-byte allocation of a loading Serialize, as retail sizes it
+    // (0x1400b05f2: IMUL EAX,EAX / MOVSXD RCX,EAX / SHL RCX,2): the int32 product g*g,
+    // sign-extended, times 4 in 64 bits. NOT RETAIL (review F-111): the product is
+    // formed in uint32 so its wrap is defined (int32 g*g overflow is UB); the bits match.
+    static int64_t HeightBytesAllocSize(int32_t gridSize) {
+        const uint32_t g     = static_cast<uint32_t>(gridSize);
+        const int32_t  cells = static_cast<int32_t>(g * g);
+        return static_cast<int64_t>(cells) * 4;
+    }
+    // NOT RETAIL (review F-112, F-111): retail has no such check. Do a loaded record's
+    // grid fields agree with each other and with the +0xD8 height count? Serialize
+    // refuses the load when they do not. Retail reads each field from the save on its
+    // own: BuildTerrainMesh sizes its scratch from vertsPerChunk (+0xD4) and
+    // FillTerrainVertices writes vertsPerSide^2 (+0xCC) records into it, the height
+    // samples index rowStride^2 (+0xD0) words of _heights, and Serialize's height-byte
+    // count g*g*4 and the mesh's vertex-buffer size are int32. What
+    // WorldGeometry::BuildTerrain (0x1400b0230) stores always passes: gridSize 2*dim,
+    // chunk 32, 33, 2*dim + 1, 33*33, (2*dim + 1)^2 words.
+    static bool LoadedTerrainIsConsistent(int32_t gridSize, int32_t chunkSize, int32_t vertsPerSide,
+                                          int32_t rowStride, int32_t vertsPerChunk, int32_t heightCount) {
+        if (gridSize <= 0 || chunkSize <= 0 || chunkSize > gridSize)
+            return false;
+        if (static_cast<int64_t>(gridSize) * gridSize * 4 > INT32_MAX)
+            return false;
+        if (vertsPerSide != chunkSize + 1)
+            return false;
+        if (static_cast<int64_t>(vertsPerSide) * vertsPerSide != vertsPerChunk)
+            return false;
+        // BuildTerrainMesh's int32 vertex-buffer size, vertsPerChunk * chunksPerSide^2 * 16.
+        const int64_t chunksPerSide = gridSize / chunkSize;
+        if (static_cast<int64_t>(vertsPerChunk) * chunksPerSide * chunksPerSide * 16 > INT32_MAX)
+            return false;
+        if (rowStride != gridSize + 1)
+            return false;
+        return static_cast<int64_t>(rowStride) * rowStride <= heightCount;
+    }
     // B.4 GAME-c: the new-game terrain build (worldgen.cpp, water_contour_mesh.cpp)
     void BuildTerrain(TerrainGenerator* generator, int sizeIndex, uint32_t seed);  // 0x1400b0230
     void BuildFromHeightfield(TerrainHeightfield* heightfield);       // 0x1400ac4b0
@@ -115,14 +157,19 @@ public:
     // registry_boot.cpp sets it. A static: the 0x230-byte layout is unchanged.
     static const bool* _extTerrainBatch;
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINLATE.md): ext.terrain_late's live bool,
+    // null by default and under the faithful profile; Ext::TerrainLate::Sync sets it. While it is on,
+    // Draw's terrain chunk / run draw in the Normal shader binds the late (less-test) terrain state.
+    static const bool* _extTerrainLate;
+
 
 public:
     int32_t  _gridSize;           // +0xC0  heightmap edge (cells)
-    int32_t  _fieldC4;            // +0xC4
+    int32_t  _mapSize;            // +0xC4
     int32_t  _chunkSize;          // +0xC8  cells per chunk edge
-    int32_t  _fieldCC;            // +0xCC
-    int32_t  _fieldD0;            // +0xD0
-    int32_t  _chunkIndexStride;   // +0xD4  index count per chunk (the ctor leaves it)
+    int32_t  _chunkVertsPerSide;            // +0xCC
+    int32_t  _heightRowStride;            // +0xD0
+    int32_t  _chunkIndexStride;   // +0xD4  vertices per chunk (vertsPerSide^2; the ctor leaves it)
     WorldGeometryArray<int16_t> _heights;   // +0xD8  the int16 heightmap (0x14009e0e0 stores one word; B.4 ACT-a H4)
     DirtyChunkSet _dirtyChunks;   // +0xE8  set of dirty chunks (nodes: children +0x10/+0x18; count +0xF0)
     Graphics::MaterialInstance* _terrainMaterial; // +0xF8  MaterialInstance* for the chunks
@@ -159,8 +206,9 @@ public:
     // the trait row of int32_t).
     Collection::Array<int32_t>            _batchCounters;     // +0x220 per-batch fill counters
     void BuildRoadQuad(int x, int y, GeometryBatchVertex* quad, int dirIdx, uint8_t blend);   // 0x1400acc10 (Action/action_pf_road.cpp)
-    int CellQuadRay(int x, int y, const float* dir, const float* origin, const float* maxT, float* outHit, float* outT, float* outNormal);   // 0x1400aaa20 (body: RayTestCell) (Action/action_pf_road.cpp)
-    float HeightUnderPoint(const float* point, float* outNormal);   // 0x1400b0f90 (body: TerrainHeightUnder) (Action/action_pf_road.cpp)
+    int CellQuadRay(int x, int y, const float* dir, const float* origin, const float* maxT, float* outHit, float* outT, float* outNormal);   // 0x1400aaa20 (body: RayTestCell) (Game/worldgeometry_ray.cpp)
+    float HeightUnderPoint(const float* point, float* outNormal);   // 0x1400b0f90 (body: TerrainHeightUnder; height-only: TerrainHeightOnly) (Game/worldgeometry_ray.cpp)
+    float HeightUnderPointReference(const float* point, float* outNormal);   // NOT RETAIL: TerrainHeightUnder alone, the reference terrain_ray_test.cpp pins TerrainHeightOnly to
     int AddDecal(int param_2, int param_3, int param_4, int param_5, uint8_t param_6, uint32_t param_7, Graphics::MaterialInstance* material, bool param_9, float param_10, float param_11, float param_12, float param_13, float param_14, char param_15, int param_16, int param_17, bool param_19);   // 0x1400b0d80 (Player/tool_base_highlight.cpp)
     void TessellateDecal(int param_2, char param_3, int param_4, int param_5);   // 0x1400ace40 (Player/tool_base_highlight_tess.cpp)
     uint8_t TerrainMarch(float* param_2, float* param_3, float* param_4, float* param_5, float* param_6);   // 0x1400aa530 (Player/tool_base_ray.cpp)
@@ -177,9 +225,9 @@ public:
 };
 
 static_assert(sizeof(WorldGeometry) == 0x230, "WorldGeometry is MemAlloc(0x230)");
-static_assert(offsetof(WorldGeometry, _fieldC4) == 0xC4, "WorldGeometry::_fieldC4");
-static_assert(offsetof(WorldGeometry, _fieldCC) == 0xCC, "WorldGeometry::_fieldCC");
-static_assert(offsetof(WorldGeometry, _fieldD0) == 0xD0, "WorldGeometry::_fieldD0");
+static_assert(offsetof(WorldGeometry, _mapSize) == 0xC4, "WorldGeometry::_mapSize");
+static_assert(offsetof(WorldGeometry, _chunkVertsPerSide) == 0xCC, "WorldGeometry::_chunkVertsPerSide");
+static_assert(offsetof(WorldGeometry, _heightRowStride) == 0xD0, "WorldGeometry::_heightRowStride");
 static_assert(offsetof(WorldGeometry, _waterMaterialB) == 0x158, "WorldGeometry::_waterMaterialB");
 static_assert(alignof(WorldGeometry) == 8, "qword-aligned");
 static_assert(offsetof(WorldGeometry, _gridSize) == 0xC0, "+0xC0");

@@ -36,8 +36,9 @@
 #include "Game/PlayerToolManager.h"   // the camera bodies' class (B.4 GAME-a)
 #include "Game/PlayerController.h"    // m_playerController's class
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: BANISHED_CAMERA_PIN read without sscanf
 #include "showroom.h"          // BANISHED_SHOWROOM camera focus (src/diag/)
-#include "Game/exe_bodies.h"   // Reimpl_MapGetTerrainPos
+#include "Game/exe_bodies.h"   // g_gameSettings
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -45,12 +46,18 @@
 #include <cstdlib>
 #include "system/Value.h"      // ENDGAME B.3.4b System caller batch (Random/Time/Color)
 #include "input/Input.h"       // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 #include "video/Device.h"   // ENDGAME B.3.9 SS2: Video::Device::_singleton
 #include "Entity/ComponentEntity.h"   // B4 S4 RT2: InternalPtr<ComponentEntity>::Get() needs the class complete
 #include "Player/Tool.h"            // UpdateHotkeys: the current tool's OnKey / OnCancel
 #include "ext/registry.h"             // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md, BETTERCAM.md): Ext::Ext()
+#include "ext/edge_scroll_focus/edge_scroll_focus.h"   // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §37): fix.edge_scroll_focus
 #include "ext/eye_camera/eye_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): ext.eye_camera's zoom
+#include "ext/camera_angle/camera_angle.h"     // EXT SEAM (NOT RETAIL, docs/extensions/handins/CAMERAANGLE.md): ext.camera_angle's far pitch pair
 #include "ext/better_camera/better_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): ext.better_camera's zoom range + steady tilt
+#include "ext/touch_mode/touch_mode.h"   // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): ext.touch_mode's camera controls
+#include "ext/touch_mode/touch_math.h"   // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): ApplyHeldZoom
+#include "ext/touch_pointer/touch_pointer.h"   // EXT SEAM (NOT RETAIL, docs/android/P11_TOUCH_POINTER.md): ext.touch_pointer's bar
 #include "ext/copy_move/copy_move.h"   // EXT SEAM (NOT RETAIL, docs/fork/COPY_MOVE.md): the copy / move tool's keys
 #include "ext/free_camera/free_camera.h"   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera
 
@@ -95,7 +102,7 @@ inline const Input::KeyMap* CamKeyMap() {
     return Input::Configuration::_singleton->_keyMap;
 }
 
-// f3e0 = 0x14009f3e0 grid->world: Reimpl_MapGetTerrainPos (Game/exe_bodies.h).
+// f3e0 = 0x14009f3e0 grid->world: Map::GetTerrainPos (Game/Map.h).
 
 // Video::Device (screen dims): retail reads **exref 0x140151a80; the class static
 // is that cell (ENDGAME B.3.9 SS2). +4=W, +8=H.
@@ -107,6 +114,13 @@ inline bool ScreenSize(int& w, int& h) {
     h = dev->backBufferHeight;   // +0x08
     return true;
 }
+
+// The BANISHED_CAMERA_PIN harness's pin state (NOT RETAIL, harness only: the values are free).
+enum class CameraPinState : int {
+    Unresolved = -1,   // the option is not parsed yet, or a "town" pin waits for the spawn tile
+    Off        = 0,    // no pin: the option is empty or matches neither form
+    Pinned     = 1,    // x,y[,dist[,yaw]], the resolved town tile, or the showroom focus
+};
 
 } // namespace
 
@@ -134,10 +148,10 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
 
     // ── yaw: keyboard rotate (ids 9/10) + middle-mouse drag (id 7 + mouseDeltaX id 2) ──
     float yaw = pc->yaw;
-    if (keyMap->GetValue(0, 9))  yaw -= dt * kRotSpeed;   // RotateLeft
-    if (keyMap->GetValue(0, 10)) yaw += dt * kRotSpeed;   // RotateRight
-    if (keyMap->GetValue(0, 7)) {                          // MouseMiddle drag
-        short ddx = keyMap->GetValue(0, 2);
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::RotateLeft)))  yaw -= dt * kRotSpeed;   // RotateLeft
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::RotateRight))) yaw += dt * kRotSpeed;   // RotateRight
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::MouseMiddle))) {                          // MouseMiddle drag
+        short ddx = keyMap->GetValue(0, ToUnderlying(GameKey::MouseDeltaX));
         yaw -= (float)ddx * kMidDragScale;
     }
 
@@ -145,39 +159,60 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     float panX = 0.0f; // left/right axis
     float panY = 0.0f; // forward/back axis
     // Game-settings byte +0x14 (DAT_1401c3de0 -> settings base): edge-scroll enabled.
-    if (g_gameSettings != nullptr && g_gameSettings->edgeScroll != 0) {
+    // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §37): fix.edge_scroll_focus skips the arm on a frame where the
+    // game window is not the foreground window (the mouse poller then reports the cursor at 0, 0, which the
+    // tests below read as the left and top edges). Row off: retail's test alone.
+    const bool edgeScrollOn = g_gameSettings != nullptr && g_gameSettings->edgeScroll != 0;
+    const bool edgeFix = Ext::Fix().edge_scroll_focus;
+    if (Ext::EdgeScrollFocus::ReadsPointer(edgeScrollOn, edgeFix,
+                                           !edgeFix || Ext::EdgeScrollFocus::WindowIsForeground())) {
         int sw, sh; ScreenSize(sw, sh);
-        unsigned mx = (unsigned)(uint16_t)keyMap->GetValue(0, 0);
-        unsigned my = (unsigned)(uint16_t)keyMap->GetValue(0, 1);
+        unsigned mx = (unsigned)(uint16_t)keyMap->GetValue(0, ToUnderlying(GameKey::MouseX));
+        unsigned my = (unsigned)(uint16_t)keyMap->GetValue(0, ToUnderlying(GameKey::MouseY));
         if (mx < 4)                               panX = -1.0f;
         if ((int)mx > sw - 5 && (int)mx < sw)     panX =  1.0f;
         if (my < 4)                               panY = -1.0f;
         if ((int)my > sh - 5 && (int)my < sh)     panY =  1.0f;
     }
-    if (keyMap->GetValue(0, 0xd)) panX = -1.0f; // Left
-    if (keyMap->GetValue(0, 0xe)) panX =  1.0f; // Right
-    if (keyMap->GetValue(0, 0xb)) panY = -1.0f; // Forward
-    if (keyMap->GetValue(0, 0xc)) panY =  1.0f; // Back
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::Left))) panX = -1.0f; // Left
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::Right))) panX =  1.0f; // Right
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::Forward))) panY = -1.0f; // Forward
+    if (keyMap->GetValue(0, ToUnderlying(GameKey::Back))) panY =  1.0f; // Back
 
     // ── zoom target (+0x3c) init + wheel/key input ──
-    if (field_0x3C == 0.0f)
-        field_0x3C = pc->distance; // seed from current distance
+    if (zoomTarget == 0.0f)
+        zoomTarget = pc->distance; // seed from current distance
 
-    short wheel = keyMap->GetValue(0, 4);
-    if (inputFlag == 0 && !field_0x38) wheel = 0; // no wheel zoom if UI focused (+0x38)
+    short wheel = keyMap->GetValue(0, ToUnderlying(GameKey::MouseWheel));
+    if (inputFlag == 0 && !followActive) wheel = 0; // no wheel zoom if UI focused (+0x38)
     int zoomDir;
-    if (keyMap->Pressed(0, 0xf)) {          // ZoomIn
+    if (keyMap->Pressed(0, ToUnderlying(GameKey::ZoomIn))) {          // ZoomIn
         zoomDir = 1;
-    } else if (keyMap->Pressed(0, 0x10)) {  // ZoomOut
+    } else if (keyMap->Pressed(0, ToUnderlying(GameKey::ZoomOut))) {  // ZoomOut
         zoomDir = -1;
     } else {
         zoomDir = wheel;
     }
+    // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): ext.touch_mode's held control (pad, rotate,
+    // zoom) drives the same locals the keys above drive; a key that set one keeps it.
+    // EXT SEAM (NOT RETAIL, docs/android/P11_TOUCH_POINTER.md): ext.touch_pointer's two-finger camera
+    // reaches the same locals through touch_mode's hold, and its action bar follows the current tool.
+    // P11b: the pad's ramped pan speed comes back in panGain (1 = retail's speed, the only value without the seam).
+    // P11c: a held zoom button's continuous zoom comes back in heldZoom (retail's steps, + in; 0 without the seam).
+    float panGain = 1.0f;
+    float heldZoom = 0.0f;
+    if (Ext::Ext().touch_mode || Ext::Ext().touch_pointer || Ext::TouchMode::Shown())
+        Ext::TouchMode::CameraInput(dt, yaw, panX, panY, zoomDir, panGain, heldZoom);
+    if (Ext::Ext().touch_pointer || Ext::TouchPointer::Shown())
+        Ext::TouchPointer::GameFrame();
+
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): while
     // ext.eye_camera follows a citizen the zoom moves the eye's own distance
     // and retail's zoom target (+0x3C) is left alone.
-    if (Ext::Ext().eye_camera && Ext::EyeCamera::Active())
+    if (Ext::Ext().eye_camera && Ext::EyeCamera::Active()) {
         zoomDir = Ext::EyeCamera::Zoom(zoomDir);
+        heldZoom = Ext::EyeCamera::ZoomBy(heldZoom);
+    }
 
     // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera (always on, retail's under the gate's
     // faithful profile) owns the zoom, the pitch and the distance; retail's block below is skipped.
@@ -185,17 +220,18 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     float panSpeed;
     if (freeCam) {
         pc->yaw = yaw;
-        panSpeed = Ext::FreeCamera::Update(*this, *pc, *keyMap, zoomDir, dt);
+        panSpeed = Ext::FreeCamera::Update(*this, *pc, *keyMap, zoomDir, heldZoom, dt);
     } else {
     // ── manual pitch accumulator +0x44 (0..1) from PitchUp/PitchDown (ids 0x11/0x12) ──
-    if (keyMap->Pressed(0, 0x11))
-        field_0x44 += kPitchStep;
-    else if (keyMap->Pressed(0, 0x12))
-        field_0x44 -= kPitchStep;
-    field_0x44 = clampf(field_0x44, 0.0f, 1.0f);
+    if (keyMap->Pressed(0, ToUnderlying(GameKey::PitchUp)))
+        manualPitch += kPitchStep;
+    else if (keyMap->Pressed(0, ToUnderlying(GameKey::PitchDown)))
+        manualPitch -= kPitchStep;
+    manualPitch = clampf(manualPitch, 0.0f, 1.0f);
 
-    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): ext.better_camera's zoom range and steady
-    // tilt, the toggle read once per frame. Off = retail's own constants (the values below are the same floats).
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): ext.better_camera's zoom range ("Wider zoom"),
+    // the toggle read once per frame. Off = retail's own constants (the values below are the same floats). The
+    // steady tilt it once carried is ext.camera_angle's (below).
     const bool betterCam = Ext::Ext().better_camera;
     const float zMin  = betterCam ? Ext::BetterCamera::kZoomMin  : kZoomMin;
     const float zMax  = betterCam ? Ext::BetterCamera::kZoomMax  : kZoomMax;
@@ -203,28 +239,44 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     // Row off: a zoom target outside retail's range (a save, or a camera preset, written with the row on) goes back into
     // 20 .. 130 before anything reads it. A no-op for every value retail itself can hold; retail's own seeding of a zero
     // target from the distance (above) has already run.
+    // EXT SEAM (NOT RETAIL, docs/android/P11D_ZOOM.md): with ext.touch_mode on the near limit is
+    // ext.touch_mode_zoom_min (the nearer of it and zMin) for every zoom input; zMin and zSpan, which normalise the
+    // zoom for the pitch and the pan speed below, stay the frame's own. Row off: zNear == zMin.
+    const float zNear = Ext::TouchMode::NearZoomLimit(zMin, Ext::Ext().touch_mode, Ext::Val().touch_mode_zoom_min);
     if (!betterCam)
-        field_0x3C = Ext::BetterCamera::ClampToRetailRange(field_0x3C);
+        zoomTarget = Ext::BetterCamera::ClampToRetailRange(zoomTarget, zNear);
 
     // ── apply zoom step to the zoom target, clamp 20..130 ──
     if (zoomDir != 0) {
-        float z = field_0x3C + (zoomDir < 1 ? kZoomStep : -kZoomStep);
-        field_0x3C = clampf(z, zMin, zMax);
+        float z = zoomTarget + (zoomDir < 1 ? kZoomStep : -kZoomStep);
+        zoomTarget = clampf(z, zNear, zMax);
     }
+    // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): ext.touch_mode's held zoom button and the pinch, the zoom
+    // target and the smoothed distance moved together inside the frame's range (retail's or better_camera's, the
+    // near end touch_mode's).
+    if (heldZoom != 0.0f)
+        Ext::TouchMode::ApplyHeldZoom(heldZoom, kZoomStep, zNear, zMax, zoomTarget, pc->distance);
 
     // ── pitch/distance coupling ──
-    const float manual  = field_0x44;                        // 0..1
-    const float normZ   = (field_0x3C - zMin) / zSpan;       // 0..1
-    const float pitchTarget = Ext::BetterCamera::PitchTarget(manual, normZ, kPitchFarMan, kPitchFarFlat, kPitchNearMan, kPitchNearFlt, betterCam);
-    field_0x40 = pitchTarget;                                // +0x40
+    const float manual  = manualPitch;                        // 0..1
+    const float normZ   = (zoomTarget - zMin) / zSpan;       // 0..1
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CAMERAANGLE.md): ext.camera_angle replaces the far pair from
+    // ext.camera_tilt (camera_angle.h); row off = retail's two constants, and with steady = false PitchTarget is
+    // retail's expression in retail's order, so the faithful pitch is bit-identical.
+    float farMan = kPitchFarMan;
+    float farFlat = kPitchFarFlat;
+    Ext::CameraAngle::FarPair(Ext::Ext().camera_angle, Ext::Val().camera_tilt, kPitchFarMan, kPitchFarFlat,
+                              kPitchNearMan, kPitchNearFlt, farMan, farFlat);
+    const float newPitchTarget = Ext::BetterCamera::PitchTarget(manual, normZ, farMan, farFlat, kPitchNearMan, kPitchNearFlt, false);
+    pitchTarget = newPitchTarget;                             // +0x40
 
     // pan speed scales with zoom (near=12, far=70)
     panSpeed = normZ * kPanSpeedFar + (1.0f - normZ) * kPanSpeedNear;
 
     // commit yaw; smooth pitch and distance toward their targets
     pc->yaw = yaw;
-    pc->pitch = pitchTarget * kSmoothNew + pc->pitch * kSmoothOld;
-    pc->distance = pc->distance * kSmoothOld + field_0x3C * kSmoothNew;
+    pc->pitch = newPitchTarget * kSmoothNew + pc->pitch * kSmoothOld;
+    pc->distance = pc->distance * kSmoothOld + zoomTarget * kSmoothNew;
     }   // EXT SEAM end (ext free_camera)
 
     // ── pan: move focus along the camera's ground-plane basis ──
@@ -239,8 +291,8 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
         const float cy = std::cos(yawR), sy = std::sin(yawR);
         const float rightX =  cy, rightY =  sy;   // camera right basis (PlayerController+0x98)
         const float fwdX   =  sy, fwdY   = -cy;   // cross(right, up=(0,0,1))
-        const float aR = panSpeed * nx; // along right
-        const float aF = panSpeed * ny; // along forward
+        const float aR = panSpeed * panGain * nx; // along right (panGain: the ext seam above, 1 in retail)
+        const float aF = panSpeed * panGain * ny; // along forward
         pc->target.x += (rightX * aR + fwdX * aF) * dt;
         pc->target.y += (rightY * aR + fwdY * aF) * dt;
         // z basis is 0 for both vectors, so focus.z is unaffected by panning.
@@ -250,24 +302,33 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     {
         Map* grid = GameUpdateLoop::_singleton->m_game;
         if (grid) {
-            // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera's own distance.
-            const float camDistance = freeCam ? Ext::FreeCamera::Distance() : pc->distance;
-            float factor = clampf(1.0f - (camDistance - kClampBase) / kClampSpan, 0.0f, 1.0f);
+            // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): with ext.better_camera on, a distance
+            // past retail's far limit reads as that limit, so the square stops shrinking at retail's 0.8. Row off:
+            // the distance as it is.
+            // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera's own distance, read the same way.
+            const float clampDist = freeCam ? Ext::BetterCamera::PanClampDistance(Ext::FreeCamera::Distance())
+                                            : (Ext::Ext().better_camera ? Ext::BetterCamera::PanClampDistance(pc->distance)
+                                                                        : pc->distance);
+            float factor = clampf(1.0f - (clampDist - kClampBase) / kClampSpan, 0.0f, 1.0f);
             float halfExtent = (float)grid->size * kHalf * factor;
-            pc->target.x = clampf(pc->target.x, -halfExtent, halfExtent);
-            pc->target.y = clampf(pc->target.y, -halfExtent, halfExtent);
+            // Retail 0x1400ff451..0x1400ff4ae: Math::Vector3::Clamp(target, (-h,-h,0), (h,h,0))
+            // (Runtime 0x18007cbe0) on the whole focus, z included (R12D = 0 at +0x48 and
+            // +0x58): the look-at height is 0 after every call. A NaN x / y comes out as +h.
+            const Math::Vector3 lo(-halfExtent, -halfExtent, 0.0f);
+            const Math::Vector3 hi(halfExtent, halfExtent, 0.0f);
+            pc->target = pc->target.Clamp(lo, hi);
         }
     }
 
     // ── follow/center-on-entity smooth move (only when the +0xa4 flag is set) ──
-    if (field_0xA4) {
+    if (cameraMoveActive) {
         Map* grid = GameUpdateLoop::_singleton->m_game;
         if (grid) {
             const int gw = grid->size;
             const float halfCell = (float)(gw >> 1) - kHalf;
             float worldA[3] = {0,0,0}, worldB[3] = {0,0,0};
-            int cellA = field_0xAC;
-            int cellB = field_0xA8;
+            int cellA = cameraMoveEndCell;
+            int cellB = cameraMoveStartCell;
             float inA[3] = { (float)(cellA % gw) - halfCell, (float)(cellA / gw) - halfCell, 0.0f };
             float inB[3] = { (float)(cellB % gw) - halfCell, (float)(cellB / gw) - halfCell, 0.0f };
             grid->GetTerrainPos(worldA, inA, '\0', nullptr);   // 0x14009f3e0
@@ -282,7 +343,7 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
             *fz = 0.0f * kFollowLerp + *fz * kFollowKeep;
             float dx = *fx - midX, dy = *fy - midY, dz = *fz;
             if (std::sqrt(dx*dx + dy*dy + dz*dz) < kFollowSnap)
-                field_0xA4 = false;
+                cameraMoveActive = false;
         }
     }
 
@@ -290,29 +351,45 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     // position every frame, overriding pan/follow, so a verification run can look at a
     // known spot (e.g. the demo quarry) without keyboard input. World coords are
     // cell - (mapDim/2 - 0.5); dist defaults to 40. The optional yaw (degrees) pins the
-    // camera's heading too (an azimuth pair for view-dependence checks, TS-CORE).
+    // camera's heading too (an azimuth pair for view-dependence checks, TS-CORE). A fifth value pins the
+    // manual pitch (0 top-down .. 1 flat, what the pitch keys move), for a view near the horizon.
     // A trailing `,sweep` (HITCH_BGSAVE scenario 3) keeps the focus pinned but moves the rest of
     // the camera every call, through the same fields the keys write: the yaw turns at 40 deg/s,
     // the zoom target (+0x3C) swings 25 around the pinned distance and the manual pitch (+0x44)
     // sweeps 0..1, so the pitch target (+0x40) and the smoothed distance and pitch follow. A
     // camera that never stops, for the save-while-moving checks.
-    static int s_pin = -1;
+    static CameraPinState s_pin = CameraPinState::Unresolved;
     static float s_pinX = 0, s_pinY = 0, s_pinDist = 40.0f;
     static float s_pinZ = 0.0f;   // focus height; only the showroom sets it
     static bool s_pinHasYaw = false;
     static float s_pinYaw = 0.0f;
+    static bool s_pinHasPitch = false;      // x,y,dist,yaw,pitch: the manual pitch (+0x44), 0 top-down .. 1 flat
+    static float s_pinManualPitch = 0.0f;
     static bool s_sweep = false;
     static float s_sweepT = 0.0f;
-    if (s_pin < 0) {
+    if (static_cast<int>(s_pin) < 0) {   // Unresolved (a sign test: == Unresolved compiles differently)
         const char* e = Opt().cameraPin;
-        s_pin = 0;
+        s_pin = CameraPinState::Off;
         if (e && e[0]) {
             s_sweep = std::strstr(e, ",sweep") != nullptr;
-            float px, py, pd, pyaw;
-            int got = std::sscanf(e, "%f,%f,%f,%f", &px, &py, &pd, &pyaw);
+            // "%f,%f,%f,%f", read with the checked scanner (review F-087: sscanf's %f is
+            // undefined on a value out of float range).
+            float pin[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const int got = ScanClampedFloats(e, pin, 5);
             if (got >= 2) {
-                s_pinX = px; s_pinY = py; if (got >= 3) s_pinDist = pd; s_pin = 1;
-                if (got >= 4) { s_pinYaw = pyaw; s_pinHasYaw = true; }
+                s_pinX = pin[0];
+                s_pinY = pin[1];
+                if (got >= 3)
+                    s_pinDist = pin[2];
+                s_pin = CameraPinState::Pinned;
+                if (got >= 4) {
+                    s_pinYaw = pin[3];
+                    s_pinHasYaw = true;
+                }
+                if (got >= 5) {
+                    s_pinManualPitch = clampf(pin[4], 0.0f, 1.0f);
+                    s_pinHasPitch = true;
+                }
             }
             // "town[,dist]": pin on the start-town spawn tile, whatever seed/map size
             // produced it (the stress harness uses this — the spawn tile differs per map).
@@ -326,20 +403,26 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
                     if (dim > 0) {
                         s_pinX = (float)tx - ((float)(dim >> 1) - 0.5f);
                         s_pinY = (float)ty - ((float)(dim >> 1) - 0.5f);
-                        const int gotTown = std::sscanf(e + 4, ",%f,%f", &pd, &pyaw);
-                        if (gotTown >= 1) s_pinDist = pd;
-                        if (gotTown >= 2) { s_pinYaw = pyaw; s_pinHasYaw = true; }
-                        s_pin = 1;
+                        // ",%f,%f" after "town".
+                        float town[2] = {0.0f, 0.0f};
+                        const int gotTown = e[4] == ',' ? ScanClampedFloats(e + 5, town, 2) : 0;
+                        if (gotTown >= 1) s_pinDist = town[0];
+                        if (gotTown >= 2) {
+                            s_pinYaw = town[1];
+                            s_pinHasYaw = true;
+                        }
+                        s_pin = CameraPinState::Pinned;
                         std::fprintf(stderr, "[CameraPin] town tile=(%d,%d) dim=%d -> world (%.1f,%.1f) dist=%.0f\n",
                                      tx, ty, dim, s_pinX, s_pinY, s_pinDist);
                     }
                 }
-                if (!s_pin) s_pin = -1;   // not ready yet — retry next tick
+                if (s_pin == CameraPinState::Off)
+                    s_pin = CameraPinState::Unresolved;   // not ready yet — retry next tick
             }
         }
     }
     // BANISHED_SHOWROOM (src/diag/showroom.h): the pin follows the showroom's shot sequence,
-    // one placed building at a time.
+    // one placed building at a time, or stays on the forest under a bench line.
     {
         float focusX = 0.0f;
         float focusY = 0.0f;
@@ -347,34 +430,38 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
         float focusDist = 0.0f;
         float focusYaw = 0.0f;
         if (Showroom_CameraFocus(&focusX, &focusY, &focusZ, &focusDist, &focusYaw)) {
-            s_pin = 1;
+            s_pin = CameraPinState::Pinned;
             s_pinX = focusX;
             s_pinY = focusY;
             s_pinZ = focusZ;
             s_pinDist = focusDist;
             s_pinYaw = focusYaw;
             s_pinHasYaw = true;
+            // A "bench ... sweep" line moves the camera around the forest centre as ,sweep does.
+            if (Showroom_BenchSweep())
+                s_sweep = true;
         }
     }
-    if (s_pin) {
+    if (s_pin != CameraPinState::Off) {
         pc->target.x = s_pinX;
         pc->target.y = s_pinY;
         pc->target.z = s_pinZ;
         if (s_sweep) {
             s_sweepT += dt;
             pc->yaw = s_pinYaw + 40.0f * s_sweepT;
-            field_0x3C = clampf(s_pinDist + 25.0f * std::sin(s_sweepT * 2.0f), kZoomMin, kZoomMax);
-            field_0x44 = 0.5f + 0.5f * std::sin(s_sweepT * 1.3f);
+            zoomTarget = clampf(s_pinDist + 25.0f * std::sin(s_sweepT * 2.0f), kZoomMin, kZoomMax);
+            manualPitch = 0.5f + 0.5f * std::sin(s_sweepT * 1.3f);
         } else {
             pc->distance = s_pinDist;
-            field_0x3C = s_pinDist;   // zoom target, so smoothing doesn't fight it
+            zoomTarget = s_pinDist;   // zoom target, so smoothing doesn't fight it
             if (s_pinHasYaw) pc->yaw = s_pinYaw;
+            if (s_pinHasPitch) manualPitch = s_pinManualPitch;   // read by the next call's pitch target
         }
     }
 
 
     // ── decrement the controller's input timer (+0x48) ──
-    int64_t* tmr = &field_0x48;
+    int64_t* tmr = &tickSoundCooldown;
     *tmr -= timeTicks;
     if (*tmr < 0) *tmr = 0;
 
@@ -385,20 +472,20 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
 // ============================================================
 void PlayerToolManager::ApplyCameraView(int index) {
     PlayerCameraView* table = cameraViews._data;
-    if (!table) return; // no preset table in standalone yet
+    if (!table) return; // no preset table
     const PlayerCameraView* p = &table[index];
     if (!p->used) return; // preset slot not set
 
     PlayerController* pc = GameUpdateLoop::_singleton->m_playerController;
     if (!pc) return;
-    pc->distance = p->field_0x14; // distance
-    pc->yaw = p->field_0x0C;      // yaw
+    pc->distance = p->distance; // distance
+    pc->yaw = p->yaw;      // yaw
     pc->target.x = p->position.x;  // focus x
     pc->target.y = p->position.y;  // focus y
     pc->target.z = p->position.z;  // focus z
-    pc->pitch = p->field_0x10;    // pitch
-    field_0x3C = p->field_0x14;   // zoom target
-    field_0x40 = p->field_0x10;   // pitch target
+    pc->pitch = p->pitch;    // pitch
+    zoomTarget = p->distance;   // zoom target
+    pitchTarget = p->pitch;   // pitch target
     // Re-run movement with dt=0 to settle smoothing onto the preset immediately.
     UpdateCamera(0, 0);
 }
@@ -418,14 +505,15 @@ void PlayerToolManager::UpdateHotkeys(bool inputFlag) {
     if (Ext::CopyMove::PollHotkeys(this, inputFlag))
         return;
     const Input::KeyMap* keyMap = Input::Configuration::_singleton->_keyMap;
-    if (keyMap->Pressed(0, 0x17) && ((GameUpdateLoop::_singleton->m_gameFlags >> 10) & 1) == 0)
+    if (keyMap->Pressed(0, ToUnderlying(GameKey::TogglePause))
+        && ((GameUpdateLoop::_singleton->m_gameFlags >> 10) & 1) == 0)
         paused = !paused;
     if (currentTool.Get()->OnKey(inputFlag)) {
         for (int i = 0; i < 5; ++i) {
-            if (keyMap->Pressed(0, i + 0x2d))
+            if (keyMap->Pressed(0, i + ToUnderlying(GameKey::Camera0)))
                 ApplyCameraView(i);
         }
-        if (inputFlag && keyMap->Pressed(0, 6) && !field_0x80) {
+        if (inputFlag && keyMap->Pressed(0, ToUnderlying(GameKey::MouseRight)) && !tutorialRestricted) {
             if (!currentTool.Get()->OnCancel())
                 SelectTool(nullptr);
         }

@@ -52,39 +52,23 @@
 // address against this project's existing RegisterType/factory registrations
 // (see per-field comments below).
 //
-// Dependencies (all verified against the live tree; nothing here is stubbed):
+// Dependencies (all called by name; nothing here is stubbed):
 //   Collection::Array<T>::SetSize   — the exe's own monomorphisations
 //                                     (0x1400032e0/0x1400021d0/0x140001bb0): each
 //                                     member array's own SetSize.
-//   fn_InternalBasePtr_Serialize    — engine_funcs.h (0x140152aa0 dispatch slot)
-//   fn_InternalBasePtr_CheckPtr     — engine_funcs.h
-//   fn_IsDerivedFrom                — engine_funcs.h
-//   fn_ExternalPtr_BuildSerialize   — engine_funcs.h, resolves to registered 0x140002340
-//                                     (used as TREE #2's key resolver: Ghidra's
-//                                     "Object_ExternalPtr_BuildComponentRef_Serialize")
-//   FUN_140018020 (TREE #1's key resolver, "string-table" ExternalPtr variant) —
-//                                     registered at 0x140018020 (Reimpl_ExternalPtr_
-//                                     Serialize_StringTable); resolved locally here.
-//   fn_Serializer_SerializeBulk     — engine_funcs.h, used for the int-assoc arrays'
-//                                     inner int[] bulk serialize.
+//   Object::InternalBasePtr::Serialize (0x140152aa0 dispatch slot), Object::IsDerivedFromNullSafe
+//   Object::SerializeExternal<T>    — object/External.h; TREE #1's key resolver 0x140018020
+//                                     (Profession) and TREE #2's 0x140002340 (ComponentDescription).
+//   IO::Serializer::Serialize(count, int*, name) — the int-assoc arrays' inner int[] serialize.
 //   Avl38Retrace (0x140014b40) — the shared AVL retrace template (Player/exe_bodies.h).
-//   Reimpl_ExternalPtrArray_Serialize (0x1400049c0) — already ported+registered in
-//                                     src/game/Game/serialize_externals_array.cpp.
-//   TradeDescription_impl_e360 (0x14000e360) — DEAD-PATH ONLY (version<2 legacy tree,
-//                                     see below); already ported+registered in
+//   Object::SerializeExternalArray<T> (0x1400049c0) — object/External.h.
+//   CitizenAI_Reg_helper_e360 (0x14000e360) — DEAD-PATH ONLY (version<2 legacy tree,
+//                                     see below); Component/exe_bodies.h, instantiated in
 //                                     src/game/Component/citizenai_housing_idle.cpp.
 //
-// Newly ported in THIS file (none registered elsewhere):
-//   FUN_140017640 ("StatsArray::Init", stride-0x10 outer array resize + inner
-//                  deep-copy on grow) — also resolves engine_funcs.h's
-//                  fn_StatsArray_Init (used by CitizenBehavior_Ctor).
-//   FUN_1400177c0 ("ProfResArray::Init", stride-0x20 array resize)          — also
-//                  resolves fn_ProfResArray_Init.
-//   FUN_14000f9e0 (inner stride-4 array deep-copy helper for the above)     — file-local.
-//   FUN_140017f60 (stride-8 int-pair array resize)                          — file-local.
-//   Type-id storage cells for HealerComponent (0x1401c4330) and WellComponent
-//   (0x1401c4c28) — nobody registered these two .rdata cells yet; this file adds
-//   them (same pattern as reg_component_animal.cpp) so RegisterType fills them in.
+// The element rows of +0x130 (0x140017f60), +0x140 / +0x150 (0x140017640 with its inner
+// deep copy 0x14000f9e0) and +0x170 (0x1400177c0) are CitizenBehavior's members' rows
+// (Entity/citizenbehavior.cpp, CitizenBehaviorRows in Entity/CitizenBehavior.h).
 //
 // DEAD-CODE PATHS (ported best-effort for completeness; UNREACHABLE at our fixed
 // save version 6 — see `IO::Serializer::Serializer(local_1e8,param_2,6)` at the
@@ -93,14 +77,16 @@
 // version<4 short of a pre-release Banished save file):
 //   - version<2 legacy key/int BST (TradeComponent_helper_ebe0, 0x14000ebe0)
 //   - version<4 legacy Time-array -> ProfessionResourceEntry conversion block
-// Both are implemented but not soak-tested; if a genuinely ancient save ever
-// exercises them, verify against Ghidra before trusting the result.
+// The version<2 tree is implemented but not soak-tested; the version<4 block is left a
+// no-op (see CitizenBehavior::Serialize). If a genuinely ancient save ever exercises
+// them, verify against Ghidra before trusting the result.
 
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "Game/GameUpdateLoop.h"   // caller batch CB6: the world's named fields
 #include "Game/Map.h"   // m_game's class (B.4 GAME-a)
 #include "Entity/CitizenBehavior.h"         // B4 GAME-a: CitizenBehavior::Serialize / PostLoad
+#include "Game/citizenlist_bounds.h"   // review S-008: the saved residence cells PostLoad files
 #include <cstdio>
 #include "collection/Collection.h"
 #include "Component/LivestockComponent.h"
@@ -126,19 +112,21 @@
 #include "system/Value.h"      // ENDGAME B.3.4b System caller batch (Random/Time/Color)
 #include "Game/exe_bodies.h"
 #include "Player/exe_bodies.h"              // Avl38Retrace (0x140014b40)
-#include "Component/exe_bodies.h"           // CitizenAI_Reg_helper_e360, StorageComponent_DynArrayResize
+#include "Component/exe_bodies.h"           // CitizenAI_Reg_helper_e360
 #include "Game/LegacyKeyIntNode.h"         // the version < 2 key -> int tree node
-#include "Work/exe_bodies.h"               // WorkBase_TreeNodeFree_e320 (B6 row 810: retail frees the legacy tree's subtrees)
+#include "Work/exe_bodies.h"               // WorkBase_TreeNodeFree (B6 row 810: retail frees the legacy tree's subtrees)
 #include "Game/Profession.h"   // B8 RT2: ::Object::SerializeExternal<Profession> (the downcast needs it complete)
 #include "Component/ComponentDescription.h"   // B8 RT2: ::Object::SerializeExternal<ComponentDescription> (the downcast needs it complete)
+#include "ext/registry.h"                           // EXT SEAM: Ext::Fix().unresolved_seeds
+#include "ext/unresolved_seeds/unresolved_seeds.h"  // EXT SEAM: Ext::UnresolvedSeeds::DropNulls
 
 // Already-ported sibling functions, called by name through their declaring headers:
 //   0x140014b40 Avl38Retrace (Player/exe_bodies.h), 0x14000e360
 //   CitizenAI_Reg_helper_e360 (Component/exe_bodies.h), 0x140018020 / 0x140002340
-//   Reimpl_ExternalPtr_Serialize_StringTable and 0x1400049c0
-//   Reimpl_ExternalPtrArray_Serialize (Game/exe_bodies.h), 0x14000f090
-//   StorageComponent_DynArrayResize (Component/exe_bodies.h), 0x140088a80
-//   WellComp_AddCellEntry_88a80 (Component/wellcomponent_funcs.h).
+//   ::Object::SerializeExternal<T> and 0x1400049c0
+//   ::Object::SerializeExternalArray<T> (object/External.h), 0x14000f090
+//   notifyEntries.SetSize, 0x140088a80
+//   CitizenBehavior::AddCellEntry (Entity/CitizenBehavior.h).
 
 namespace {
 
@@ -148,10 +136,6 @@ namespace {
 inline bool SerializerLoading(IO::Serializer* serializer) {
     return static_cast<int>(serializer->GetDirection()) == 0;   // IO::Serializer::GetDirection, retail 0x180006210
 }
-
-// The tree serializer's key resolver (TREE #1: 0x140018020, TREE #2: 0x140002340 --
-// one body, Reimpl_ExternalPtr_Serialize_StringTable).
-// B4 X7-GAME-A: the key resolver is typed on the bucket key (a Profession* / ComponentDescription* slot).
 
 // ------------------------------------------------------------
 // Registry census — the TownManager's 16 IBP registries in one line.
@@ -164,8 +148,8 @@ inline bool SerializerLoading(IO::Serializer* serializer) {
 // looks like "everyone froze, then starved".
 void RegistryCensus(const CitizenBehavior* cb, const char* leg, const char* when) {
     const struct { int32_t count; const char* name; } kReg[] = {
-        {cb->field_0x00._size, "entA"},   {cb->field_0x10._size, "entB"},
-        {cb->field_0x20._size, "residence"}, {cb->field_0x30._size, "entC"},
+        {cb->storageLocations._size, "entA"},   {cb->marketLocations._size, "entB"},
+        {cb->residences._size, "residence"}, {cb->tradePosts._size, "entC"},
         {cb->cemeteries._size, "cemetery"},
         {cb->happinessComponents._size, "happiness"},
         {cb->attendanceComponents._size, "attendance"},
@@ -207,9 +191,10 @@ void SerializeIBPArray(CitizenIbpList<T>& list, IO::Serializer* serializer, uint
     for (int32_t i = 0; i < count; ++i) {
         Object::InternalPtr<T>* elem = &arr[i];
         elem->Object::InternalBasePtr::Serialize(*serializer);   // 0x140152aa0 on the element (0x14008f7f8)
-        T* val = elem->Get();
-        if (val != nullptr) {
-            if (!::Object::IsDerivedFromNullSafe(val, typeId)) {
+        // NOT RETAIL (F-143): null and type tests on the held Internal*, before any
+        // downcast to T*; the answer is the same.
+        if (!elem->IsNull()) {
+            if (!::Object::IsDerivedFromNullSafe(*elem, typeId)) {
                 *elem = nullptr;
             }
         }
@@ -228,9 +213,9 @@ void SerializeIBPArray(CitizenIbpList<T>& list, IO::Serializer* serializer, uint
 namespace {
 
 // ------------------------------------------------------------
-// int-assoc array (stride-0x10 outer, resized via ResizeStride0x10; each
-// slot is itself a stride-4 int32[] array resized via Array<I32NoInit>::SetSize,
-// bulk-serialized via fn_Serializer_SerializeBulk). Used at +0x140 (v>4)
+// int-assoc array (stride-0x10 outer, resized via CitizenIntAssocArray::SetSize; each
+// slot is itself a stride-4 int32[] array resized via Collection::Array<int32_t>::SetSize,
+// serialized via SerializeIntArray, the int-array overload). Used at +0x140 (v>4)
 // and +0x150 ("stats").
 // ------------------------------------------------------------
 // IO::Serializer::Serialize(int count, int* data, name) — exe dispatch slot
@@ -389,7 +374,7 @@ void SerializeCompRefTree(CitizenBucketSet<Key>& tree, IO::Serializer* serialize
 // ------------------------------------------------------------
 // DEAD-PATH: version<2 legacy key/int BST (TradeComponent_helper_ebe0,
 // 0x14000ebe0). Node (0x30 bytes): {key@0,int32 value@8,parent@0x10,
-// left@0x18,right@0x20,balance@0x28}. Rebalance via TradeDescription_impl_e360.
+// left@0x18,right@0x20,balance@0x28}. Rebalance via CitizenAI_Reg_helper_e360.
 // Never reached at our fixed save version (6); ported for completeness only.
 // ------------------------------------------------------------
 // The node: Game/LegacyKeyIntNode.h (rebalanced by the shared 0x30 walk 0x14000e360).
@@ -484,15 +469,15 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
     const char* leg = SerializerLoading(ser) ? "LOAD" : "SAVE";
     RegistryCensus(this, leg, "enter");
 
-    SerializeIBPArray(field_0x00, ser, ComponentEntity::TypeId());
-    SerializeIBPArray(field_0x10, ser, ComponentEntity::TypeId());
-    SerializeIBPArray(field_0x30, ser, ComponentEntity::TypeId());
-    SerializeIBPArray(field_0x20, ser, ComponentEntity::TypeId());
+    SerializeIBPArray(storageLocations, ser, ComponentEntity::TypeId());
+    SerializeIBPArray(marketLocations, ser, ComponentEntity::TypeId());
+    SerializeIBPArray(tradePosts, ser, ComponentEntity::TypeId());
+    SerializeIBPArray(residences, ser, ComponentEntity::TypeId());
     SerializeIBPArray(healers, ser, HealerComponent::TypeId());
     SerializeIBPArray(citizens, ser, CitizenComponent::TypeId());
 
     // Unconditional TREE #1: 0x140017a40, its keys ExternalPtr<Profession> (0x140018020; B7 LX2).
-    SerializeCompRefTree<Profession>(field_0x100, ser);   // 0x140017a40 -> 0x140018020 (Profession)
+    SerializeCompRefTree<Profession>(workplacesByProfession, ser);   // 0x140017a40 -> 0x140018020 (Profession)
 
     SerializeIBPArray(pastures, ser, PastureComponent::TypeId());
     SerializeIBPArray(cemeteries, ser, CemeteryComponent::TypeId());
@@ -509,44 +494,53 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
     SerializeIBPArray(buildComponents, ser, BuildComponent::TypeId());
 
     // ExternalPtr<ComponentDescription>[] arrays, resized via Array<Ptr8>::SetSize
-    // (FUN_140001bb0) then bulk-serialized via Reimpl_ExternalPtrArray_Serialize
+    // (FUN_140001bb0) then bulk-serialized via ::Object::SerializeExternalArray
     // (0x1400049c0), matching FUN_140001bb0(hdr,count) + FUN_1400049c0(ser,count,ptr,p4).
     {
-        int32_t count = field_0x110._size;
+        int32_t count = knownRawMaterials._size;
         ser->Serialize(count, nullptr);
         // B.3.2: Collection::Array<T>::SetSize — retail 0x140001bb0, stride 8 align 8,
         // new tail zeroed. Element is the 8-byte ExternalPtr<ComponentDescription>.
         if (SerializerLoading(ser))
-            field_0x110.SetSize(count);
-        // LEFT: the array body takes the element base as long long (Game/exe_bodies.h,
-        // serialize_externals_array.cpp).
-        ::Object::SerializeExternalArray<ComponentDescription>(*ser, count, field_0x110._data);   // 0x1400049c0
+            knownRawMaterials.SetSize(count);
+        ::Object::SerializeExternalArray<ComponentDescription>(*ser, count, knownRawMaterials._data);   // 0x1400049c0
     }
     {
-        int32_t count = field_0x120._size;
+        int32_t count = availableFarmTypes._size;
         ser->Serialize(count, nullptr);
         // B.3.2: Collection::Array<T>::SetSize — retail 0x140001bb0, stride 8 align 8,
         // new tail zeroed. Element is the 8-byte ExternalPtr<ComponentDescription>.
         if (SerializerLoading(ser))
-            field_0x120.SetSize(count);
-        ::Object::SerializeExternalArray<ComponentDescription>(*ser, count, field_0x120._data);   // 0x1400049c0
+            availableFarmTypes.SetSize(count);
+        ::Object::SerializeExternalArray<ComponentDescription>(*ser, count, availableFarmTypes._data);   // 0x1400049c0
+        // EXT SEAM (NOT RETAIL, docs/retail_bugs.md section 21): fix.unresolved_seeds. 0x1400049c0
+        // stores null for an entry whose resource no longer loads (a mod's crop, tree or animal
+        // with the mod now off); the crop field / orchard / pasture panels fault on it (0x140078830).
+        if (SerializerLoading(ser) && Ext::Fix().unresolved_seeds) {
+            const int32_t kept = Ext::UnresolvedSeeds::DropNulls(availableFarmTypes._data, count);
+            if (kept != count) {
+                fprintf(stderr, "[UnresolvedSeeds] %d agriculture entries no longer resolve: dropped\n",
+                        count - kept);
+                availableFarmTypes.SetSize(kept);
+            }
+        }
     }
 
     // LEFT: the three clocks are declared int64_t (CitizenBehavior.h, block WORK-a).
-    field_0x190.Serialize(*ser);
-    field_0x198.Serialize(*ser);
+    pathGraphTimer.Serialize(*ser);
+    statsTimer.Serialize(*ser);
 
     // "Stats" int-assoc array at +0x150.
-    SerializeIntAssocArray(field_0x150, ser);
+    SerializeIntAssocArray(statHistory, ser);
     // Retail 0x14008fe50..0x14008fed0 (B6 row 14): on a LOAD the outer array is sized to 0x47
     // (through 0x140017640) when it is not, and every entry past the old count is sized to
     // entry 0's inner count (0x1400021d0) and zero-filled; both counts are re-read each turn.
     if (SerializerLoading(ser)) {
-        const int32_t oldCount = field_0x150._size;
-        if (oldCount != 0x47) field_0x150.SetSize(0x47);
-        for (int32_t i = oldCount; i < field_0x150._size; ++i) {
-            field_0x150._data[i].SetSize(field_0x150._data[0]._size);
-            Collection::Array<int32_t>& inner = field_0x150._data[i];
+        const int32_t oldCount = statHistory._size;
+        if (oldCount != 0x47) statHistory.SetSize(0x47);
+        for (int32_t i = oldCount; i < statHistory._size; ++i) {
+            statHistory._data[i].SetSize(statHistory._data[0]._size);
+            Collection::Array<int32_t>& inner = statHistory._data[i];
             for (int32_t j = 0; j < inner._size; ++j) inner._data[j] = 0;
         }
     }
@@ -568,7 +562,7 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
         legacyRoot = nullptr;
         legacyCount = 0;
     } else {
-        SerializeCompRefTree<ComponentDescription>(field_0x160, ser);   // 0x140017cd0 -> 0x140002340 (ComponentDescription)
+        SerializeCompRefTree<ComponentDescription>(entitiesByTemplate, ser);   // 0x140017cd0 -> 0x140002340 (ComponentDescription)
     }
     // (B6 row 15: the tree used to clear the +0x160 tree header here at version 5; retail
     // 0x14008f760 has no version-5 step between the +0x160 tree and the wells -- its one
@@ -578,11 +572,11 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
 
     // Stride-8 int-pair array at +0x130.
     {
-        int32_t count = field_0x130._size;
+        int32_t count = waterAccessPairs._size;
         ser->Serialize(count, nullptr);
         bool loading = SerializerLoading(ser);
-        if (loading) field_0x130.SetSize(count);
-        WaterCellPair* pairs = field_0x130._data;
+        if (loading) waterAccessPairs.SetSize(count);
+        WaterCellPair* pairs = waterAccessPairs._data;
         for (int32_t i = 0; i < count; ++i) {
             ser->Serialize(pairs[i].cellA, nullptr);
             ser->Serialize(pairs[i].cellB, nullptr);
@@ -590,10 +584,10 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
     }
 
     if (ser->GetVersion() > 4) {
-        SerializeIntAssocArray(field_0x140, ser);
+        SerializeIntAssocArray(coarseWaterIndex, ser);
     }
     if (ser->GetVersion() == 5) {
-        field_0x140.SetSize(0);
+        coarseWaterIndex.SetSize(0);
     }
 
     if (ser->GetVersion() < 4) {
@@ -614,8 +608,8 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
                 ser->Serialize(entry->currentCount, nullptr);
                 ser->Serialize(entry->previousCount, nullptr);
                 ser->Serialize(entry->maxCount, nullptr);
-                ser->Serialize(entry->field_0x0C, nullptr);
-                ser->Serialize(entry->_field10, nullptr);
+                ser->Serialize(entry->consumedCount, nullptr);
+                ser->Serialize(entry->producedCount, nullptr);
                 // Retail 0x14008ff9d: Time::Serialize(piVar7 + 4) with piVar7 = entry + 8, i.e.
                 // the entry's Time at +0x18 (B6 row 13; the tree used to write the 8 bytes at +0x14).
                 entry->timer.Serialize(*ser);
@@ -642,14 +636,14 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
         }
     }
 
-    ser->Serialize(field_0x1A8, nullptr);
-    field_0x1A0.Serialize(*ser);
+    ser->Serialize(diseaseRisk, nullptr);
+    diseaseRiskTimer.Serialize(*ser);
 
     if (ser->GetVersion() > 1) {
-        ser->Serialize(field_0x1AC, nullptr);
+        ser->Serialize(totalTradeValue, nullptr);
     }
     if (ser->GetVersion() > 2) {
-        ser->Serialize(field_0x1B0, nullptr);
+        ser->Serialize(totalNomadsAccepted, nullptr);
     }
 
     RegistryCensus(this, leg, "exit ");
@@ -660,8 +654,7 @@ void CitizenBehavior::Serialize(IO::Stream& stream) {
 // Rebuilds a spatial grid-cell map (+0x140, stride-0x10 outer array
 // sized (mapWidth/8)^2) from the residence array (+0x138/+0x130) and the
 // well list (+0xe0/+0xe8), inserting each entity's grid cell into the map via
-// FUN_140088a80 (already ported+registered as WellComp_AddCellEntry_88a80 —
-// reused here as-is, same address/signature).
+// FUN_140088a80 (CitizenBehavior::AddCellEntry, Component/wellcomponent.cpp).
 // ============================================================
 // DWORD_1401c79e0 — the component type-id validated inside PostLoad's inner
 // scan (the "position"-like component providing cell coords at +0x28/+0x2a).
@@ -671,42 +664,40 @@ static uint32_t DWORD_1401c79e0_TypeId() {
 }
 
 void CitizenBehavior::PostLoad() {
-    if (field_0x140._size >= 1) return;   // already populated
+    if (coarseWaterIndex._size >= 1) return;   // already populated
 
     Map* mapGrid = GameUpdateLoop::_singleton->m_game;
     int side = mapGrid->size >> 3;
-    field_0x140.SetSize(side * side);
+    coarseWaterIndex.SetSize(side * side);
     std::fprintf(stderr, "[CitPostLoad] mapGrid=%p mapWidth=%d side=%d cells=%d "
             "cellMap=%p residence{ptr=%p count=%d} ent{ptr=%p count=%d}\n",
             static_cast<void*>(mapGrid), mapGrid->size, side, side * side,
-            static_cast<void*>(field_0x140._data),
-            static_cast<void*>(field_0x130._data),
-            field_0x130._size,
+            static_cast<void*>(coarseWaterIndex._data),
+            static_cast<void*>(waterAccessPairs._data),
+            waterAccessPairs._size,
             static_cast<void*>(wells._data),
             wells._size);
     std::fflush(stderr);
 
     int idx = 0;
-    int32_t residenceCount = field_0x130._size;
+    int32_t residenceCount = waterAccessPairs._size;
     if (residenceCount > 0) {
-        // +0x130 is the STRIDE-8 int-pair array (ResizeStride08Pair in Serialize
+        // +0x130 is the STRIDE-8 int-pair array (waterAccessPairs.SetSize in Serialize
         // above); retail walks it with `lVar11 += 8` and reads only the low int
         // of each pair (0x14008f5c8). Indexing it as int32[] read every second
         // element from the pair's HIGH half, which is not a cell index at all —
         // the resulting x/y ran off the 32x32 cell map and AddCellEntry wrote
         // through a wild record pointer.
-        WaterCellPair* residenceCells = field_0x130._data;
+        WaterCellPair* residenceCells = waterAccessPairs._data;
         int mapWidth = mapGrid->size;
         for (; idx < residenceCount; ++idx) {
             int cell = residenceCells[idx].cellA;
-            if (cell < 0 || cell >= mapWidth * mapWidth) {
-                std::fprintf(stderr, "[CitPostLoad] residence[%d] cell=%d pairHi=%d "
-                        "x=%d y=%d cellIdx=%d (max %d)\n",
-                        idx, cell, residenceCells[idx].cellB,
-                        cell % mapWidth, cell / mapWidth,
-                        (mapWidth >> 3) * ((cell / mapWidth) >> 3) + ((cell % mapWidth) >> 3),
-                        side * side);
-                std::fflush(stderr);
+            // NOT RETAIL (review S-008): a saved cell whose bucket record falls outside the
+            // grid is not filed (CitizenListBounds::IsResidenceCell); retail 0x14008f580 hands
+            // it to AddCellEntry unchecked, which then writes and frees through that record.
+            // `idx` still advances, so the later entries keep their residence index.
+            if (!CitizenListBounds::IsResidenceCell(cell, mapWidth)) {
+                continue;
             }
             AddCellEntry(cell % mapWidth, cell / mapWidth, idx);   // 0x140088a80
         }

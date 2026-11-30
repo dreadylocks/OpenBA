@@ -4,9 +4,8 @@
 // CropFieldComponent (0x68 bytes) extends ControllerComponent with crop flags
 // and entity reference arrays for field tiles.
 //
-// Vtable at 0x140162ec0. One non-trivial hookable override:
-//   Shutdown (0x14011ae70) — Component_Serialize + empty serializer + versioned block
-//                            with entity ref validation, crop flags, IBP array, entity list
+// Vtable at 0x140162ec0. Persist (slot 3, 0x14011ae70) — Component::Persist + empty serializer +
+//   versioned block with entity ref validation, crop flags, the +0x50 ExternalPtr, entity list
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
@@ -35,13 +34,14 @@
 #include "Component/WorkPlaceComponent.h"
 #include "Game/Map.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"   // BuildingState / BuildingEvent (CommandMask, Command)
 
 // ============================================================
 // Helpers, called directly (B.3R)
 // ============================================================
-//   FUN_14011aa20 CropFieldComponent_ValidateEntityRefs — validate entity references
-//   FUN_140002340 Reimpl_ExternalPtr_Serialize_StringTable — serialize the IBP at +0x50
-//   0x1400335b0   CropFieldComponent_ResizeEntityList (CropFieldComponent_helper_35b0)
+//   FUN_14011aa20 CropFieldComponent::ValidateEntityRefs — validate entity references
+//   FUN_140002340 Object::SerializeExternal<ComponentDescription> — serialize the IBP at +0x50
+//   0x1400335b0   Collection::Array<CropSlot>::SetSize (CropFieldComponent_helper_35b0)
 //   0x1400336c0   IO::Serializer::Serialize<CropSlot> (element step CropSlot::Serialize, B9 RT2)
 
 // ============================================================
@@ -50,8 +50,8 @@
 
 // Extra sub-helpers needed by the reimpl bodies below.
 
-// FUN_1400052c0 — FindComponent (BuildStateComponent variant) on a ComponentEntity:
-//   WorkBase_FindComponent_52c0, called directly.
+// FUN_1400052c0 — FindComponent<NaturalResourceComponent> on a ComponentEntity:
+//   ComponentEntity::FindComponent, called directly.
 // Object::Base::IsA — the import slot 0x140151410 — is the member (Object::Base::IsA).
 
 // Retail CropFieldComponent_helper_36c0 (0x1400336c0) disassembles to the
@@ -65,9 +65,9 @@
 
 // Reimpl of FUN_14011aa20 (validate field-tile entity refs: drop stale/dead refs)
 // Iterates the +0x58 array (stride 0x20, count at +0x60). For each "assigned"
-// entry (state==1 at +0x4) it looks up the world entity by id; if it is gone, not
-// a ComponentEntity, or its build-state component link no longer matches, the
-// entry is reset to state 2 with null IBPs.
+// entry (state Growing at +0x4) it looks up the world entity by id; if it is gone, not
+// a ComponentEntity, without a NaturalResourceComponent, or not the slot's entity, the
+// entry is reset to Done with null IBPs.
 void CropFieldComponent::ValidateEntityRefs() {
     if (GameUpdateLoop::_singleton == nullptr) return;
     const Map* map = GameUpdateLoop::_singleton->m_game;   // +0xf8
@@ -76,7 +76,7 @@ void CropFieldComponent::ValidateEntityRefs() {
     CropSlot* arr = slots._data;
     for (int i = 0; i < count; i++) {
         CropSlot* entry = &arr[i];
-        if (entry->state != 1) continue;
+        if (static_cast<CropSlotState>(entry->state) != CropSlotState::Growing) continue;
 
         int id = entry->cell;
         ComponentEntity* obj = map->cells.GetData()[(int64_t)id].occupant.Get();   // cell +0x08
@@ -90,8 +90,8 @@ void CropFieldComponent::ValidateEntityRefs() {
         }
         if (keep) continue;
 
-        // Stale: reset entry to state 2 and null the two IBP slots.
-        entry->state = 2;
+        // Stale: reset entry to Done and null the two IBP slots.
+        entry->state = static_cast<int32_t>(CropSlotState::Done);
         entry->entity = ::Object::InternalPtr<ComponentEntity>(nullptr);
         entry->resource = ::Object::InternalPtr<NaturalResourceComponent>(nullptr);
     }
@@ -144,7 +144,7 @@ void CropSlot::Serialize(IO::Serializer& s) {
 }
 
 // ============================================================
-// CropFieldComponent::Shutdown (vtable slot [3], 0x14011ae70)
+// CropFieldComponent::Persist (vtable slot [3], 0x14011ae70)
 // ============================================================
 // Complex entity reference serialization:
 //   1. Component_Serialize (base)
@@ -152,7 +152,7 @@ void CropSlot::Serialize(IO::Serializer& s) {
 //   3. Main serializer (v0):
 //      a. FUN_14011aa20 — validate entity refs
 //      b. Serialize cropFlags as 2 bools (+0x48, +0x49)
-//      c. FUN_140002340 — serialize IBP array at +0x50
+//      c. FUN_140002340 — serialize the ExternalPtr<ComponentDescription> at +0x50
 //      d. Serialize entity count from +0x60
 //      e. On load: resize entity list at +0x58
 //      f. CropFieldComponent_helper_36c0 — serialize entity list entries
@@ -237,22 +237,22 @@ void CropFieldComponent::Persist(IO::Stream& stream) {
 }
 // [4] 0x14011ae60: `MOV qword [RCX+0x50],0` — one store, nothing else.
 void CropFieldComponent::Startup() { cropDescription = nullptr; }
-// [13] 0x14011ada0 / [14] 0x14011acc0 / [15] 0x14011ab50 — the bodies above. The
+// [13] 0x14011ada0 / [14] 0x14011acc0 / [15] 0x14011ab50 — the bodies below. The
 // OnMessage body takes the slot index from the base's third register (R9 = arg0).
 // ── slot 13 — CanCommand — retail 0x14011ada0 ─────────────────────────────────────
 // Decides which of the crop-field panel's three buttons are enabled. Unlike the
 // ResourceProduce family's slot 13 (which ignores its argument and returns a mask),
 // this one IS a per-command query:
-//   cmd 0 (plant)   enabled when the SM sits in state 2  AND the field has slots
-//   cmd 1 (harvest) enabled when the SM sits in state 10 AND the field has slots
+//   cmd 0 (plant)   enabled when the SM sits in state 2 (Built) AND the field has slots
+//   cmd 1 (harvest) enabled when the SM sits in state 10 (Tend) AND the field has slots
 //   cmd 2 (toggle)  returns a two-bit value: bit 1 = currently on (+0x48), bit 0 =
 //                   selectable at all (has slots). Retail computes it as
 //                   `-(+0x48 != 0) & 2 | hasSlots`, i.e. a MASK, not a boolean — the
 //                   panel reads bit 1 to draw the toggle's state and bit 0 to enable
 //                   it. Returning a plain bool here would collapse "on" and
 //                   "available" into one and mis-draw the button.
-// "Has slots" is self+0x50 != 0 — the slot array state 9 builds. An unplanted field
-// therefore greys everything, which is retail behaviour, not a defect.
+// "Has slots" is self+0x50 != 0 — cropDescription, the crop set on the field (the slot grid is
+// +0x58). A field with no crop set therefore greys everything: retail behaviour, not a defect.
 uint32_t CropFieldComponent::CommandMask(int command) {
     // The StateMachine's pending state (+0x52), else its current input (+0x50).
     StateMachineComponent* smc =
@@ -264,8 +264,8 @@ uint32_t CropFieldComponent::CommandMask(int command) {
     const bool hasSlots = (cropDescription != nullptr);
 
     switch (command) {
-        case 0:  return (cur == 2  && hasSlots) ? 1 : 0;
-        case 1:  return (cur == 10 && hasSlots) ? 1 : 0;
+        case 0:  return (cur == StateByte(BuildingState::Built) && hasSlots) ? 1 : 0;
+        case 1:  return (cur == StateByte(BuildingState::Tend)  && hasSlots) ? 1 : 0;
         case 2:  return static_cast<uint8_t>(
                      (workEnabled ? 2 : 0) |
                      (hasSlots ? 1 : 0));
@@ -302,7 +302,7 @@ void CropFieldComponent::Command(int command) {
     ControllerComponent::Controller* node = sm->current;
     if (!node) return;
     const int curIdx  = sm->activeState;   // +0x51
-    const int eventId = (command == 0) ? 3 : 4;
+    const int eventId = (command == 0) ? SmId(BuildingEvent::Plant) : SmId(BuildingEvent::Harvest);
     node->PostEvent(sm, curIdx, eventId);
 }
 // ── slot 15 — OnMessage — retail 0x14011ab50 ──────────────────────────────────────
@@ -310,7 +310,7 @@ void CropFieldComponent::Command(int command) {
 // of the field's grid (self+0x58, stride 0x20, indexed by the 4th argument):
 //
 //   msg 0 — PLANT BOUND. The PlantArea work has just created the crop entity on this
-//           slot's cell, so bind it: state (+0x04) = 1 "growing", stash the entity at
+//           slot's cell, so bind it: state (+0x04) = 1 Growing, stash the entity at
 //           +0x08 and its NaturalResource component at +0x10, then copy the slot's
 //           plant-mark byte (+0x18) into that component's +0x2d. This is what moves a
 //           slot from "empty" to "growing", which is in turn what the state-9
@@ -318,8 +318,9 @@ void CropFieldComponent::Command(int command) {
 //           state 10. Without it a field plants and never progresses.
 //
 //   msg 1 — GROW TICK. Find the slot entity's growth component, then advance it by
-//           Time(growthComp+0x28 * 300.0f * CropFieldDescription+0x24) through that
-//           component's own vtable slot 9 (+0x48). 300.0f is 0x140172234.
+//           Time(growthComp+0x38->+0x28 (GrowthDescription::_growthInMonths) * 300.0f *
+//           CropFieldDescription+0x24) through that component's own vtable slot 9 (+0x48).
+//           300.0f is 0x140172234.
 //
 // Retail's profile build carries two assertion strings for this function — "message
 // send to planter harvester is wrong" and "map componment isn't initalized correctly!"
@@ -341,7 +342,7 @@ void CropFieldComponent::OnMessage(int message, void* /*data*/, uint32_t arg0, u
 
     if (message == 0) {
         NaturalResourceComponent* nr = entity->FindComponent<NaturalResourceComponent>();   // 0x1400052c0
-        slot->state    = 1;          // growing
+        slot->state    = static_cast<int32_t>(CropSlotState::Growing);
         slot->entity   = entity;
         slot->resource = nr;
         // +0x2d NaturalResourceComponent::harvestable: a byte copy (both bool).
@@ -360,8 +361,8 @@ void CropFieldComponent::OnMessage(int message, void* /*data*/, uint32_t arg0, u
         if (!(desc && ::Object::IsDerivedFromNullSafe(desc, tidCropDesc)))
             return;
 
-        const float rate = growth->config->_f28;
-        const float mult = static_cast<CropFieldDescription*>(desc)->_f24;
+        const float rate = growth->config->_growthInMonths;
+        const float mult = static_cast<CropFieldDescription*>(desc)->_growthPercentOnTend;
         ::System::Time t = {0};
         RtSystem_Time_Ctor(&t, rate * kRdata_140172234 * mult);   // 300.0f
 

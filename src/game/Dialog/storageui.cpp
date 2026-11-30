@@ -15,7 +15,6 @@
 #include "system/String.h"
 #include "object/External.h"   // ENDGAME B.3.3 step 6A
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "ui/Element.h"  // ENDGAME B.3.6 UI callers (K3)
@@ -36,7 +35,9 @@
 #include "Component/StorageComponent.h"
 #include "Entity/ComponentEntity.h"   // X::TypeId() (B.3.8 callers)
 #include "Dialog/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEFILTER.md)
+#include "ext/storage_filter/storage_filter.h"
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 // One entry of OnUpdateLayout's temporary list (stride 0x18, built by the
 // inlined Array push in 0x1400b8450, sorted by 0x1400213f0): a stored
@@ -56,27 +57,6 @@ static UI::Element* StorageUI_FindChildElem(UI::Element* parentElem, const char*
     return parentElem->FindElement(nameStr).Get();
 }
 
-namespace storageui_sa {
-
-// ENDGAME B.3.9 CG2: TypeId_ComponentEntity -> ComponentEntity::TypeId(),
-// TypeId_RawMaterialDescription -> RawMaterialDescription::TypeId(). Both class
-// statics always answer, so the lazy-fill retires.
-
-// All globals OnCreated/OnUpdateLayout dereference must be live before we run,
-// or a null-deref would fault (MinGW has no __try/__except to catch it).
-bool Ready() {
-    return ::Object::ExternalFactory::_singleton != nullptr;
-}
-
-static void Trace(const char* what, StorageUI* self) {
-    fprintf(stderr, "[StorageUI] %s self=%p ready=%d rows(+0x38)=%d\n",
-            what, static_cast<void*>(self), Ready() ? 1 : 0,
-            self ? self->rows.GetSize() : -1);
-    fflush(stderr);
-}
-
-}  // namespace storageui_sa
-
 // ============================================================
 // StorageUI::OnCreated (vtable +0x20) — Setup storage table
 // ============================================================
@@ -90,9 +70,6 @@ static void Trace(const char* what, StorageUI* self) {
 
 // [4] 0x1400b8820
 void StorageUI::OnCreated() {
-    if (!storageui_sa::Ready() || !SA_DialogEntityAlive(this)) { storageui_sa::Trace("Serialize SKIP", this); return; }
-    storageui_sa::Trace("Serialize", this);
-
     // Find "storageTable", fallback to "storageTable2"
     UI::Element* tableRaw = StorageUI_FindChildElem(_container, "storageTable");
     if (!tableRaw) {
@@ -157,6 +134,26 @@ void StorageUI::OnCreated() {
 
     // Slot 7 (vtable +0x38), virtual as retail
     OnUpdateLayout();
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEFILTER.md): ext.storage_filter (class C) adds its
+    // Accepts tab to the building's window
+    Ext::StorageFilter::PanelOpened(this);
+}
+
+// ~StorageUI: retail's body is ~Array on +0x30 and ~DialogController (the member and the
+// base destroy themselves).
+StorageUI::~StorageUI() {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEFILTER.md): the window's tab is forgotten
+    Ext::StorageFilter::PanelGone(this);
+}
+
+// [9] inherited in retail. The Accepts tab's check boxes are this window's elements, so their
+// events come here.
+void StorageUI::OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId a, int32_t b, int32_t c,
+                               int32_t d, int32_t e, void* userData) {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEFILTER.md): ext.storage_filter (class C)
+    if (Ext::StorageFilter::PanelEvent(this, a, b)) return;
+    UI::DialogController::OnElementEvent(element, a, b, c, d, e, userData);
 }
 
 // ============================================================
@@ -172,7 +169,9 @@ void StorageUI::OnCreated() {
 
 // [7] 0x1400b8450
 void StorageUI::OnUpdateLayout() {
-    if (!storageui_sa::Ready() || !SA_DialogEntityAlive(this)) return;
+    if (!SA_DialogEntityAlive(this)) return;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEFILTER.md): ext.storage_filter (class C)
+    Ext::StorageFilter::PanelLayout(this);
 
     // The entity from the data source (IsA ComponentEntity)
     Object::Base* dataSource = _dataSource;
@@ -285,8 +284,8 @@ void StorageUI::OnUpdateLayout() {
             row.numberCount->SetValue(static_cast<int32_t>(count));
 
             // Show both elements (flags: hide=0, show=1)
-            row.labelStorage->SetFlagsOnOff(0, 1);
-            row.numberCount->SetFlagsOnOff(0, 1);
+            row.labelStorage->SetFlagsOnOff(0, UI::kElementFlagHidden);
+            row.numberCount->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
             rowIdx++;
         }
@@ -296,8 +295,8 @@ void StorageUI::OnUpdateLayout() {
     int totalRows = rows.GetSize();
     for (int i = rowIdx; i < totalRows; i++) {
         // Hide both elements (flags: hide=1, show=0)
-        rows[i].labelStorage->SetFlagsOnOff(1, 0);
-        rows[i].numberCount->SetFlagsOnOff(1, 0);
+        rows[i].labelStorage->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        rows[i].numberCount->SetFlagsOnOff(UI::kElementFlagHidden, 0);
     }
 
     // Free temp sorted items array

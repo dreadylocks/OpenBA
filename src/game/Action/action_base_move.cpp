@@ -2,9 +2,7 @@
 // Shared MoveTo / PerformWork / PlayAnimation base-class / ECS exe sub-helpers.
 //
 // The per-class Action .cpp files (moveto.cpp, performwork.cpp, playanimation.cpp,
-// huntanimal.cpp) call these by name through Action/exe_bodies.h (B3R); the
-// registration (RegisterActionMoveBatch in standalone/reg_action_move.cpp) stays for
-// readers other blocks still have.
+// huntanimal.cpp) call these by name: they are members declared in their classes' headers.
 //
 // Wave 3 (Action) — MoveTo / PerformWork / PlayAnimation sub-batch. Each function is
 // a 1:1 port of the decompiled exe helper; do not "improve" behavior.
@@ -17,9 +15,10 @@
 #include "Game/Map.h"
 #include "Game/PathfinderThread.h"
 #include "Action/PathSearch.h"
-#include "Game/exe_bodies.h"       // Reimpl_MapGetTerrainPos
+#include "Game/exe_bodies.h"
 #include "Game/exe_constants.h"   // kRdata_140172114
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
+#include "Action/saved_bounds.h"
 #include "Object/factory_registration.h"
 #include "system/String.h"
 #include "system/Filename.h"
@@ -41,6 +40,8 @@
 #include "Game/WorkScheduler.h"
 #include "Game/WorkSchedulerNodes.h"   // WorkSchedulerIdNode (the id trees' node)
 #include "stress_harness.h"   // PFBENCH: g_pfProfOn / PfProf_Taken (stress harness only)
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
+#include "ext/winter_ice/walk_type.h"   // EXT SEAM (NOT RETAIL, WINTERICE.md 5.2): ext.walk_on_ice, a frozen lake cell reads as type 9
 
 // ============================================================
 // Locally-resolved dispatch-slot / math helpers
@@ -58,13 +59,13 @@
 // normalizes (x,y,0) into +0x2c..+0x34, stores Heading(dir) at +0x3c.
 // Caller signature: void fn(void* comp, void* vector3)
 void CharacterComponent::SetFacingDirection(const Math::Vector3& dir) {
-    field_0x28 = false;
+    steeredByMover = false;
     Math::Vector3 tmp(dir.x, dir.y, 0.0f);
     Math::Vector3 n = tmp.Normalize();
-    field_0x2C.x = n.x;
-    field_0x2C.y = n.y;
-    field_0x2C.z = n.z;
-    field_0x3C = dir.Heading();
+    moveDirection.x = n.x;
+    moveDirection.y = n.y;
+    moveDirection.z = n.z;
+    targetHeading = dir.Heading();
 }
 
 
@@ -79,7 +80,7 @@ void CharacterComponent::SetFacingDirection(const Math::Vector3& dir) {
 //   self+0x28 -> citizen IBP; that+0x68 -> movement sub-object; +0x158/+0x15c =
 //     current world x/y; +0x160 carried through.
 //   self+0x60 = current path index; self+0x68[idx] = target cell.
-//   CharacterComponent_impl_f3e0 (0x14009f3e0, Reimpl_MapGetTerrainPos) = grid->world
+//   CharacterComponent_impl_f3e0 (0x14009f3e0, Map::GetTerrainPos) = grid->world
 //   conversion. DAT_140172114 = 0.5f (kRdata_140172114).
 // Caller signature: void fn(void* self)
 void MoveTo::UpdateFacing() {
@@ -99,6 +100,11 @@ void MoveTo::UpdateFacing() {
     int targetCell = path[curIdx];
 
     int gridW = grid->size;
+    if (Ext::MapOverlays::g_on && curIdx > 1) {
+        // ext.map_overlays: a footstep, the waypoint just reached (path[0] is the start cell, not entered)
+        const int reached = path[curIdx - 1];
+        Ext::MapOverlays::OnStep(reached % gridW, reached / gridW, *this);
+    }
     float center = static_cast<float>(gridW >> 1) - halfCell;
     float inGrid[3];
     inGrid[0] = static_cast<float>(targetCell % gridW) - center;  // local_58
@@ -114,17 +120,17 @@ void MoveTo::UpdateFacing() {
 
     // Re-read the character, store the normalized 3D facing into it.
     CharacterComponent* character2 = this->character.Get();
-    character2->field_0x28 = false;
+    character2->steeredByMover = false;
 
     // local_58/54/50 = (dir2.x, dir2.y, 0) from the Vector2::Normalize result.
     Math::Vector3 dir3(dir2.x, dir2.y, 0.0f);
     Math::Vector3 n = dir3.Normalize();
-    character2->field_0x2C.x = n.x;
-    character2->field_0x2C.y = n.y;
-    character2->field_0x2C.z = n.z;
+    character2->moveDirection.x = n.x;
+    character2->moveDirection.y = n.y;
+    character2->moveDirection.z = n.z;
 
     Math::Vector3 head3(dir2.x, dir2.y, 0.0f);
-    character2->field_0x3C = head3.Heading();
+    character2->targetHeading = head3.Heading();
 }
 
 // ============================================================
@@ -140,10 +146,10 @@ void MoveTo::UpdateFacing() {
 void CharacterComponent::SetAnimation(uint32_t animId, float p3, float p4) {
     const CharacterDescription* desc = characterDescription;
     // 5th arg (p3) is a float passed on the stack in the original (MOVSS [RSP+0x20]).
-    modelComponent.Get()->PlayAnimation(animId, 0.0f, desc->_turnFilter, p3);   // 0x1401250f0
+    modelComponent.Get()->PlayAnimation(animId, 0.0f, desc->_defaultAnimationBlendTime, p3);   // 0x1401250f0
     // ModelComponent +0x13c is the embedded MeshInstance's (+0x28) +0x114: _color[2]
     // (Mesh.h's guess name for the four floats the ctor seeds with 1.0).
-    field_0x38 = modelComponent->meshInstance._color[2] * p4;
+    moveSpeedScale = modelComponent->meshInstance._color[2] * p4;
 }
 
 
@@ -169,7 +175,7 @@ uint8_t CitizenComponent::BreakCheck() {
     if (pendingProfession != nullptr)
         return 1;
 
-    int taskId = field_0x30;
+    int taskId = lastWorkId;
     if (taskId < 0)
         return 0;
 
@@ -208,9 +214,7 @@ uint8_t CitizenComponent::BreakCheck() {
     float duePair[2];
     duePair[0] = outRec->skillMult1;
     duePair[1] = outRec->skillMult2;
-    // LEFT: CitizenComponent::field_0x200 (block COMP-b's header) is declared int64_t, not
-    // System::Time.
-    bool ok = BreakTimeCheck(&field_0x200, duePair, gw->m_random);   // 0x1400a9290
+    bool ok = BreakTimeCheck(&professionRollTimer, duePair, gw->m_random);   // 0x1400a9290
     if (ok) {
         pendingProfession = outRec;
         return 1;
@@ -227,7 +231,7 @@ uint8_t CitizenComponent::BreakCheck() {
 // RoadTool_sub_ce00_sub_68b0 to set a road-preference flag.
 //   param_1 = map grid (longlong); +0x68 -> some sub-object for the final call.
 //   param_2 = pathfinder (Thread*).
-// Caller signature: void fn(void* mapGrid, void* pathfinder, int profile, void* param4)
+// Caller signature: void fn(void* mapGrid, void* pathfinder, int profile)
 //
 // B.4 ACT-a: Map::SetMovementCosts. Retail reads RCX (the Map), RDX (the pathfinder) and
 // R8D (the profile) only (0x14009e55a / 0x14009e55d / 0x14009e560); the tree's fourth
@@ -336,14 +340,14 @@ PathTicket* Map::RequestPath(PathTicket* out, uint64_t flags, uint32_t destCell,
     const MapCell* recSrc  = &cells.GetData()[static_cast<int>(srcCell)];
     const MapCell* recDest = &cells.GetData()[static_cast<int>(destCell)];
 
-    uint32_t typeSrc  = 1u << (recSrc->terrainType & 0x1f);
-    uint32_t typeDest = 1u << (recDest->terrainType & 0x1f);
+    uint32_t typeSrc  = Bits(PathBitOf(Ext::WalkOnIce::TypeOf(*recSrc)));
+    uint32_t typeDest = Bits(PathBitOf(Ext::WalkOnIce::TypeOf(*recDest)));
     uint32_t mask = static_cast<uint32_t>(flags) | typeDest | typeSrc;
 
     bool reachable = (mask & typeDest) && (mask & typeSrc);
     int16_t rd = static_cast<int16_t>(recDest->zone);
     int16_t rs = static_cast<int16_t>(recSrc->zone);
-    if (reachable && (mask & 0x1e0u) == 0) {
+    if (reachable && (mask & Bits(PathBits::Zoneless)) == 0) {
         if (rd == 0 || rs == 0 || rd != rs)
             reachable = false;
     }
@@ -382,10 +386,7 @@ bool MoveTo::PathSetup(const float* worldPos) {
     float center = static_cast<float>(width >> 1);
 
     auto clamp = [&](float f) -> int {
-        int v = static_cast<int>(f);
-        if (v < 0) v = 0;
-        if (v >= width) v = width - 1;
-        return v;
+        return ActionBounds::WorldToCellAxis(f, width);   // CVTTSS2SI, then [0, width-1]
     };
 
     int tx = clamp(center + worldPos[0]);
@@ -414,12 +415,6 @@ bool MoveTo::PathSetup(const float* worldPos) {
 }
 
 // ============================================================
-// FUN_140092260 — Bridge/spatial entity query near a position (quadtree walk)
-//   *** NOW REIMPLEMENTED — src/game/Action/action_pf_roots_misc.cpp ***
+// FUN_140092260 — Bridge/spatial entity query near a position (quadtree walk):
+// CharacterGrid::QueryNearestCharacter, in src/game/Action/action_pf_roots_misc.cpp.
 // ============================================================
-// Formerly skipped because of its frame-exact ~9.5KB local quadtree-walker. The
-// pathfinding wave ported the walker's builder (18dd0) and subdivider (18880) as
-// proper registered functions operating on a passed walker pointer, so 92260 was
-// reimplemented (Pf_SpatialProximityQuery_92260) with a same-size local buffer
-// `alignas(16) uint8_t walker[0x2438]` and disasm-verified record offsets, calling
-// the registered 18dd0/18880. Registered via RegisterPfRootsMiscBatch.

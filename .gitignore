@@ -46,6 +46,9 @@ docs/history/runtime_port/runtime_hash_index.json
 !images/**
 # the extension resources' sprite sources (tools/ext_resources.sh compiles them; build/ext_resources/ is ignored with build/)
 !src/ext/ui/**/*.png
+# ext.sharp_ui's magnified-sheet art (our own: tools/sharp_sprites/bake.py + chrome.py)
+!src/ext/sharp_ui/art/**/*.png
+!android/app/src/main/res/mipmap-*/ic_launcher.png
 standalone/*.png
 
 # Standalone run-capture diagnostics (transient crash/trace dumps, not source)
@@ -84,10 +87,6 @@ docs/runtime_port/phase_d/runs/
 docs/history/notes/wp_runs/*.err
 *.lock~
 
-# dxvk-native for the Linux build: fetched by tools/fetch_dxvk_native.sh (sha256-pinned), never committed;
-# third_party/dxvk-native/README.md (the layout) is
-third_party/dxvk-native/*/
-
 # macOS port: local dependency builds and outputs
 /dist/
 /run/
@@ -95,3 +94,8 @@ third_party/dxmt_src/
 third_party/airconv_build/build/
 third_party/llvm15_arm64/source/
 third_party/llvm15_arm64/build/
+
+# Claude Code agent worktrees (isolation: worktree), each a full checkout
+.claude/worktrees/
+# clangd config, copied per checkout from .claude/skills/caller-sweep/clangd.windows.yaml (Windows-only flags)
+/.clangd

@@ -90,6 +90,13 @@ inline float ZoomStep(float distance, int notches) {
     return Clamp(distance, kMinDistance, kMaxDistance);
 }
 
+// The distance after a continuous zoom of `retailUnits` (ext.touch_mode's held zoom, + in): retail's step
+// of 5 units counts as one notch, in fractions.
+inline float HeldZoom(float distance, float retailUnits) {
+    distance *= std::pow(kZoomInFactor, retailUnits / 5.0f);
+    return Clamp(distance, kMinDistance, kMaxDistance);
+}
+
 // The tilt after the inputs of one frame: key presses (+1 up = flatter, -1 down) and the middle-mouse
 // drag's vertical pixels, the game's MouseDeltaY (key map id 3), which is positive for a move UP the screen
 // (seen in game, 2026-11-29). So dragging down flattens the view toward the horizon, as if pulling the
@@ -112,10 +119,13 @@ inline float NearPlane(float distance) {
     return Clamp(distance * kNearPerDistance, kMinNear, kRetailNear);
 }
 
-// The far plane: retail's `retailFar` looking down (-45 and steeper), growing to kFlatFar along the ground.
-inline float FarPlane(float pitch, float retailFar) {
+// The far plane: the frame's own (`frameFar`: retail's 512, or ext.better_camera's past the terrain's
+// diagonal) looking down (-45 and steeper), growing toward kFlatFar along the ground; never nearer than the
+// frame's own.
+inline float FarPlane(float pitch, float frameFar) {
+    if (frameFar >= kFlatFar) return frameFar;
     const float flat = Clamp((pitch + 45.0f) / 44.0f, 0.0f, 1.0f);   // 0 at -45, 1 at -1
-    return retailFar + (kFlatFar - retailFar) * flat;
+    return frameFar + (kFlatFar - frameFar) * flat;
 }
 
 // The eye height after the clearance rule: never below the ground under it plus kEyeClearance.

@@ -34,20 +34,20 @@
 //                   point, face along it, play animation 1
 //     update  5190  retail dead code (see the note on the port) — kept faithful
 //     trans30 5250  per-frame: steer (63d0); if the destination died, delete the boat
-//                   and post event 0xb to the post; on arrival -> state 1
-//     event 1 5670  -> state 4
+//                   and post event 0xb to the post; on arrival -> state 1 (FinalApproach)
+//     event 1 5670  Abort -> state 4 (Gone)
 //   state 1  FINAL APPROACH — drive straight at the dock position
 //     enter   5150  play animation 2
-//     trans30 4ff0  per-frame: move toward +0x40; within range -> state 2
-//     event 1 5670  -> state 4
+//     trans30 4ff0  per-frame: move toward +0x40; within range -> state 2 (Docked)
+//     event 1 5670  Abort -> state 4 (Gone)
 //   state 2  DOCKED
 //     enter   4f70  stop the mover AND ***POST EVENT 9 TO THE TRADING POST*** — this
 //                   single call is what unblocks layer 3
-//     event 0 4f00  -> state 3
-//     event 1 5670  -> state 4
+//     event 0 4f00  Depart -> state 3 (Departing)
+//     event 1 5670  Abort -> state 4 (Gone)
 //   state 3  DEPARTING — retrace the route outward
 //     enter   4ec0  play animation 3
-//     trans30 4d10  per-frame: steer toward +0x50; when clear of the dock -> state 4
+//     trans30 4d10  per-frame: steer toward +0x50; within 0x140172180 of it -> state 4 (Gone)
 //   state 4  GONE
 //     enter   4cd0  play animation 1
 //     trans30 4c40  per-frame: once 63d0 runs out of route, delete the boat entity
@@ -63,14 +63,10 @@
 // boat+0x38 = CharacterComponent (finder 0x1400012d0, type-id global 0x1401c7078)
 // boat+0x40 = the dock position   boat+0x50 = the CURRENT waypoint
 // boat+0x60/+0x68/+0x6c = route array/count/capacity   boat+0x70 = waypoint index
-//
-// GATED: BANISHED_LIVE_BOAT_CTRL. GRADUATED 2026-08-22 into the default-on table, so it is
-// now a KILL-SWITCH (=0), not an opt-in. Proven: the hull sails its route and both dock
-// gates fire at their exact retail thresholds.
 
 // graphics/Geometry.h FIRST: it pulls src/engine/volume/Volume.h, whose
 // global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once
-// <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// <windows.h> has been seen.  ENDGAME B.3.5 caller batch I2.
 #include "graphics/Geometry.h"
 #include "Component/controller_state_table.h"
 #include <new>
@@ -123,7 +119,7 @@ const float kDockRange  = kRdata_1401720fc;           // state 1 -> 2 range
 const float kApproach   = kRdata_1401721f4;           // state 0 -> 1 range (squared)
 
 // The boat's animation ids, as retail passes them to 0x14010a1f0.
-// (0x14010a1f0 is already ported as ActMv_SetAnimation_a1f0 in action_base_move.cpp.)
+// (0x14010a1f0 is already ported as CharacterComponent::SetAnimation in action_base_move.cpp.)
 
 // ── Small shared shapes ──────────────────────────────────────────────────────────
 
@@ -131,8 +127,11 @@ const float kApproach   = kRdata_1401721f4;           // state 0 -> 1 range (squ
 int NextRoutePoint(BoatComponent* boat, const Math::Vector3* ref);
 
 // The model's world position: the translation of its transform (+0x148 + 0x10).
+// Retail reads it with no test at every call site (Steer 0x140046401, State0Tick
+// 0x14004531e, State1Tick 0x140045011, State3Tick 0x140044d42): the boat's ModelComponent
+// (+0x30) is latched by State0Enter from the boat template and saved with the boat, so a
+// null here is an upstream defect, not a state to survive (review F-086).
 inline const Math::Vector3* ModelPos(ModelComponent* model) {
-    if (!model) return nullptr;                     // see the guard note in Steer()
     return &model->transform.translation;
 }
 
@@ -145,7 +144,7 @@ inline const Math::Vector3* ModelPos(ModelComponent* model) {
 // asking, and it matters here because a boat handler can fire on the very tick the
 // machine entered its state.
 // The state machine is the one the handler received (controller_state_table.h).
-void RequestTransition(StateMachine* sm, int desiredStateId) {
+void RequestTransition(StateMachine* sm, BoatState desiredState) {
     if (!sm) return;
     if (sm->activeState < 0) {
         System::Time zeroTime{0};
@@ -153,7 +152,7 @@ void RequestTransition(StateMachine* sm, int desiredStateId) {
         // The time argument is the ADDRESS of the Time (retail passes it by reference).
         sm->Tick(&zeroTime, 0, 0);   // 0x1400a9660
     }
-    ::ControllerLive::RequestStateTransition(sm, desiredStateId);
+    ::ControllerLive::RequestStateTransition(sm, static_cast<int>(desiredState));
 }
 
 // Post an event to the DESTINATION entity's StateMachineComponent — the boat's only
@@ -191,7 +190,7 @@ void DeleteBoatEntity(BoatComponent* boat) {
     EntityList* const entityList = GameUpdateLoop::_singleton->m_entityList;
     if (!entIBP) return;
 
-    if ((entIBP->_entityFlags >> 10) & 1) return;   // already going
+    if (entIBP->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) return;   // already going
     entIBP->MarkForRemoval();
     {
         // exe 0x140003110 IS Collection::Array<void*>::SetSize(n, fill) (kSpec_PtrZero).
@@ -223,9 +222,7 @@ void DeleteBoatEntity(BoatComponent* boat) {
 // transcription slip: state 0 steers by direction only, state 1 hands the mover an
 // explicit target and speed.
 char BoatComponent::Steer() {
-    const Math::Vector3* mp = ModelPos(model.Get());
-    if (!mp) return 0;
-    const Math::Vector3 modelPos = *mp;
+    const Math::Vector3 modelPos = *ModelPos(model.Get());   // 0x140046401, no test
     const Math::Vector3* wp = &waypoint;
 
     char ok = 1;
@@ -251,14 +248,14 @@ char BoatComponent::Steer() {
 
     CharacterComponent* chr = character.Get();
     if (!chr) return ok;
-    chr->field_0x28 = false;
+    chr->steeredByMover = false;
 
     const Math::Vector3 flat(dir.x, dir.y, 0.0f);
     const Math::Vector3 nrm = flat.Normalize();
-    chr->field_0x2C.x = nrm.x;
-    chr->field_0x2C.y = nrm.y;
-    chr->field_0x2C.z = nrm.z;
-    chr->field_0x3C = dir.Heading();
+    chr->moveDirection.x = nrm.x;
+    chr->moveDirection.y = nrm.y;
+    chr->moveDirection.z = nrm.z;
+    chr->targetHeading = dir.Heading();
     return ok;
 }
 
@@ -303,7 +300,7 @@ int NextRoutePoint(BoatComponent* boat, const Math::Vector3* ref) {
 //     character+0x3c = heading      (passed in — retail hands it boat+0x4c)
 //     character+0x38 = character.model(+0x13c) * speed
 void CharacterComponent::DriveToward(const Math::Vector3* target, float heading, float speed) {
-    field_0x28 = true;
+    steeredByMover = true;
 
     ModelComponent* model = modelComponent.Get();
     if (!model) return;
@@ -311,18 +308,18 @@ void CharacterComponent::DriveToward(const Math::Vector3* target, float heading,
 
     const Math::Vector3 v(target->x - mp->x, target->y - mp->y, target->z - mp->z);
     const Math::Vector3 nrm = v.Normalize();
-    field_0x2C.x = nrm.x;
-    field_0x2C.y = nrm.y;
-    field_0x2C.z = nrm.z;
+    moveDirection.x = nrm.x;
+    moveDirection.y = nrm.y;
+    moveDirection.z = nrm.z;
     ModelComponent* model2 = modelComponent.Get();
-    field_0x3C = heading;
+    targetHeading = heading;
     // +0x13c is the MeshInstance's _color[2], the visual scale AnimalComponent writes.
-    field_0x38 =
+    moveSpeedScale =
         model2 ? model2->meshInstance._color[2] * speed : 0.0f;
 }
 
-// 0x14010a1f0 SetAnimation, already ported for the citizen mover (ActMv_SetAnimation_a1f0,
-// Action/exe_bodies.h).
+// 0x14010a1f0 SetAnimation, already ported for the citizen mover (CharacterComponent::SetAnimation,
+// Component/CharacterComponent.h).
 
 namespace {
 void SetAnim(BoatComponent* boat, uint32_t animId) {
@@ -393,16 +390,6 @@ char BoatComponent::State0Enter() {
         }
     }
 
-    // ── ROUTE WATER AUDIT (trace-only, once per boat) ────────────────────────────
-    // Settles by measurement the question a screenshot cannot: is the route the boat is
-    // about to sail actually navigable water end to end, or does the A* leg cut across
-    // land between two unconnected channels? Samples the terrain class of every route
-    // point's cell and reports non-water counts PER SEGMENT, because the segments have
-    // very different expectations — the approach/departure polylines run OFF-MAP (the
-    // route builder's own entry/exit points are outside the grid) and are skipped, while
-    // both A* legs must be 100% water or the pathfinder and the renderer disagree.
-    // Water mask 0x380 = the boat pathfinder's own terrain class set.
-
     SetAnim(this, 1);
     return 1;
 }
@@ -450,17 +437,16 @@ char BoatComponent::State0Update() {
 char BoatComponent::State0Tick(StateMachine* smV) {
     if (!Steer()) {
         DeleteBoatEntity(this);
-        PostEventToDestination(this, 0xb);
+        PostEventToDestination(this, SmId(BuildingEvent::MerchantLost));
     }
 
-    const Math::Vector3* mp = ModelPos(model.Get());
-    if (!mp) return 1;
+    const Math::Vector3* mp = ModelPos(model.Get());   // 0x14004531e, no test
     const Math::Vector3* dockPos = &dockPosition;
     const Math::Vector3 d(mp->x - dockPos->x, mp->y - dockPos->y, mp->z - dockPos->z);
     const float dist2 = d.Dot(d).v;
 
     if (kApproach > dist2) {
-        RequestTransition(smV, 1);
+        RequestTransition(smV, BoatState::FinalApproach);
     }
     return 1;
 }
@@ -488,8 +474,7 @@ char BoatComponent::State1Enter() {
 // JA take-max` then `COMISS min,XMM6; JBE keep`, i.e. high clamp to 0x14017214c and low
 // clamp to 0x14017210c. Ghidra renders this as nonsense involving `DAT_1401720ec * 0.0`.
 char BoatComponent::State1Tick(StateMachine* smV) {
-    const Math::Vector3* mp = ModelPos(model.Get());
-    if (!mp) return 1;
+    const Math::Vector3* mp = ModelPos(model.Get());   // 0x140045011, no test
     const Math::Vector3* dockPos = &dockPosition;
     const Math::Vector3 d(dockPos->x - mp->x, dockPos->y - mp->y, dockPos->z - mp->z);
     Math::Scalar distS;
@@ -510,7 +495,7 @@ char BoatComponent::State1Tick(StateMachine* smV) {
         chr->DriveToward(&dockPosition, dockHeading, speed);
 
     if (kDockRange > dist) {
-        RequestTransition(smV, 2);
+        RequestTransition(smV, BoatState::Docked);
     }
     return 1;
 }
@@ -527,7 +512,7 @@ char BoatComponent::State2Enter() {
     if (CharacterComponent* chr = character.Get())
         chr->SetAnimation(0, kSpeedBase, 0.0f);
 
-    PostEventToDestination(this, 9);
+    PostEventToDestination(this, SmId(BuildingEvent::MerchantDocked));
     return 1;
 }
 
@@ -536,7 +521,7 @@ char BoatComponent::State2Enter() {
 // ============================================================
 // Reads nothing of its receiver: stays free (B1).
 extern "C" char BoatCtrl_State2_Event0(BoatComponent* /*self*/, StateMachine* smV) {
-    RequestTransition(smV, 3);
+    RequestTransition(smV, BoatState::Departing);
     return 1;
 }
 
@@ -545,7 +530,7 @@ extern "C" char BoatCtrl_State2_Event0(BoatComponent* /*self*/, StateMachine* sm
 // ============================================================
 // Reads nothing of its receiver: stays free (B1).
 extern "C" char BoatCtrl_Event1_Abort(BoatComponent* /*self*/, StateMachine* smV) {
-    RequestTransition(smV, 4);
+    RequestTransition(smV, BoatState::Gone);
     return 1;
 }
 
@@ -563,43 +548,38 @@ char BoatComponent::State3Enter() {
 // ============================================================
 // state 3 TRANS30 (per-frame) — 0x140044d10
 // ============================================================
-//   Length(boat+0x40 - boat+0x50, &distFromDockToWaypoint)   [out at RBP+0x20]
-//   dir = Normalize(boat+0x50 - model.pos)
+//   Length(boat+0x40 - boat+0x50, &len)            len at [RBP+0x20] (+0x36 LEA RDX,[RBP+0x20])
+//   dir = Normalize(boat+0x50 - model.pos, &len)   the same [RBP+0x20] (+0x94 LEA R8,[RBP+0x20])
 //   character+0x28 = 0
 //   character+0x2c..0x34 = Normalize(dir.xy, 0)
 //   character+0x3c = Heading(dir)
-//   if (0x140172180 > distFromDockToWaypoint) -> state 4
-//
-// ⚠ The distance that gates the transition is measured between the DOCK POSITION and the
-// CURRENT WAYPOINT, not between the boat and anything. That reads oddly until you note
-// the departing leg re-walks the same route array: the waypoint marching away from the
-// dock is exactly the progress signal.
+//   if (0x140172180 > [RBP+0x20]) -> state 4                         (+0x12a COMISS)
+// The second call overwrites the first length, so the gate is the boat -> waypoint distance.
+// Offsets are from the function's start.
 char BoatComponent::State3Tick(StateMachine* smV) {
-    const Math::Vector3* mp = ModelPos(model.Get());
-    if (!mp) return 1;
-    const Math::Vector3 modelPos = *mp;
+    const Math::Vector3 modelPos = *ModelPos(model.Get());   // 0x140044d42, no test
     const Math::Vector3* dockPos = &dockPosition;
     const Math::Vector3* wp      = &waypoint;
 
     const Math::Vector3 fromDock(dockPos->x - wp->x, dockPos->y - wp->y, dockPos->z - wp->z);
-    const float gate = fromDock.Length().v;
+    Math::Scalar gateLen = fromDock.Length();
 
     const Math::Vector3 toWp(wp->x - modelPos.x, wp->y - modelPos.y, wp->z - modelPos.z);
-    Math::Scalar dropLen;
-    const Math::Vector3 dir = toWp.Normalize(dropLen);
+    const Math::Vector3 dir = toWp.Normalize(gateLen);
+    const float gate = gateLen.v;
 
     if (CharacterComponent* chr = character.Get()) {
-        chr->field_0x28 = false;
+        chr->steeredByMover = false;
         const Math::Vector3 flat(dir.x, dir.y, 0.0f);
         const Math::Vector3 nrm = flat.Normalize();
-        chr->field_0x2C.x = nrm.x;
-        chr->field_0x2C.y = nrm.y;
-        chr->field_0x2C.z = nrm.z;
-        chr->field_0x3C = dir.Heading();
+        chr->moveDirection.x = nrm.x;
+        chr->moveDirection.y = nrm.y;
+        chr->moveDirection.z = nrm.z;
+        chr->targetHeading = dir.Heading();
     }
 
     if (kArrive > gate) {
-        RequestTransition(smV, 4);
+        RequestTransition(smV, BoatState::Gone);
     }
     return 1;
 }
@@ -641,50 +621,50 @@ char BoatState4Enter(BoatComponent* b, StateMachine* /*sm*/)               { ret
 char BoatState4Tick(BoatComponent* b, StateMachine* /*sm*/, const System::Time* /*time*/)                { return b->State4Tick(); }     // 4c40
 }  // namespace
 
-// Idempotent: the installer runs once per component instance.
+// Idempotent: called once, from a static initializer in boatcomponent.cpp.
 extern "C" void BoatCtrl_PopulateTable() {
     auto& t = BoatDispatch::table;
     if (t.count != 0) return;
     using namespace ::ControllerLive;
 
     // TableRegisterState(t, id, enter, trans30, trans38, update)
-    // state 0 — outbound along the route
-    TableRegisterState(t, 0,
+    // state 0 Outbound — along the route
+    TableRegisterState(t, BoatState::Outbound,
         &BoatState0Enter,    // 53f0
         &BoatState0Tick,     // 5250  (R9)
         nullptr,                                      // retail: always 0
         &BoatState0Update);  // 5190  (R8)
-    TableAddTransition(t, 1, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddEvent(t, 1, &BoatCtrl_Event1_Abort);   // 5670
+    TableAddTransition(t, BoatState::FinalApproach, nullptr);
+    TableAddTransition(t, BoatState::Gone, nullptr);
+    TableAddEvent(t, BoatEvent::Abort, &BoatCtrl_Event1_Abort);   // 5670
 
-    // state 1 — final approach
-    TableRegisterState(t, 1,
+    // state 1 FinalApproach
+    TableRegisterState(t, BoatState::FinalApproach,
         &BoatState1Enter,    // 5150
         &BoatState1Tick,     // 4ff0
         nullptr, nullptr);
-    TableAddTransition(t, 2, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddEvent(t, 1, &BoatCtrl_Event1_Abort);
+    TableAddTransition(t, BoatState::Docked, nullptr);
+    TableAddTransition(t, BoatState::Gone, nullptr);
+    TableAddEvent(t, BoatEvent::Abort, &BoatCtrl_Event1_Abort);
 
-    // state 2 — docked (posts event 9 to the post on entry)
-    TableRegisterState(t, 2,
+    // state 2 Docked (posts event 9 MerchantDocked to the post on entry)
+    TableRegisterState(t, BoatState::Docked,
         &BoatState2Enter,    // 4f70
         nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddEvent(t, 0, &BoatCtrl_State2_Event0);  // 4f00
-    TableAddEvent(t, 1, &BoatCtrl_Event1_Abort);
+    TableAddTransition(t, BoatState::Departing, nullptr);
+    TableAddTransition(t, BoatState::Gone, nullptr);
+    TableAddEvent(t, BoatEvent::Depart, &BoatCtrl_State2_Event0);  // 4f00
+    TableAddEvent(t, BoatEvent::Abort, &BoatCtrl_Event1_Abort);
 
-    // state 3 — departing
-    TableRegisterState(t, 3,
+    // state 3 Departing
+    TableRegisterState(t, BoatState::Departing,
         &BoatState3Enter,    // 4ec0
         &BoatState3Tick,     // 4d10
         nullptr, nullptr);
-    TableAddTransition(t, 4, nullptr);
+    TableAddTransition(t, BoatState::Gone, nullptr);
 
-    // state 4 — gone
-    TableRegisterState(t, 4,
+    // state 4 Gone
+    TableRegisterState(t, BoatState::Gone,
         &BoatState4Enter,    // 4cd0
         &BoatState4Tick,     // 4c40
         nullptr, nullptr);

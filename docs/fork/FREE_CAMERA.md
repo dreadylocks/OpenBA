@@ -47,8 +47,11 @@ the same 15% step near and far (retail's: 5 units).
   `GameUpdateLoop::Draw` step 4 (the clip planes), and the two one-shot camera writes in
   `toolbardialog.cpp`: `OpenPauseMenu` (step 6 does not run while the menu pauses the game, so the paused
   view would otherwise be retail's clamped one) and `CenterOnEntity`.
-- ext.better_camera's switch does nothing while this camera is on (its zoom range and steady tilt are part
-  of retail's block, which this camera replaces).
+- Retail's zoom and pitch block, which this camera replaces, carries ext.better_camera's zoom range,
+  ext.camera_angle's and ext.camera_tilt's pitch: those do nothing to the zoom and pitch while this camera
+  is on. Two of ext.better_camera's still apply: its far plane past the terrain's diagonal (the far plane
+  is never nearer than it) and its pan clamp, which reads a distance past 130 as 130. ext.touch_mode's held
+  zoom button and pinch move this camera's zoom, retail's step of 5 units counting as one notch.
 
 ## 4. Not done
 

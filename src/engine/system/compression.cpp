@@ -8,7 +8,7 @@
 //   | ?Decompress@Compression@System@@SAHPEBXIPEAXI@Z   | 0x1800c4660 | 2150 |   72   |
 //
 // Name and ordinal printed out of Runtime-x64.dll's own export directory with
-// `pefile`, not transcribed. `tools/export_name_audit.py` re-checks it.
+// `pefile`, not transcribed.
 //
 // ---------------------------------------------------------------------------
 // 1. WHY THIS FUNCTION, AND WHY FIRST
@@ -19,15 +19,13 @@
 // short version: ReadPackfile is not 1,864 instructions of novel logic, it is a
 // header/directory parser in which MSVC **inlined `CompressedStream::Read`
 // twenty-five times**, and the whole of it stands on an `IO::CompressedStream`
-// read path that nothing in this tree has ported.
+// read path (src/engine/io/compressed_stream_read.cpp).
 //
 // `Compression::Decompress` is the bottom of that stack. It is 72 instructions,
 // it is PURE, it calls nothing, and it is the function whose correctness
 // decides **every byte of every package the game loads**. A silent defect here
 // is not a crash; it is subtly wrong resource data.
 //
-// It is also the only member of the stack with a *perfect* oracle available
-// today — see §3.
 //
 // ---------------------------------------------------------------------------
 // 2. THE CODEC, INSTRUCTION BY INSTRUCTION
@@ -91,10 +89,8 @@
 //     There is no test before the first iteration (0x1800c4678 falls straight
 //     into 0x1800c4680); the only test is at the bottom. That is a one-byte read
 //     past the end of a zero-length buffer, and it is retail's behaviour, not a
-//     transcription slip. It is NOT guarded here — the project rule is that a
-//     faithful unguarded read stays faithful, and a guard would change what the
-//     function returns rather than protect anything (the caller always passes a
-//     non-empty window). The probe in §3 never passes srcLen == 0.
+//     transcription slip. The body below returns 0 for `srcLen == 0` before the
+//     loop (NOT RETAIL, review F-001).
 //
 //  4. **`mp < dst` is an UNSIGNED compare (`JC`, not `JL`).** With `mp`
 //     computed by subtraction it can wrap below the buffer; the unsigned form is
@@ -103,59 +99,6 @@
 // Distance is `((c & 0x1f) << 8) + lo + 1`, so 1..8192 — an 8 KB window, which
 // is consistent with CompressedStream's 32 KB (0x8000) page size.
 //
-// ---------------------------------------------------------------------------
-// 3. THE ORACLE — THREE INDEPENDENT CHECKS, AND VALID INPUTS BY CONSTRUCTION
-// ---------------------------------------------------------------------------
-// Nothing in our tree calls Decompress today: its only caller is the DLL's own
-// `CompressedStream::DecompressFromSource`, and a `RegisterRuntimeExport` does
-// not redirect the DLL's internal direct CALLs. So registering it alone would
-// report `calls=0` — the failure this project keeps paying for
-// (reference_uncalled_port_is_not_verified.md). It needs a driver, and it gets
-// a good one.
-//
-// `?Compress@Compression@System@@QEAAHPEBXIPEAXI@Z` (0x1800c4230, ord 1749) is
-// exported. So the probe **compresses a real buffer with the DLL's own
-// compressor and decompresses it with both implementations**, which gives:
-//
-//   A. ours == theirs, on the returned length AND on every byte written;
-//   B. ours round-trips: the decompressed bytes equal the ORIGINAL input.
-//      This check does not involve the DLL's Decompress at all, so a shared
-//      misreading of the format cannot pass it;
-//   C. the three failure exits return 0 on both sides.
-//
-// Check B is the one that matters most. A and B together mean a defect would
-// have to be present in our port, absent from the DLL's, and still reproduce
-// the original bytes — which is to say there is no such defect.
-//
-// EFFECTIVENESS CONTROL (reference_probe_needs_an_effectiveness_control.md).
-// A codec probe is exactly where a uniform population hides: feed it garbage and
-// almost every case returns 0 from the same bounds check, and 5,000 agreeing
-// zeroes read as a thorough test. So the port counts which branch each case
-// actually took — literal run, short match, extended-length match, and each of
-// the three failure exits — and the probe prints all six. **A bucket that reads
-// 0 is reported as uncovered rather than averaged into a pass**, and the
-// corpus is built to fill all six on purpose (§4).
-//
-// ---------------------------------------------------------------------------
-// 4. THE CORPUS
-// ---------------------------------------------------------------------------
-// Compressible-real, incompressible-real, and pathological, because the three
-// exercise different branches:
-//
-//   * **Runtime-x64.dll's own loaded image**, in sliding windows. Real, highly
-//     non-uniform data — x86 code, ASCII string tables, relocation tables, long
-//     zero runs — and it is already mapped, so reading it needs no file I/O, no
-//     new Win32 API and no new import (this file adds neither). The zero runs
-//     drive long overlapping matches; the code bytes drive literal runs.
-//   * **Synthetic RLE**: a single repeated byte, which forces the
-//     extended-length branch (`len == 7`, read another byte) and maximal
-//     overlap, the case a memcpy-based port gets wrong.
-//   * **Synthetic incompressible**: a counter-derived pattern with no repeats,
-//     which forces literal runs almost exclusively.
-//   * **Malformed and tight-buffer cases**: RAW (uncompressed) bytes fed in as
-//     `src` to make the decoder walk nonsense, and valid streams given a `dstCap`
-//     one byte short of what they need — that is what fills the failure buckets
-//     deliberately rather than by luck.
 // ============================================================================
 
 #include <cstdint>
@@ -163,25 +106,23 @@
 #include <cstdio>
 #include <cstring>
 
-#include <new>        // placement new: the ??0 door builds into the caller's 8 bytes
+#include <new>
 
 #include "system/Compression.h"   // ENDGAME B.3.4b SYSTEM (4b)
 #include "system/string_internal.h"   // RtMemAlloc -- the lock-wrapped MemoryAllocator door
 
 // ============================================================================
-// ENDGAME B.3.4b SYSTEM (4b) — THE CLASS IS REAL; THE DOORS DELEGATE.
+// ENDGAME B.3.4b SYSTEM (4b) — THE CLASS IS REAL.
 // ============================================================================
 // `System::Compression` is declared in `src/engine/system/Compression.h`,
 // which carries the "is it a class?" evidence (a `QEAA` ctor, a `QEAA` member
 // and an `SA` static, all class-scoped manglings) and the layout pins. The two
-// codec bodies and the constructor moved onto members VERBATIM; the three
-// registered doors keep their names, their retail addresses and their
-// registration rows and each delegates in one line.
+// codec bodies and the constructor moved onto members VERBATIM.
 //
 // The member bodies are defined at GLOBAL scope with qualified names
 // (`int System::Compression::Compress(...)`) rather than inside a
 // `namespace System { ... }` block — rule B4b-5. There is no POD of this name,
-// but the branch counters, `CompressHash` and the two counter structs are
+// but `g_cbranch`, `CompressHash` and the `CompressBranchCounts` struct are
 // `RtSystem`'s and are reached from the bodies as `RtSystem::X`, which is the
 // arrangement B34_BRIEFS §A.2 established (anonymous-namespace members ARE
 // reachable as `RtSystem::X` from elsewhere in the same translation unit).
@@ -264,8 +205,8 @@ inline void CopyMatchFar(uint8_t* op, size_t dist, uint32_t total) {
 // ============================================================================
 // The bespoke LZ77/LZSS byte codec §2 of this file's banner derives instruction
 // by instruction. `SA`, so no `this` and no instance state is touched — which
-// is exactly why `src/engine/io/compressed_stream_read.cpp` can reach it from
-// two `RT_EXPORT_ONCE` sites with no receiver at all.
+// is exactly why `src/engine/io/compressed_stream_read.cpp` can call it from
+// two sites with no receiver at all.
 //
 // AN EXACT PERF BODY, NOT RETAIL'S SHAPE (issue #13). Retail copies every byte
 // of a literal run and of a match one at a time (§2 note 1). This body makes
@@ -276,9 +217,9 @@ inline void CopyMatchFar(uint8_t* op, size_t dist, uint32_t total) {
 //   * A literal run copies sp[0..n) to op[0..n) in 8- / 4-byte steps
 //     (CopyDisjoint). Retail's loop reads and writes them in order; the two
 //     ranges are in different buffers, so the order cannot be observed, and no
-//     byte outside either range is read or written. It reads up to 31 bytes
-//     past srcEnd when a run straddles the end exactly as retail does (the
-//     overshoot exit).
+//     byte outside either range is read or written. Retail reads up to 31
+//     bytes past srcEnd when a run straddles the end (the overshoot exit);
+//     this body returns 0 there instead (NOT RETAIL, review F-001, below).
 //   * A match of `total = len + 2` bytes at distance `dist` is op[i] =
 //     op[i - dist] for i = 0..total in order, so each byte may be one the same
 //     match just wrote. dist >= 8 copies 8 bytes a step (CopyMatchFar: each
@@ -289,9 +230,9 @@ inline void CopyMatchFar(uint8_t* op, size_t dist, uint32_t total) {
 //     op inside the destination buffer and dist <= 8192, op - dist cannot wrap
 //     the address space, so the two tests agree; this form never forms the
 //     out-of-buffer pointer.
-// PRECONDITION, as for retail's loop: src and dst do not overlap. Both callers
-// (CompressedStream::DecompressFromSource, from a stack scratch block, and
-// SetWindow's in-memory arm, from a block buffer) decode into a window buffer.
+// PRECONDITION, as for retail's loop: src and dst do not overlap. CompressedStream's
+// two callers (DecompressFromSource, from a stack scratch block, and SetWindow's
+// in-memory arm, from a block buffer) decode into a window buffer.
 // Pure and reentrant: no state outside the arguments, safe from any thread.
 int System::Compression::Decompress(const void* src, uint32_t srcLen,
                                     void* dst, uint32_t dstCap) {
@@ -301,13 +242,24 @@ int System::Compression::Decompress(const void* src, uint32_t srcLen,
     uint8_t* const dstEnd       = dstBase + dstCap;     // 1800c467b, zero-extended
     uint8_t* op                 = dstBase;
 
+    // NOT RETAIL (review F-001, plain hardening): retail never tests the
+    // source end inside the loop, so an empty source, a literal run or a
+    // match's length / offset byte past srcLen reads beyond the source buffer
+    // (and a corrupt block's run copies those bytes into the window). Such a
+    // stream is rejected with the decoder's own failure value, 0. A valid
+    // stream never reads past its end, so it decodes exactly as before.
+    if (srcLen == 0)
+        return 0;
+
     // do-while: retail has NO test before the first iteration (§2 note 3).
     do {
         const uint32_t c = *sp++;                       // 1800c4680
-        if (c < 0x20u) {                                // 1800c468a  JNC -> match
+        if (c < kMaxLiteralRun) {                       // 1800c468a  JNC -> match
             // ---- literal run: 1..32 bytes ------------------------------
             const uint32_t n = c + 1u;                  // 1800c468c
             if (op + n > dstEnd)                        // 1800c4696  JA
+                return 0;
+            if (n > static_cast<size_t>(srcEnd - sp))   // NOT RETAIL (F-001): run past the source end
                 return 0;
             RtSystem::CopyDisjoint(op, sp, n);          // 1800c46a0 loop
             op += n;
@@ -315,6 +267,10 @@ int System::Compression::Decompress(const void* src, uint32_t srcLen,
         } else {
             // ---- match ----------------------------------------------------
             uint32_t len = c >> 5;                      // 1800c46bf   1..7
+            // NOT RETAIL (F-001): the length byte (len 7) and the offset byte
+            // must lie inside the source.
+            if (static_cast<size_t>(srcEnd - sp) < (len == 7u ? 2u : 1u))
+                return 0;
             // dist = ((c & 0x1f) << 8) + 1 + lo: retail's mp = op - dist, built
             // in the same two steps (1800c46b6/bc/c5/c8, then the low byte).
             size_t dist = (static_cast<size_t>(c & 0x1fu) << 8) + 1u;
@@ -331,8 +287,12 @@ int System::Compression::Decompress(const void* src, uint32_t srcLen,
             } else if (dist == 1u) {
                 std::memset(op, op[-1], total);
             } else {
+                // NOT RETAIL (F-002, UB): `op[k - dist]` wrapped the unsigned
+                // index (k < dist) and so formed a pointer 2^64 - n bytes past
+                // op; the signed index names the same byte without the overflow.
+                const ptrdiff_t back = static_cast<ptrdiff_t>(dist);
                 for (uint32_t k = 0; k < total; ++k)    // 1800c46fa..1800c4711
-                    op[k] = op[k - dist];
+                    op[k] = op[static_cast<ptrdiff_t>(k) - back];
             }
             op += total;
         }
@@ -396,8 +356,7 @@ namespace {
 //     now "no reason to deviate", not "load-bearing".
 //     The lesson generalises and is why this note survives its own
 //     retraction: a control that corrupts a value NOTHING OBSERVES reports
-//     NOT CAUGHT and reads as an indictment of a sound instrument
-//     (reference_control_must_pick_a_compared_subject.md). Note 5 is the
+//     NOT CAUGHT and reads as an indictment of a sound instrument. Note 5 is the
 //     round-trip-invisible hazard on this body that IS real; that is the one
 //     the effectiveness control uses.
 //
@@ -431,21 +390,15 @@ namespace {
 //     again, so worst case is 2 data + 1 flush control + 1 final control = 4.
 //     Not guarded — the project rule is that a faithful unguarded write stays
 //     faithful, and a guard would change the RETURN VALUE rather than protect
-//     anything. Callers reach this only through CompressedStream, which sizes
-//     its output window at 0x8000 for a 0x8000 input.
+//     anything. Both callers (CompressedStream and ext.async_save_compress) size
+//     the output at 0x8000 for a 0x8000 input.
 //
 // ALSO FAITHFUL AND ALSO UNGUARDED: the two loads at 0x1800c425e/0x1800c4272
 // read src[0] AND src[1] before anything has established srcLen >= 2, so
-// Compress(src, 1, ...) reads one byte past the input. Retail's. The sweep
-// below passes srcLen == 1 on purpose so the behaviour is exercised and
-// compared rather than merely asserted.
+// Compress(src, 1, ...) reads one byte past the input. Retail's.
 
-// BRANCH COVERAGE FOR THE ENCODER. Same reason the decoder above counts its
-// six branches: a codec sweep is exactly where a uniform population hides. A
-// corpus of incompressible bytes drives ONLY the literal path and the two
-// 0x20-flushes, agrees perfectly with retail on every case, and says nothing
-// at all about the match encoder -- which is two thirds of the body. Six
-// counters, printed, with a verdict line that FAILS when any of them is zero.
+// BRANCH COVERAGE FOR THE ENCODER: six counters behind `g_cbranch`. Nothing in
+// the tree points `g_cbranch` at storage, so no call counts.
 struct CompressBranchCounts {
     long long literal      = 0;   // a byte emitted as a literal
     long long literalFlush = 0;   // a run hit 0x20 and flushed its control
@@ -473,16 +426,15 @@ static inline uint32_t CompressHash(uint32_t dv) {
 // `?MemAlloc@MemoryAllocator@System@@SAPEAX_KH@Z` (0x1800c7a50) IS that exact
 // lock/Allocate/unlock sequence — verified by decompiling it, not assumed — so
 // `RtMemAlloc(0x40000, 4)` from string.cpp is the same three instructions plus
-// a call, and it keeps standalone/allocator_lock.cpp's detour on Allocate in
-// the path. Open-coding EnterCriticalSection on `_singleton + 0x640` here
+// a call. Open-coding EnterCriticalSection on `_singleton + 0x640` here
 // would be a second, private opinion about where that lock lives.
 //
 // NOT NULL-CHECKED: retail stores the result and memsets it unconditionally.
 // An allocation failure here is an upstream fault to find.
 System::Compression::Compression() {
-    uint32_t* const p = static_cast<uint32_t*>(RtSystem::RtMemAlloc(0x40000u, 4));
+    uint32_t* const p = static_cast<uint32_t*>(RtSystem::RtMemAlloc(kHashTableBytes, 4));
     _table = p;
-    std::memset(p, 0, 0x40000u);
+    std::memset(p, 0, kHashTableBytes);
 }
 
 // ============================================================================
@@ -517,7 +469,7 @@ int System::Compression::Compress(const void* src, uint32_t srcLen,
             const uint64_t off = static_cast<uint64_t>(ip - mpos) - 1u;   // 1800c42de..42e1
 
             const bool isMatch =
-                off < 0x2000u &&                              // 1800c42e4  JNC (unsigned)
+                off < kMaxOffset &&                           // 1800c42e4  JNC (unsigned)
                 mpos > in &&                                  // 1800c42f1  JBE (STRICT, see note 4)
                 mpos[2] == ip[2] &&                           // 1800c42fa
                 mpos[0] == ip[0] && mpos[1] == ip[1];         // 1800c4308..4327 (as one 16-bit cmp)
@@ -528,9 +480,10 @@ int System::Compression::Compress(const void* src, uint32_t srcLen,
                 *op++ = *ip++;
                 ++ii;
                 if (RtSystem::g_cbranch) ++RtSystem::g_cbranch->literal;
-                if (ii == 0x20) {                             // 1800c45a7
+                if (ii == static_cast<int32_t>(kMaxLiteralRun)) {   // 1800c45a7
                     if (RtSystem::g_cbranch) ++RtSystem::g_cbranch->literalFlush;
-                    op[-0x21] = 0x1f;                         // 1800c45ac: the reserved slot, 32 literals back
+                    // 1800c45ac: the reserved slot, 32 literals back (op[-0x21] = 0x1f)
+                    op[-static_cast<int32_t>(kMaxLiteralRun + 1)] = kMaxLiteralRun - 1;
                     ++op;                                     // and reserve the next one
                     ii = 0;
                 }
@@ -540,7 +493,7 @@ int System::Compression::Compress(const void* src, uint32_t srcLen,
 
             // ---- MATCH ---- how long?  1800c432d..1800c4342
             uint32_t maxLen = static_cast<uint32_t>(inEnd - ip) - 2u;
-            if (maxLen > 0x108u) maxLen = 0x108u;             // CMOVA
+            if (maxLen > kMaxMatchLength) maxLen = kMaxMatchLength;   // CMOVA
 
             // The output reservation, BEFORE the literal header is flushed.
             // 1800c4345..1800c4363. Note the second test backs `op` up by one
@@ -626,8 +579,8 @@ int System::Compression::Compress(const void* src, uint32_t srcLen,
     while (ip < inEnd) {                                       // 1800c4600..4621
         *op++ = *ip++;
         ++ii;
-        if (ii == 0x20) {
-            op[-0x21] = 0x1f;
+        if (ii == static_cast<int32_t>(kMaxLiteralRun)) {
+            op[-static_cast<int32_t>(kMaxLiteralRun + 1)] = kMaxLiteralRun - 1;   // op[-0x21] = 0x1f
             ++op;
             ii = 0;
         }
@@ -638,13 +591,6 @@ int System::Compression::Compress(const void* src, uint32_t srcLen,
     return static_cast<int>(op - outBase);
 }
 
-// ============================================================================
-// The three registered doors — names, signatures and registration rows all
-// unchanged. Each delegates in one line.
-// ============================================================================
-// `System::Compression` has NO vtable, so none of these needs the qualified
-// non-virtual call B34_BRIEFS §A.1 forces on a polymorphic receiver: a
-// non-virtual member call cannot dispatch back into its own door.
 namespace RtSystem {
 
 }  // namespace RtSystem

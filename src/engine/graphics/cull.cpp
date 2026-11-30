@@ -46,9 +46,8 @@
 // records 1..255, so a freshly initialised stack holds uninitialised stack
 // bytes there. That is not sloppiness to be tidied: nothing reads a record
 // above `top`, and zeroing it would make a byte comparison against the DLL's
-// own stack diverge on whatever the caller happened to leave behind
-// (reference_oracle_must_not_compare_unwritten_bytes.md). The loop below
-// reproduces the partial zero exactly.
+// own stack diverge on whatever the caller happened to leave behind.
+// The loop below reproduces the partial zero exactly.
 //
 // ---------------------------------------------------------------------------
 // ORDER OF OPERATIONS
@@ -68,7 +67,7 @@
 #include "graphics/Scene.h"
 #include "graphics/gather_prefetch.h"  // GATHERPF: the prefetch-ahead switches (NOT RETAIL; hints only)
 #include "system/MemoryAllocator.h"
-#include "abi.h"                       // RT_ASM_LABEL (the compiler's MeshInstance vtable)
+#include "object/class_vptr.h"   // Object::ClassVptr (the vptr hint)
 
 #include <cstddef>
 #include <cstdint>
@@ -152,11 +151,7 @@ Frustum* FrustumTimes(const Frustum* self, Frustum* ret, const Transform3* t) {
 
 // Collection::Array<Geometry*>::Reserve(16384), retail 0x18005f980. Ported in
 // src/engine/collection/array.cpp with the rest of that family (it is one of
-// them, not a Graphics body) and CALLED DIRECTLY rather than through
-// ResolveAddr: the registry door would only buy instrumentation, and reaching
-// it by name keeps <windows.h> — whose <wingdi.h> declares a function called
-// `Rectangle` and so breaks Volume.h — out of this translation unit
-// (the reason rt_port.h does not pull in standalone/resolve.h either).
+// them, not a Graphics body) and called by name.
 namespace rtcoll { void RtColl_ArrayReserve_18005f980(void* a); }
 
 namespace {
@@ -197,7 +192,7 @@ void PushVisible(GeomList* list, Geometry* g) {
 //     cull   max.x = (halfX*2 + x) + bias      shadow  max.x = (x + halfX*2) + bias
 // Float addition is not associative, so folding them into one helper would be
 // a silent last-bit change on the axis a plane test is most likely to be
-// straddling (reference_moved_term_hides_where_terms_cancel.md). Every other
+// straddling. Every other
 // component IS identical between the two and is written once, in NodeBoxCull,
 // which NodeBoxShadow starts from.
 Box NodeBoxCull(const CullStack* st, const CullRecord& r) {
@@ -247,12 +242,9 @@ Box NodeBoxShadow(const CullStack* st, const CullRecord& r) {
 
 }  // namespace
 
-// The compiler's MeshInstance vtable group (Itanium: offset-to-top, typeinfo, then
-// the address point a MeshInstance's vptr holds). Equality with an object's vptr
-// means the dynamic type is exactly MeshInstance; only the dispatch arm's hints
-// depend on it, so a mismatch only means those hints are not issued.
-extern const void* const GatherPf_MeshInstanceVtableGroup[]
-    RT_ASM_LABEL("_ZTVN8Graphics12MeshInstanceE");
+// MeshInstance's vptr, recorded by its ctors (Object::ClassVptr, object/class_vptr.h). Equality
+// with an object's vptr means the dynamic type is exactly MeshInstance; only the dispatch
+// arm's hints depend on it, so a mismatch only means those hints are not issued.
 
 namespace {
 
@@ -316,7 +308,7 @@ static CullStack* RtGraphics_Scene_CullStackInit(CullStack* self, const Scene* s
     r.halfX = h; r.halfY = h; r.halfZ = 0.0f;
     r.node  = 0;
     r.depth = 0;
-    r.mask  = 0x003f003fu;                       // both 6-plane masks, all set
+    r.mask  = kFrustumAllPlanesBoth;             // both 6-plane masks, all set
     return self;
 }
 
@@ -378,12 +370,9 @@ static void RtGraphics_Scene_CullStackPushChildren(CullStack* self, uint32_t mas
 // ############################################################################
 //
 // `?AddCulledDrawItems@Scene@Graphics@@AEBAXAEAVRenderer@2@@Z` is `AEBA` — a
-// PRIVATE const member that this DLL exports anyway
-// (reference_aeaa_is_private_not_unexported.md). `Scene.h` declares it PUBLIC and
-// records retail's access in a comment, because its registered door is a free
-// `extern "C"` function that has to call it — the same choice block E made for
-// `SunLight::CreateTargets` (`AEAA`). Access control is not ABI; the mangled name
-// the door registers is.
+// PRIVATE const member that this DLL exports anyway. `Scene.h` declares it PUBLIC and
+// records retail's access in a comment — the same choice block E made for
+// `SunLight::CreateTargets` (`AEAA`). Access control is not ABI.
 //
 // FIVE THINGS THE CONVERSION MADE NAMEABLE, each previously a raw byte offset and
 // each now `static_assert`ed in Camera.h:
@@ -397,14 +386,16 @@ static void RtGraphics_Scene_CullStackPushChildren(CullStack* self, uint32_t mas
 //   renderer+0x48  ->  `Renderer::_detailId` (`?GetDetailId@` 0x180018070)
 //
 // The two frusta are still copied through `::Frustum*` cursors rather than by
-// member name, because `Volume::Frustum::operator*` is reached through an export
-// door that takes pointers; the SOURCE of each copy is now a named member.
+// member name, because `Volume::Frustum::operator*` is reached through
+// `RtVolume_Frustum_MulTransform3` (Volume.h), which takes pointers; the SOURCE
+// of each copy is now a named member.
 // ############################################################################
 
-// GATHERPF: the COMPPROF `gather` row's counters (gather_prefetch.h). Main thread;
-// the harness reads and resets them once per window.
-uint64_t g_gatherVisible      = 0;
-uint64_t g_gatherDrawItems    = 0;   // incremented by Renderer::AddDrawItem (wave9_lane_gfx.cpp)
+// GATHERPF: the COMPPROF `gather` row's counters (gather_prefetch.h has which thread
+// writes a slot); the harness reads and resets them once per window. `drawItems` is
+// bumped by Renderer::AddDrawItem (wave9_lane_gfx.cpp), the `lod*` fields by
+// MeshInstance::AddDrawItems (mesh.cpp, issue #253).
+GatherSlotCounters g_gatherSlots[kGatherShaderSlots] = {};
 
 namespace Graphics {
 
@@ -456,14 +447,15 @@ void Scene::AddCulledDrawItems(Renderer& rendererRef) const {
     GeomList list = { nullptr, 0, 0 };
     ReserveVisibleList(&list);
 
-    uint32_t shadowMask = 0x3f;
+    uint32_t shadowMask = Bits(FrustumPlanes::All);
 
     CullStack st;
     RtGraphics_Scene_CullStackInit(&st, self, kMinZBias, kMaxZBias);
 
     // `shader != 1` means "no shadow pass": objects go straight into the list
     // and the second frustum is never consulted.
-    const bool notShadow = (g->_shader != 1);
+    const bool notShadow = (g->_shader != static_cast<int32_t>(MaterialPass::Depth));
+    const int  shaderSlot = GatherShaderSlot(g->_shader);   // issue #253: the `gather` row's split
 
     while (st.top >= 0) {
         const int32_t t    = st.top;
@@ -479,7 +471,7 @@ void Scene::AddCulledDrawItems(Renderer& rendererRef) const {
         if (cullMask != 0) {
             const Box b = NodeBoxCull(&st, st.rec[t]);
             cullMask = contains(&cullPlanes, &b, cullMask);
-            if (cullMask == 0x40) {                        // entirely outside
+            if (cullMask == Bits(FrustumPlanes::Outside)) {   // entirely outside
                 st.top -= 1;
                 continue;
             }
@@ -512,7 +504,7 @@ void Scene::AddCulledDrawItems(Renderer& rendererRef) const {
                         Box b = geo->_worldBounds;
                         r = contains(&cullPlanes, &b, cullMask);
                     }
-                    if (r != 0x40) {
+                    if (r != Bits(FrustumPlanes::Outside)) {
                         if (notShadow) {
                             PushVisible(&list, geo);
                         } else {
@@ -552,7 +544,7 @@ void Scene::AddCulledDrawItems(Renderer& rendererRef) const {
                             if (ex <= b.min.x) b.min.x = ex;
 
                             if (shadowMask == 0 ||
-                                contains(&shadowPlanes, &b, shadowMask) != 0x40) {
+                                contains(&shadowPlanes, &b, shadowMask) != Bits(FrustumPlanes::Outside)) {
                                 PushVisible(&list, geo);
                             }
                         }
@@ -575,7 +567,7 @@ void Scene::AddCulledDrawItems(Renderer& rendererRef) const {
     // GATHERPF arm 2: the list is an array, so the entries S and 2S ahead cost
     // no chase; both are entries this loop reads (and calls through) later.
     [[maybe_unused]] const void* meshVt = nullptr;
-    if constexpr (GatherPf::kDispatch) meshVt = &GatherPf_MeshInstanceVtableGroup[2];
+    if constexpr (GatherPf::kDispatch) meshVt = Object::ClassVptr<MeshInstance>::Get();
     for (int32_t i = 0; i < list.size; ++i) {
         if constexpr (GatherPf::kDispatch) {
             constexpr int32_t S = GatherPf::kDispatchStride;
@@ -589,7 +581,8 @@ void Scene::AddCulledDrawItems(Renderer& rendererRef) const {
     g_frustumCullBoxes += boxesTested;   // FRUSTUMCULL: the stress report's counter (once per call)
     ++g_frustumCullPasses;
     FrustumCull_CountSite(kFrustumCullSiteScene, boxesTested);   // CULLROUTE: the per-site breakdown
-    g_gatherVisible += static_cast<uint64_t>(list.size);   // GATHERPF: the COMPPROF `gather` row
+    // GATHERPF: the COMPPROF `gather` row, split by the group's shader (issue #253)
+    g_gatherSlots[shaderSlot].visible += static_cast<uint64_t>(list.size);
 
     if (list.data != nullptr) System::MemoryAllocator::MemFree(list.data);
 }

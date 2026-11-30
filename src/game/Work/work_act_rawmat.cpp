@@ -12,9 +12,6 @@
 //   FUN_1400bb7b0 (WorkAct_GatherWorkCtor_bb7b0)
 //   FUN_1400beae0 (WorkAct_FishWorkCtor_beae0)
 //
-// LEFT: the callers (GatherRawMaterials, FishingWork in WORK-a / WORK-b) hand the
-// citizen reference as void* and the work entity as int64_t*; the action ctors (ACT's
-// C bodies) take their references as uint64_t*.
 //
 // Do NOT "improve" — every offset/constant cites its disasm address.
 
@@ -45,17 +42,17 @@
 // ============================================================
 // Sub-callees, called by name (B3R)
 // ============================================================
-// Every exe sub-callee is one of our own bodies (Action/, Work/ exe_bodies.h):
-//   0x1400c5400 TaskListCleanup                     WorkBase_TaskListCleanup_c5400
-//   0x1400c54e0 TaskListAppend                      Pf_ActStackPush_54e0
-//   0x1400012d0 Entity_FindComponent_Family         ActMv_FindComponentFamily_12d0
+// Every exe sub-callee is one of our own bodies (Action/, Entity/ headers):
+//   0x1400c5400 TaskListCleanup                     ActionStack::Clear
+//   0x1400c54e0 TaskListAppend                      ActionStackPush
+//   0x1400012d0 Entity_FindComponent_Family         ComponentEntity::FindComponent<CharacterComponent>
 //   0x140006270 FindComponent<StorageComponent>
-//   0x1400cb1d0 SendComponentMessage copy-ctor      Pf_SendComponentMessageCopyCtor_b1d0
-//   0x1400c5da0 CompleteTask copy-ctor              Pf_CompleteTaskCopyCtor_5da0
-//   0x140042890 ShowTool ctor (R8D=toolType)        ActChild_ShowToolCtor_42890
-//   0x1400c71a0 CreateRawMaterial copy-ctor         Pf_CreateRawMaterialCopyCtor_71a0
-//   0x1400c9720 PerformWork_Action_Ctor7            Pf_PerformWorkCtor7_9720
-//   0x1400c9170 MoveTo ctor                         Pf_MoveToCtor_9170
+//   0x1400cb1d0 SendComponentMessage copy-ctor      SendComponentMessage::SendComponentMessage
+//   0x1400c5da0 CompleteTask copy-ctor              CompleteTask::CompleteTask
+//   0x140042890 ShowTool ctor (R8D=toolType)        ShowTool::ShowTool
+//   0x1400c71a0 CreateRawMaterial copy-ctor         CreateRawMaterial::CreateRawMaterial
+//   0x1400c9720 PerformWork_Action_Ctor7            PerformWork::PerformWork
+//   0x1400c9170 MoveTo ctor                         MoveTo::MoveTo
 // Dispatch slots:
 //   0x140152b60 MemAlloc             -> System::MemoryAllocator::MemAlloc
 //   0x140152a90 InternalBasePtr ctor -> placement-new Object::InternalBasePtr
@@ -118,9 +115,9 @@ void WorkAct_GatherWorkCtor_bb7b0(CitizenComponent* const* citizenRef, uint32_t 
     }
     ibpA = sm;              // [RBP-0x19]
     // disasm 0x1400bb886: CMP [RSI+0x10],0 ; RSI = character+0x48 -> +0x10 = character+0x58.
-    if (character->actionStack.field_0x10 != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibpA; // disasm 0x1400bb89b: MOV [RSI+0x10],RAX
+    if (character->actionStack.completionAction != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibpA; // disasm 0x1400bb89b: MOV [RSI+0x10],RAX
 
     // --- CompleteTask action (0x1400bb89f..0x1400bb904) ---
     obj = WAR_Alloc(0x38, 8);
@@ -189,7 +186,7 @@ void WorkAct_GatherWorkCtor_bb7b0(CitizenComponent* const* citizenRef, uint32_t 
         CharacterComponent* family = entInner->FindComponent<CharacterComponent>();   // 0x1400012d0            // [RBP-0x21]
         float speed = kRdata_140172280;          // [0x140172280] = -1.0f
         // disasm: R8D=1 (Slow), R9D=0, [RSP+0x20]=param_4, [RSP+0x28]=0xe1f, [RSP+0x30]=0, [RSP+0x38]=speed
-        mv = new (obj) MoveTo(&family, 1 /*Slow; disasm LEA R8D,[R9+1]*/, 0, worldPos, 0xe1f, 0, speed);
+        mv = new (obj) MoveTo(&family, 1 /*Slow; disasm LEA R8D,[R9+1]*/, 0, worldPos, PathBits::Walk, 0, speed);
     }
     ibpB = mv;              // [RBP-0x19]
     WAR_Append(list, &ibpB);
@@ -204,7 +201,7 @@ void WorkAct_GatherWorkCtor_bb7b0(CitizenComponent* const* citizenRef, uint32_t 
 //   param_2 = workId (u32)               -> CompleteTask param_2
 //   param_3 = InternalPtr<ComponentEntity>* (workRef) -> *param_3 gates + feeds SendComponentMessage #2
 //   param_4 = float* position            -> MoveTo destination
-//   param_5 = (unused in body; param-area only)
+//   param_5 = float heading              -> PerformWork XMM2 ([RBP+0x60])
 //   param_6 = u64 (raw-material p2)      -> CreateRawMaterial param_2 (RDX, [RBP+0x68])
 //   param_7 = float (raw-material p3)    -> CreateRawMaterial XMM2 ([RBP+0x70])
 //   param_8 = u32                        -> SendComponentMessage #2 p6 / CreateRawMaterial p8 ([RBP+0x78])
@@ -234,9 +231,9 @@ void WorkAct_FishWorkCtor_beae0(CitizenComponent* const* citizenRef, uint32_t wo
     }
     ibpA = sm;              // [RBP-0x18]
     // disasm 0x1400bebb3: CMP [RSI+0x10],0 ; RSI = character+0x48 -> +0x10 = character+0x58.
-    if (character->actionStack.field_0x10 != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibpA; // disasm 0x1400bebc8: MOV [RSI+0x10],RAX
+    if (character->actionStack.completionAction != nullptr)   // [0x140151ab8] = InternalBasePtr::DeletePtr
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibpA; // disasm 0x1400bebc8: MOV [RSI+0x10],RAX
 
     // --- ShowTool (~Hoe = -1) action (0x1400bebcc..0x1400bec13) ---
     obj = WAR_Alloc(0x30, 8);
@@ -326,7 +323,7 @@ void WorkAct_FishWorkCtor_beae0(CitizenComponent* const* citizenRef, uint32_t wo
         float speed = kRdata_140172280;          // [0x140172280] = -1.0f
         // disasm: R8D = 2 (Fast; LEA R8D,[R9+2]), R9D=0, [RSP+0x20]=R13(=param_4),
         //         [RSP+0x28]=0xe1f, [RSP+0x30]=0, [RSP+0x38]=speed
-        mv = new (obj) MoveTo(&family, 2 /*Fast*/, 0, position, 0xe1f, 0, speed);
+        mv = new (obj) MoveTo(&family, 2 /*Fast*/, 0, position, PathBits::Walk, 0, speed);
     }
     ibpC = mv;              // [RBP+0x50]
     WAR_Append(list, &ibpC);

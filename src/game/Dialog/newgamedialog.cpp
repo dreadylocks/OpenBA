@@ -6,12 +6,6 @@
 //
 // Original source: C:\Projects\Buildy\code\Game\Dialog/NewGameDialog.h
 //                  Dialog\NewGameDialog.cpp
-//
-// LEFT (B.4 W1 DLG-b): the three generator classes (Game/MapGenerator.h,
-// ClimateGenerator.h, TerrainGenerator.h) declare their StringTable ExternalPtr
-// and their name / description Strings as `void*`; the reads of those fields
-// stay casts until those headers are typed. EditElement::_text is the String's
-// raw `char*` (H5, runtime UI header).
 
 #include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
 #include "ui/Sprite.h"   // ENDGAME B.3.6 UI callers (K2)
@@ -26,9 +20,11 @@
 #include "ui/String.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "ui/StringTable.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "Dialog/NewGameDialog.h"
+#include "ext/custom_maps/new_game_map.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md)
 #include "Dialog/MainMenuDialog.h"
 #include "Dialog/ui_dialogs.h"
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: atoi on BANISHED_* text
 #include "Dialog/dialog_exe_helpers.h"
 #include "ui/DialogInstance.h"
 #include "Game/game.h"   // B3R STORAGE: g_gameContainer
@@ -55,7 +51,7 @@
 #include "Game/ClimateGenerator.h"   // X::TypeId() (ENDGAME B.3.9)
 #include "Game/TerrainGenerator.h"   // X::TypeId() (ENDGAME B.3.9)
 #include "Dialog/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 #include "rt_crt.h"   // rtcrt::StrICmp, retail's _stricmp (D.4 Q9)
 #include "ext/neighbour/neighbour.h"     // EXT SEAM: Neighbour::BeforeNewGame / ClearLobbyStart (NOT RETAIL)
 #include "ext/neighbour/lobby_panel.h"   // EXT SEAM: Neighbour::Lobby_Open (a refused create) (NOT RETAIL)
@@ -75,7 +71,7 @@ static T* FindElementAs(NewGameDialog* dialog, const char* name) {
 
 // Type-check a loaded resource. In STANDALONE the Runtime factory tree is
 // incomplete, so Object::IsDerivedFrom walks up the type's parent chain into a
-// NULL factory and crashes (NULL-this). Per feedback_factory_cascade_strategy we
+// NULL factory and crashes (NULL-this). Stub factories never fake IsDerivedFrom passing, so we
 // trust FindOrLoad's result and skip the derivation check. typeId is unused (kept
 // as a parameter so every call site still names which type it means).
 static inline bool ResourceIsType(const ::Object::External* resource, uint32_t typeId) {
@@ -88,8 +84,9 @@ static inline bool ResourceIsType(const ::Object::External* resource, uint32_t t
 // Helper: populate combo from ExternalList with type check
 // ============================================================
 // `visible` is the generator's exposed flag (MapGenerator +0x38, the Climate /
-// Terrain generators' +0x30).
-template <class Generator, class Flag>
+// Terrain generators' +0x30); `Table` and `Name` its StringTable (+0x20) and name key
+// (+0x28), which the generator classes spell as their .rsc files do.
+template <auto Table, auto Name, class Generator, class Flag>
 static void PopulateGeneratorCombo(UI::ComboElement* combo, ::Object::ExternalList* externalList,
                                    uint32_t typeId, Flag Generator::*visible) {
     // Standalone safety: the generator ExternalLists may be unpopulated if the Game
@@ -109,7 +106,7 @@ static void PopulateGeneratorCombo(UI::ComboElement* combo, ::Object::ExternalLi
         // Check the visibility flag
         if (typed && typed->*visible != 0) {
             // UI::String from the resource's name: its StringTable (+0x20) and name key (+0x28).
-            UI::String uiStr(Object::ExternalPtr<UI::StringTable>(typed->_field20), typed->_field28);
+            UI::String uiStr(Object::ExternalPtr<UI::StringTable>(typed->*Table), typed->*Name);
 
             // Convert UI::String to System::String
             System::String sysStr(uiStr.operator System::String());
@@ -147,9 +144,9 @@ static void GenerateTownName(System::String& retStr, System::Random* random, int
     }
 
     // minLen 5 is retail's constant; maxLen is derived from the edit box's
-    // _maxLength by the caller. NameDB_GenerateName (0x1400a4b30, registered by
-    // standalone/reg_namedb.cpp) constructs the String in retStr even when the
-    // database is missing, so retStr is always live for the suffix fix-up below.
+    // _maxLength by the caller. NameDB_GenerateName (0x1400a4b30, citizen_names.cpp)
+    // constructs the String in retStr even when the database is missing, so retStr
+    // is always live for the suffix fix-up below.
     NameDB_GenerateName(&retStr, nameDB, random, 5, maxLen);   // 0x1400a4b30
 
     // Retail: a name longer than 4 chars ending in "vill" gets an "e" appended,
@@ -268,14 +265,14 @@ void NewGameDialog::UpdateDescription() {
     }
 
     // UI::String from the description: StringTable (+0x20), description key (+0x30).
-    UI::String uiStr(Object::ExternalPtr<UI::StringTable>(mapGen->_field20), mapGen->_field30);
+    UI::String uiStr(Object::ExternalPtr<UI::StringTable>(mapGen->stringTable), mapGen->description);
 
     textDescription->SetText(&uiStr);
 }
 
 // The start condition's name key (MapGenerator +0x28), for the log lines.
 static const char* GeneratorName(const ::Object::External* res) {
-    return static_cast<const MapGenerator*>(res)->_field28._data;
+    return static_cast<const MapGenerator*>(res)->name._data;
 }
 
 // ============================================================
@@ -325,14 +322,14 @@ static void SelectStartConditionOverride(NewGameDialog* self) {
     for (int i = 0; i < count; ++i) {
         const ::Object::External* res = list->_resources[i];
         const char* name = res ? GeneratorName(res) : nullptr;
-        uint8_t vis = res ? static_cast<const MapGenerator*>(res)->enabled : 0;
+        uint8_t vis = res ? static_cast<const MapGenerator*>(res)->exposed : 0;
         fprintf(stderr, "[NewGameDialog] startCondition[%d] name=\"%.32s\" visible=%d\n",
                 i, name ? name : "(null)", (int)vis);
         if (target < 0 && !numeric && containsNoCase(name, want))
             target = i;
     }
     if (numeric) {
-        int idx = std::atoi(want);
+        int idx = ClampedAtoi(want);
         if (idx >= 0 && idx < count) target = idx;
     }
     if (target >= 0) {
@@ -394,12 +391,12 @@ void NewGameDialog::OnOpened() {
 
     // --- Populate generator combos. Guarded for standalone: the ExternalLists may
     //     be unpopulated (PopulateGeneratorCombo null-checks the list internally). ---
-    PopulateGeneratorCombo(comboCondition, mapGeneratorList,
-                           MapGenerator::TypeId(), &MapGenerator::enabled);
-    PopulateGeneratorCombo(comboClimate, climateGeneratorList,
-                           ClimateGenerator::TypeId(), &ClimateGenerator::_field30);
-    PopulateGeneratorCombo(comboTerrain, terrainGeneratorList,
-                           TerrainGenerator::TypeId(), &TerrainGenerator::_field30);
+    PopulateGeneratorCombo<&MapGenerator::stringTable, &MapGenerator::name>(
+        comboCondition, mapGeneratorList, MapGenerator::TypeId(), &MapGenerator::exposed);
+    PopulateGeneratorCombo<&ClimateGenerator::_stringTable, &ClimateGenerator::_text>(
+        comboClimate, climateGeneratorList, ClimateGenerator::TypeId(), &ClimateGenerator::_exposed);
+    PopulateGeneratorCombo<&TerrainGenerator::stringTable, &TerrainGenerator::text>(
+        comboTerrain, terrainGeneratorList, TerrainGenerator::TypeId(), &TerrainGenerator::exposed);
 
     // --- Find button elements ---
     UI::Element* buttonNewName = FindElementAs<UI::Element>(this, "buttonNewName");
@@ -480,28 +477,13 @@ void NewGameDialog::OnOpened() {
         fflush(stderr);
     }
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): the Custom map row, when our
+    // dialog is open.
+    ::Ext::CustomMaps::NewGameMapOpened(this);
+
     // --- Update description text from selected map generator ---
     UpdateDescription();
 }
-
-// ============================================================
-// OnUpdateLayout (0x140070650): sync OK button enabled state
-// ============================================================
-// Enables buttonOk if editName has content, disables if empty.
-
-// ============================================================
-// NewGameDialog::OnElementEvent (0x140070110)
-// ============================================================
-// Handles button clicks and combo changes in the New Game dialog.
-// eventType 0x12 = button click:
-//   eventData 0 = buttonNewName → generate random name
-//   eventData 1 = buttonNewSeed → generate random seed
-//   eventData 2 = buttonOk     → start new game
-//   eventData 3 = buttonCancel → close dialog
-// eventType 0x14 = combo change:
-//   eventData 4 = comboCondition → update description text
-//
-// Original: 0x140070110.
 
 void NewGameDialog::StartGame() {
     // Read combo selected items
@@ -690,9 +672,9 @@ void* MainMenuDialog::StartNewGame(const System::String& name, uint32_t seed, ui
     {
         LoadTime::Stamp("newgame.click");   // NOT RETAIL: print-only
         fprintf(stderr, "[StartNewGame] ENTER worldSetup=%p seed=%u size=%u disastersOff=%d "
-                "scenarioIdx=%d saved=%p GameUpdateLoop_Vtable=%p\n",
+                "scenarioIdx=%d saved=%p\n",
                 (void*)this, seed, terrainSize, (int)disastersOff, (int)scenarioResIdx,
-                savedStateIBP, GameUpdateLoop::Vtable());
+                savedStateIBP);
         fflush(stderr);
 
         // Step 1: GameUpdateLoop (0x160 bytes). ENDGAME B.3.9 EXA: the real class
@@ -756,12 +738,27 @@ void* MainMenuDialog::StartNewGame(const System::String& name, uint32_t seed, ui
     }
 }
 
-void NewGameDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
+// ============================================================
+// NewGameDialog::OnElementEvent (0x140070110)
+// ============================================================
+// Handles button clicks and combo changes in the New Game dialog.
+// eventType 0x12 = button click:
+//   eventData 0 = buttonNewName → generate random name
+//   eventData 1 = buttonNewSeed → generate random seed
+//   eventData 2 = buttonOk     → start new game
+//   eventData 3 = buttonCancel → close dialog
+// eventType 0x14 = combo change:
+//   eventData 4 = comboCondition → update description text
+//
+// Original: 0x140070110.
+void NewGameDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId eventType, int32_t eventData, int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     fprintf(stderr, "[NewGameDialog::OnEvent] this=%p type=0x%x data=%d\n",
             (void*)this, eventType, eventData);
     fflush(stderr);
 
-    if (eventType == 0x12) {
+    if (eventType == UI::EventId::Activated) {
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): the Custom map row's buttons.
+        if (::Ext::CustomMaps::NewGameMapButton(this, eventData)) return;
         // Button click
         if (eventData == 2) {
             // buttonOk: start game
@@ -785,7 +782,7 @@ void NewGameDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/
             GenerateRandomSeed(editSeed, &random);
             return;
         }
-    } else if (eventType == 0x14 && eventData == 4) {
+    } else if (eventType == UI::EventId::SelectionChanged && eventData == 4) {
         // comboCondition selection changed: update description text
         UpdateDescription();
     }
@@ -797,12 +794,19 @@ void NewGameDialog::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/
 // No-op shutdown; nothing to clean up.
 void NewGameDialog::OnClosed() {}
 
+// ============================================================
+// OnUpdateLayout (0x140070650): sync OK button enabled state
+// ============================================================
+// Enables buttonOk if editName has content, disables if empty.
 void NewGameDialog::OnUpdateLayout() {
     // The name edit box's text length (0 when empty).
     int len = editName->GetText().GetLength();
 
     // Element slot 8: Enable(bool)
     buttonOk->Enable(len > 0 ? 1 : 0);
+
+    // NOT RETAIL: ext.custom_maps reads the system file picker's answer here, once a frame (new_game_map.h).
+    ::Ext::CustomMaps::NewGameMapUpdate(this);
 }
 
 
@@ -822,7 +826,8 @@ void NewGameDialog::OnUpdateLayout() {
 //   +0x48 Slot9 OnSerializeSettings — 0x14003a954 (runtime thunk)
 //
 // The real ctor is exe 0x140071040 (Ghidra mislabels it "NewGameDialog_CopyCtor";
-// it is the 5-arg ctor MainMenuDialog::OpenNewGame calls). 0x140071120 is the Dtor.
+// it is the 5-arg ctor MainMenuDialog::OpenNewGame calls). 0x140071120 is the default
+// ctor that create 0x140012c70 and createInPlace 0x140012cb0 run.
 
 #include "Object/factory_registration.h"
 

@@ -28,6 +28,8 @@
 #include "Game/Map.h"                  // Map, MapCell
 #include "Game/PathfinderThread.h"     // PathfinderThread
 #include "Entity/ComponentEntity.h"   // B4 S4 RT2: InternalPtr<ComponentEntity>::Get() needs the class complete
+#include "ext/registry.h"                           // EXT SEAM: Ext::Fix().path_query_first
+#include "ext/path_query_first/path_query_first.h"  // EXT SEAM: fix.path_query_first (RunPathQuery)
 #include "stress_harness.h"   // PFBENCH: PfMainTimer (pf_sync_wait_ms; stress harness only)
 #include "Game/cell_stamp.h"   // AMBMEMO: CellStamp::NoteWrite after a cell store
 #include "cell_trace.h"   // red square: BANISHED_CELL_TRACE (src/diag/cell_trace.h)
@@ -56,10 +58,10 @@ static void EnqueueNode(PathfinderThread* self, const PathCommandArgs& cmd) {
         self->queueTail->next = node;
         node->prev = self->queueTail;
     }
-    self->queueCount = self->queueCount + 1;
+    StoreQueueCount(&self->queueCount, LoadQueueCount(&self->queueCount) + 1);   // NOT RETAIL: atomic (pathfinder_queue_count.h)
     self->queueTail = node;
     self->lock.Unlock();
-    if ((self->_runFlags & 1) == 0) {
+    if (!self->IsWorking()) {
         self->Start();
     }
 }
@@ -72,7 +74,7 @@ static void EnqueueNode(PathfinderThread* self, const PathCommandArgs& cmd) {
 // ⚠ RETURNS THE PATH LENGTH. Ghidra types both this and its tail call `void`, but
 // 1400a6edf is a tail call into 0x1400a6d50, whose EAX is min(maxLen, cells found) —
 // and the boat route builder (boatcomponent_route.cpp) tests exactly that value to
-// decide whether a leg found anything. See reference_discarded_return_reenables_gated_branch.
+// decide whether a leg found anything.
 static int RunPathQuery(PathfinderThread* pf, int start, int goal, int passableTypes,
                         int32_t* path, int maxNodes) {
     PfMainTimer pfTimer(PF_MAIN_SYNCWAIT);   // [PFBENCH] the whole request + spin (stress harness only)
@@ -85,7 +87,11 @@ static int RunPathQuery(PathfinderThread* pf, int start, int goal, int passableT
     PathTicket ticket{0, 0};
 
     pf->SetPassableTypes(passableTypes);          // 0x1400a6b20
-    pf->RequestPath(&ticket, start, goal);        // 0x1400a6c10
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/PATHQUERYFIRST.md): fix.path_query_first queues
+    // this query at the head of the worker's queue instead of behind every queued citizen search.
+    if (!(Ext::Fix().path_query_first && Ext::PathQueryFirst::RequestFirst(pf, &ticket, start, goal))) {
+        pf->RequestPath(&ticket, start, goal);    // 0x1400a6c10
+    }
 
     do {
         if (ticket.slot < pf->results.size) {
@@ -96,7 +102,7 @@ static int RunPathQuery(PathfinderThread* pf, int start, int goal, int passableT
         }
         ::Application::Application::_singleton->YieldToThreads();
         pf->lock.Lock();
-        if (pf->queueCount > 0 && (pf->_runFlags & 1) == 0) {
+        if (LoadQueueCount(&pf->queueCount) > 0 && !pf->IsWorking()) {
             pf->Start();
         }
         pf->lock.Unlock();
@@ -249,8 +255,8 @@ void Map::StampFootprint(const Object::InternalPtr<ComponentEntity>* owner, int 
     StampZoneFootprint(this, owner, x, y, w, h, footprint, rotation);
 }
 
-int Map::FindRoadPath(uint passableTypes, uint start, uint64_t goal,
+int Map::FindRoadPath(PathBits passableTypes, uint start, uint64_t goal,
                       void* unused5, int32_t* path, uint8_t manhattan, uint8_t respectBlocked) {
     (void)unused5;
-    return RoadPathQuery(this, passableTypes, start, goal, path, manhattan, respectBlocked);
+    return RoadPathQuery(this, Bits(passableTypes), start, goal, path, manhattan, respectBlocked);
 }

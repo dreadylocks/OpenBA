@@ -15,7 +15,7 @@
 //    package whose header word has the metadata bit set and points at an empty
 //    directory blob, and checks what ReadPackfile makes of it: no name, version 0,
 //    no entries, the file kept (platform 0). That is the shape an incomplete
-//    package has (docs/retail_bugs.md section 10).
+//    package has (docs/retail_bugs.md section 38).
 //  * package_header_installed_pkm reads every WinData/*.pkm in the user's install
 //    ($BANISHED_DIR, C:/GOG Games/Banished or /mnt/c/GOG Games/Banished) and prints
 //    each one's name, version, user version, format version and entry count. It
@@ -27,13 +27,14 @@
 #include "pkm_names.h"
 
 #include "io/FileSystem.h"
+#include "package_file_fake.h"   // the FileSystem fake reads the package on disk
 #include "io/PackageFile.h"
-#include "platform_file.h"
 #include "system/Filename.h"
 #include "system/MemoryAllocator.h"
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,20 +49,34 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// ReadPackfile opens through IO::FileSystem::_singleton (OpenFile, then ReadFile).
-// An empty FileSystem (no data directory, no packages mounted) sends every open
-// to PlatformOpenFile, the loose-file arm, which is the arm RefreshList's open of
-// a .pkm takes. FileSystem has no constructor (0x1800ac7c0 is unported), so the
-// value-initialised object is the zeroed one; it is never destroyed.
-struct ScopedFileSystem {
-    alignas(IO::FileSystem) unsigned char storage[sizeof(IO::FileSystem)];
-    IO::FileSystem* saved = nullptr;
-    ScopedFileSystem() {
-        std::memset(storage, 0, sizeof(storage));
-        saved = IO::FileSystem::_singleton;
-        IO::FileSystem::_singleton = ::new (static_cast<void*>(storage)) IO::FileSystem();
+// ReadPackfile opens through IO::FileSystem::_singleton (OpenFile, then ReadFile). The
+// host build's FileSystem is package_file_read_test.cpp's fake (the real
+// filesystem_openfile.cpp cannot link beside it); this file hands it the package on
+// disk for the length of one ReadPackfile (package_file_fake.h). ReadPackfile reads
+// the header word, seeks by setting the cursor, then reads the directory blob: the
+// same reads its loose-file arm makes of a .pkm RefreshList opens.
+struct DiskSource {
+    std::ifstream in;
+    PackageFileFake::Source source;
+    explicit DiskSource(const std::string& path) : in(path, std::ios::binary) {
+        if (in) {
+            in.seekg(0, std::ios::end);
+            const std::streamoff size = in.tellg();
+            source.size = size > 0 && size <= INT32_MAX ? static_cast<int32_t>(size) : 0;
+        }
+        source.read = &Read;
+        source.ctx = this;
+        PackageFileFake::Current() = &source;
     }
-    ~ScopedFileSystem() { IO::FileSystem::_singleton = saved; }
+    ~DiskSource() { PackageFileFake::Current() = nullptr; }
+    static bool Read(void* ctx, int32_t at, int32_t n, void* dst) {
+        DiskSource* const self = static_cast<DiskSource*>(ctx);
+        if (!self->in || static_cast<int64_t>(at) + n > self->source.size) return false;
+        self->in.clear();
+        self->in.seekg(at);
+        self->in.read(static_cast<char*>(dst), n);
+        return self->in.gcount() == n;
+    }
 };
 
 // The host has no seated MemoryAllocator: ReadPackfile's blob, the stream's
@@ -98,7 +113,7 @@ struct Header {
 Header ReadHeader(const std::string& path) {
     Header h;
     HeapSeat seat;
-    ScopedFileSystem fsys;
+    DiskSource file(path);
     alignas(16) unsigned char mem[sizeof(IO::PackageFile)];
     IO::PackageFile* const pkg = ::new (static_cast<void*>(mem)) IO::PackageFile();
     const System::Filename name(path.c_str());
@@ -109,9 +124,6 @@ Header ReadHeader(const std::string& path) {
     h.userVersion = pkg->_userVersion;
     h.platform = pkg->_platform;
     h.entries = pkg->_entries._size;
-    // The loose open's OS handle (FileSystem::CloseFile's loose arm is this one call).
-    if (h.ok && pkg->_file.winHandle != Platform::kInvalidFileHandle && pkg->_file.winHandle != nullptr)
-        Platform::FileClose(pkg->_file.winHandle);
     pkg->IO::PackageFile::~PackageFile();
     return h;
 }
@@ -286,7 +298,7 @@ UNIT_TEST(package_header_installed_pkm) {
             CHECK_EQ(h.version, 0);
             CHECK_EQ(h.entries, 0);
             // Why it is empty: a file that stops being data before its directory is an
-            // incomplete download or copy (docs/retail_bugs.md section 10).
+            // incomplete download or copy (docs/retail_bugs.md section 38).
             const int64_t last = LastNonZeroByte(path);
             const int64_t size = static_cast<int64_t>(fs::file_size(path, ec));
             std::printf("    [pkm] %s: EMPTY DIRECTORY. %lld bytes, last non-zero byte at %lld,"

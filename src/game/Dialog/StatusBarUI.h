@@ -42,7 +42,7 @@ public:
     void OnUpdateLayout() override;   // [7] 0x1400798d0
     // [8] inherited: DialogController::OnUpdate (table slot 0x14003a96c jumps to the import);
     // the refresh is slot 7, which UserInterface::Update's layout pass dispatches every frame
-    void OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t a, int32_t b,
+    void OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId a, int32_t b,
                         int32_t c, int32_t d, int32_t e, void* userData) override;   // [9] 0x14007a3a0
 
     // ---- fields: OnOpened 0x14007a3d0 finds each by its .rsc name --------
@@ -66,7 +66,7 @@ public:
     UI::NumberElement* numberCustom[10] = {};         // +0xB0..+0xF8 "numberCustom0".."9": [11..20]
     uint32_t statusCitizenIndex = 0;  // +0x100 the next-citizen-with-status cycle (0x14007a120)
     // +0x104: a gap in retail (nothing reads or writes it).
-    uint32_t _gap104 = 0;
+    uint32_t _pad104 = 0;
     // +0x108 / +0x128: the hearts and stars icon groups (Dialog/RatingGroup.h, Init
     // 0x14006abf0): each the "whole" and the "half" icon of every child of the
     // group. ~StatusBarUI 0x140014130 frees +0x138, +0x128, +0x118, +0x108.
@@ -87,7 +87,7 @@ public:
     UI::TextElement* numberStatusJob = nullptr;       // +0x190
     UI::TextElement* numberStatusTool = nullptr;      // +0x198
     UI::TextElement* numberStatusDisease = nullptr;   // +0x1A0
-    // +0x1A8..+0x1C8: WeatherSimulation::field_0x10 0..3, 4 = snow
+    // +0x1A8..+0x1C8: WeatherSimulation::weatherType 0..3, 4 = snow
     UI::Element*     imageRain = nullptr;             // +0x1A8 0
     UI::Element*     imageCloudy = nullptr;           // +0x1B0 1
     UI::Element*     imagePartlySunny = nullptr;      // +0x1B8 2
@@ -129,7 +129,7 @@ static_assert(offsetof(StatusBarUI, numberTemperature) == 0x50, "numberTemperatu
 static_assert(offsetof(StatusBarUI, numberWood) == 0x58, "numberWood @ 0x58");
 static_assert(offsetof(StatusBarUI, numberTextile) == 0xA8, "numberTextile @ 0xA8");
 static_assert(offsetof(StatusBarUI, numberCustom) == 0xB0, "numberCustom @ 0xB0");
-static_assert(offsetof(StatusBarUI, _gap104) == 0x104, "the +0x104 gap");
+static_assert(offsetof(StatusBarUI, _pad104) == 0x104, "the +0x104 gap");
 static_assert(offsetof(StatusBarUI, hearts) == 0x108, "hearts @ 0x108 (0x1400798d0)");
 static_assert(offsetof(StatusBarUI, stars) == 0x128, "stars @ 0x128 (0x1400798d0)");
 static_assert(offsetof(StatusBarUI, imageStatusHome) == 0x148, "imageStatusHome @ 0x148");

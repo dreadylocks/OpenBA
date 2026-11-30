@@ -14,13 +14,9 @@
 // before anything was written (not taken from a worklist):
 //     0x1800a0f60  ord 3602  ?Run@Stream@Audio@@UEAAXXZ
 //
-// HOW IT IS DISPATCHED. `System::Thread`'s vtable slot for `Run` is reached
-// from the thread trampoline inside `??0Thread@System@@QEAA@I@Z`
-// (src/platform/win/thread_win.cpp), so registering BOTH doors matters: the
-// EXPORT door serves a `ResolveExport` caller and the ADDRESS door serves the
-// vtable slot, which is a raw address until the mint owns
-// `??_7Stream@Audio@@6B@` (0x180154950 — audio_stream.cpp's standing
-// HANDOVER, unchanged by this file).
+// HOW IT IS DISPATCHED. `System::Thread::ThreadFunc` (src/engine/system/thread.cpp)
+// calls the virtual `Run` (slot 0); a live Stream wears the compiler's vtable, whose
+// slot 0 is `Audio::Stream::Run` below.
 //
 // It was its own `_win.cpp` for the reason both sibling files gave (PLAN.md
 // §4.1 decision 1): it called SetFilePointer, WaitForMultipleObjects and the
@@ -33,8 +29,7 @@
 // WHAT THE BODY ACTUALLY IS — and every offset in it has a named writer
 // ---------------------------------------------------------------------------
 // Read from Ghidra's `disassemble_function` over 0x1800a0f60..0x1800a1667
-// (Ghidra's C output drops arguments on indirect calls —
-// reference_ghidra_c_output_vs_disassembly.md — and this body is almost
+// (Ghidra's C output drops arguments on indirect calls, and this body is almost
 // entirely indirect calls).
 //
 //   dev       = *(Device**)0x1801fe760            ?_singleton@Device@Audio@@
@@ -52,7 +47,7 @@
 //   xWMA seek table and its BYTE length (hence `>> 2` for its entry count).
 //
 // THE STREAM BUFFER TABLE. `Stream::Play` grows `self+0x30` to FOUR elements of
-// 0x8ba0 bytes (0x18000c300, audio_stream_play.cpp's `GrowStreamBuffers`).
+// 0x8ba0 bytes (0x18000c300, `rtcoll::RtColl_ArraySetSize_18000c300`).
 // This body is what gives those numbers meaning, and the arithmetic closes
 // exactly:
 //     16 packets * 0x8b6 bytes  = 0x8b60   the audio window
@@ -112,14 +107,13 @@
 //     0 selects 0x40.
 //
 // ---------------------------------------------------------------------------
-// EVERY CALLEE, AND ITS DOOR. All six are ALREADY OURS; this port opens no new
-// address door at all.
+// EVERY CALLEE. All eight are ALREADY OURS.
 // ---------------------------------------------------------------------------
 //   0x1800aaa10  ??0FileStream@IO@@QEAA@XZ              file_stream.cpp
 //   0x1800aac70  ?Open@FileStream@IO@@                  file_stream.cpp
 //   0x180007bd0  ?GetDataDirectory@FileSystem@IO@@      filesystem.cpp
 //   0x1800c9440  ??HSystem@@ (String operator+)         string.cpp
-//   0x1800c6970  ?AdjustDelimiters@Filename@System@@    (registered)
+//   0x1800c6970  ?AdjustDelimiters@Filename@System@@    filename.cpp
 //   0x1800ace00  ?ReadFile@FileSystem@IO@@              filesystem_openfile.cpp
 //   0x1800accc0  ?CloseFile@FileSystem@IO@@             filesystem_createfile.cpp
 //   0x1800aaad0  ??1FileStream@IO@@UEAA@XZ              file_stream.cpp
@@ -147,7 +141,7 @@
 // Serialize (write-path replay), and a two-sided A/B would submit every packet
 // to the voice twice and consume the file handle twice. Attendance only —
 // counters below, and no RT_DIFF site that could only ever print
-// `divergences=0` (reference_shadow_marker_is_not_an_oracle.md).
+// `divergences=0`.
 // ============================================================================
 
 #include <cstdint>
@@ -171,8 +165,7 @@ namespace {
 // ENDGAME B.3.7 block B4: the `kStream*`, `kChannel*`, `kVoiceCallback*` and
 // `kSb*` byte offsets that lived here MOVED into src/engine/audio/Stream.h,
 // Device.h and SoundBuffer.h (B6-8). `Run` is `Audio::Stream::Run`, the slot-0
-// override; the registered door delegates with a QUALIFIED call (a live Stream
-// wears the minted table, whose slot 0 resolves back to that door).
+// override.
 
 // ---- the streaming geometry, all from this body ---------------------------
 constexpr int32_t kPacketBytes   = 0x8b6;   // 0x1800a1172 IMUL EDX,EDX,0x8b6
@@ -252,7 +245,9 @@ RunSummary g_summary;
 // ============================================================================
 namespace Audio {
 
-void Stream::Run() {
+// Not analysed (clang -Wthread-safety): retail's bail exits leave the Stream lock held and release
+// it after the loop on `how`, which the analysis cannot follow.
+void Stream::Run() NO_THREAD_SAFETY_ANALYSIS {
     ++g_calls;
 
     // `?_singleton@Device@Audio@@` (0x1801fe760), one load.
@@ -329,8 +324,14 @@ void Stream::Run() {
         // be played by SDL at all, so the pass is skipped (the file is still
         // closed below).
         XwmaDecoder decoder;
+        // Hardening (review F-096 / F-097): the ring slot holds 16 packets of
+        // retail's fixed 0x8b6 bytes (XAudio2 read nPackets * 0x8b6 bytes, never
+        // a stride); the decoder strides by the format's nBlockAlign. A track
+        // whose nBlockAlign is not 0x8b6 (the only size retail's fixed stride plays)
+        // read past the slot or decoded the wrong byte ranges; it is undecodable.
         const bool decodable = decoder.Open(buf->_format, nullptr, 0, segTable,
-                                            static_cast<uint32_t>(segCount));
+                                            static_cast<uint32_t>(segCount)) &&
+                               decoder.BlockAlign() == static_cast<uint32_t>(kPacketBytes);
         if (!decodable) ++g_undecodable;
         const size_t pcmSlotSamples = decodable ? decoder.MaxSamplesFor(kPacketsPerSlot) : 0u;
         const uint32_t pcmChannels = decoder.Channels();
@@ -359,7 +360,7 @@ void Stream::Run() {
             // Note 2 in the banner: the cursor store IS the seek for a packed
             // file, and it happens on both paths.
             st._file.cursor = byteOffset;                               // 1800a11a0
-            if (static_cast<uint32_t>(st._file.handle) > 0xfffffffdu)   // 1800a11a4
+            if (!RtIO::FileInfo::IsPackedHandle(st._file.handle))       // 1800a11a4
                 Platform::FileSeek32(st._file.winHandle, byteOffset);   // SetFilePointer(h, off, NULL, FILE_BEGIN)
 
             // `slotIndex * 0x8ba0` (1800a11c0): the Block of the ring.
@@ -385,7 +386,7 @@ void Stream::Run() {
             int16_t* const pcm = PcmSlot(slotIndex);
             const size_t pcmSamples = decoder.DecodeChunk(
                 static_cast<uint32_t>(curSeg32), static_cast<uint32_t>(nPackets),
-                block->packets, pcm, pcmSlotSamples);
+                block->packets, sizeof(block->packets), pcm, pcmSlotSamples);
 
             // ---- wait until the voice has fewer than 3 buffers queued ------
             Platform::MutexLock(lock);                                 // 1800a124b
@@ -448,7 +449,9 @@ void Stream::Run() {
                 }
                 curSeg32 = 0; curSeg = 0; curSeg64 = 0;                 // 1800a13a6..ac
             }
-            if (_stopping != 0) {            // 1800a13af
+            // NOT RETAIL (review F-137): an atomic load; Play and StopPlatform store
+            // the byte on the main thread while this loop runs (retail: plain MOV).
+            if (__atomic_load_n(&_stopping, __ATOMIC_RELAXED) != 0) {           // 1800a13af
                 how = kExitStop; break;                                 // -> 1800a13da
             }
         }
@@ -487,7 +490,7 @@ void Stream::Run() {
         }
         // kExitStop (1800a13af -> 1800a13da) holds no lock and needs no release.
 
-        if (st._file.handle != -1)                                      // 1800a13da
+        if (st._file.handle != RtIO::FileInfo::kHandleNone)             // 1800a13da
             fsys->CloseFile(st._file);                                  // 0x1800accc0
     }
 }   // ~FileStream: 1800a14b3..1654

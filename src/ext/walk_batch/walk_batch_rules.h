@@ -8,16 +8,18 @@
 // Every function here is a literal copy of one piece of a retail body, in retail's operation
 // order (x86-64 SSE, no FMA in any build flavour: the same expression gives the same bits):
 //   WorldToCell   MoveTo::Execute's position -> clamped cell (0x1400c8570; moveto.cpp WorldToCell)
-//   TerrainSpeed  MoveTo::Execute's per-cell speed, the follow flag clear (moveto.cpp:436-452)
-//   Heading       the move tick's heading recurrence fVar14 (0x1401094c0; citizenai_executor.cpp:323-352)
-//   RootSpeed     |RootAnimationOffset()| x +0x38 with Vector3::Dot's (y, x, z) order (:356-367)
-//   StepPos       the step and the intermediate-iteration z (:368-375, :436-456 with rootOnly set)
+//   TerrainSpeed  MoveTo::Execute's per-cell speed, the follow flag clear (moveto.cpp:460-472)
+//   Heading       the move tick's heading recurrence fVar14 (0x1401094c0; citizenai_executor.cpp:357-386)
+//   RootSpeed     |RootAnimationOffset()| x +0x38 with Vector3::Dot's (y, x, z) order (:388-401)
+//   StepPos       the step and the intermediate-iteration z (:402-409, :470-512 with rootOnly set)
 //   DecideWalk    the decline rule: the walking branch of MoveTo::Execute case 2, and nothing else
 // ============================================================================
 #include <cstdint>
 #include <cstring>
 
 #include "Game/exe_constants.h"   // kRdata_* (the exe .rdata floats the bodies read)
+#include "Action/saved_bounds.h"   // ActionBounds::WorldToCellAxis (moveto.cpp's cell, review F-160)
+#include "Game/PathType.h"         // PathType (standalone: <cstdint> and EnumFlags.h only)
 
 namespace Ext {
 namespace WalkBatch {
@@ -29,28 +31,29 @@ inline float RdataBits(uint32_t bits) {
 }
 
 // MoveTo::Execute's WorldToCell (moveto.cpp:115-129): clamp each axis to [0, size-1].
+// NOT RETAIL (review F-251, F-252): each axis goes through ActionBounds::WorldToCellAxis, as
+// moveto.cpp's does since F-160: a saved destination or position outside int's range, or NaN, is
+// not converted (undefined in C++) and gives cell 0 on that axis, CVTTSS2SI's answer after the
+// clamp. Every in-range value converts as before.
 inline int WorldToCell(int mapSize, float worldX, float worldY) {
     const float halfMap = static_cast<float>(mapSize >> 1);
-    int cellX = static_cast<int>(worldX + halfMap);
-    int cellY = static_cast<int>(worldY + halfMap);
-    if (cellX < 0) cellX = 0;
-    if (cellX >= mapSize) cellX = mapSize - 1;
-    if (cellY < 0) cellY = 0;
-    if (cellY >= mapSize) cellY = mapSize - 1;
+    const int cellX = ActionBounds::WorldToCellAxis(worldX + halfMap, mapSize);
+    const int cellY = ActionBounds::WorldToCellAxis(worldY + halfMap, mapSize);
     return mapSize * cellY + cellX;
 }
 
 // MoveTo::Execute's speed for the cell the character stands in, follow flag (+0x474) CLEAR
 // (a set flag is declined, DecideWalk): a road / path byte (type & ~8 == 0 after -1, i.e.
-// 1 or 9) -> desc +0x34; 0 -> desc +0x38; anything else -> 1.0 (0x14017214c). The caller
+// PathType::Fast 1 or PathType::Bridge 9; retail's bit trick kept) -> desc +0x34;
+// PathType::Faster 0 -> desc +0x38; anything else -> 1.0 (0x14017214c). The caller
 // multiplies by MoveTo +0x478 and stores it at CharacterComponent +0x38.
 inline float TerrainSpeed(uint8_t terrainType, float descRoad34, float descNormal38) {
     if (((terrainType - 1) & 0xFFFFFFF7) == 0) return descRoad34;
-    if (terrainType == 0) return descNormal38;
+    if (terrainType == ToUnderlying(PathType::Faster)) return descNormal38;
     return kRdata_14017214c;
 }
 
-// The move tick's heading recurrence (citizenai_executor.cpp:323-352): fVar14 from the target
+// The move tick's heading recurrence (citizenai_executor.cpp:357-386): fVar14 from the target
 // heading (+0x3C), the live yaw, desc +0x24 and desc +0x28. The tail then writes
 // yaw = fVar14 + desc +0x24.
 inline float Heading(float target3C, float yaw, float descF24, float descSlow28) {

@@ -1,5 +1,5 @@
 // src/game/Component/tradecomponent_dock.cpp
-// TradeComponent controller wave, LAYER 3 — the DOCKED state (0x13).
+// TradeComponent controller wave, LAYER 3 — the DOCKED state (0x13, BuildingState::MerchantDocked).
 //
 // Layer 1 (tradecomponent_states.cpp) built the machine and the idle state; layer 2
 // (boatcomponent_route.cpp) made the merchant arrive. This file is what happens once
@@ -40,10 +40,10 @@
 //  * Retail's new tree node writes eight bytes at +0x08 whose upper four are an
 //    uninitialised stack slot; only the lower int32 is ever read. This port writes a
 //    clean 1.
-//  * 0x140088f90 is called with the unit PRICE in RCX where its other callers pass a
+//  * Retail calls 0x140088f90 with the unit PRICE in RCX where its other callers pass a
 //    StorageComponent. That is retail's own code and it is harmless — the function
-//    ignores its first parameter (see ActRm_GetResourceCategory_88f90) — so the price
-//    is passed through rather than "corrected".
+//    ignores its first parameter (see ResourceCategory, Action/exe_bodies.h) — so the
+//    body is called with the material alone.
 //  * The candidate cursor is kept in one variable. Retail keeps two (R12D and a
 //    pointer-sized copy) that are incremented and reset together.
 //
@@ -55,9 +55,6 @@
 //   R13D is the storage volume in the purchase loop and `paid so far` in the sell loop;
 //   the committed storage volume lives in [RBP+0x7f], NOT in R13 — the purchase loop
 //              works on a copy and writes it back only when a unit is actually bought.
-//
-// GATED: reached only through BANISHED_LIVE_TRADE_CTRL. Nothing else in the build calls
-// any of these four addresses.
 
 #include <new>
 #include "object/External.h"
@@ -73,6 +70,7 @@
 #include "Component/RawMaterialDescription.h"
 #include "Component/StorageComponent.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BoatComponent.h"   // BoatEvent::Depart
 #include "Entity/ComponentEntity.h"   // ComponentEntity::FindComponent<T>
 #include "Entity/CitizenBehavior.h"
 #include <cstdint>
@@ -81,13 +79,17 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "system/Value.h"   // ENDGAME B.3.4b System caller batch
 #include "system/MemoryAllocator.h"
-#include "Action/exe_bodies.h"   // StorageAdd, ResourceCategory
-#include "Dialog/exe_bodies.h"   // TradeUI_GetBuyEntries_59670, TradeUI_GetResourcePrice_a520, TradeDescription_ExtendMerchantStay
-#include "Work/exe_bodies.h"     // WorkBase_TreeNodeFree_e320
+#include "Action/exe_bodies.h"   // ResourceCategory
+#include "Dialog/exe_bodies.h"
+#include "Work/exe_bodies.h"     // WorkBase_TreeNodeFree (0x14000e320)
+#include "ext/registry.h"        // Ext::Fix().autotrade_free_goods
+#include "ext/autotrade_free_goods/autotrade_free_goods_rule.h"   // fix.autotrade_free_goods
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
+#include "ext/trader_request/trader_request.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request
 
 namespace {
 
-// ── Leaves, called by the body each retail address is registered to ───────────────
+// ── Leaves, by retail address ─────────────────────────────────────────────────────
 // Two of these carry names that are wrong for this use (see the notes at the calls):
 //   0x140059670 TradeUI_GetBuyEntries_59670        0x14005a520 TradeUI_GetResourcePrice_a520
 //                                                     (NOT a count: a520 returns a PRICE)
@@ -255,8 +257,11 @@ void TradeComponent::BuildMerchantManifest() {
 
     // Roll which merchant arrived, and remember it: everything below indexes on it, and
     // so does the panel.
-    const int merchantIdx = static_cast<int>(rng->Rand(
+    int merchantIdx = static_cast<int>(rng->Rand(
         static_cast<uint32_t>(desc->_merchantCount)));
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): ext.trader_request (class C), a post
+    // with a request gets the trader it asked for instead of the roll, at RequestedPrice below
+    const bool requestedTrader = Ext::TraderRequest::Arriving(this, desc, merchantIdx);
     tradeId = merchantIdx;
 
     const TradeMerchant& merchantRec = desc->_merchants[merchantIdx];
@@ -297,52 +302,30 @@ void TradeComponent::BuildMerchantManifest() {
     for (int32_t i = 0; i < goods.count; ++i)
         StackArrayPush(values, FindSubDescription<ValueDescription>(goods.base[i]), 8);   // cell 0x1401c4bf0
 
-    // STANDALONE-ONLY guard, not a softened retail deref. Retail rolls at least once and
-    // indexes `values` without checking, because its data guarantees both a non-empty buy
-    // list and a ValueDescription on every entry. In standalone both can be empty for a
-    // reason that has nothing to do with the data: the ComponentDescription and
-    // ValueDescription type-ids (0x1401c7318 / 0x1401c4bf0) sit behind
-    // BANISHED_LIVE_TRADE_TIDS, and with that gate off 0x140059670's ExternalFactory walk
-    // matches nothing and every ValueDescription lookup returns null. Faulting on a flag
-    // the player can turn off reproduces nothing, so name the flag instead.
-    if (values.count <= 0) {
-        std::fprintf(stderr, "[TradeDock] manifest: NO GOODS to offer (buy list empty). "
-                             "The ExternalFactory walk over ComponentDescription "
-                             "matched nothing.\n");
-        std::fflush(stderr);
-        System::MemoryAllocator::MemFree(values.base);
-        System::MemoryAllocator::MemFree(goods.base);
-        return;
-    }
-
+    // Retail rolls at least once and indexes `values` with no test of the count or of the
+    // entry (0x14005b8c7 `Rand(count)`, then `MOV RCX,[R14+RDI*8]` and `[RCX+0x44]` at
+    // 0x14005b8d4): the data guarantees a non-empty buy list and a ValueDescription on every
+    // good. A mod good with no ValueDescription faults here in retail too
+    // (docs/known_port_issues.md section 14d).
     int rolls = merchantRec.stockRolls / tier.rollDivisor;
     if (rolls < 1) rolls = 1;
 
     for (int r = 0; r < rolls; ++r) {
         const int pick = static_cast<int>(rng->Rand(static_cast<uint32_t>(values.count)));
         const ValueDescription* vd = values.base[pick];
-        if (!vd) {
-            // Same standalone-only reasoning as above: with the type-id gate off EVERY
-            // entry is null. Say so once rather than faulting on vd+0x44.
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                std::fprintf(stderr, "[TradeDock] manifest: good #%d has NO ValueDescription "
-                                     "(ValueDescription type-id %u) — skipping the roll\n",
-                             pick, ValueDescription::TypeId());
-                std::fflush(stderr);
-            }
-            continue;
-        }
 
-        int stock = vd->_baseValue / tier.stockDivisor;
-        if (stock < vd->_weight)
-            stock = vd->_weight;
+        int stock = vd->_stackCount / tier.stockDivisor;
+        if (stock < vd->_minStackCount)
+            stock = vd->_minStackCount;
         if (stock < 1) stock = 1;
 
-        int price = vd->_i40;
+        int price = vd->_baseValue;
         if (fromOrder) price = static_cast<int>(static_cast<float>(price) * 1.25f);  // DAT_140172158
         if (price < 1) price = 1;
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/TRADERREQUEST.md): a requested trader's goods cost double
+        if (requestedTrader) {
+            price = Ext::TraderRequest::RequestedPrice(price);
+        }
 
         ComponentDescription* good = goods.base[pick];
 
@@ -388,9 +371,6 @@ void TradeComponent::BuildMerchantManifest() {
     values.base = nullptr; values.count = 0; values.cap = 0;
     System::MemoryAllocator::MemFree(goods.base);
 
-    // OUTCOME, not intent: the line count is the only thing that says the merchant has
-    // anything to sell. "The manifest was generated" and "the manifest has goods in it"
-    // are different claims and only the readback proves the second.
 }
 
 // ============================================================
@@ -433,6 +413,7 @@ void TradeComponent::AutoTrade() {
 
     int volume = storage->QueryCount();   // 0x14012cf10
     const int volumeCap = storage->capacity;
+    const bool mapOverlays = Ext::MapOverlays::g_on;   // ext.map_overlays: tested once, above the loops
 
     const int orderCount = buyOrders._size;
     for (int o = 0; o < orderCount; ++o) {
@@ -514,6 +495,9 @@ void TradeComponent::AutoTrade() {
                 const int unit = GetResourcePrice(resource);
                 const int avail = entry._count - entry._reserve;
                 if (avail == 0) continue;
+                // FIX autotrade_free_goods (NOT RETAIL, docs/retail_bugs.md §24): a good the merchant
+                // prices 0 pays nothing; retail sells the whole stack of it here.
+                if (Ext::AutotradeFreeGoods::SkipInPayment(Ext::Fix().autotrade_free_goods, unit)) continue;
 
                 int sold = 0;
                 while (paid < spent) {
@@ -521,13 +505,17 @@ void TradeComponent::AutoTrade() {
                     paid += unit;
                     ++sold;
 
-                    townMgr->field_0x1AC += unit;
+                    townMgr->totalTradeValue += unit;
                     // Retail passes the unit price where every other caller of 0x140088f90
                     // passes a StorageComponent. The function ignores its first parameter,
                     // so the body (which reads the material only) is called with it alone.
                     const int cat = ResourceCategory(resource);   // 0x140088f90
                     if (cat >= 0) {
-                        townMgr->professionResources._data[cat].field_0x0C += 1;
+                        townMgr->professionResources._data[cat].consumedCount += 1;
+                    }
+                    if (mapOverlays) {
+                        // ext.map_overlays: one unit sold by auto-trade, at the trading post
+                        Ext::MapOverlays::OnConsumedAt(resource, _entity.Get(), 1);
                     }
 
                     // Take the unit out of storage, by identity. An entry that reaches
@@ -570,15 +558,16 @@ void TradeComponent::AutoTrade() {
         const int units = n->quantity;
         townMgr->RegisterRawMaterial(good);   // 0x140091e60
         storage->AddItem(good, units);   // 0x14012d000
+        if (mapOverlays) {
+            // ext.map_overlays: bought by auto-trade, at the trading post
+            Ext::MapOverlays::OnProducedAt(good, _entity.Get(), units);
+        }
         delivered += units;
         ++deliveredLines;
     }
     (void)delivered; (void)deliveredLines;
     // ~tally at the scope's end: retail's inlined release, 0x14005a440..0x14005a470.
 
-    // OUTCOME, not intent: "auto-trade ran" and "the post bought something" are separate
-    // claims. A run with orders but zero deliveries is the interesting case — it means
-    // the post could not afford, could not fit, or was offered nothing that matched.
 }
 
 // ============================================================
@@ -592,8 +581,7 @@ void TradeComponent::AutoTrade() {
 char TradeComponent::EnterDocked() {
     BuildMerchantManifest();
 
-    // The Time ctor writes EIGHT bytes through its return slot — see
-    // reference_time_ctor_8byte_clobber.
+    // The Time ctor writes EIGHT bytes through its return slot.
     {
         System::Time stay = {0};
         merchantTimer = *RtSystem_Time_Ctor(&stay, 900.0f);
@@ -624,9 +612,11 @@ char TradeComponent::LeaveDocked() {
     // Retail 0x14005a6d0 derefs the chain unguarded (CheckPtr, then `[[sm+0x48]]+0x10`): a
     // merchant boat always carries a StateMachineComponent (B6 G3: the tree's null arm is
     // gone). Node vtable slot 2 (+0x10) is PostEvent(node, sm, curStateIdx, eventId); the
-    // current index is the machine's activeState (smComp+0x51). Event 0 is "you are released".
+    // current index is the machine's activeState (smComp+0x51). Event 0 (BoatEvent::Depart) is
+    // "you are released".
     ControllerComponent::Controller* node = smComp->stateMachine.current;
-    node->PostEvent(&smComp->stateMachine, smComp->stateMachine.activeState, 0);
+    node->PostEvent(&smComp->stateMachine, smComp->stateMachine.activeState,
+                    static_cast<int>(BoatEvent::Depart));
 
     merchant = nullptr;
 

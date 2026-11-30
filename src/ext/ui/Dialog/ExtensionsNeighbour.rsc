@@ -144,7 +144,7 @@ TextDescription headBlank : "note" { }
 // The scrolling list every tab shows: the Mods dialog's list box around a vertical list of rows.
 ContainerDescription box : "Mod.rsc:tableList"
 {
-	int _requestedWidth = 480; int _requestedHeight = 190; ElementDescription _content = "list";
+	int _width = 480; int _height = 190; ElementDescription _content = "list";
 }
 RibbonDescription list : "Mod.rsc:tableMods" { }
 
@@ -253,7 +253,7 @@ RibbonDescription pageChat
 	bool _vertical = true; int _cellPad = 4; int _topPad = 6;
 	ElementDescription _elements [ "boxLog" "rowChat" ]
 }
-ContainerDescription boxLog : "box" { int _requestedHeight = 236; ElementDescription _content = "listLog"; }
+ContainerDescription boxLog : "box" { int _height = 236; ElementDescription _content = "listLog"; }
 RibbonDescription listLog : "list" { }
 TextDescription rowLog : "note" { int _minWidth = 460; int _leftPad = 4; }
 

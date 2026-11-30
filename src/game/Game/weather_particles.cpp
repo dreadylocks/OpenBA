@@ -26,9 +26,7 @@
 // slots 4..8 (inherited).
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Graphics::Geometry and
-// Graphics::Scene are real classes. Ahead of "resolve.h" — resolve.h pulls
-// <windows.h>, whose <wingdi.h> declares a global `Rectangle` FUNCTION that
-// hides `Volume::Rectangle`'s class name inside Volume.h's own static_asserts.
+// Graphics::Scene are real classes.
 #include "Game/WeatherParticleGeometry.h"
 #include "Game/Weather.h"          // caller batch CB6: the descriptor's fields
 #include "Game/WeatherSimulation.h"
@@ -39,12 +37,16 @@
 #include "graphics/Camera.h"    // ENDGAME B.3.5 batch K1 — Graphics::Renderer
 #include "graphics/Material.h"  // Graphics::MaterialInstance
 #include "Game/exe_bodies.h"   // B3R STORAGE: g_gameSettings
+#include "Entity/ComponentEntity.h"               // ComponentEntity(ComponentDescription*) (0x1400c3720)
+#include "Entity/EntityList.h"                    // EntityList::RegisterEntity (0x1400c48a0)
+#include "Component/ComponentDescription.h"       // ComponentDescription::_category (+0x20)
+#include "Component/AmbientEmitterComponent.h"    // the effect entity's emitter
+#include "audio/Audio.h"                          // Audio::Scene::SetEmitterVolume
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "math/Math.h"
 #include "collection/Collection.h"
 #include "object/Internal.h"     // Object::detail::InternalMemFree
-#include "Object/exe_type.h"     // DEFINE_EXE_VTABLE
 #include <new>
 #include <cstdint>
 #include <cstring>
@@ -83,10 +85,8 @@ inline uint8_t ShowWeatherSetting() {
 // 0x24-byte element (four qword stores + one dword) and whose prefix arm copies
 // nine dwords. The body below instead memsets [0, newCount) of the buffer
 // AFTER the grow — on an in-place grow or shrink from a non-zero count that
-// also wipes the surviving prefix, which the reference never touches. Only
-// the element row (`WeatherParticleElem`, below) is retail's; it is used by the
-// geometry destructor. Reconciling this body with retail is a separate,
-// deliberate change.
+// also wipes the surviving prefix, which the reference never touches.
+// Reconciling this body with retail is a separate, deliberate change.
 // ============================================================
 namespace {
 // The element is WeatherParticle (WeatherParticleGeometry.h); the geometry's
@@ -154,9 +154,9 @@ WeatherParticleGeometry::~WeatherParticleGeometry() {
 // ============================================================
 // Caller batch CB6: the geometry's and the descriptor's fields are read by name.
 // `geo` is a WeatherParticleGeometry (WeatherEffect_SetEnabled builds it just
-// before; DebugUI's combo through the 0x1400d3f10 ctor door); `descriptor` is a
+// before; DebugUI's combo through the 0x1400d3f10 ctor); `descriptor` is a
 // Weather — the entry of EnvironmentDescription's weather array, serialized as
-// ExternalPtr<Weather> (Reimpl_ExternalPtr_Serialize_Weather, type-validated).
+// ExternalPtr<Weather> (::Object::SerializeExternal<Weather>, type-validated).
 void WeatherParticleGeometry::Configure(Weather* d) {
     _descriptor = d;      // +0xC8
     _intensity = 0.0f;    // +0xC0
@@ -253,7 +253,7 @@ void WeatherParticleGeometry::Configure(Weather* d) {
 void WeatherParticleGeometry::Update(const System::Time& timeRef) {
     const System::Time* time = &timeRef;
     // Caller batch CB6: the fields are read by name (the descriptor is a Weather,
-    // see WeatherParticle_Config).
+    // see WeatherParticleGeometry::Configure).
     if (!_descriptor) return;
     const Weather* const d = _descriptor;   // +0xC8
 
@@ -314,8 +314,8 @@ void WeatherParticleGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
 // WeatherEffect_SetEnabled — port of ComponentEntity_impl_42c0(sim, slot, enable).
 // Enables/disables one weather effect slot (0/1). ENABLE creates a particle
 // Geometry from the envRes descriptor and adds it to the Graphics scene;
-// DISABLE flags it to fade out. Audio-emitter spawn (the +8 template) is
-// EXCLUDED per scope — the visible particle half is fully wired.
+// DISABLE flags it to fade out. ENABLE also registers the effect's ambient-sound
+// entity from the choice's +8 template (emitters[slot], +0x60).
 //   sim   = weather sim struct (gameWorld+0x130)
 //   slot  = 0 or 1
 //   enable= build effect if 1, fade out if 0
@@ -330,7 +330,7 @@ void WeatherSimulation::SetEffectEnabled(int slot, bool enable) {
         if (g) {
             // The effects are WeatherParticleGeometry (built below and by 0x1400942c0).
             static_cast<WeatherParticleGeometry*>(g)->_fadeDirection = -1.0f;   // +0xC4
-            field_0x10 = 3;   // sim state = fading
+            weatherType = WeatherType::Sunny;
         }
         return;
     }
@@ -361,9 +361,40 @@ void WeatherSimulation::SetEffectEnabled(int slot, bool enable) {
         if (scene)
             scene->AddGlobalObject(geo);
     }
-    field_0x10 = 0;   // sim state = active
-    // NOTE: the audio ambient entity (entry+8 template) is intentionally not
-    // spawned here — audio is out of scope for this task.
+    weatherType = WeatherType::Rain;
+
+    // The effect's ambient-sound entity, from the choice's +8 template: a copy of it
+    // is registered, its emitter moved to the origin and slot 0 silenced; Update
+    // raises the volume with the effect's intensity and retires it with the effect.
+    ComponentDescription* audioTemplate = arrayBase[slot].description;   // +8
+    if (audioTemplate != nullptr) {
+        void* entityMem = System::MemoryAllocator::MemAlloc(0x48, 8);
+        ComponentEntity* entity = nullptr;
+        if (entityMem != nullptr) {
+            entity = ::new (entityMem) ComponentEntity(audioTemplate);   // 0x1400c3720
+        }
+        emitters[slot] = entity;   // +0x60
+        ::Object::InternalPtr<ComponentEntity> ibp(emitters[slot]);
+        GameUpdateLoop::_singleton->m_entityList->RegisterEntity(
+            &ibp, static_cast<int>(audioTemplate->_category));   // 0x1400c48a0, template +0x20
+        AmbientEmitterComponent* emitter = emitters[slot]->FindComponent<AmbientEmitterComponent>();
+        emitter->MoveTo(Math::Vector3(0.0f, 0.0f, 0.0f));   // 0x140042960
+        SetEmitterVolume(slot, 0.0f);
+    }
+}
+
+// The inlined emitter-volume block of 0x1400942c0 and 0x1400944e0: retail reads the
+// component and its slot array with no test.
+void WeatherSimulation::SetEmitterVolume(int slot, float volume) {
+    AmbientEmitterComponent* emitter = emitters[slot]->FindComponent<AmbientEmitterComponent>();
+    AmbientEmitterSlot* entry = emitter->slots._data;   // +0x38, slot 0
+    if (entry->handle == 0) {
+        entry->volume = volume;
+    } else if (entry->volume != volume) {
+        entry->volume = volume;
+        GameUpdateLoop::_singleton->m_audioScene->SetEmitterVolume(entry->handle, emitter->position,
+                                                                   volume);
+    }
 }
 
 // The C entry gameupdateloop_serialize.cpp calls. The null test is the old body's.

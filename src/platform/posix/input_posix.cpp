@@ -49,5 +49,15 @@ bool ConsumePumpEvent(const SDL_Event& /*event*/) {
     return false;
 }
 
+bool RotateDragReturnsCursor() {
+    return false;
+}
+
+void TextEntryChanged(bool /*active*/) {
+}
+
+void AddScreenKeys(uint8_t* /*dik*/) {
+}
+
 }  // namespace Input
 }  // namespace Platform

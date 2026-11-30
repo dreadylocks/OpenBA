@@ -9,10 +9,15 @@
 //   state 0  (default): enter=helper_7960, update=helper_7890, perFrame=helper_78f0
 //                       transitions -> {1, 3}
 //   state 0x15        : enter=&LAB_1177e0, update=helper_7770, perFrame=&LAB_1177d0
-//                       transitions -> {1, 3}   (a cancel/removal path — NOT reached
-//                       from the clear flow; registered for structural fidelity)
+//                       transitions -> {1, 3}
 //   state 1          : enter=helper_7820  transitions -> {2, 3}
 //   state 2          : enter=helper_77f0  transitions -> {3}
+//
+// State 0x15 is the crop field's re-clear: CropFieldComponent states 10 and 11 request
+// 21 when every slot is harvested, and 0x15 -> 1 -> 2 returns the field to its own
+// state 2 (the planting trigger). Its enter and per-frame are thunks onto state 0's
+// (0x1401177e0 JMP 0x140117960, 0x1401177d0 JMP 0x1401178f0); its update 0x140117770
+// is a second copy of 0x140117890.
 //
 // helper_7960 (state-0 ENTER) is the actual clearing dispatch:
 //   * (guarded) instant footprint sweep — only when the global instant bit
@@ -30,10 +35,7 @@
 // helper_7890 (state-0 UPDATE, on transition): stops the work slot when leaving.
 //
 // This is driven by the entity's StateMachineComponent, which links every owner
-// ControllerComponent's embedded state node (at comp+0x28) and ticks it. Opt-in via
-// BANISHED_LIVE_CLEARCTRL (or the global the global live-components switch) — default OFF =>
-// byte-for-byte unchanged run. Requires the StateMachineComponent to be live
-// (BANISHED_LIVE_STATEMACHINE) so the node is linked and ticked.
+// ControllerComponent's embedded state node (at comp+0x28) and ticks it.
 //
 // Faithful offset-by-offset port.
 
@@ -85,11 +87,11 @@ static T* FindOn(ComponentEntity* entity) {
 }
 
 // ============================================================
-// Grid area-status helpers (ports of FUN_14009d860 / dac0 / d930).
+// Grid area-status helpers (port of FUN_14009d930; d860 / dac0 are Map members).
 // grid = int*; grid[0] = width; *(char*)grid+0x80 = tile array base; tile stride
 // 0x30; tile+0x08 = occupant entity IBP; tile+0x29 flags byte, +0x2a byte;
 // *(void**)((char*)grid+0xe8) = reserved-cell BST root {key@0, left@0x10, right@0x18}.
-// By name: Map::cells (MapCell), Map::field_0xE8 (AvlNode28).
+// By name: Map::cells (MapCell), Map::pendingRoadCells (AvlNode28).
 // ============================================================
 static inline const MapCell* GridTiles(const Map* grid) {
     return grid->cells.GetData();   // Map +0x80
@@ -100,47 +102,7 @@ static inline ComponentEntity* GridOccupant(const MapCell* tiles, int cell) {
     return tiles[static_cast<uintptr_t>(cell)].occupant.Get();
 }
 
-// FUN_14009d860 — ground cells are clear & unreserved. Returns true if every cell in
-// the rect is passable (flags bit0/1 clear, +0x2a == 0xff) and not in the reserved BST.
-static bool Grid_GroundClear(const Map* grid, int x1, int y1, int w, int h) {
-    int width = grid->size;
-    const MapCell* tiles = GridTiles(grid);
-    const AvlNode28* bstRoot = grid->field_0xE8.root;   // the reserved-cell BST root (Map +0xE8)
-    for (int row = y1; row < y1 + h; ++row) {
-        for (int col = x1; col < x1 + w; ++col) {
-            int cell = width * row + col;
-            const MapCell& t = tiles[static_cast<uintptr_t>(cell)];
-            uint32_t f = 1u << (t.terrainType & 0x1f);   // +0x29
-            if ((f & 2) || (f & 1) || static_cast<int8_t>(t.field_0x2A) != -1)
-                return false;
-            for (const AvlNode28* node = bstRoot; node;) {
-                int nk = node->key;
-                if (cell < nk)      node = node->left;    // +0x10
-                else if (cell <= nk) return false;   // reserved
-                else                node = node->right;   // +0x18
-            }
-        }
-    }
-    return true;
-}
-
-// FUN_14009dac0 — every cell in the rect is empty (no occupant entity at tile+0x08).
-// Retail tests only `occ != 0` (row 1272): a foundation claims its own cells only at
-// ClearArea state 2 (MapComponent::OnEvent(1) -> AddToMap), after this test, so its
-// own entity is never in the rect here. (CountRemaining 0x140118330 is the one that
-// skips self; this one does not.)
-static bool Grid_AllEmpty(const Map* grid, int x1, int y1, int w, int h) {
-    int width = grid->size;
-    const MapCell* tiles = GridTiles(grid);
-    for (int row = y1; row < y1 + h; ++row) {
-        for (int col = x1; col < x1 + w; ++col) {
-            ComponentEntity* occ = GridOccupant(tiles, width * row + col);
-            if (occ != nullptr)
-                return false;
-        }
-    }
-    return true;
-}
+// FUN_14009d860 / FUN_14009dac0 are Map::IsGroundClear / Map::IsAreaEmpty (Game/maparea.cpp).
 
 // FUN_14009d930 — true if NO target NaturalResourceComponent remains in the rect
 // (optionally filtered to occupants whose description (entity+0x28) == filter).
@@ -163,8 +125,8 @@ static bool Grid_NoTargetResource(const Map* grid, int x1, int y1, int w, int h,
 // ============================================================
 // ClearAreaComponent::IsDone — FUN_140118440: is the clear area fully done?
 //   desc = the ClearAreaDescription; footprint from FindComponent<MapComponent>(owner).
-//   groundOK = (desc._clearGround==0) || Grid_GroundClear
-//   if (desc._clearTrees==0 || desc._clearBuildings!=0) done = groundOK && Grid_AllEmpty
+//   groundOK = (desc._clearGround==0) || Map::IsGroundClear
+//   if (desc._clearTrees==0 || desc._clearBuildings!=0) done = groundOK && Map::IsAreaEmpty
 //   else                                                done = groundOK && Grid_NoTargetResource(target)
 // B6 (14d G2): 0x140118458-0x140118476 IsDerivedFrom(+0x18, ClearAreaDescription cell
 // 0x1401c7200), CMOVNZ to 0; the flags (+0x29 at 0x140118499, +0x28, +0x2a, +0x20) are read
@@ -188,10 +150,10 @@ bool ClearAreaComponent::IsDone() {
 
     const Map* grid = GameUpdateLoop::_singleton->m_game;
 
-    bool groundOK = !clearGround || Grid_GroundClear(grid, x1, y1, w, h);
+    bool groundOK = !clearGround || grid->IsGroundClear(x1, y1, w, h);
     if (!groundOK) return false;
     const bool allEmptyBranch = (!clearTrees || clearBuildings);
-    const bool done = allEmptyBranch ? Grid_AllEmpty(grid, x1, y1, w, h)
+    const bool done = allEmptyBranch ? grid->IsAreaEmpty(x1, y1, w, h)
                                      : Grid_NoTargetResource(grid, x1, y1, w, h, target);
 
     return done;
@@ -306,14 +268,12 @@ char ClearAreaComponent::State0Enter(StateMachine* sm) {
     if (doSweep)
         FootprintSweep();
 
-    // (2) is-done? Retail's only test here is IsDone (0x140118440). The tree used to
-    // finish on CountRemaining() == 0 as well (an early guard against an already-built
-    // house's own footprint), which retail does not have: CountRemaining counts
-    // occupant entities only, so a footprint whose work is ground alone (a finished
-    // road under a Remove Roads marker, which has no occupant) finished here before
-    // any work was posted, and the road was never taken up.
+    // (2) is-done? (0x1401179c8): IsDone is the only test, as in State0PerFrame. A
+    // footprint with no occupant is not done while its ground still holds a road
+    // (_clearGround, Map::IsGroundClear): the Remove Roads marker (Template/Clear.rsc on a
+    // road cell) is exactly that case.
     if (IsDone()) {
-        ::ControllerLive::RequestStateTransition(sm, 1);   // finish: 0 -> 1
+        ::ControllerLive::RequestStateTransition(sm, SmId(BuildingState::GatherMaterials));   // finish: 0 -> 1
         return 1;
     }
 
@@ -330,8 +290,7 @@ char ClearAreaComponent::State0Enter(StateMachine* sm) {
         int h  = static_cast<int16_t>(mc->tileY1);
         kind = ClearArea_ScanKindFlags(grid, x1, y1, w, h);
     }
-    // Retail stores the count after the kind scan and does not branch on it.
-    clearState = CountRemaining();   // progress bookkeeping (+0x48)
+    clearState = CountRemaining();   // progress bookkeeping (+0x48), stored after the scan
 
     if (!workComp || !::System::MemoryAllocator::_singleton) return 1;
 
@@ -355,19 +314,23 @@ char ClearAreaComponent::State0Enter(StateMachine* sm) {
 // State-0 PER-FRAME — ClearAreaComponent::State0PerFrame, 0x1401178f0.
 //   When the footprint is finally clear, request the 0 -> 1 transition.
 // ============================================================
-//   Faithful to 78f0: the ONLY done-test is the grid-emptiness IsDone (0x140118440),
-//   as in State0Enter. A CountRemaining==0 short-circuit must NOT appear here.
-//   CountRemaining only counts natural-resource occupants, so it drops to 0 the moment
-//   the tree is felled — finishing the job (and stopping the citizen's work slot) before
-//   ClearArea::Execute Phase 3 can gather the harvest pile the felling just spawned. That
-//   is what stranded piles on the ground. The pile registers itself into its cell+0x08
-//   (see the grid claim in action_base_cnr.cpp), so Grid_AllEmpty stays false while it
-//   lies there, holding the job open until a citizen hauls it away — exactly as retail.
+//   Faithful to 78f0: the ONLY done-test is the grid-emptiness IsDone (0x140118440), as
+//   in State0Enter. A CountRemaining==0 short-circuit must NOT appear in either: State0Enter
+//   only stores CountRemaining into +0x48. The harvest pile the felling spawns registers
+//   itself into its cell+0x08 (see the grid claim in action_base_cnr.cpp), so
+//   Map::IsAreaEmpty stays false while it lies there, holding the job open until a
+//   citizen hauls it away — exactly as retail.
+//
+//   RETURNS 0, on both exits (0x140117952: `xor al,al`, reached from the not-done branch and after the request).
+//   StateMachine::Tick walks to the parent node whenever a node's per-frame handler returns 0, so a controller
+//   behind this one on the entity's chain (AbsorbResourceComponent on every stockpile) is ticked only because this
+//   returns 0. Returning 1 stopped the walk here: a stockpile site never absorbed the piles lying on its footprint
+//   while it was being cleared, and they had to be hauled off first.
 char ClearAreaComponent::State0PerFrame(StateMachine* sm) {
     if (IsDone()) {
-        ::ControllerLive::RequestStateTransition(sm, 1);
+        ::ControllerLive::RequestStateTransition(sm, SmId(BuildingState::GatherMaterials));
     }
-    return 1;
+    return 0;
 }
 
 // ============================================================
@@ -390,7 +353,7 @@ char ClearAreaComponent::State0Update() {
 // clear-job's StatusIcon/Model/etc. components to finalize (remove the removal icon,
 // hide the felled model) when the area is cleared. The null entity / null slot tests
 // are the tree's (retail's 0x1400c2b70 has neither); kept (B9). The same body is
-// ModelComponentNotify_Reimpl in modelcomponent.cpp (not this block).
+// ComponentEntity::SendEvent in modelcomponent.cpp (not this block).
 // ============================================================
 static void ClearArea_BroadcastEvent(ComponentEntity* ownerEntity, int ev) {
     if (!ownerEntity) return;
@@ -409,7 +372,7 @@ static void ClearArea_BroadcastEvent(ComponentEntity* ownerEntity, int ev) {
 // the footprint then broadcasts event 5 to the owner's components. When clear (the
 // common case) it is a no-op.
 // ============================================================
-// CitizenAI_impl_e0e0 (0x14009e0e0) = Pf_RefreshRegionHeight_9e0e0, called directly.
+// CitizenAI_impl_e0e0 (0x14009e0e0) = Map::ResetTerrainHeights, called directly.
 void ClearAreaComponent::FinishClear() {
     ClearAreaDescription* desc = AsType<ClearAreaDescription>(_description);
     if (!desc) return;
@@ -435,7 +398,7 @@ void ClearAreaComponent::FinishClear() {
 // ============================================================
 char ClearAreaComponent::State1Enter(StateMachine* sm) {
     FinishClear();
-    ::ControllerLive::RequestStateTransition(sm, 2);   // 1 -> 2
+    ::ControllerLive::RequestStateTransition(sm, SmId(BuildingState::Built));   // 1 -> 2
     return 1;
 }
 
@@ -480,25 +443,28 @@ extern "C" void ClearAreaCtrl_PopulateTable() {
     if (t.count != 0) return;   // idempotent
     // state 0: enter=State0Enter (dispatch harvest), update=State0Update (stop slot),
     //          per-frame=State0PerFrame (finish when clear). transitions -> {1, 3}.
-    TableRegisterState(t, 0, &CA_State0Enter,
+    TableRegisterState(t, BuildingState::ClearSite, &CA_State0Enter,
                        nullptr, &CA_State0PerFrame,
                        &CA_State0Update);
-    TableAddTransition(t, 1, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    // state 0x15: cancel/removal path — not reached from the clear flow; register the
-    //             structure (ids + transitions) faithfully with null handlers.
-    TableRegisterState(t, 0x15, nullptr, nullptr, nullptr, nullptr);
-    TableAddTransition(t, 1, nullptr);
-    TableAddTransition(t, 3, nullptr);
+    TableAddTransition(t, BuildingState::GatherMaterials, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    // state 0x15: enter 0x1401177e0 JMP 0x140117960, per-frame 0x1401177d0 JMP
+    //             0x1401178f0, update 0x140117770 = a second copy of 0x140117890.
+    //             transitions -> {1, 3}.
+    TableRegisterState(t, BuildingState::Reclear, &CA_State0Enter,
+                       nullptr, &CA_State0PerFrame,
+                       &CA_State0Update);
+    TableAddTransition(t, BuildingState::GatherMaterials, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
     // state 1: model-finalize on entry (helper_7820: 8270 + request 1->2) -> {2, 3}.
-    TableRegisterState(t, 1, &CA_State1Enter,
+    TableRegisterState(t, BuildingState::GatherMaterials, &CA_State1Enter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 2, nullptr);
-    TableAddTransition(t, 3, nullptr);
+    TableAddTransition(t, BuildingState::Built, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
     // state 2: model-finalize on entry (helper_77f0: broadcast event 1) -> {3}.
-    TableRegisterState(t, 2, &CA_State2Enter,
+    TableRegisterState(t, BuildingState::Built, &CA_State2Enter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 3, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
 }
 
 // ============================================================
@@ -507,7 +473,7 @@ extern "C" void ClearAreaCtrl_PopulateTable() {
 // Retail's orchard state 20 calls the very same two leaves this file already ports:
 //   * enter    0x1400504e0 builds a ClearArea work with ClearArea_Ctor (0x1400e6960)
 //   * trans38  0x140050430 gates its return-to-planting on FUN_140118440
-// Re-porting either one into orchardcomponent_states.cpp would fork two copies of the
-// grid-scan semantics, so they are exported here instead of duplicated.
+// Orchard state 20 (OrchardComponent::EnterClearing / TickClearing in
+// orchardcomponent_states.cpp) calls the ClearArea ctor and ClearAreaComponent::IsDone directly.
 // ============================================================
 

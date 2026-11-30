@@ -16,7 +16,7 @@
 
 // graphics/*.h FIRST: they pull src/engine/volume/Volume.h, whose global-scope
 // `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once <windows.h> has
-// been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// been seen.  ENDGAME B.3.5 caller batch I2.
 #include "graphics/Scene.h"
 #include "graphics/Geometry.h"
 #include "Component/StatusIconComponent.h"
@@ -43,12 +43,12 @@
 #include <new>
 #include "ui/SpriteSheet.h"   // ENDGAME B.3.6 UI callers (K4)
 #include "Component/exe_bodies.h"
-#include "Action/exe_bodies.h"   // ActHunt_NotifyEntityChanged_c3470
+#include "Action/exe_bodies.h"
 
 // Exe helpers, by retail address: 0x1400aa440 StatusIconGeometry::Setup (below),
-// 0x1400c3470 ActHunt_NotifyEntityChanged_c3470 (entity notification), 0x140152b00
+// 0x1400c3470 ComponentEntity::RefreshEntityFlags (entity notification), 0x140152b00
 // ??0Time@System@@QEAA@M@Z (RtSystem_Time_Ctor), 0x140004680 FindComponent<MapComponent>,
-// 0x14009f3e0 Reimpl_MapGetTerrainPos (grid cell -> world position).
+// 0x14009f3e0 Map::GetTerrainPos (grid cell -> world position).
 
 // B6: SI_Initialised (a test of the billboard geometry's vptr, "[STANDALONE GUARD D4]") is gone.
 // The real ctor (StatusIconComponent::StatusIconComponent, retail 0x14012c0c0) builds the
@@ -70,7 +70,7 @@ void StatusIconGeometry::Setup(float size, int count, uint8_t constant, UI::Spri
     float half = size * 0.5f;
 
     iconSize = size;
-    _materialTypeFlags = 2;
+    _materialTypeFlags = static_cast<uint32_t>(Graphics::MaterialTypeMask::Blended);   // 2
     spriteCount = count;
     spriteSheet = sheet;
     activeMask = 0;
@@ -111,8 +111,7 @@ static StatusIconDescription* GetStatusIconDescription(const StatusIconComponent
 //   * slot 11 (0x14012bf40), on EVERY call, immediately before it adds the geometry
 //     to the Scene.
 // The second one is what makes icons work after a LOAD: a stream-restored component
-// never goes through CreateEntity, so it never runs slot 4 at construction (see
-// [[reference_ctor_scalars_in_startup_are_unset_after_load]]). Without the slot-11
+// never goes through CreateEntity, so it never runs slot 4 at construction. Without the slot-11
 // leg its geometry is added to the Scene with NO sprite and draws nothing — which is
 // exactly what a loaded world (the tutorial, any .sav) showed: zero icons, no error.
 //
@@ -191,19 +190,18 @@ void StatusIconComponent::ShowAfterLoad() {
 }
 
 // ============================================================
-// StatusIconComponent::SetFlag (0x14012c3f0; the tree's CitizenComp_FUN_14012c3f0,
-// moved from citizencomponent.cpp)
+// StatusIconComponent::SetFlag (0x14012c3f0)
 // ============================================================
 // Set/clear bit `flagIndex` in the status mask (+0xF0); when the mask becomes
 // empty/non-empty, add/remove the geometry from the scene and toggle the +0x100
-// scene id and the +0x20 flag bit 4, then notify the owning entity.
+// scene id and the +0x20 flag bit 2 (0x04), then notify the owning entity.
 //
 // FIX icon_slide (docs/retail_bugs.md section 1): retail 0x14012c3f0 has slot 11's shape --
 // AddObject, then Tick (slot 8) positions -- and it is the path a running game's icons ("work
 // stopped", "no workers") take, so the corrected arm positions before AddObject here too.
 void StatusIconComponent::SetFlag(uint8_t flagIndex, char value) {
     const bool fixIconSlide = Ext::Fix().icon_slide;
-    if ((((_entity->_entityFlags >> 10) & 1) == 0) || (value == '\0')) {
+    if (((_entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) || (value == '\0')) {
         uint32_t bit = 1u << (flagIndex & 0x1f);
         if (value == '\0') {
             _geometry.activeMask &= ~bit;
@@ -212,16 +210,10 @@ void StatusIconComponent::SetFlag(uint8_t flagIndex, char value) {
         }
         uint32_t changed;
         if (static_cast<int32_t>(_geometry.activeMask) == 0) {
-            // [STANDALONE GUARD] A StatusIconComponent that never ran StartupInit still
-            // carries the inert factory's zero-fill: the embedded geometry's vtable
-            // (+0x28) is 0 and the scene id (+0x100) is 0. That 0 means "never
-            // registered", NOT scene object 0 — and Scene::RemoveObject(scene, 0)
-            // removes whichever object genuinely owns id 0, after which the engine's list
-            // walk spins: an in-world FREEZE, not a crash (the failure mode fixed at source
-            // for HighlightComponent in 0f97d16). Repair the sentinel instead of removing.
-            // Reachable on the default path since the pause port graduated: SetAccepting's
-            // accepting=false branch CLEARS icon flags 2/3/4, and clearing the last flag on
-            // an uninitialised icon lands exactly here.
+            // The ctor (StatusIconComponent::StatusIconComponent) sets the scene id (+0x100)
+            // to -1, so an icon that was never registered fails the `-1 < iconId` test below.
+            // A 0 there would make Scene::RemoveObject remove whichever object genuinely owns
+            // id 0, after which the engine's list walk spins: an in-world FREEZE, not a crash.
             //
             // WARNING: the old note here claimed "the AddObject side below needs no guard -
             // an uninitialised +0x100 == 0 fails its `< 0` test". That was FALSE, and it was
@@ -267,15 +259,29 @@ void StatusIconComponent::SetFlag(uint8_t flagIndex, char value) {
     }
 }
 
-// B4 FORWARD: outside callers in 16 files (Component: attendancecomponent*, buildcomponent_state8,
-// citizenai_gather, citizen_needsupdate, destroycomponent_states, workcomponent,
-// workplacecomponent; Work: consumeproduce, fishingwork, foresterwork, harvestarea,
-// harvestorchard, herbalistwork, huntwork, pasturework)
+// ============================================================
+// StatusIconComponent::ClearAllFlags (0x14012c2a0)
+// ============================================================
+// Retail walks the 32 bits of the mask from bit 0 and, for each one that is set, clears it with the body of SetFlag(bit, 0) inlined
+// (remove the geometry from the scene when the mask reaches 0, notify the entity when the flag word changed). Its callers are
+// DestroyComponent state 3 enter, which strips every icon of a building that is about to be demolished, then sets flag 5, and
+// OnRemove (slot 7) below.
+void StatusIconComponent::ClearAllFlags() {
+    for (uint32_t bit = 0; bit < 32; ++bit) {
+        if ((_geometry.activeMask & (1u << bit)) != 0) SetFlag(static_cast<uint8_t>(bit), 0);
+    }
+}
+
+// B4 FORWARD: outside callers in 19 files (Component: attendancecomponent*, buildcomponent_state8,
+// citizenai_gather, citizencomponent, citizen_needsupdate, destroycomponent_states,
+// residence_heattick, residencecomponent, workcomponent, workplacecomponent; Work: consumeproduce,
+// fishingwork, foresterwork, harvestarea, harvestorchard, herbalistwork, huntwork, pasturework)
 
 // ============================================================
 // Standalone bring-up (Phase A): faithful construction + diagnostics
 // ============================================================
 #include "Object/factory_registration.h"
+#include "Object/type_cache.h"   // PERF (TYPECACHE): Type() through the vptr cache
 #include <cstdlib>
 
 // The embedded billboard (+0x28) is a real Graphics::Geometry subclass since
@@ -287,13 +293,12 @@ void StatusIconComponent::SetFlag(uint8_t flagIndex, char value) {
 // Graphics::Geometry::SetTransform (Runtime export) — used by Tick positioning.
 
 // Entity component finders: 0x140003f60 ModelComponent (type 0x1401c7a50) and
-// 0x140004740 MultiObjectComponent (type 0x1401c7ac0) are replaced by the by-name
+// 0x140004740 MultiObjectComponent (type 0x1401c7ac0) are replaced by the TypeId()
 // lookup below; 0x140004680 -> MapComponent (type 0x1401c79e0).
-// CharacterComponent_impl_f3e0 (0x14009f3e0, Reimpl_MapGetTerrainPos) — grid cell ->
-// world position.
+// Map::GetTerrainPos (0x14009f3e0) — grid cell -> world position.
 
 // ============================================================
-// [STANDALONE GUARD] component-array entry sanity (2 deviations, kept deliberately)
+// [STANDALONE GUARD] component-array entry sanity (1 deviation, kept deliberately)
 // ============================================================
 // Retail's component walks (0x140003f60, 0x140004740, 0x140004680 ...) dereference every
 // entry of the owner entity's component array with NO validation, because in retail the
@@ -360,22 +365,28 @@ static bool SI_ComponentArray(const ComponentEntity* entity, int* outCount,
 }
 
 
-// Removed-from-world handler (component vtable +0x38, idx 7). Entity teardown
-// dispatches this via MarkForRemoval (0x1400c2ea0: every component with
-// capability bit 1 — ours has 0xC2 — gets vtable+0x38 before the 0x400 bit is
-// set). Remove the icon's scene object so the renderer's draw list never holds
-// freed geometry — same crash class as the StorageDisplay pile meshes fixed
-// 2026-07-20 (demolition → Draw-phase Transform::Lerp on freed memory). Retail
-// additionally strips icons at demolition start (state-3 enter → helper_c2a0);
-// this teardown-time removal is the safety net that must always run.
+// [7] 0x14012beb0 — the removed-from-world handler, dispatched by MarkForRemoval
+// (0x1400c2ea0: every component with capability bit 1 — ours has 0xC2 — gets slot 7 before
+// the 0x400 bit is set). Retail is three instructions: `CMP dword [RCX+0x100],0` /
+// `JGE 0x14012c2a0` / `RET` — while the icon is in the scene, ClearAllFlags: every set bit
+// cleared through SetFlag(bit, 0), the last one removing the geometry from the scene.
+//
+// The EMPTY MASK is the point. SetFlag lets a clear through on a marked entity (its 0x400
+// test passes on value 0), and a clear that leaves other bits set takes the add arm: with
+// the icon out of the scene it AddObject's the geometry again. The tree's old body removed
+// the scene object but left the mask as it was (bit 5, BuildDestroy, on every demolished or
+// upgraded building), so any SetFlag(n, 0) after this slot and before the removal drain
+// (a later component's slot 7 in the same MarkForRemoval walk can make one:
+// WorkPlaceComponent::ReleaseWorkers -> Detach -> SetFlag(2/3, 0), WorkComponent::CancelWork)
+// put the icon back into Graphics::Scene, and the drain then freed the component under it: a
+// pure-virtual call in the draw gather on the destroyed StatusIconGeometry
+// (docs/known_port_issues.md row 1350). With the mask emptied first, such a clear takes the
+// remove arm and adds nothing.
 void StatusIconComponent::OnRemove() {
-    if (GameUpdateLoop::_singleton == nullptr) return;
-    Graphics::Scene* scene = StatusIcon_Scene();
-    int32_t sceneId = iconId;
-    if (sceneId >= 0 && scene) {
-        scene->RemoveObject((uint32_t)sceneId);
-        iconId = -1;
-    }
+    if (iconId >= 0) ClearAllFlags();   // 0x14012c2a0
+    // EXT SEAM (NOT RETAIL): ext.render_culling drops a deferred replay of this icon. After
+    // ClearAllFlags: its intermediate SetFlag calls run Tick, which can note a replay.
+    Ext::RenderCulling::ForgetIcon(this);
 }
 
 // The CTOR half of the spawn-time init (StatusIconComponent_CtorScalars until
@@ -383,17 +394,13 @@ void StatusIconComponent::OnRemove() {
 // StatusIconComponent() at the end of this file. It MUST run at construction:
 // retail's load path (ComponentEntity::Serialize 0x1400c3140) rebuilds a
 // stream-restored component through the factory ctor and then calls ONLY
-// RefreshEntityFlags — vtable +0x20 (Startup) is NEVER dispatched for it. See
-// [[reference_ctor_scalars_in_startup_are_unset_after_load]].
+// RefreshEntityFlags — vtable +0x20 (Startup) is NEVER dispatched for it.
 
 
 
-// Resolve a component on the owner entity BY NAME (Object::GetTypeIdByName), mirroring
-// CharacterComponent's CharComp_FindSiblingByName. This is the standalone-safe equivalent
-// of the exe finders 0x140003f60 (ModelComponent) / 0x140004740 (MultiObjectComponent):
-// those compare the .rdata type-id globals DWORD_1401c7a50 / c7ac0, which are 0xFFFFFFFF
-// (UNFILLED) in standalone, so they return null for EVERY entity. Resolving the type id by
-// name at runtime matches the established brick pattern and has no shared-global dependency.
+// Resolve a component on the owner entity by its class's TypeId() (the caller passes it).
+// This replaces the exe finders 0x140003f60 (ModelComponent) / 0x140004740
+// (MultiObjectComponent), which compare the .rdata type-id globals DWORD_1401c7a50 / c7ac0.
 //
 // The scan itself is 1:1 with the exe finders (8-byte stride over entity+0x30, compare
 // vtable+0x10 GetTypeId, IsDerivedFrom on the first match). The one deviation is
@@ -431,7 +438,7 @@ static Component* StatusIcon_FindCompByName(const ComponentEntity* entity, uint3
             }
             continue;
         }
-        uint32_t tid = comp->Type();
+        uint32_t tid = TypeCache::TypeOf(comp);   // PERF TYPECACHE: Type(), the same answer
         if (tid == want)
             return Object::IsDerivedFromNullSafe(comp, want) ? comp : nullptr;
     }
@@ -440,11 +447,11 @@ static Component* StatusIcon_FindCompByName(const ComponentEntity* entity, uint3
 
 // NOTE (2026-07-08): the per-frame occupancy poll `StatusIcon_DrainForceShow` and its
 // deferred drive-list were removed. The building "no workers" warning (bit 4 / 0x10) is
-// now raised by the genuine faithful event — WorkPlaceComponent_SetAccepting
+// now raised by the genuine faithful event — WorkPlaceComponent::SetAccepting
 // (workplacecomponent.cpp, port of Entity_impl_fc00) at the lodge-activation point — and
-// cleared by WorkplaceComponent_Attach when a worker is seated. Citizen health icons are
+// cleared by WorkPlaceComponent::Attach when a worker is seated. Citizen health icons are
 // driven by CitizenComponent::Update. The status-icon user setting (settings byte +0xc)
-// is already initialised to 1 at settings creation (game_main.cpp: settings[3]=1), so no
+// is already initialised to 1 at settings creation (game_main.cpp: statusIconEnable = true), so no
 // per-frame poke is needed.
 
 // ============================================================================
@@ -489,8 +496,7 @@ void StatusIconComponent::Persist(IO::Stream& stream) {
 }
 
 // ============================================================
-// StatusIconComponent::Startup (vtable slot [4], 0x14012bed0; the tree's
-// StatusIconComponent_Serialize)
+// StatusIconComponent::Startup (vtable slot [4], 0x14012bed0)
 // ============================================================
 // Reads sprite data from the StatusIconDescription, initializes the geometry:
 // the SpriteSheet's sprite count, then Setup (0x1400aa440) with the icon size,
@@ -498,8 +504,8 @@ void StatusIconComponent::Persist(IO::Stream& stream) {
 // ⚠ A LOAD never dispatches this slot — anything that must hold for a stream-restored
 // component belongs in the ctor (StatusIconComponent::StatusIconComponent), not here.
 // The icon's warning bits are raised/cleared by genuine events
-// (WorkPlaceComponent_SetAccepting / _Attach for building warnings; CitizenComponent
-// Update for citizen health icons) — no per-frame occupancy poll.
+// (WorkPlaceComponent::SetAccepting / ::Attach for building warnings;
+// CitizenComponent::Update for citizen health icons) — no per-frame occupancy poll.
 void StatusIconComponent::Startup() {
     StatusIconDescription* desc = GetStatusIconDescription(this);
     if (!desc) return;
@@ -513,10 +519,10 @@ void StatusIconComponent::Startup() {
     // Setup(size = desc +0x28, count, constant = desc +0x30's low byte, sheet = desc +0x20)
     _geometry.Setup(desc->_scale, spriteCount, static_cast<uint8_t>(desc->_flag), spriteSheet);
 }
-// [7] TREE DIVERGENCE (retail 0x14012beb0, 15 B): the removed-from-world handler
-// above (StatusIconComponent::OnRemove) — MarkForRemoval (0x1400c2ea0) dispatches
-// it for capability bit 1 (0xc2 has it); it removes the icon's scene object so
-// the renderer never holds freed geometry.
+// [7] 0x14012beb0 (15 B): the removed-from-world handler above
+// (StatusIconComponent::OnRemove) — MarkForRemoval (0x1400c2ea0) dispatches it for
+// capability bit 1 (0xc2 has it); it empties the mask through ClearAllFlags, which takes
+// the icon's geometry out of the scene.
 // ============================================================
 // Standalone faithful port of StatusIconComponent::Tick (0x14012bbd0)
 // ============================================================
@@ -549,19 +555,18 @@ void StatusIconComponent::Tick(const System::Time* /*time*/) {
     // (+0xa4/+0xa8); dirty bit 2 on change.
     float scaleVal = (float)(settings->statusIconOpacity) / 100.0f;
     if (scaleVal != _geometry._opacity) {
-        _geometry._dirtyFlags |= 4u;
+        _geometry._dirtyFlags |= RtGraphics::kDirtyOpacity;
         _geometry._opacity = scaleVal;
         _geometry._opacityPrev = scaleVal;
     }
 
     ComponentEntity* entity = _entity.Get();
 
-    // Resolve Model + MultiObject by NAME (the exe finders key off unfilled .rdata globals
-    // c7a50/c7ac0 → null for every entity in standalone; see StatusIcon_FindCompByName).
+    // Resolve Model + MultiObject by TypeId() (StatusIcon_FindCompByName).
     // The MODEL-BOUNDS path then resolves for citizens (model = CharacterComponent's sibling
     // ModelComponent, +0x158 = live move-tick position) AND faithfully preserves the original's
-    // branch for buildings that carry a MultiObjectComponent (→ map-cell). Map fallback below
-    // still uses the exe finder (its c79e0 global IS filled, so it works).
+    // branch for buildings that carry a MultiObjectComponent (→ map-cell). The map fallback
+    // uses entity->FindComponent<MapComponent>().
     // [ext.render_culling ICON_LASTONLY -- NON-RETAIL] the positioning below is pure presentation
     // (Geometry::SetTransform on the icon sprite); on intermediate speed iterations the
     // result is overwritten before anything draws it, so only the last iteration runs it.
@@ -616,8 +621,7 @@ static void StatusIcon_SetIconTransform(StatusIconComponent* c, ComponentEntity*
         if (mc) {
             Map* widthPtr = GameUpdateLoop::_singleton->m_game;
             int w = widthPtr->size;
-            // The footprint is read as int16 (the tree's width; MapComponent.h declares
-            // uint16 -- COMP-d's header, LISTED).
+            // The footprint is read as int16 (MapComponent.h declares int16_t).
             int idx = ((int)static_cast<int16_t>(mc->tileY0) + ((int)static_cast<int16_t>(mc->tileY1) >> 1)) * w
                       + ((int)static_cast<int16_t>(mc->tileX1) >> 1) + (int)static_cast<int16_t>(mc->tileX0);
             float f = (float)(w >> 1) - 0.5f;

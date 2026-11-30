@@ -25,7 +25,7 @@
 class ComponentDescription;             // Component/ComponentDescription.h
 namespace Audio { class SoundEffect; }
 
-// One biome entry (0x28; Serialize 0x140043950: the enum through the uint door,
+// One biome entry (0x28; Serialize 0x140043950: the enum through the uint overload,
 // the ExternalPtr<ComponentDescription> (0x140002340), two ExternalPtr<SoundEffect>
 // (0x1400019a0), the int; resize 0x140002540 defaults the int to 1). No key
 // names: the names say what AmbientEnvironmentComponent::Update does with them.
@@ -65,10 +65,10 @@ public:
     // +0x20 Array<AmbientEnvironmentBiome> {data, count +0x28, capacity +0x2c} (H5, typed:
     // the ctor inlined in create 0x140001f40 zeroes +0x20 / +0x28 as qwords, the dtor
     // 0x140002100 MemFrees +0x20 and zeroes both qwords before ~Description; no element
-    // destroy). Resized by 0x140002540 (AmbientArrayResize_Reimpl).
+    // destroy). Resized by 0x140002540 (Collection::Array<AmbientEnvironmentBiome>::SetSize).
     Collection::Array<AmbientEnvironmentBiome> _entries;
-    float _f30;                                 // +0x30
-    float _f34;                                 // +0x34
+    float _minTemp;                                 // +0x30
+    float _maxTemp;                                 // +0x34
 };
 
 static_assert(sizeof(AmbientEnvironmentDescription) == 0x38, "AmbientEnvironmentDescription is 0x38 (create 0x140001f40 MemAlloc(0x38))");
@@ -76,5 +76,5 @@ static_assert(alignof(AmbientEnvironmentDescription) == 8, "AmbientEnvironmentDe
 static_assert(offsetof(AmbientEnvironmentDescription, _entries) == 0x20, "AmbientEnvironmentDescription::_entries @ +0x20");
 static_assert(offsetof(AmbientEnvironmentDescription, _entries._size) == 0x28, "AmbientEnvironmentDescription entry count @ +0x28");
 static_assert(offsetof(AmbientEnvironmentDescription, _entries._capacity) == 0x2c, "AmbientEnvironmentDescription entry capacity @ +0x2c");
-static_assert(offsetof(AmbientEnvironmentDescription, _f30) == 0x30, "AmbientEnvironmentDescription::_f30 @ +0x30");
-static_assert(offsetof(AmbientEnvironmentDescription, _f34) == 0x34, "AmbientEnvironmentDescription::_f34 @ +0x34");
+static_assert(offsetof(AmbientEnvironmentDescription, _minTemp) == 0x30, "AmbientEnvironmentDescription::_minTemp @ +0x30");
+static_assert(offsetof(AmbientEnvironmentDescription, _maxTemp) == 0x34, "AmbientEnvironmentDescription::_maxTemp @ +0x34");

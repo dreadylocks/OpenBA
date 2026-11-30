@@ -7,14 +7,12 @@
 #include "ext/neighbour/shared_map.h"   // EXT SEAM: ext.neighbour shared map (NOT RETAIL)
 #include "Action/exe_bodies.h"
 //
-// Registration point: RegisterPfRootsRoadBatch() in standalone/reg_pf_roots_road.cpp.
-//
 // B.4 ACT-a: the four bodies are Map's members (FillZones 0x14009c480, SetTerrainType
 // 0x14009f2f0, ResetTerrainHeights 0x14009e0e0, FinishRoadCell 0x14009c640) and call:
 //   0x14009c170 Map::FillZone               0x1400a8c90 RegionGraph::MarkCellDirty
 //   0x1400a6fe0 PathfinderThread::SetCellTerrain
 //   0x1400ab150 WorldGeometry::MarkChunksDirty   0x1400af370 WorldGeometry::RebuildRoadMesh
-//   0x14009f3e0 Reimpl_MapGetTerrainPos     0x14001a6e0 WorkBST_BSTRemove_a6e0
+//   0x14009f3e0 Map::GetTerrainPos          0x14001a6e0 WorkBST_BSTRemove_a6e0
 
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Game/Map.h"
@@ -25,7 +23,7 @@
 #include "Game/terrain_sidecar.h"
 #include "stress_harness.h"   // PFBENCH: PfMainTimer (ph_fillzones_ms; stress harness only)
 #include "Work/exe_bodies.h"       // WorkBST_BSTRemove_a6e0
-#include "Game/exe_bodies.h"       // Reimpl_MapGetTerrainPos
+#include "Game/exe_bodies.h"
 #include "Game/exe_constants.h"    // kRdata_*
 #include <cstring>
 #include "math/Math.h"
@@ -35,6 +33,7 @@
 #include "cell_trace.h"   // red square: BANISHED_CELL_TRACE (src/diag/cell_trace.h)
 #include "ext/registry.h"   // Ext::Fix().terrain_resort
 #include "ext/terrain_resort/terrain_resort.h"   // fix.terrain_resort (docs/extensions/handins/TERRAINRESORT.md)
+#include "ext/winter_ice/walk_type.h"   // EXT SEAM (NOT RETAIL, WINTERICE.md 5.2): ext.walk_on_ice, a frozen lake cell reads as type 9
 
 typedef unsigned int  uint;
 typedef unsigned short ushort;
@@ -49,7 +48,7 @@ inline float RdataF(uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof f); 
 
 // ============================================================
 // 0x14009c480 — ZoneRefresh. (Ghidra: FUN_14009c480.) Map::FillZones.
-//   If the zones are stale (field_0xA2): clear the flag, zero every cell's zone, then walk
+//   If the zones are stale (zonesStale): clear the flag, zero every cell's zone, then walk
 //   the cells and for each walkable (terrain type bit in 0xe1f) cell whose zone is still
 //   0, flood-fill (0x14009c170) its connected run with the next zone id (starting at 1).
 // ONE parameter (B3R Leftovers, read in retail): Ghidra's prototype had four, built from
@@ -66,9 +65,9 @@ void Map::FillZones() {
     int64_t uVar5;
     short sVar6;
 
-    if (static_cast<char>(field_0xA2) != '\0') {
+    if (static_cast<char>(zonesStale) != '\0') {
         uVar5 = 0;
-        field_0xA2 = 0;
+        zonesStale = 0;
         uVar2 = 0;
         int64_t i = 0;
         if (0 < cells.GetSize()) {
@@ -84,7 +83,8 @@ void Map::FillZones() {
         uVar2 = 0;
         if (0 < lVar4) {
             do {
-                if (((1 << (cells.GetData()[uVar5].terrainType & 0x1f) & 0xe1fU) != 0) &&
+                if (((1 << (static_cast<uint8_t>(Ext::WalkOnIce::TypeOf(cells.GetData()[uVar5])) & 0x1f) &
+                      Bits(PathBits::Walk)) != 0) &&
                     (static_cast<short>(cells.GetData()[uVar5].zone) == 0)) {
                     FillZone(static_cast<uint32_t>(static_cast<int>(uVar2)), static_cast<uint16_t>(sVar6));   // 0x14009c170
                     sVar6 = sVar6 + 1;
@@ -102,7 +102,7 @@ void Map::FillZones() {
 // ============================================================
 // 0x14009f2f0 — set a cell's terrain type + dirty/enqueue. (Ghidra: FUN_14009f2f0.)
 //   Old type = cells[cell].terrainType. If the change crosses between the walkable set
-//   0xe1f and the road set 0x1e0 (either way), the zones go stale (field_0xA2 |= 1).
+//   0xe1f and the road set 0x1e0 (either way), the zones go stale (zonesStale |= 1).
 //   Writes the new type (the low byte of `type`). If the transition crosses the
 //   road/path boundary, marks the cell's region block dirty (0x1400a8c90) and sets uVar6
 //   (the road-bit flag) accordingly. Finally sends the type to the worker (0x1400a6fe0).
@@ -115,23 +115,23 @@ void Map::SetTerrainType(int param_2, uint param_3) {
     uint uVar5;
 
     lVar3 = &cells.GetData()[param_2];
-    bVar1 = lVar3->terrainType;
+    bVar1 = static_cast<uint8_t>(lVar3->terrainType);
     uVar5 = 1u << (bVar1 & 0x1f);
     bVar4 = static_cast<uint8_t>(param_3);
-    if ((((uVar5 & 0xe1f) == 0) || ((1u << (bVar4 & 0x1f) & 0x1e0U) == 0)) &&
-        (((uVar5 & 0x1e0) == 0) || ((1u << (bVar4 & 0x1f) & 0xe1fU) == 0))) {
+    if ((((uVar5 & Bits(PathBits::Walk)) == 0) || ((1u << (bVar4 & 0x1f) & Bits(PathBits::Zoneless)) == 0)) &&
+        (((uVar5 & Bits(PathBits::Zoneless)) == 0) || ((1u << (bVar4 & 0x1f) & Bits(PathBits::Walk)) == 0))) {
         bVar2 = 0;
     } else {
         bVar2 = 1;
     }
-    field_0xA2 = static_cast<uint8_t>(field_0xA2) | bVar2;
-    lVar3->terrainType = bVar4;
+    zonesStale = static_cast<uint8_t>(zonesStale) | bVar2;
+    lVar3->terrainType = static_cast<PathType>(bVar4);
     TerrainSidecar::NoteWrite(lVar3);   // [terrain sidecar] mirror
     CellStamp::NoteWrite(lVar3);   // [AMBMEMO] cell write clock
     uVar5 = 1u << (bVar1 & 0x1f);
-    if ((((uVar5 & 0xe1f) != 0) && ((1u << (bVar4 & 0x1f) & 0x1e0U) != 0)) ||
-        (((uVar5 & 0x1e0) != 0) &&
-         (uVar5 = 1u << (bVar4 & 0x1f), (uVar5 & 0xe1f) != 0))) {
+    if ((((uVar5 & Bits(PathBits::Walk)) != 0) && ((1u << (bVar4 & 0x1f) & Bits(PathBits::Zoneless)) != 0)) ||
+        (((uVar5 & Bits(PathBits::Zoneless)) != 0) &&
+         (uVar5 = 1u << (bVar4 & 0x1f), (uVar5 & Bits(PathBits::Walk)) != 0))) {
         regionGraph->MarkCellDirty(param_2 % size, param_2 / size);   // 0x1400a8c90
     }
     // Retail's R9 carries the road-bit flag here; 0x1400a6fe0 reads EDX and R8D only.
@@ -179,7 +179,7 @@ void Map::ResetTerrainHeights(int param_2, int param_3, int param_4, int param_5
                 gw[2] = 0.0f;  // original: local_90 = 0 (a 4-byte zero into the z slot; the same bits)
                 fVar7 = static_cast<float>(lVar2->_gridSize >> 1);
                 co = Math::Vector3(gw[0] + fVar7, gw[1] + fVar7, 0.0f);
-                lVar2->_heights.data[static_cast<int64_t>(lVar2->_fieldD0) * static_cast<int64_t>(static_cast<int>(co.y)) +
+                lVar2->_heights.data[static_cast<int64_t>(lVar2->_heightRowStride) * static_cast<int64_t>(static_cast<int>(co.y)) +
                                 static_cast<int64_t>(static_cast<int>(co.x))] = static_cast<short>(static_cast<int>(fVar4 * 0.0f));
                 StillTerrain::Bump();   // [STILLTERRAIN] a heightmap word was written
                 lVar2->MarkChunksDirty(static_cast<int>(co.x), static_cast<int>(co.y));   // 0x1400ab150
@@ -197,11 +197,11 @@ void Map::ResetTerrainHeights(int param_2, int param_3, int param_4, int param_5
 
 // ============================================================
 // 0x14009c640 — finalize a road cell edit. (Ghidra: CompleteRoad_helper_c640.)
-//   If type == 2 (removal): footprintCount -1, field_0x2A / field_0x2B = 0xff / 0 (one
+//   If type == 2 (removal): footprintCount -1, field_0x2A / roadAlpha = 0xff / 0 (one
 //     word store), terrain type 2 via 0x14009f2f0.
-//   Else: field_0x2B = orientation, terrain type (type & 0xff) via 0x14009f2f0, then
+//   Else: roadAlpha = orientation, terrain type (type & 0xff) via 0x14009f2f0, then
 //     reset the terrain heights (0x14009e0e0) over [col..col+1] x [row..row+1].
-//   Then walk the tree at field_0xE8 (0x28 nodes keyed by cell) and if the cell is
+//   Then walk the tree at pendingRoadCells (0x28 nodes keyed by cell) and if the cell is
 //   present, delete it (0x14001a6e0). Finally rebuild the road mesh (0x1400af370).
 // ============================================================
 void Map::FinishRoadCell(int param_2, uint8_t param_3, uint param_4) {
@@ -211,27 +211,27 @@ void Map::FinishRoadCell(int param_2, uint8_t param_3, uint param_4) {
     MapCell* lVar4;
 
     lVar4 = &cells.GetData()[param_2];
-    if (param_4 == 2) {
+    if (param_4 == ToUnderlying(PathType::Normal)) {   // the road removed
         CellTrace::NoteCount(this, lVar4, lVar4->footprintCount, -1, "FinishRoadCell");
         lVar4->footprintCount = lVar4->footprintCount + -1;
-        lVar4->field_0x2A = 0xff;          // disasm: MOV word ptr,0xff over +0x2a / +0x2b (H7)
-        lVar4->field_0x2B = 0;
-        SetTerrainType(param_2, 2);        // 0x14009f2f0
+        lVar4->roadType = MapCell::kNoRoadBatch;   // disasm: MOV word ptr,0xff over +0x2a / +0x2b (H7)
+        lVar4->roadAlpha = 0;
+        SetTerrainType(param_2, ToUnderlying(PathType::Normal));   // 0x14009f2f0
     } else {
-        lVar4->field_0x2B = param_3;
+        lVar4->roadAlpha = param_3;
         SetTerrainType(param_2, param_4 & 0xff);   // 0x14009f2f0
         iVar3 = param_2 / size;
         iVar2 = param_2 % size;
         ResetTerrainHeights(iVar2, iVar3, iVar2 + 1, iVar3 + 1);   // 0x14009e0e0
     }
-    piVar1 = field_0xE8.root;
+    piVar1 = pendingRoadCells.root;
     do {
         if (piVar1 == nullptr) {
             goto LAB_14009c6d2;
         }
         if (piVar1->key <= param_2) {
             if (param_2 <= piVar1->key) {
-                WorkBST_BSTRemove_a6e0(&field_0xE8, piVar1);   // 0x14001a6e0
+                WorkBST_BSTRemove_a6e0(&pendingRoadCells, piVar1);   // 0x14001a6e0
                 goto LAB_14009c6d2;
             }
             piVar1 = piVar1->right;

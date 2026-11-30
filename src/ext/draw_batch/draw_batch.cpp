@@ -13,7 +13,7 @@
 // maximal sequence of consecutive items, at least two, that all
 //   * draw (the material's pass program test) with the same MaterialInstance and Material,
 //   * have no render texture (so GenerateTextures, shader 0 only, never runs for any of them),
-//   * are the same WorldGeometry with the same mode and _arg8 <= 1 (no instancing batch),
+//   * are the same WorldGeometry with the same mode and _maxInstances <= 1 (no instancing batch),
 //   * name a batch with at least one vertex that retail's capacity tests accept on its own,
 // cut where the merged request would fail retail's capacity tests or pass 65536 vertices.
 // Faithfully each item runs Setup, then Draw's SetTransform(0, lerp(_transform)) and SetColor(1,
@@ -29,8 +29,8 @@
 // render texture, whose pass's vertex program has its rewritten copy (smoke_vs_rewrite.h: the
 // emitter's transform slot is read from the vertex's +0x0C as well as SV_InstanceID). The items are
 // cut into retail's instancing groups by retail's own rule (DrawItemList's batch loop: the same
-// instance, _arg5, _userData and _arg10, at most _arg8, not past the list's end), and a group is
-// added while the run's slots stay <= 52 and its vertices pass the capacity tests and 65536.
+// instance, _node, _userData and _animationInstanceId, at most _maxInstances, not past the list's end),
+// and a group is added while the run's slots stay <= 52 and its vertices pass the capacity tests and 65536.
 // Faithfully each group is one draw: Setup, the group's transforms in slots 0..n-1 (GetInstanceTransform
 // + SetTransform; a group of one gets the same matrix from Draw's SetTransformScale), then the head's
 // particles written once and drawn n instances. The merged run gives group g the slots s_g..s_g+n-1
@@ -45,6 +45,7 @@
 #include "graphics/Camera.h"
 #include "graphics/Material.h"
 #include "graphics/InterpolatedState.h"
+#include "graphics/xform_memo.h"   // XFORMMEMO: the instance-transform memo
 #include "video/Context.h"
 #include "video/Buffers.h"
 #include "video/VideoProgram.h"
@@ -52,15 +53,21 @@
 #include "Game/exe_constants.h"   // kRdata_14017214c, WorldGeometry::Draw's 1.0f
 #include "graphics/ParticleInstance.h"
 #include "draw_batch/smoke_vs_backend.h"   // src/render/common: SmokeVsBackend (Idea B)
+#include "draw_batch/instance_bank.h"     // src/render/common: InstanceBank (issue #253 wide batches)
+#include "graphics/Mesh.h"                 // issue #253: MeshInstance (a wide batch's head test)
+#include "stress_harness.h"                // g_verifyOn / StressHarness_Verify (COMPPROF=4 DrawBatchWide)
 
 #include "ext/draw_batch/draw_batch.h"
 #include "ext/draw_batch/batch_fill.h"
 #include "ext/registry.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <typeinfo>
+#include <vector>
 
 namespace Ext {
 namespace DrawBatch {
@@ -76,14 +83,27 @@ using Graphics::RendererDrawGroup;
 using Graphics::RendererDrawItem;
 
 constexpr int32_t  kDecalStride = 0x14;     // WorldGeometry::Draw's hard-coded stride
-constexpr uint32_t kModeMask    = 0xE000u;  // WorldGeometry::Draw's mode bits of the item key
-constexpr uint32_t kModeDecal   = 0x2000u;
-constexpr uint32_t kModeRoad    = 0x4000u;
 constexpr int32_t  kMaxRunItems = 4096;     // the span scratch per run (a run is cut there)
 constexpr int32_t  kSmokeStride = 0x34;     // ParticleInstance::Draw's vertex stride
 constexpr int32_t  kSmokeSlots  = 52;       // Context::_transforms[52], the VS's cb of 208 float4
+// The instancing batch prefetches the geometry this many items ahead (P13_RENDER.md: the vptr load of the
+// virtual GetInstanceTransform missed once per instanced item on the scattered MeshInstances).
+constexpr int64_t  kInstanceAhead = 4;
 
 bool g_installed = false;
+
+// Issue #253: the stress harness's batch counters (draw_batch.h). Folded under the lock
+// once per DrawItemList call, only while g_counting is set.
+std::atomic<bool> g_counting{ false };
+std::mutex        g_countLock;
+BatchCounters     g_window[kBatchShaderSlots];
+
+int BatchSizeSlot(int32_t n) {
+    if (n <= 1) return 0;
+    if (n <= 8) return 1;
+    if (n <= 32) return 2;
+    return 3;
+}
 
 // ---------------------------------------------------------------------------
 // The geometry classes a run can take, by dynamic type. typeid(*g) is one load through the
@@ -134,20 +154,21 @@ bool ProgramDraws(const Material* material, int shaderIndex) {
            pp != nullptr && pp->_byteCode._size > 0;
 }
 
-// The batch a decal / road item draws (WorldGeometry::Draw: key = arg5 & ~0xE000), or null
+// The batch a decal / road item draws (WorldGeometry::Draw: key = _node & ~0xE000), or null
 // when the item is not one a run can take.
 const GeometryBatch* DecalBatch(const RendererDrawItem& item, uint32_t* mode) {
-    if (item._arg8 > 1) return nullptr;
+    if (item._maxInstances > 1) return nullptr;
     if (item._instance->_hasRenderTexture != 0) return nullptr;
-    const uint32_t key = static_cast<uint32_t>(static_cast<int32_t>(item._arg5));
-    const uint32_t m   = key & kModeMask;
-    if (m != kModeDecal && m != kModeRoad) return nullptr;
+    const uint32_t key = static_cast<uint32_t>(static_cast<int32_t>(item._node));
+    const uint32_t m   = key & WorldGeometry::DrawKey::kModeMask;
+    if (m != WorldGeometry::DrawKey::kModeDecal && m != WorldGeometry::DrawKey::kModeRoad) return nullptr;
     if (Classify(item._geometry) != Kind::World) return nullptr;
     const WorldGeometry* const world = static_cast<const WorldGeometry*>(item._geometry);
-    const GeometryBatch* const base = (m == kModeDecal) ? world->_decals._data : world->_roadBatches._data;
+    const GeometryBatch* const base =
+        (m == WorldGeometry::DrawKey::kModeDecal) ? world->_decals._data : world->_roadBatches._data;
     if (base == nullptr) return nullptr;
     *mode = m;
-    return &base[static_cast<int>(key & 0xFFFF1FFFu)];
+    return &base[static_cast<int>(key & WorldGeometry::DrawKey::kIndexMask)];
 }
 
 Span g_spans[kMaxRunItems];
@@ -237,9 +258,9 @@ struct SmokeGroup {
 SmokeGroup g_groups[kSmokeSlots];
 
 bool SmokeItem(const RendererDrawItem& item) {
-    // ParticleInstance::AddDrawItems' item: _arg5 0 and the pool as _userData (a quick reject of
+    // ParticleInstance::AddDrawItems' item: _node 0 and the pool as _userData (a quick reject of
     // the meshes before the class test).
-    if (item._arg5 != 0 || item._userData == nullptr) return false;
+    if (item._node != 0 || item._userData == nullptr) return false;
     if (item._instance->_hasRenderTexture != 0) return false;
     return Classify(item._geometry) == Kind::Particle;
 }
@@ -248,7 +269,7 @@ bool SmokeItem(const RendererDrawItem& item) {
 // SetSharedInstanceData's 0 for the particle classes): the items it would consume.
 int32_t RetailGroupSize(const Collection::Array<RendererDrawItem>& items, int64_t first) {
     const RendererDrawItem& head = items._data[first];
-    if (head._arg8 <= 1) return 1;
+    if (head._maxInstances <= 1) return 1;
     const int64_t count = items._size;
     int32_t batch = 0;
     int64_t at = first;
@@ -256,12 +277,12 @@ int32_t RetailGroupSize(const Collection::Array<RendererDrawItem>& items, int64_
         ++batch;
         ++at;
         if (at >= count) break;
-        if (batch >= head._arg8) break;
+        if (batch >= head._maxInstances) break;
         const RendererDrawItem& nxt = items._data[at];
         if (nxt._instance != head._instance) break;
-        if (nxt._arg5 != head._arg5) break;
+        if (nxt._node != head._node) break;
         if (nxt._userData != head._userData) break;
-        if (nxt._arg10 != head._arg10) break;
+        if (nxt._animationInstanceId != head._animationInstanceId) break;
     }
     return batch;
 }
@@ -318,7 +339,7 @@ int32_t MergeSmoke(const Renderer& renderer, Video::Context& context,
         const SmokeGroup& g = g_groups[gi];
         for (int32_t j = 0; j < g.members; ++j) {
             const RendererDrawItem& cur = items._data[g.first + j];
-            const Math::Matrix* const m = cur._geometry->GetInstanceTransform(&scratch, cur._arg5, renderer._alphaT);
+            const Math::Matrix* const m = cur._geometry->GetInstanceTransform(&scratch, cur._node, renderer._alphaT);
             context.SetTransform(slot, *m);
             ++slot;
         }
@@ -354,6 +375,124 @@ int32_t MergeSmoke(const Renderer& renderer, Video::Context& context,
 }
 
 // ---------------------------------------------------------------------------
+// Issue #253: wide instancing batches (batch_fill.h, src/render/common/draw_batch/instance_bank.h).
+// ---------------------------------------------------------------------------
+// An item's join keys and head state. wideOk: an exact MeshInstance (MeshInstance::Draw draws the batch)
+// whose list is rigid (TriangleList::_node >= 0, SetSharedInstanceData's early out) and whose instance
+// has no render texture (GenerateTextures runs per head).
+InstanceKey KeyOf(const RendererDrawItem& item) {
+    InstanceKey k;
+    k.instance = item._instance;
+    k.listIndex = item._node;
+    k.userData = item._userData;
+    k.animationHandle = item._animationInstanceId;
+    k.maxInstances = item._maxInstances;
+    std::memcpy(&k.opacity, &item._geometry->_opacity, sizeof(float));
+    std::memcpy(&k.opacityPrev, &item._geometry->_opacityPrev, sizeof(float));
+    if (item._maxInstances <= 1) return k;
+    if (item._instance->_hasRenderTexture != 0) return k;
+    if (typeid(*item._geometry) != typeid(Graphics::MeshInstance)) return k;
+    const auto* const mi = static_cast<const Graphics::MeshInstance*>(item._geometry);
+    const uint32_t lo = static_cast<uint32_t>(item._node) & 0xfffu;          // SetSharedInstanceData's split
+    const uint32_t hi = (static_cast<uint32_t>(item._node) >> 12) & 0xfu;
+    const Graphics::GraphicsMesh::DetailLevel& level = mi->GetMesh().Get()->_detailLevels._data[hi];
+    k.wideOk = level._triangleLists._data[lo]._node >= 0;
+    return k;
+}
+
+// At the retail cut before items[cut] (cut < count): may the batch headed by items[head] go on?
+bool CutGoesOn(const Collection::Array<RendererDrawItem>& items, int64_t head, int64_t cut) {
+    const InstanceKey h = KeyOf(items._data[head]);
+    if (!h.wideOk) return false;
+    const InstanceKey c = KeyOf(items._data[cut]);
+    if (cut + 1 >= items._size) return ContinuesPastCut(h, c, nullptr);
+    const InstanceKey a = KeyOf(items._data[cut + 1]);
+    return ContinuesPastCut(h, c, &a);
+}
+
+// The stress rows' expected batches at other caps (counting only): retail batches per draw at 52, 104,
+// 208 and 988 (the largest multiple of 52 in 64 KiB).
+constexpr int32_t kWidePerDraw[kWideSimSlots] = { 1, 2, 4, 19 };
+
+void FoldChain(BatchCounters& tally, int64_t chain) {
+    for (int k = 0; k < kWideSimSlots; ++k) {
+        tally.wideSim[k] += static_cast<uint64_t>(WideBatchesOfChain(chain, kWidePerDraw[k]));
+    }
+}
+
+// COMPPROF=4 `DrawBatchWide`: every item of the list, in draw order, against the same list expanded
+// with retail's batches (cap = _maxInstances). Both expansions name, per item, how it was drawn and the batch
+// head whose state the draw used; an instanced item also carries the transform its slot received.
+// Equal when every item is drawn the same way, in the same order, with an equivalent head (the same
+// item, or one with the same join keys, _maxInstances, opacity pair and wideOk) and the same transform: the
+// same instances with the same state, wherever the splits fall.
+enum : uint8_t { kDrewNothing = 0, kDrewMerged = 1, kDrewSingle = 2, kDrewInstanced = 3 };
+struct DrawnItem {
+    int64_t      head = -1;
+    uint8_t      kind = kDrewNothing;
+    Math::Matrix m;
+};
+std::vector<DrawnItem> g_drawn;    // the live expansion, indexed by item (verify only)
+std::vector<DrawnItem> g_retail;   // retail's expansion
+
+bool SameHead(const Collection::Array<RendererDrawItem>& items, int64_t a, int64_t b) {
+    if (a == b) return true;
+    const InstanceKey ka = KeyOf(items._data[a]);
+    const InstanceKey kb = KeyOf(items._data[b]);
+    if (!ka.wideOk || !kb.wideOk) return false;
+    if (!JoinsBatch(ka, kb) || ka.maxInstances != kb.maxInstances) return false;
+    return ka.opacity == kb.opacity && ka.opacityPrev == kb.opacityPrev;
+}
+
+// Returns the first item at which the two expansions differ, or -1.
+int64_t VerifyWide(const Renderer& renderer, const Collection::Array<RendererDrawItem>& items, int shaderIndex) {
+    const int64_t count = items._size;
+    g_retail.assign(static_cast<size_t>(count), DrawnItem{});
+    int64_t i = 0;
+    while (i < count) {
+        const RendererDrawItem& item = items._data[i];
+        const DrawnItem& live = g_drawn[i];
+        if (live.kind == kDrewNothing || live.kind == kDrewMerged) {
+            // Not drawn, or a merged run: neither depends on the cap (a run's head has _maxInstances <= 1 or is
+            // a particle, never an item inside an instancing batch). Copied as drawn.
+            if (live.head != i) return i;
+            if (live.kind == kDrewNothing && ProgramDraws(item._material, shaderIndex)) return i;
+            int64_t j = i + 1;
+            g_retail[i] = live;
+            while (live.kind == kDrewMerged && j < count && g_drawn[j].kind == kDrewMerged && g_drawn[j].head == i) {
+                g_retail[j] = g_drawn[j];
+                ++j;
+            }
+            i = j;
+            continue;
+        }
+        if (!ProgramDraws(item._material, shaderIndex)) return i;
+        const int32_t n = RetailGroupSize(items, i);
+        for (int32_t k = 0; k < n; ++k) {
+            DrawnItem& d = g_retail[i + k];
+            d.head = i;
+            d.kind = n == 1 ? kDrewSingle : kDrewInstanced;
+            if (n > 1) {
+                const RendererDrawItem& cur = items._data[i + k];
+                Math::Matrix scratch;
+                d.m = *cur._geometry->GetInstanceTransform(&scratch, cur._node, renderer._alphaT);
+            }
+        }
+        i += n;
+    }
+    for (int64_t k = 0; k < count; ++k) {
+        const DrawnItem& a = g_drawn[k];
+        const DrawnItem& b = g_retail[k];
+        if (a.kind != b.kind) return k;
+        if (a.kind == kDrewNothing || a.kind == kDrewMerged) continue;
+        if (!SameHead(items, a.head, b.head)) return k;
+        if (a.kind == kDrewSingle && a.head != k) return k;
+        if (a.kind == kDrewInstanced && std::memcmp(&a.m, &b.m, sizeof(Math::Matrix)) != 0) return k;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
 // The replacement body. Retail's DrawItemList (batchc_gfx_leaves.cpp) with the merge test at the
 // top of each drawn item; the comments there hold the evidence for every line kept here.
 // ---------------------------------------------------------------------------
@@ -382,6 +521,15 @@ void ExtDrawItemList(const Renderer& renderer, Video::Context& context, int grou
         return;
     }
 
+    const bool counting = g_counting.load(std::memory_order_relaxed);   // issue #253
+    BatchCounters tally;
+    // Issue #253: the backend's bank (52 on DX11 / Metal; on Vulkan kVulkanInstanceCap, cut to the device).
+    const int32_t bankCap = InstanceBank::Cap();
+    const bool verify = g_verifyOn != 0;
+    if (verify) g_drawn.assign(static_cast<size_t>(count), DrawnItem{});
+    int64_t chain = 0;         // counting: the retail batches of the open chain
+    bool chainOpen = false;    // the last batch stopped at its cap with the chain going on
+
     int32_t emitted = 0;
     int64_t i = 0;
     while (i < count) {
@@ -400,6 +548,12 @@ void ExtDrawItemList(const Renderer& renderer, Video::Context& context, int grou
             int32_t merged = MergeDecals(renderer, context, items, i, shaderIndex);
             if (merged == 0) merged = MergeSmoke(renderer, context, items, i, shaderIndex);
             if (merged > 0) {
+                if (verify) {
+                    for (int64_t k = i; k < i + merged; ++k) {
+                        g_drawn[k].head = i;
+                        g_drawn[k].kind = kDrewMerged;
+                    }
+                }
                 emitted += merged;
                 i += merged;
                 continue;
@@ -410,34 +564,98 @@ void ExtDrawItemList(const Renderer& renderer, Video::Context& context, int grou
             }
             item._instance->Setup(context, shaderIndex);
 
-            if (item._arg8 > 1) {
-                int32_t slotIndex = item._geometry->SetSharedInstanceData(context, item._arg5, renderer._alphaT);
+            if (item._maxInstances > 1) {
+                int32_t slotIndex = item._geometry->SetSharedInstanceData(context, item._node, renderer._alphaT);
                 const int32_t base = emitted - slotIndex;
+                const int64_t head = itemIndex;
+                // Issue #253: past _maxInstances only at the retail cuts the batch may cross (batch_fill.h).
+                const int32_t wideCap = WideBatchCap(item._maxInstances, bankCap);
+                if (counting) {
+                    if (!chainOpen) chain = 0;
+                    ++chain;
+                    chainOpen = false;
+                }
 
                 batchCount = 0;
+                int breakReason = 0;   // issue #253: the counters' break slot (0 = list end)
                 for (;;) {
                     const RendererDrawItem& cur = items._data[itemIndex];
+                    // A hint only (never faults, changes nothing): the vptr, the transform pair, _mesh /
+                    // _animation / _nodes and _color lines of a MeshInstance (0x120 bytes, Mesh.h).
+                    if (itemIndex + kInstanceAhead < count) {
+                        const auto* const next = items._data[itemIndex + kInstanceAhead]._geometry;
+                        const char* ahead = reinterpret_cast<const char*>(next);   // CAST-OK: a prefetch address
+                        __builtin_prefetch(ahead);
+                        __builtin_prefetch(ahead + 0x80);
+                        __builtin_prefetch(ahead + 0xc0);
+                        __builtin_prefetch(ahead + 0x100);
+                    }
                     ++batchCount;
                     ++itemIndex;
 
-                    const Math::Matrix* const m =
-                        cur._geometry->GetInstanceTransform(&view, cur._arg5, renderer._alphaT);
-                    context.SetTransform(slotIndex, *m);
+                    // XFORMMEMO (graphics/xform_memo.h): the same matrix, computed once per
+                    // (instance, list, t) per Renderer::Draw.
+                    const Math::Matrix* const m = XformMemo::kEnabled
+                        ? XformMemo::Transform(*cur._geometry, cur._node, renderer._alphaT, &view)
+                        : cur._geometry->GetInstanceTransform(&view, cur._node, renderer._alphaT);
+                    if (slotIndex < kRetailInstanceSlots) {
+                        context.SetTransform(slotIndex, *m);
+                    } else {
+                        InstanceBank::SetWide(context, slotIndex, *m);   // issue #253: a wide batch
+                    }
+                    if (verify) {
+                        DrawnItem& d = g_drawn[itemIndex - 1];
+                        d.head = head;
+                        d.kind = kDrewInstanced;
+                        d.m = *m;
+                    }
 
                     ++slotIndex;
                     if (base + slotIndex >= count) break;
-                    if (batchCount >= item._arg8) break;
+                    if (batchCount >= item._maxInstances && batchCount % item._maxInstances == 0) {
+                        // A retail cut. With wideCap == _maxInstances (and not counting) this is retail's cap test.
+                        const bool goesOn = (batchCount < wideCap || counting) && CutGoesOn(items, head, itemIndex);
+                        if (goesOn && batchCount >= wideCap) chainOpen = true;
+                        if (!goesOn || batchCount >= wideCap) {
+                            breakReason = (goesOn || wideCap == item._maxInstances) ? 1 : 6;
+                            break;
+                        }
+                        if (counting) ++chain;
+                    }
 
                     const RendererDrawItem& nxt = items._data[itemIndex];
-                    if (nxt._instance != item._instance) break;
-                    if (nxt._arg5 != item._arg5) break;
-                    if (nxt._userData != item._userData) break;
-                    if (nxt._arg10 != item._arg10) break;
+                    if (nxt._instance != item._instance) {
+                        breakReason = 2;
+                        break;
+                    }
+                    if (nxt._node != item._node) {
+                        breakReason = 3;
+                        break;
+                    }
+                    if (nxt._userData != item._userData) {
+                        breakReason = 4;
+                        break;
+                    }
+                    if (nxt._animationInstanceId != item._animationInstanceId) {
+                        breakReason = 5;
+                        break;
+                    }
                 }
                 step = batchCount;
+                if (verify && batchCount == 1) g_drawn[head].kind = kDrewSingle;   // MeshInstance::Draw's pass 1
+                if (counting && !chainOpen) FoldChain(tally, chain);
+                ++tally.batches;
+                tally.instances += static_cast<uint64_t>(batchCount);
+                ++tally.sizes[BatchSizeSlot(batchCount)];
+                ++tally.breaks[breakReason];
             } else {
                 batchCount = 1;
                 step = 1;
+                ++tally.singles;
+                if (verify) {
+                    g_drawn[itemIndex].head = itemIndex;
+                    g_drawn[itemIndex].kind = kDrewSingle;
+                }
             }
 
             item._geometry->Draw(
@@ -445,13 +663,33 @@ void ExtDrawItemList(const Renderer& renderer, Video::Context& context, int grou
                 group._cullCamera,
                 Graphics::ExternalPtrHandle{ const_cast<MaterialInstance*>(item._instance) },  // CAST-OK: const_api (DrawItemList's own, batchc_gfx_leaves.cpp)
                 renderer._alphaT,
-                static_cast<int32_t>(item._arg5),
+                static_cast<int32_t>(item._node),
                 shaderIndex,
                 batchCount);
         }
 
+        if (verify && !draw) g_drawn[itemIndex].head = itemIndex;   // kDrewNothing
         emitted += step;
         i += step;
+    }
+
+    if (counting && chainOpen) FoldChain(tally, chain);
+    if (verify) {
+        const int64_t at = VerifyWide(renderer, items, shaderIndex);
+        StressHarness_Verify("DrawBatchWide", at < 0, at);
+    }
+
+    if (counting) {
+        const int s = (shaderIndex >= 0 && shaderIndex < kBatchShaderSlots - 1) ? shaderIndex : kBatchShaderSlots - 1;
+        const std::lock_guard<std::mutex> lock(g_countLock);
+        BatchCounters& w = g_window[s];
+        ++w.lists;
+        w.singles += tally.singles;
+        w.batches += tally.batches;
+        w.instances += tally.instances;
+        for (int k = 0; k < kBatchSizeSlots; ++k) w.sizes[k] += tally.sizes[k];
+        for (int k = 0; k < kBatchBreakSlots; ++k) w.breaks[k] += tally.breaks[k];
+        for (int k = 0; k < kWideSimSlots; ++k) w.wideSim[k] += tally.wideSim[k];
     }
 }
 
@@ -468,6 +706,16 @@ void Sync() {
 }
 
 bool Installed() { return g_installed; }
+
+void SetCounting(bool on) { g_counting.store(on, std::memory_order_relaxed); }
+
+void TakeWindow(BatchCounters* out) {
+    const std::lock_guard<std::mutex> lock(g_countLock);
+    for (int s = 0; s < kBatchShaderSlots; ++s) {
+        out[s] = g_window[s];
+        g_window[s] = BatchCounters{};
+    }
+}
 
 }  // namespace DrawBatch
 }  // namespace Ext

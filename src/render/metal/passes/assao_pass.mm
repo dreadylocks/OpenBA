@@ -65,7 +65,7 @@ Shader Load(const uint8_t (&bytes)[N], id<MTLDevice> device) {
     return Translate(std::vector<uint8_t>(bytes, bytes + N), device);
 }
 // The one lock over `state`: Ready (main thread) and Draw (render thread) both take it, Draw for
-// the whole pass, so a device change in Init can never reset the state under a running Draw.
+// the whole pass, so a device change in InitLocked can never reset the state under a running Draw.
 std::mutex stateMutex;
 // The constants of every ASSAO draw live in one shared ring (kRingSlots slots of kSlotBytes),
 // written in place instead of allocating a buffer per draw. The ring holds far more slots than
@@ -117,6 +117,12 @@ bool InitLocked(id<MTLDevice> device) {
     const float vertices[18] = { -1, 1, 0, 1, 0, 0, 3, 1, 0, 1, 2, 0, -1, -3, 0, 1, 0, 2 };
     state.triangle = [device newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
     state.constantRing = [device newBufferWithLength:kSlotBytes * kRingSlots options:MTLResourceStorageModeShared];
+    if (!state.triangle || !state.constantRing) {
+        // An allocation failed (nil): the pass stays not ready for this device (Ready() answers no) instead of
+        // writing its constants through a nil ring's NULL contents on the first AO frame.
+        std::fprintf(stderr, "[MetalPasses] ASSAO buffers failed to allocate\n");
+        return false;
+    }
     state.constantNext = 0;
     state.ready = true;
     std::fprintf(stderr, "[MetalPasses] ASSAO shaders converted and loaded\n");
