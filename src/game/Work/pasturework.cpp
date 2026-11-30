@@ -14,12 +14,13 @@
 // - Finding empty pasture positions for animals
 // - Creating grazing work actions
 //
-// Slot7 is unique: tree insertion + clearing "flagged for removal" entity bits.
+// Slot7 is unique: tree removal + clearing "flagged for removal" entity bits.
 // Slot8/Slot9/Slot10/Serialize/Dtor are identical patterns to HuntWork.
 //
 // Decompiled from Application-x64.exe using Ghidra.
 
 #include "Work/PastureWork.h"
+#include "Work/work_rules.h"   // review F-199..F-206: the shared Execute decisions
 #include "object/Internal.h"
 #include "object/TypeInfo.h"
 #include "Game/exe_bodies.h"
@@ -56,6 +57,10 @@
 #include "Entity/ComponentEntity.h"
 #include "Entity/CitizenBehavior.h"
 #include "Game/Map.h"
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C), the slaughter test
+#include "ext/item_limits/item_limits.h"
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL): Cleanup's cancel order
 
 
 // ============================================================
@@ -134,9 +139,9 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     // -------------------------------------------------------
     // Step 2: Find the WorkComponent (0x140003050) and PastureComponent (0x140004fe0)
     // -------------------------------------------------------
-    WorkComponent* local_58 = field_10->FindComponent<WorkComponent>();
+    WorkComponent* local_58 = _entity->FindComponent<WorkComponent>();
 
-    PastureComponent* local_a8 = field_10->FindComponent<PastureComponent>();
+    PastureComponent* local_a8 = _entity->FindComponent<PastureComponent>();
 
     // -------------------------------------------------------
     // Step 3: Get pasture description and worker count
@@ -150,8 +155,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     }
 
     // -------------------------------------------------------
-    // Step 4: Check max workers (the tree's port of 0x14012e5c0 called here takes the
-    // component as an integer: LEFT)
+    // Step 4: Check max workers (0x14012e5c0, WorkComponent::CalcMaxWorkers)
     // -------------------------------------------------------
     if (local_58->workState == 0) {
         int iVar9 = local_58->CalcMaxWorkers();
@@ -163,6 +167,8 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     if (lVar18 > local_58->workState) {
         return 1;
     }
+
+    bool slaughterHeld = false;   // ext.item_limits (see Step 5)
 
     // -------------------------------------------------------
     // Step 5: Check resource capacity via the town's per-resource counts
@@ -176,9 +182,16 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
         int maxCount = entry.maxCount;
         bVar8 = (maxCount <= currentCount);  // at capacity?
 
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C). When every
+        // item the slaughter below would yield (meat, leather ...) is at its own item limit the slaughter is
+        // held; the herder still hauls and grazes, and the status icon shows it as a limit reached. The test
+        // reads the animal branch A would take (FindOldestLivestock, its own AnimalDescription), so it agrees
+        // with the yields RemoveAnimalActions' seam skips while one is under its limit.
+        slaughterHeld = !bVar8 && Ext::ItemLimits::SlaughterHeld(local_a8);
+
         // Set the status icon's flag 2 from the capacity (0x140002f90, 0x14012c3f0)
-        StatusIconComponent* meshInst = field_10->FindComponent<StatusIconComponent>();
-        meshInst->SetFlag(2, bVar8 ? 1 : 0);
+        StatusIconComponent* meshInst = _entity->FindComponent<StatusIconComponent>();
+        meshInst->SetFlag(2, (bVar8 || slaughterHeld) ? 1 : 0);
     }
 
     // -------------------------------------------------------
@@ -187,8 +200,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     if (!bVar8) {
         GameUpdateLoop* gameWorld = GameUpdateLoop::_singleton;
         Map* map = gameWorld->m_game;
-        // The map helpers (0x14009ccf0, 0x1400a00f0, 0x14009f3e0) take the map as int*:
-        // LEFT.
+        // The map helpers (0x14009ccf0, 0x1400a00f0, 0x14009f3e0) are Map members.
         Map* piVar4 = map;
 
         // Get citizen position for pathfinding: CharacterComponent (+0x278) ->
@@ -207,9 +219,8 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
 
         // Check if pasture is over its capacity (capacity < animal count)
         int pastureCount = local_a8->animals._size;
-        if (local_a8->capacity < pastureCount) {
-            // Find an animal to remove via helper (0x140128350 takes the component as an
-            // integer: LEFT)
+        if (local_a8->capacity < pastureCount && !slaughterHeld) {
+            // Find an animal to remove (0x140128350, PastureComponent::FindOldestLivestock)
             int slotIdx = local_a8->FindOldestLivestock();
             if (slotIdx >= 0) {
                 // The livestock at that slot, its entity's AnimalComponent (0x140005500)
@@ -236,8 +247,8 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                         int animalCell = iVar21 * iVar10 + iVar9;
 
                         // Pathfinding check
-                        uint32_t uVar11 = (uint32_t)piVar4->FindCell(animalCell, uVar23, 0xe1f);
-                        uint64_t uVar16 = (uint64_t)piVar4->ValidateCell(0xe1f, (uint32_t)uVar11, uVar23);
+                        uint32_t uVar11 = (uint32_t)piVar4->FindCell(animalCell, uVar23, PathBits::Walk);
+                        uint64_t uVar16 = (uint64_t)piVar4->ValidateCell(PathBits::Walk, (uint32_t)uVar11, uVar23);
 
                         if ((char)uVar16 != '\0') {
                             // The AnimalComponent's description for the RemoveAnimal action
@@ -262,7 +273,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                             Component* local_a0_ibp = natResIBP;   // the AnimalComponent IBP
                             RemoveAnimalActions(
                                 &local_90,              // citizenIBP
-                                field_20,               // priority
+                                _workId,               // priority
                                 local_70,               // position
                                 animalCell,             // cell index
                                 &local_a0_ibp,          // the AnimalComponent IBP
@@ -270,19 +281,19 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                                 1);                     // flag (CONCAT31 result)
 
                             // Assign work to citizen
-                            int priority = field_20;
+                            int priority = _workId;
                             CitizenComponent* citizenEnt = *citizenIBP;
 
                             // Call vtable slot +0x50 (GetTarget)
                             Profession* workEnt = nullptr;
                             GetTarget(&workEnt);
 
-                            citizenEnt->statusFlags |= 4;
-                            citizenEnt->field_0x30 = priority;
-                            citizenEnt->field_0xB0 = 0;
+                            citizenEnt->statusFlags |= Bits(CitizenStatus::TaskDone);
+                            citizenEnt->lastWorkId = priority;
+                            citizenEnt->lastErrand = CitizenErrand::None;
 
                             if (workEnt == citizenEnt->profession && priority >= 0) {
-                                citizenEnt->happinessFlags |= 0x20000;
+                                citizenEnt->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                             }
                             return 2;
                         }
@@ -296,7 +307,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
         // -------------------------------------------------------
         // Branch B: At animal capacity -> try position-based overflow storage work
         // -------------------------------------------------------
-        InteractComponent* posComp = field_10->FindComponent<InteractComponent>();
+        InteractComponent* posComp = _entity->FindComponent<InteractComponent>();
 
         int posCount = posComp->NodeCount(2);   // 0x140123070
 
@@ -325,7 +336,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                         // Its WorkComponent (0x140003050)
                         WorkComponent* storageWork = occupant->FindComponent<WorkComponent>();
 
-                        // (0x1400f8620 takes the scheduler as an integer: LEFT)
+                        // (0x1400f8620, WorkScheduler::TryAssignWorkplace)
                         CitizenComponent* local_90_val = *citizenIBP;
                         WorkScheduler* storageWorkMgr = gameWorld->m_tutorial;
                         uint64_t overflowResult = storageWorkMgr->TryAssignWorkplace(&local_90_val,
@@ -345,7 +356,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
         // Branch C: Final fallback -> random area position, create grazing work
         // (the MapComponent footprint rect, 0x140004680)
         // -------------------------------------------------------
-        MapComponent* area = field_10->FindComponent<MapComponent>();
+        MapComponent* area = _entity->FindComponent<MapComponent>();
 
         System::Random* rng = gameWorld->m_random;
 
@@ -353,13 +364,12 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
         short sVar2 = area->tileY0;
         short sVar3 = area->tileX1;
 
-        uint32_t uVar11 = (uint32_t)rng->RandTol((int)area->tileY1);
-        uint32_t uVar13 = (uint32_t)rng->RandTol((int)sVar3);
-        int randCell = ((int)sVar2 + uVar11) * map->size + uVar13 + (int)sVar1;
+        // Random::Rand(h) then Rand(w), the bounded overload (0x1400f299d / 0x1400f29aa)
+        int randCell = WorkRules::PastureGrazeCell(*rng, sVar1, sVar2, sVar3, area->tileY1, map->size);
 
-        int nearCell = piVar4->FindCell(randCell, uVar23, 0xe1f);
+        int nearCell = piVar4->FindCell(randCell, uVar23, PathBits::Walk);
         if (nearCell >= 0) {
-            uint64_t canPath = (uint64_t)piVar4->ValidateCell(0xe1f, uVar23, nearCell);
+            uint64_t canPath = (uint64_t)piVar4->ValidateCell(PathBits::Walk, uVar23, nearCell);
             uint32_t dVar7 = PastureComponent::TypeId();  // DWORD_1401c7ba0
 
             if ((char)canPath != '\0') {
@@ -382,11 +392,11 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                 map->GetTerrainPos(&local_50.x, &local_70_pos.x, '\0', nullptr);
 
                 // Create grazing work action (FUN_1400bb0a0)
-                ComponentEntity* workEntity = field_10.Get();
+                ComponentEntity* workEntity = _entity.Get();
                 CitizenComponent* local_90_val = *citizenIBP;
                 WorkAct_GrazingWorkCtor_bb0a0(
                     &local_90_val,          // citizenIBP value
-                    field_20,               // priority
+                    _workId,               // priority
                     &workEntity,            // work entity IBP
                     0,                      // param4
                     &local_50.x,            // dest position
@@ -396,7 +406,7 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                     0);                     // param9
 
                 // Assign work to citizen
-                int priority = field_20;
+                int priority = _workId;
                 CitizenComponent* citizenEnt = *citizenIBP;
 
                 // ⚠ Retail saves the citizen IBP pointer (pIVar15) BEFORE the
@@ -410,18 +420,17 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                 Profession* workEnt = nullptr;
                 GetTarget(&workEnt);
 
-                citizenEnt->statusFlags |= 4;
-                citizenEnt->field_0x30 = priority;
-                citizenEnt->field_0xB0 = 0;
+                citizenEnt->statusFlags |= Bits(CitizenStatus::TaskDone);
+                citizenEnt->lastWorkId = priority;
+                citizenEnt->lastErrand = CitizenErrand::None;
 
                 // Profession match: slot 10's result vs citizen+0x1F0 (Profession*).
                 if (workEnt == citizenEnt->profession && priority >= 0) {
-                    citizenEnt->happinessFlags |= 0x20000;
+                    citizenEnt->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                 }
 
                 // Register work with CitizenAI (CitizenAI_impl_1a30):
-                // (tree root = self+0x48, outResult = the GetTarget slot, key = citizen IBP;
-                // the helper takes the container as uintptr_t*: LEFT)
+                // (tree root = self+0x48, outResult = the GetTarget slot, key = citizen IBP)
                 WorkCitizenSetNode* inserted;   // the out-node slot (retail reuses workEnt's)
                 WorkBST_RegisterWork_1a30(&_citizens, &inserted, citizenIBP);
                 return 2;
@@ -436,9 +445,8 @@ int PastureWork::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
 
 
 // ============================================================
-// PastureWork::Slot6 -- NOT HOOKABLE (RIP-relative CALL)
+// PastureWork::Slot6 / OnComplete
 // Thunk: sub rsp,0x28; add rcx,0x48; call CitizenAI_impl_5520; xor al,al; add rsp,0x28; ret
-// (The tree helper takes the container as uintptr_t*: LEFT.)
 // ============================================================
 int PastureWork::OnComplete(CitizenComponent** param2, ComponentEntity** /*arg2*/, int /*arg3*/) {
     WorkBST_BSTFindRemove_25520(&_citizens, param2);
@@ -497,6 +505,12 @@ int PastureWork::Cleanup() {
         }
 
         CitizenComponent* citizenEntity = leftmost->element;
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the set is keyed by pointer, so retail (0x1400f2b90) cancels the lowest ADDRESS first. With
+        // the row on, the citizen with the lowest entity id.
+        if (Ext::Fix().stable_order) {
+            citizenEntity = Ext::StableOrder::LowestIdKey(_citizens._root);
+        }
 
         citizenEntity->character->actionStack.Clear();
 
@@ -509,7 +523,6 @@ int PastureWork::Cleanup() {
 // ============================================================
 // PastureWork::Slot9 / RemoveInvalid (0x1400F2090)
 // Identical to HuntWork::Slot9 -- BST traversal, validates, removes.
-// Hook DISABLED (bug class 3 -- MOV RAX,RSP).
 // ============================================================
 int PastureWork::Validate() {
     AssignmentNode* root = _citizens._root;
@@ -587,7 +600,7 @@ int PastureWork::Validate() {
         }
     }
 
-    // (keys compare unsigned; the tree helper takes the container as uintptr_t*: LEFT)
+    // (keys compare unsigned)
     if (removeCount > 0) {
         for (uint32_t i = 0; i < removeCount; i++) {
             AssignmentNode* searchNode = _citizens._root;
@@ -616,7 +629,7 @@ int PastureWork::Validate() {
 // profession (+0x48) into the return slot.
 // ============================================================
 Profession** PastureWork::GetTarget(Profession** outPtr) {
-    WorkPlaceComponent* workPlace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workPlace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workPlace->profession;
     return outPtr;
 }
@@ -648,7 +661,6 @@ void PastureWork::Persist(IO::Stream& stream) {
 
     IO::Serializer serializer2(stream, 0);
 
-    // (the tree helper takes the container as uintptr_t*: LEFT)
     WorkBST_BST_Serialize_296b0(&_citizens, &serializer2);
 }
 
@@ -679,23 +691,22 @@ PastureWork::PastureWork() : AutoPickupWork() {
 // PastureWork tail: vtable, +0x48 BST root = 0, +0x50 count = 0.
 // The tree's port starts from the default shape (Work(): the zero fields and the two
 // -1s) and adds the entity-dependent fields on top; that is kept.
-// (The entity slot is void*, the caller's ABI: LEFT.)
 // ============================================================
 PastureWork::PastureWork(ComponentEntity* const* entityIBP) : AutoPickupWork() {
-    field_10 = *entityIBP;
-    if (field_10 != nullptr &&
+    _entity = *entityIBP;
+    if (_entity != nullptr &&
         GameUpdateLoop::_singleton != nullptr) {
-        MapComponent* a = field_10->FindComponent<MapComponent>();
+        MapComponent* a = _entity->FindComponent<MapComponent>();
         if (a != nullptr) {
             int mapDim = GameUpdateLoop::_singleton->m_game->size;
-            field_28 =
+            _cell =
                 (((int)a->tileY1 >> 1) +
                   (int)a->tileY0) * mapDim +
                 ((int)a->tileX1 >> 1) +
                  (int)a->tileX0;
         }
         // 0x140003050 = the WorkComponent finder
-        field_18 = field_10->FindComponent<WorkComponent>();
+        _workComponent = _entity->FindComponent<WorkComponent>();
     }
 }
 // Convenience for PastureComponent Slot14 (pasturecomponent_states.cpp, block MI-B):

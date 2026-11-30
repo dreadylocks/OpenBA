@@ -50,7 +50,7 @@
 #include "system/MemoryAllocator.h"
 using AttendanceDispatch = ::ControllerLive::Dispatcher<AttendanceCtrlTag>;
 
-// AttendanceComponent_ProcessQueue (attendancecomponent.cpp, declared in exe_bodies.h)
+// AttendanceComponent::ProcessQueue (attendancecomponent.cpp, declared in AttendanceComponent.h)
 // — state 3's enter drains the waiting queue.
 
 // ── Engine helpers, called directly ───────────────────────────────────────────────
@@ -74,7 +74,7 @@ using AttendanceDispatch = ::ControllerLive::Dispatcher<AttendanceCtrlTag>;
 // The town attendance registry: gameWorld+0xf0 is the town object, +0x60 its array
 // base and +0x68 the element count. Both state 2's enter (append) and the component's
 // vtable slot 7 (erase) operate on it, and AllFull below walks it.
-// (CitizenBehavior::attendanceComponents / attendanceComponentCount.)
+// (CitizenBehavior::attendanceComponents.)
 static CitizenBehavior* AC_TownObject() {
     if (GameUpdateLoop::_singleton == nullptr) return nullptr;
     return GameUpdateLoop::_singleton->m_citizenList;
@@ -111,7 +111,7 @@ char AttendanceComponent::AllFull() {
         Description* d = entry->_description;
         AttendanceDescription* desc = ::Object::IsDerivedFromNullSafe(d, AttendanceDescription::TypeId())
                                           ? static_cast<AttendanceDescription*>(d) : nullptr;
-        const int capacity = desc->_i20;
+        const int capacity = desc->_maxCitizens;
         if (entry->queue._size < capacity)
             return 0;
     }
@@ -128,8 +128,7 @@ char AttendanceComponent::State2Frame() {
     const char full = AllFull();
     // ⚠ Retail reads `*(longlong**)self` where `self` is the finder's RETURN value —
     // and the finder RETURNS ITS OUT-PARAM ADDRESS, so retail's deref is simply
-    // "load the found component". Handing 12c3f0 the component's VTABLE faulted
-    // (see reference_outparam_finder_recycled_ibp).
+    // "load the found component". Handing 12c3f0 the component's VTABLE faulted.
     mesh->SetFlag(2, full);   // 0x14012c3f0 (CitizenComp_FUN_14012c3f0's member)
     return 0;
 }
@@ -223,14 +222,14 @@ extern "C" void AttendanceCtrl_PopulateTable() {
     if (t.count != 0) return;   // idempotent, like the retail Setup guard
 
     // sub_28b0(2, LocationWork_Ctor, .., .., sub_3c30) — enter + per-frame, no update.
-    TableRegisterState(t, 2, &Attendance_State2Enter,
+    TableRegisterState(t, BuildingState::Built, &Attendance_State2Enter,
                        nullptr, &Attendance_State2Frame, nullptr);
-    TableAddTransition(t, 3, nullptr);          // sub_29d0(3)
+    TableAddTransition(t, BuildingState::Demolish, nullptr);      // sub_29d0(3)
 
     // sub_28b0(3, helper_3bd0, .., .., 0) — enter only.
-    TableRegisterState(t, 3, &Attendance_State3Enter,
+    TableRegisterState(t, BuildingState::Demolish, &Attendance_State3Enter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);          // sub_29d0(6)
-    TableAddTransition(t, 4, nullptr);          // sub_29d0(4)
-    TableAddTransition(t, 5, nullptr);          // sub_29d0(5)
+    TableAddTransition(t, BuildingState::Collapse, nullptr);      // sub_29d0(6)
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);      // sub_29d0(4)
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);   // sub_29d0(5)
 }

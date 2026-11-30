@@ -5,14 +5,14 @@
 // Runs every game tick per citizen. Logic:
 //   1. Decrement 16 cooldown timers at +0x40..+0xBF, clamp to 0
 //   2. Increment general accumulators at +0xC0 and +0xC8
-//   3. Find home storage, query resource count — if empty, reset +0xC8
-//   4. Check hunger: citizen health +0x44 vs config threshold +0xCC
-//      - If hungry and not in transition states: try to release workplace,
-//        then transition to hunger state
-//   5. Check thirst: citizen health +0x48 vs config threshold +0xEC
+//   3. Find the citizen's own StorageComponent, query its count — if empty, reset +0xC8
+//   4. Check hunger: citizen hunger +0x44 vs description threshold +0xCC
+//      - If hungry and not in transition states: eat at home when the home has
+//        food, then transition to hunger state
+//   5. Check coldness: citizen coldness +0x48 vs description threshold +0xEC
 //      - Similar logic to hunger
-//   6. If neither hungry nor thirsty: check if citizen can find housing
-//   7. Check education eligibility and age transitions
+//   6. If neither hungry nor cold: check if citizen can find housing
+//   7. When no action is running: check education eligibility and age transitions
 //
 // Vtable at 0x140162470.
 // Original: 0x14010f3e0
@@ -25,6 +25,10 @@
 // EXT SEAM (NOT RETAIL, docs/extensions/handins/RESTRICTEDFOODS.md): ext.restricted_foods
 // (class C), Ext::RestrictedFoods::g_on, Ext::RestrictedFoods::IsBlocked
 #include "ext/restricted_foods/restricted_foods.h"
+#include "ext/registry.h"                        // EXT SEAM (NOT RETAIL): Ext::Fix().stranded_wade
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/CITIZENSKINS.md): SlotFor
+#include "ext/citizen_skins/citizen_skins.h"
+#include "ext/stranded_wade/stranded_wade.h"     // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §19)
 #include "Component/CitizenComponent.h"   // ENDGAME B.3.8 CIT (TypeId)
 #include "Component/CitizenDescription.h" // B.4 W1 COMP-b: description fields by name
 #include "Component/CharacterComponent.h"
@@ -42,7 +46,7 @@
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "Component/exe_bodies.h"
 #include "Work/exe_bodies.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // B3R: System::MemoryAllocator
 #include "Entity/ComponentEntity.h"   // ComponentEntity::FindComponent<T>
 #include "Component/ModelComponent.h"    // ModelComponent::meshInstance (the age-mesh colour)
 #include "Component/ComponentDescription.h"   // StorageComponent::Item::_resource sub-descriptions
@@ -65,11 +69,11 @@ extern "C" bool StartTown_ForcePushForesterWork(CitizenComponent* citizen);
 extern "C" bool StartTown_ForcePushConstructionWork(CitizenComponent* citizen);
 
 // ============================================================
-// Exe helpers, called by name (Component/Work exe_bodies.h):
-//   StorageComponent_QueryCount 0x14012cf10, Entity_FindComponent_Storage 0x140008090,
-//   Storage_GetResourceCount 0x14012a9d0, CitizenComponent_ReleaseWorkplace 0x1401152e0,
-//   CitizenComponent_CanFindHousing 0x140115be0, CitizenAIComponent_TransitionState
-//   0x14010db90, _CheckEducation 0x14010f7a0, _CheckAge 0x14010f890.
+// Exe helpers, called as members:
+//   StorageComponent::QueryCount 0x14012cf10, FindComponent<StorageComponent> 0x140006270,
+//   ResidenceComponent::GetFoodCount 0x14012a9d0, CitizenComponent::EatFrom 0x1401152e0,
+//   CitizenComponent::CanFindHousing 0x140115be0, CitizenAIComponent::TransitionState
+//   0x14010db90, CheckEducation 0x14010f7a0, CheckAge 0x14010f890.
 // ============================================================
 
 // Shared type-id cells (defined below with the callee reimpls).
@@ -79,7 +83,7 @@ static void EnsureCallees();
 // CitizenAIComponent::Update (vtable slot [9], 0x14010f3e0) -- the body
 // ============================================================
 // Main citizen AI tick. RDX = pointer to the elapsed System::Time (int64 ticks).
-// timers[14] / timers[15] (+0xB0 / +0xB8) are the cooldowns of states 0xe / 0xf.
+// timers[14] / timers[15] (+0xB0 / +0xB8) are the cooldowns of EatUrgent / WarmUrgent (0xe / 0xf).
 void CitizenAIComponent::Decide(const System::Time* time) {
     int64_t dt = time->_ticks;
 
@@ -93,39 +97,40 @@ void CitizenAIComponent::Decide(const System::Time* time) {
 
     // --- Phase 2: the two accumulators ---
     leisureTimer._ticks += dt;
-    dataC8._ticks += dt;
+    carryingTimer._ticks += dt;
 
     // --- Phase 3: the citizen's own StorageComponent (what it carries) ---
     // 0x14010f447-0x14010f4bc: FindComponent<StorageComponent> (cell 0x1401c7e78) on
     // the citizen's entity, then QueryCount 0x14012cf10 on the result, unguarded.
     StorageComponent* storageComp = citizen->_entity->FindComponent<StorageComponent>();
     if (storageComp->QueryCount() == 0) {
-        dataC8._ticks = 0;
+        carryingTimer._ticks = 0;
     }
 
     // --- Phase 4: the seeking flags ---
     uint8_t hungerFlag = seekingFood;
     uint8_t thirstFlag = seekingWarmth;
-    int aiState = state;
+    CitizenAIState aiState = state;
 
     bool isInNeedState = false;
-    if ((hungerFlag != 0 && aiState == 0x0E) || (thirstFlag != 0 && aiState == 0x0F)) {
+    if ((hungerFlag != 0 && aiState == CitizenAIState::EatUrgent) ||
+        (thirstFlag != 0 && aiState == CitizenAIState::WarmUrgent)) {
         isInNeedState = true;
     }
 
     // --- Phase 5: hunger ---
     CitizenComponent* citizenData = citizen.Get();
     float health = citizenData->hunger;
-    float* pHungerThresh = &citizenData->description->_fcc;
+    float* pHungerThresh = &citizenData->description->starvingLevel;
 
     if (health <= *pHungerThresh || health == *pHungerThresh || isInNeedState ||
-        ((uint32_t)(aiState - 0x0E) < 2) ||
-        timers[14]._ticks > 0) {
+        ((uint32_t)(static_cast<int32_t>(aiState) - static_cast<int32_t>(CitizenAIState::EatUrgent)) < 2) ||
+        timers[static_cast<int32_t>(CitizenAIState::EatUrgent)]._ticks > 0) {
         // Not hungry enough to transition, or in special state
         if (hungerFlag != 0) {
             citizenData = citizen.Get();
             health = citizenData->hunger;
-            pHungerThresh = &citizenData->description->_fcc;
+            pHungerThresh = &citizenData->description->starvingLevel;
 
             if (health < *pHungerThresh || health == *pHungerThresh) {
                 seekingFood = 0;
@@ -145,33 +150,33 @@ void CitizenAIComponent::Decide(const System::Time* time) {
         // Re-check hunger after eating
         citizenData = citizen.Get();
         health = citizenData->hunger;
-        pHungerThresh = &citizenData->description->_fcc;
+        pHungerThresh = &citizenData->description->starvingLevel;
 
         if (*pHungerThresh <= health && health != *pHungerThresh) {
             TransitionState(1);
-            seekingFood = (state == 0x0E) ? 1 : 0;
+            seekingFood = (state == CitizenAIState::EatUrgent) ? 1 : 0;
         }
     }
 
     // --- Phase 6: coldness ---
     citizenData = citizen.Get();
     float hydration = citizenData->coldness;
-    float* pThirstThresh = &citizenData->description->_fec;
+    float* pThirstThresh = &citizenData->description->freezingLevel;
 
     // Re-read flags (may have been modified above)
     thirstFlag = seekingWarmth;
     aiState = state;
-    isInNeedState = ((seekingFood != 0 && aiState == 0x0E) ||
-                     (thirstFlag != 0 && aiState == 0x0F));
+    isInNeedState = ((seekingFood != 0 && aiState == CitizenAIState::EatUrgent) ||
+                     (thirstFlag != 0 && aiState == CitizenAIState::WarmUrgent));
 
     if (hydration <= *pThirstThresh || hydration == *pThirstThresh || isInNeedState ||
-        ((uint32_t)(aiState - 0x0E) < 2) ||
-        timers[15]._ticks > 0) {
+        ((uint32_t)(static_cast<int32_t>(aiState) - static_cast<int32_t>(CitizenAIState::EatUrgent)) < 2) ||
+        timers[static_cast<int32_t>(CitizenAIState::WarmUrgent)]._ticks > 0) {
         // Not cold enough or in special state
         if (thirstFlag != 0) {
             citizenData = citizen.Get();
             hydration = citizenData->coldness;
-            pThirstThresh = &citizenData->description->_fec;
+            pThirstThresh = &citizenData->description->freezingLevel;
 
             if (hydration < *pThirstThresh || hydration == *pThirstThresh) {
                 seekingWarmth = 0;
@@ -180,13 +185,13 @@ void CitizenAIComponent::Decide(const System::Time* time) {
     } else {
         // Cold: transition to the warming state
         TransitionState(1);
-        seekingWarmth = (state == 0x0F) ? 1 : 0;
+        seekingWarmth = (state == CitizenAIState::WarmUrgent) ? 1 : 0;
     }
 
     // --- Phase 7: housing check ---
     if (seekingFood == 0 && seekingWarmth == 0) {
         char canFindHouse = citizen->CanFindHousing();
-        if (canFindHouse != 0 && state != 2) {
+        if (canFindHouse != 0 && state != CitizenAIState::FindHousing) {
             TransitionState(1);
         }
     }
@@ -204,9 +209,8 @@ void CitizenAIComponent::Decide(const System::Time* time) {
 
 // ============================================================
 // Callee reimpls (Component reg wave, batch "people")
-// These are the exe helper bodies the call sites above resolve+call.
-// Ported faithfully from Ghidra; sub-deps resolved via guarded ResolveAddr
-// (same pattern as the rest of code/Game). Registered in reg_component_people.cpp.
+// These are the exe helper bodies the call sites above call by name,
+// ported faithfully from Ghidra.
 // ============================================================
 
 // Shared type-ID globals used by the storage scans / finders.
@@ -219,19 +223,14 @@ static uint32_t s_tidRawMaterial_local = 0;
 // Storage_GetResourceCount (0x14012a9d0) calls THIS, not the misnamed
 // 0x140008090 residence finder (disasm 0x14012a9ef: CALL 0x140006270).
 
-// CheckAge sub-deps (CitizenComponent setup helpers).
-
-// TransitionState sub-deps.
-
 
 static bool s_calleeResolved = false;
 static void EnsureCallees() {
     if (s_calleeResolved) return;
-    // ENDGAME B.3.9 (B39_RULES.md D5): 0x1401c7cf0 / 0x1401c7cb8 are registered
+    // ENDGAME B.3.9 (B39_RULES.md D5): 0x1401c7cf0 / 0x1401c7cb8 are the
     // type-id cells (INVENTORY_C Table 1: ResidenceComponent, RawMaterialDescription),
-    // read BY CELL as the class's static TypeId() instead of the raw exe address (the
-    // Residence value is unconditionally overwritten again below by ::Update's
-    // per-tick repoint; caching class statics into namespace-scope storage keeps
+    // read BY CELL as the class's static TypeId() instead of the raw exe address
+    // (caching class statics into namespace-scope storage keeps
     // B6-5's no-lazy-first-use-cache rule).
     s_tidResidence_local = ResidenceComponent::TypeId();
     s_tidRawMaterial_local = RawMaterialDescription::TypeId();
@@ -250,12 +249,8 @@ static void EnsureCallees() {
 // resolved local copy, exactly like the original. Closure: only CheckPtr (engine).
 // Faithful ports; the only difference vs the exe is the scale constant address.
 // ============================================================
-// Byte-faithful scale constants (DAT_14017214c/12c/118). HARDCODED literals, not
-// read via ResolveAddr(Module::Exe, .rdata) — that returns NULL in standalone, so
-// the previous `s_pXScale ? *s_pXScale : 1.0f` fallback collapsed EVERY age-state
-// to 1.0, meaning children (SetupElder) never shrank and the per-frame OnUpdate2
-// age→scale switch silently overwrote any external scale with 1.0. The C++
-// literals compile to the exact bit patterns: 1.0f=0x3f800000, 0.83f=0x3f547ae1,
+// Byte-faithful scale constants (DAT_14017214c/12c/118) as C++ literals; they
+// compile to the exact bit patterns: 1.0f=0x3f800000, 0.83f=0x3f547ae1,
 // 0.66f=0x3f28f5c3.
 static constexpr float kScaleYoung = 1.0f;   // grown / adult full-size
 static constexpr float kScaleAdult = 0.83f;  // intermediate life-state
@@ -265,12 +260,15 @@ static constexpr float kScaleElder = 0.66f;  // child / small render
 // scale constant, then CharacterComponent (+0x278) -> its ModelComponent (+0x68) ->
 // the MeshInstance colour (+0x134..+0x140), every pointer read unguarded.
 static void CitizenComp_SetupAgeMesh(CitizenComponent* citizen, float scale) {
-    const int idx = citizen->field_0x34;
+    const int idx = citizen->appearanceVariant;
     ModelComponent* model = citizen->character.Get()->modelComponent.Get();
     model->meshInstance._color[0] = scale;
     model->meshInstance._color[1] = scale;
     model->meshInstance._color[2] = scale;
-    model->meshInstance._color[3] = (float)idx;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CITIZENSKINS.md): ext.citizen_skins adds the citizen's
+    // strip (the set that scores highest for its name) to the variant while its joined texture is installed;
+    // otherwise exactly idx.
+    model->meshInstance._color[3] = (float)Ext::CitizenSkins::SlotFor(citizen->name._data, idx);
 }
 
 void CitizenComponent::SetupYoung() {
@@ -339,12 +337,16 @@ int ResidenceComponent::GetFoodCount() const {
 // candidate list and enters the first state whose handler started an action.
 void CitizenAIComponent::TransitionState(char param) {
     EnsureCallees();
-    int queued = queuedState;
+    // EXT SEAM (NOT RETAIL, docs/retail_bugs.md §19): fix.stranded_wade. A citizen cut off from his
+    // home's zone (homeless: the town hall's) whose walk there was refused on the zone mismatch wades
+    // home (or to the town hall) instead of asking for the refused walk again (src/ext/stranded_wade/).
+    if (Ext::Fix().stranded_wade && Ext::StrandedWade::Rescue(this)) return;
+    CitizenAIState queued = queuedState;
     char ok = 0;
-    if (queued >= 0) {
+    if (static_cast<int32_t>(queued) >= 0) {
         ok = ValidateAndEnterState(queued);
     }
-    if (queued < 0 || ok == '\0') {
+    if (static_cast<int32_t>(queued) < 0 || ok == '\0') {
         int idx = 0;
         StateCandidateList list = {nullptr, 0, 0};  // {ptr, count, capacity}
         BuildCandidateStateList(&list, param);
@@ -353,9 +355,9 @@ void CitizenAIComponent::TransitionState(char param) {
         StateCandidate* p = arr;
         if (0 < n) {
             do {
-                ValidateAndEnterState(p->id);
+                ValidateAndEnterState(static_cast<CitizenAIState>(p->id));
                 if (0 < citizen->character->actionStack.current + 1) {
-                    state = arr[idx].id;
+                    state = static_cast<CitizenAIState>(arr[idx].id);
                     break;
                 }
                 idx++;
@@ -365,13 +367,13 @@ void CitizenAIComponent::TransitionState(char param) {
         System::MemoryAllocator::MemFree(arr);
     } else {
         state = queuedState;
-        queuedState = -1;
+        queuedState = CitizenAIState::None;
     }
 }
 
 // CitizenAIComponent::CheckEducation (0x14010f7a0):
-// raises the citizen's StorageComponent capacity to its profession's value if what it
-// carries is below it. Retail: FindComponent<StorageComponent> 0x140006270 at 0x14010f7e1 and
+// sets the citizen's StorageComponent capacity to its profession's value when they differ and
+// it carries less than that. Retail: FindComponent<StorageComponent> 0x140006270 at 0x14010f7e1 and
 // 0x14010f830; profession +0x1f0 -> +0x50 read at 0x14010f7f2 / 0x14010f7f9; capacity +0x38
 // compared at 0x14010f80c and stored at 0x14010f85e; QueryCount 0x14012cf10 at 0x14010f845.
 // No null test anywhere (profession and storage are dereferenced unguarded).
@@ -432,14 +434,15 @@ static std::atomic<int> s_caiForceWorkLog{0};   // the [ForceWork] trace cap (ha
 // +0x28 = 0xc (state, 0x14010fba0) and +0x2c = -1 (queued state, 0x14010fba7)
 // are the ctor's own stores.
 CitizenAIComponent::CitizenAIComponent()
-    : state(0xc), queuedState(-1), seekingFood(false), seekingWarmth(false), _pad32{},
-      citizen(nullptr), timers{}, leisureTimer{0}, dataC8{0} {
+    : state(CitizenAIState::Leisure), queuedState(CitizenAIState::None), seekingFood(false),
+      seekingWarmth(false), _pad32{},
+      citizen(nullptr), timers{}, leisureTimer{0}, carryingTimer{0} {
     OrFlagsInCtor(0x89);
 }
 
 // [4] Startup 0x14010f920: +0x38 = FindComponent<CitizenComponent> (0x140009790,
 // cell 0x1401c7158) on the owner, read unguarded. The ctor 0x14010fb70 holds every
-// other initial value (state 0xc, queuedState -1, the two seeking flags 0).
+// other initial value (state 0xc Leisure, queuedState -1 None, the two seeking flags 0).
 void CitizenAIComponent::Startup() {
     citizen = _entity->FindComponent<CitizenComponent>();
 }
@@ -461,7 +464,7 @@ void CitizenAIComponent::OnAdded() {
 // flag (BANISHED_FORCE_WORK, BANISHED_FORCE_FORESTERWORK, BANISHED_FORCE_CONSTRUCT;
 // options.h); with the flags off (the default) Update is retail's.
 void CitizenAIComponent::Update(const System::Time* time) {
-    // FORCE-WORK HARNESS (Opt().forceWork): point ONE unhoused citizen's home
+    // FORCE-WORK HARNESS (Opt().forceWork): point every unhoused citizen's home
     // (+0x238) at the first start-town structure, so State_Work has a target.
     const char* e = Opt().forceWork;
     if (e && e[0] && e[0] != '0' && g_pForceWorkBuilding && citizen->home == nullptr) {
@@ -497,7 +500,7 @@ void CitizenAIComponent::OnMessage(int /*message*/, void* /*data*/, uint32_t /*a
     citizen->Update(&time);
 
     ComponentEntity* entity = citizen->_entity.Get();
-    if (((entity->_entityFlags >> 10) & 1) == 0) {
+    if ((entity->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
         RtSystem_Time_Ctor(&time, 0.0f);
         Update(&time);   // slot 9, this component's own Update
     }

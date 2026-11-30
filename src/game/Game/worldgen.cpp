@@ -1,38 +1,33 @@
 // src/game/Game/worldgen.cpp
 // ============================================================================
-// M5 5b — in-game procedural TERRAIN BUILD (first-light slice).
+// M5 5b — in-game procedural TERRAIN BUILD.
 // ============================================================================
 //
 // Implements the new-game worldgen chain reached from GameUpdateLoop::Load
-// step 31 (project_newgame_path_roadmap):
+// step 31:
 //
 //   FUN_1400b0230  (TerrainBuild_Dispatcher)            -> WorldGen_BuildTerrain
-//     -> TradeWork_impl_c4b0 (orchestrator)             -> wg_TradeCore_c4b0
+//     -> TradeWork_impl_c4b0 (orchestrator)             -> WorldGeometry::BuildFromHeightfield
 //        -> ConsumeProduceComponent_impl_f390 (pipeline) -> wg_HeightmapPipeline_f390
 //           -> ConsumeProduceComponent_impl_e5d0         -> wg_BaseHeightmap_e5d0
 //        -> [reuse] sub_c890 / sub_c780 / sub_c1e0 / sub_f0a0   (already reimpl'd)
-//        -> FUN_1400cf440 (blend texture)                -> wg_BlendTexture_cf440_stub
+//        -> FUN_1400cf440 (blend texture)                -> wg_BlendTexture_cf440
 //     -> FUN_1400175d0 (FreePatchListVector)            -> wg_FreePatchList
 //
-// FIRST-LIGHT SCOPE (this slice):
+// SCOPE:
 //   * e5d0 base perlin heightmap (radial-falloff valley: low buildable center,
 //     mountainous edges — authentic Banished terrain)
+//   * feature stages cd090/cd150/ccf60/cd460/e910/cc080/ec50 (coastline, rivers,
+//     mountain ranges, erosion) + c350 smoothing (worldgen_f390_*.cpp)
 //   * quantize float heightmap -> int16 (WorldGeom+0xd8)
-//   * stubbed cf440 blend texture (flat splat buffer; real cf440 = next layer)
+//   * cf440 blend texture (rock/grass/AO splat; the flat stub is its fallback)
 //   * reuse the already-reimplemented base mesh (sub_c1e0 -> VB+0x100/IB+0x120)
 //     + height-texture upload (sub_c780 -> +0x148)
-//   * SKIP the detail mesh (b260): the Geometry draw path (geometry_draw.cpp
-//     GeomDraw_CollectDraw) gates every detail draw on wg+0x1c8/+0x1d8/+0x1f8/
-//     +0x208 counts, which stay 0 when b260 doesn't run -> no detail draw items
-//     -> +0x160/+0x180 never touched. Safe.
+//   * b260 water mesh (WorldGeometry::BuildWaterMesh -> VB+0x160/IB+0x180)
 //
-// DEFERRED (later slices; see docs/history/notes/WORLDGEN_TERRAIN_BLUEPRINT.md):
-//   * feature stages cd090/cd150/ccf60/cd460/e910/cc080/ec50 (coastline, rivers,
-//     mountain ranges, erosion) + c350 smoothing
-//   * real cf440 (rock/grass/AO splat) — surface texturing only, geometry same
-//   * b260 detail/cliff mesh
+// Not in this file (see docs/history/notes/WORLDGEN_TERRAIN_BLUEPRINT.md):
 //   * CreateNaturalResource (trees/stone — spawns worker threads)
-//   * FUN_1400a3300 start-town + initial-citizen spawn (needs full ECS)
+//   * FUN_1400a3300 start-town + initial-citizen spawn
 //
 // All field offsets verified against Ghidra disassembly via the worldgen recon
 // workflow (docs/history/notes/WORLDGEN_TERRAIN_BLUEPRINT.md, 2026-05-30).
@@ -61,12 +56,14 @@
 #include "system/Value.h"      // ENDGAME B.3.4b System caller batch (Random/Time/Color)
 #include "Game/worldgen_cells.h"   // [WGPAR] the row-parallel cell loops of e5d0 / cf440
 #include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
+#include "ext/registry.h"                      // EXT SEAM: Ext::Ext().river_channel
+#include "ext/river_channel/river_channel.h"   // EXT SEAM: Ext::RiverChannel::Apply
+#include "ext/custom_maps/world_seam.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md)
 #include "ext/neighbour/neighbour.h"   // EXT SEAM: Neighbour::NoteWorldHash (NOT RETAIL)
-#include "ext/neighbour/world_maths.h" // EXT SEAM: Neighbour::PortableWorldMaths (NOT RETAIL)
 #include "ext/neighbour/continents_world.h" // EXT SEAM: a Continents room's map (NOT RETAIL)
 
 // ============================================================
-// Reused helpers from sibling reimpl TUs (already registered/defined)
+// Reused helpers from sibling reimpl TUs (already defined)
 // ============================================================
 // The array resizes are Array<T>::SetSize through RawArraySetSize (Action/PathSearch.h, B8 RT2):
 // 0x14001c890 (int16 heightmap @wg+0xd8), 0x140023a00 (float heightmap @hf+0x08), 0x14001f0a0
@@ -175,12 +172,11 @@ static void wg_BaseHeightmap_e5d0(TerrainHeightfield* hf) {
     RtUtility_PerlinNoise_Ctor(&pn2, kQuarter, kOctaves, s4, s3);       // persist 0.25
 
     // [WGPAR] the per-cell loop: Game/worldgen_cells.cpp (row-parallel, exact).
-    // EXT SEAM (NOT RETAIL): a lobby room's shared map takes the ported MSVC powf (Neighbour::PortableWorldMaths).
-    WgCells_BaseHeightmap(heightmap, dim, &pn1, &pn2, Neighbour::PortableWorldMaths());
+    WgCells_BaseHeightmap(heightmap, dim, &pn1, &pn2);
 }
 
 // ============================================================
-// f390 — heightmap pipeline. First-light = e5d0 only.
+// f390 — heightmap pipeline: e5d0, then the feature stages (kFullPipeline).
 // Verified order (blueprint §0): hf[0]=sizeRow[0]*2; e5d0; [feature stages...]
 // ============================================================
 
@@ -202,6 +198,12 @@ static void wg_HeightmapPipeline_f390(TerrainHeightfield* hf) {
     hf->gridSize = (sizeRow ? sizeRow->mapSize : 0) * 2;   // gridSize = mapDim*2
 
     wg_PublishLoadProgress(1);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a picked map file supplies the finished
+    // height map and water paths; the generator's stages are skipped.
+    if (Ext::CustomMaps::ApplyToHeightfield(hf)) {
+        wg_PublishLoadProgress(5);
+        return;
+    }
     LoadTime::Stamp("wg.base");   // NOT RETAIL: print-only (f390: base heightmap)
     wg_BaseHeightmap_e5d0(hf);
 
@@ -234,14 +236,19 @@ static void wg_HeightmapPipeline_f390(TerrainHeightfield* hf) {
         LoadTime::Stamp("wg.smooth2");   // NOT RETAIL: print-only
         wg_f390_smooth(hf);      // c350 (second pass)
         Neighbour::Continents::ShapeCoasts(hf);   // EXT SEAM (NOT RETAIL): its sea and its beaches
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/RIVERCHANNEL.md): a least channel along thin rivers
+        if (Ext::Ext().river_channel) {
+            LoadTime::Stamp("wg.river_channel");   // NOT RETAIL: print-only
+            Ext::RiverChannel::Apply(hf);
+        }
     }
 }
 
 // ============================================================
 // cf440 STUB — blend/splat texture. Returns a flat RGBA (dim*dim*4) buffer so
 // WorldGeom+0x140 is non-null (sub_c780 uploads it to the +0x148 texture, which
-// the base-mesh draw binds). Real cf440 (rock/grass/AO splat) is the next layer;
-// it changes only surface texturing, not geometry.
+// the base-mesh draw binds). wg_BlendTexture_cf440 below returns it when its inputs
+// are missing or an allocation fails; it changes only surface texturing, not geometry.
 // ============================================================
 // The splat buffer is WorldGeometry::_heightBytes: 4 bytes per cell, R rock /
 // G grass / B AO / A.
@@ -251,7 +258,7 @@ static uint8_t* wg_BlendTexture_cf440_stub(const TerrainHeightfield* hf) {
     uint64_t n = (uint64_t)dim * (uint64_t)dim;
     uint8_t* buf = static_cast<uint8_t*>(System::MemoryAllocator::MemAlloc(n * 4, 4));
     if (buf) {
-        // Neutral mid splat weights (R rock / G grass / B AO, A=0xff). With null
+        // Neutral mid splat weights (0x80 in every byte: R rock / G grass / B AO / A). With null
         // materials the shader falls back to a flat surface — visible terrain.
         for (uint64_t i = 0; i < n * 4; ++i) buf[i] = 0x80;
     }
@@ -268,7 +275,8 @@ static uint8_t* wg_BlendTexture_cf440_stub(const TerrainHeightfield* hf) {
 //   G (byte1) = GRASS weight  — slope band on the cell normal.z: full (0xff) on
 //               slopes (nz ≤ 0.85), feathering to 0 toward flat (nz → 0.999),
 //               plus a height ramp where height > 7.0.
-//   B (byte2) = AMBIENT-OCCLUSION — 21×21 circular normal kernel: 1 − mean of
+//   B (byte2) = AMBIENT-OCCLUSION — r² ≤ 100 circular normal kernel over dx -10..10,
+//               dz -10..9 (the dz = +10 row is never visited): 1 − mean of
 //               max(dot(centerNormal, dirToNeighbour), 0), scaled by a 3×3
 //               smoothed normal.z.
 //   A (byte3) = 0 (matches the original — it never writes byte3).
@@ -342,8 +350,6 @@ static void wg_ResolveMaterial_fd10(NamedExternalRef* ref) {
 
 // ============================================================
 // FreePatchListVector (FUN_1400175d0) + scalar list teardown.
-// First-light lists are empty (no feature stages), so these are effectively
-// no-ops, but they stay faithful for when the feature stages come online.
 //
 // ENDGAME B.3.2 step 2: wg_FreePatchList is `Collection::Array<>::~Array` over
 // the `kSpec_WgPathVec` row that worldgen_f390_coastline.cpp defines for this
@@ -378,10 +384,10 @@ static void wg_FreeScalarList(Collection::Array<T>* list) {
 
 // ============================================================
 // c4b0 — TradeWork core orchestrator. Verified from TradeWork_impl_c4b0
-// @0x1400ac4b0 (blueprint §0). First-light skips b260 (detail mesh).
+// @0x1400ac4b0 (blueprint §0).
 // ============================================================
 void WorldGeometry::BuildFromHeightfield(TerrainHeightfield* hf) {
-    int N = _fieldD0;     // dim*2+1
+    int N = _heightRowStride;     // dim*2+1
 
     // 1. Resize the int16 heightmap to N*N (Array<int16>::SetSize, 0x14001c890).
     RawArraySetSize(_heights, N * N);
@@ -582,6 +588,18 @@ void WorldGeometry::BuildTerrain(TerrainGenerator* gen, int sizeIdx, uint32_t se
     // Size-table row for this map size: gen->sizeTable + sizeIdx*0x44.
     TerrainSizeRow* sizeTable = gen->sizeRows._data;
     TerrainSizeRow* sizeRow   = sizeTable ? &sizeTable[sizeIdx] : nullptr;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a picked map file brings its own size.
+    // The row's other fields (the generator's counts) are not used then, so a copy of the row with the map's
+    // size stands in for it.
+    TerrainSizeRow customRow;
+    if (sizeRow != nullptr) {
+        const unsigned mapDim = Ext::CustomMaps::BuildSize(static_cast<unsigned>(sizeRow->mapSize));
+        if (mapDim != static_cast<unsigned>(sizeRow->mapSize)) {
+            customRow = *sizeRow;
+            customRow.mapSize = static_cast<int>(mapDim);
+            sizeRow = &customRow;
+        }
+    }
     int dim = sizeRow ? sizeRow->mapSize : 0;
 
     fprintf(stderr, "[worldgen] BuildTerrain ENTER wg=%p gen=%p sizeIdx=%d seed=%u sizeTable=%p dim=%d\n",
@@ -598,10 +616,10 @@ void WorldGeometry::BuildTerrain(TerrainGenerator* gen, int sizeIdx, uint32_t se
 
     // WorldGeometry grid dims.
     _gridSize         = dim * 2;
-    _fieldC4          = dim;
+    _mapSize          = dim;
     _chunkSize        = 0x20;          // 32
-    _fieldD0          = dim * 2 + 1;
-    _fieldCC          = 0x20 + 1;      // 33
+    _heightRowStride          = dim * 2 + 1;
+    _chunkVertsPerSide          = 0x20 + 1;      // 33
     _chunkIndexStride = 33 * 33;       // 1089
 
     // Resolve the 3 ground materials (0x1400b02a6..0x1400b03af): each triple is COPIED
@@ -609,17 +627,17 @@ void WorldGeometry::BuildTerrain(TerrainGenerator* gen, int sizeIdx, uint32_t se
     // the copy, the copy's +0x10 is stored, the copy's String destroyed. The
     // TerrainGenerator's own triples are never updated.
     {
-        NamedExternalRef copy(gen->_field38);
+        NamedExternalRef copy(gen->terrainMaterial);
         wg_ResolveMaterial_fd10(&copy);
         _terrainMaterial = static_cast<Graphics::MaterialInstance*>(copy.resolved);   // +0xF8
     }
     {
-        NamedExternalRef copy(gen->_field50);
+        NamedExternalRef copy(gen->waterMaterialA);
         wg_ResolveMaterial_fd10(&copy);
         _waterMaterialA = static_cast<Graphics::MaterialInstance*>(copy.resolved);    // +0x150
     }
     {
-        NamedExternalRef copy(gen->_field68);
+        NamedExternalRef copy(gen->waterMaterialB);
         wg_ResolveMaterial_fd10(&copy);
         _waterMaterialB = static_cast<Graphics::MaterialInstance*>(copy.resolved);    // +0x158
     }
@@ -657,7 +675,7 @@ void WorldGeometry::BuildTerrain(TerrainGenerator* gen, int sizeIdx, uint32_t se
     System::MemoryAllocator::MemFree(hf);
 
     fprintf(stderr, "[worldgen] BuildTerrain EXIT — wg=%p dimX2=%d edge=%d hm16=%p mat1=%p blendTex=%p\n",
-            static_cast<void*>(this), _gridSize, _fieldD0,
+            static_cast<void*>(this), _gridSize, _heightRowStride,
             static_cast<void*>(_heights.data), static_cast<void*>(_terrainMaterial), _heightBytes);
     // Water diagnostics: the two water materials (+0x150/+0x158), the water vertex
     // buffer's size and the water draw-range counts (+0x1c8/+0x1d8).

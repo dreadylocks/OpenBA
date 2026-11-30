@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// src/render/dx11/better_trees/billboard_shadow_stage.h -- ext.billboard_shadow's D3D side: the
+// src/render/dx11/better_trees/billboard_shadow_stage.h -- ext.better_trees' billboard_shadow D3D side: the
 // rewritten billboard vertex shaders (docs/extensions/TREE_SHADOW.md §4.2, handins/TS-CORE.md)
 // ============================================================================
 // NOT RETAIL.
@@ -31,6 +31,11 @@ namespace BbsStage { class Stage; }
 
 // THE SEAM. Null = faithful.
 extern std::atomic<BbsStage::Stage*> g_extBillboardShadow;
+
+// NATURAL_GROWTH.md: the bound vertex shader is a natural-growth copy (it writes the per-tree
+// interpolant). Written by BindVertex, read by the foliage_aa stage's pixel binds; both run on the one
+// immediate context's binding thread.
+extern std::atomic<bool> g_ngVertexBound;
 
 namespace BbsStage {
 

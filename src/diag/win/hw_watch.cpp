@@ -1,9 +1,10 @@
 // src/diag/win/hw_watch.cpp — hardware data watchpoints on the MAIN (sim) thread.
 //
 // Diagnostic only. HwWatch_Arm(addr, len) programs one of the four x64 debug registers
-// (DR0..DR3, rotating) as a WRITE watchpoint on the main thread; the vectored handler in
-// main.cpp forwards EXCEPTION_SINGLE_STEP here, and HwWatch_OnSingleStep prints the
-// writer's RIP + stack to stderr and the crash log, then lets execution continue.
+// (DR0..DR3, rotating) as a WRITE watchpoint on the main thread; the vectored handler
+// FirstChanceFailFast (crash_handler_win.cpp) forwards EXCEPTION_SINGLE_STEP here, and
+// HwWatch_OnSingleStep prints the writer's RIP + stack to stderr and the crash log, then lets
+// execution continue.
 //
 // Why: a heap walker can only say a tag WAS clobbered; a data breakpoint on the exact
 // out-of-bounds slot names the instruction that did it. Used 2026-09-04 for the 800x10
@@ -29,9 +30,13 @@ bool g_csInit = false;
 
 struct ArmReq { int slot; uintptr_t addr; int len; };
 
+// The thread owns the request (HwWatch_Arm may have stopped waiting for it) and frees it.
 DWORD WINAPI ArmThread(LPVOID p) {
     ArmReq* r = reinterpret_cast<ArmReq*>(p);  // CAST-OK: win32
-    if (SuspendThread(g_mainThread) == (DWORD)-1) return 1;
+    if (SuspendThread(g_mainThread) == (DWORD)-1) {
+        delete r;
+        return 1;
+    }
     CONTEXT ctx; memset(&ctx, 0, sizeof(ctx));
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     if (GetThreadContext(g_mainThread, &ctx)) {
@@ -49,6 +54,7 @@ DWORD WINAPI ArmThread(LPVOID p) {
         SetThreadContext(g_mainThread, &ctx);
     }
     ResumeThread(g_mainThread);
+    delete r;
     return 0;
 }
 }  // namespace
@@ -71,9 +77,15 @@ extern "C" int HwWatch_Arm(void* addr, int len, const char* why) {
     g_slots[slot].len = len; g_slots[slot].hits = 0;
     ++g_armed;
     LeaveCriticalSection(&g_cs);
-    ArmReq req = { slot, reinterpret_cast<uintptr_t>(addr), len };  // CAST-OK: crash_walk
-    HANDLE th = CreateThread(nullptr, 0, &ArmThread, &req, 0, nullptr);
-    if (!th) return -1;
+    // On the heap, owned by the helper: the wait below gives up after 2 s (an INFINITE wait
+    // could deadlock on a teardown path holding the loader lock, which a starting thread
+    // needs), and a helper that starts later still reads the request.
+    ArmReq* req = new ArmReq{ slot, reinterpret_cast<uintptr_t>(addr), len };  // CAST-OK: crash_walk
+    HANDLE th = CreateThread(nullptr, 0, &ArmThread, req, 0, nullptr);
+    if (!th) {
+        delete req;
+        return -1;
+    }
     WaitForSingleObject(th, 2000);
     CloseHandle(th);
     std::fprintf(stderr, "[HWWATCH] armed DR%d on %p len=%d (%s)\n", slot, addr, len, why ? why : "");

@@ -2,14 +2,13 @@
 // See tool_harness.h. Env-gated in-game tool-injection harness for the Player
 // last-8 debugger pass.
 //
-// Phase 1 (current): construct a RemovalTool, wire its fields against the live
-// EntityUI + a small valid cell rectangle, call Startup, then exercise the
-// already-reimplemented CalcCost (and the not-yet-ported CalcPath). This proves
-// the harness drives a dormant tool path end-to-end so the debugger can
-// validate it. CalcPath (0x1401035e0) is a passthrough (null in standalone)
-// until ported — calling it now is a safe no-op that returns 0.
+// The default mode ("removal"): construct a RemovalTool, wire its fields against the live
+// EntityUI + a small valid cell rectangle, call Startup, then exercise CalcCost; CalcPath
+// (RemovalTool::CalcPath, 0x1401035e0) runs only when Startup set removalDesc (+0x38).
+// This proves the harness drives a dormant tool path end-to-end so the debugger can
+// validate it.
 //
-// All tool invocation is via raw vtable slots (no C++ decls / name mangling):
+// The tool slots are called as virtual members (Tool.h, dragtool.h, RemovalTool.h):
 //   Tool/DragTool vtable index = byte-offset / 8.
 //     +0x20 Startup  = idx 4
 //     +0x68 CalcPath = idx 13   (DragTool slot13)
@@ -18,6 +17,7 @@
 
 #include "tool_harness.h"
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include "math/Math.h"
 #include "ui/UserInterface.h"
 #include "object/Internal.h"
@@ -32,6 +32,8 @@
 #include <cstring>
 #include <cstdint>
 #include <new>
+#include <SDL3/SDL_events.h>   // BANISHED_FINGER_TAP pushes finger events (FingerTapTick)
+#include <SDL3/SDL_timer.h>
 #include "ui/DialogInstance.h"   // ENDGAME B.3.6 UI callers (K4)
 #include "ui/ComboElement.h"                  // ENDGAME B.3.6 UI callers (K4)
 #include "Component/MapComponent.h"
@@ -44,6 +46,10 @@
 #include "Component/CitizenComponent.h"   // the pick route's citizen list entries
 #include "Dialog/CitizenUI.h"             // the pick route's panel check
 #include "picking/Scene.h"                // Picking::Scene::Intersect / GetUserData
+#include "Dialog/SpriteCaptureUI.h"       // the spritecapture route (row 41)
+#include "ui/EditElement.h"
+#include "ui/ButtonElement.h"
+#include "io/FileSystem.h"
 #include "Component/TradeComponent.h"
 #include "Dialog/TradeUI.h"
 #include "Component/UIComponent.h"
@@ -111,10 +117,11 @@ extern "C" void ToolbarUtility_HarnessDriveController(const char* controllerName
 // Open the in-game "Map" menu dialog (buttonMap id 11 → MapParamsDialog).
 extern "C" void MapParamsDialog_HarnessOpen();
 
-// Phase 3: the SetEditMode reimpl the toolbar case-1 click drives (entityui.cpp).
-// Walks the tool-mode tree at entityUI+0x10 (built by PlayerToolManager::Startup 0x140101ee0),
-// resolves PlacementTool from the descriptor's CreatePlacedDescription, CreateObject's
-// it + Startup, installs it at entityUI+0x28. Declared in Dialog/exe_bodies.h.
+// Phase 3: PlayerToolManager::SelectTool (0x140102b60, toolbardialog.cpp), the body the
+// toolbar case-1 click drives. Walks the tool-mode tree at entityUI+0x10 (built by
+// PlayerToolManager::Startup 0x140101ee0), resolves PlacementTool from the descriptor's
+// CreatePlacedDescription, CreateObject's it + Startup, installs it at entityUI+0x28.
+// Declared in Game/PlayerToolManager.h.
 
 // GUI: entity-selection (EditTool) harness (Player/edittool_funcs.h, edittool.cpp):
 // EditTool_HarnessSelectNearby scans the region map near centre and drives the EditTool
@@ -165,7 +172,7 @@ void Init() {
         return;
     }
     s_enabled  = true;
-    s_toolName = env;   // currently only "removal" is wired
+    s_toolName = env;   // the mode name ToolHarness_Tick dispatches on
     fprintf(stderr, "[ToolHarness] ENABLED (BANISHED_TOOL_HARNESS=\"%s\") — will fire "
            "the tool sequence at frame %d\n", env, s_settleFrame);
 }
@@ -186,7 +193,7 @@ void FireRemovalTool(PlayerToolManager* entityUI) {
 
     // Wire fields: entityUI, dragging state, a cell rectangle around centre.
     rt->dialogPtr = entityUI;
-    rt->dragState   = 1;   // the one word store 1 is dragState=1, singleClick=0 (H7: two stores)
+    rt->dragState   = DragState::Dragging;   // retail's one word store 1 = Dragging + singleClick 0 (H7: two)
     rt->singleClick = 0;
     const int startCell = Cell(124, 124);
     const int endCell   = Cell(131, 131);                  // 8x8 selection
@@ -212,12 +219,11 @@ void FireRemovalTool(PlayerToolManager* entityUI) {
            "(expect width=8 height=8 valid=0 ret=0)\n",
            (unsigned long long)cc, outValid, outB, outA, outLen);
 
-    // CalcPath (+0x68): now the LIVE ported RemovalCalc_Slot13 (0x1401035e0). It
+    // CalcPath (+0x68): RemovalTool::CalcPath (0x1401035e0). It
     // dereferences removalDesc (self+0x38) throughout, so it is only safe to call with a
     // real RemovalDescription. This harness leaves the description entity null (Startup ->
     // removalDesc=null), so we SKIP the call here to avoid a null-deref fault. Drive
-    // CalcPath via the real toolbar Remove button instead (BANISHED_LIVE_TOOLBAR=1
-    // BANISHED_GAME_PRELOAD=1 BANISHED_LIVE_TOOLS=1), which supplies a live descriptor.
+    // CalcPath via the real toolbar Remove button instead, which supplies a live descriptor.
     void* removalDesc = rt->removalDesc;
     if (removalDesc) {
         fprintf(stderr, "[ToolHarness] calling CalcPath (retail slot 13, +0x68) = RemovalCalc_Slot13...\n");
@@ -237,7 +243,7 @@ void FireRemovalTool(PlayerToolManager* entityUI) {
 // cell so a real building entity materializes in the world — harness-driven, no
 // cursor/keypress. dialogPtr (+0x10) is supplied a zeroed controller by the create
 // driver (skips the existing-placement constraint).
-void FirePlacementTool() {
+void FirePlacementTool(int centerRowIn, int centerColIn) {
     // A simple placeable building the Easy start-town already spawns.
     //
     // BANISHED_PLACEMENT_TEMPLATE overrides it, exactly as it already does for
@@ -285,7 +291,8 @@ void FirePlacementTool() {
     }
 
     // Phase 2: place the building at map centre (same valley cell the RemovalTool
-    // harness targets). 256-wide grid; cell(124,124).
+    // harness targets), cell(124,124), or the caller's centre. The cell index uses the
+    // map's own width (Map::size); the grid is not 256 wide on every map.
     //
     // A WoodHouse is 3x3 and the valley centre is reliably clear enough for it, so the
     // original code placed at exactly one cell and reported the result. The food
@@ -295,14 +302,22 @@ void FirePlacementTool() {
     // burned by. Sweep an outward ring around the centre, stop at the first cell the
     // tool ACCEPTS, and say which cell won. A run that exhausts the ring is a real
     // failure; a run that succeeds at radius 9 is not.
+    const int width = GameUpdateLoop::_singleton->m_game->size;
     int centerRow = 124, centerCol = 124;
+    if (centerRowIn >= 0 && centerColIn >= 0) {
+        centerRow = centerRowIn;
+        centerCol = centerColIn;
+    }
     if (const char* pc = Opt().placementCell) {
-        int r = 0, c = 0;
-        if (std::sscanf(pc, "%d,%d", &r, &c) == 2) { centerRow = r; centerCol = c; }
+        int rc[2] = {0, 0};
+        if (ScanClampedInts(pc, rc, 2, -kHarnessIntLimit, kHarnessIntLimit) == 2) {
+            centerRow = rc[0];
+            centerCol = rc[1];
+        }
     }
     int maxR = 24;
     if (const char* mr = Opt().placementRadius) {
-        int v = std::atoi(mr); if (v > 0) maxR = v;
+        int v = HarnessAtoi(mr); if (v > 0) maxR = v;
     }
     int placed = 0, usedRow = -1, usedCol = -1, tried = 0;
     for (int r = 0; r <= maxR && !placed; ++r) {
@@ -311,9 +326,9 @@ void FirePlacementTool() {
                 // Ring only: skip the interior, which the earlier radii already covered.
                 if (r > 0 && dr > -r && dr < r && dc > -r && dc < r) continue;
                 const int row = centerRow + dr, col = centerCol + dc;
-                if (row < 1 || col < 1 || row > 254 || col > 254) continue;
+                if (row < 1 || col < 1 || row > width - 2 || col > width - 2) continue;
                 ++tried;
-                if (PlacementTool_HarnessPlaceAtCell(tool, Cell(row, col))) {
+                if (PlacementTool_HarnessPlaceAtCell(tool, row * width + col)) {
                     placed = 1; usedRow = row; usedCol = col;
                 }
             }
@@ -345,7 +360,7 @@ void FireActivatePlacement(PlayerToolManager* entityUI) {
     // BANISHED_PLACEMENT_TEMPLATE overrides the building this drives, so the harness can
     // reproduce a specific toolbar button. Needed for Template\FishermansDock.rsc: it is
     // the one placeable carrying a RadiusDescription, which arms PlacementTool's
-    // HighlightAdd path (see Player_HighlightAdd_55430).
+    // HighlightAdd path (see RadiusDescription::AddHighlight, 0x140055430).
     const char* kTemplate = "Template\\WoodHouse.rsc";
     if (const char* e = Opt().placementTemplate) {
         if (e[0]) kTemplate = e;
@@ -383,7 +398,7 @@ void FireActivatePlacement(PlayerToolManager* entityUI) {
 // drag needs a live OS cursor over the map (ScreenToCell), which the harness has none
 // of, so we set startCell/endCell directly and dispatch the two slots the drag would.
 //
-// CalcCost proves the road A* (RoadTool_sub_ce00) resolves a path and prices it;
+// CalcCost proves the road A* (Map::FindRoadPath, 0x14009ce00) resolves a path and prices it;
 // CalcPath is what actually commits the road. Env: BANISHED_TOOL_HARNESS=road.
 void FireRoadTool(PlayerToolManager* entityUI) {
     if (!entityUI) { fprintf(stderr, "[ToolHarness] ERROR: entityUI null\n"); return; }
@@ -448,8 +463,8 @@ void FireRoadTool(PlayerToolManager* entityUI) {
         if (row < 0 || col < 0 || row >= gridSize || col >= gridSize) return false;
         const MapCell& c = terrain[(uintptr_t)(gridSize * row + col)];
         if (c.blocker != nullptr) return false;                              // occupied
-        uint32_t flag = 1u << (c.terrainType & 0x1f);
-        return (flag & 0x5e0) == 0;                                          // legal terrain
+        uint32_t flag = Bits(PathBitOf(c.terrainType));
+        return (flag & Bits(PathBits::NoRoad)) == 0;                         // legal terrain
     };
 
     // BANISHED_ROAD_RUNS=<n> / BANISHED_ROAD_LEN=<tiles> — lay n spans instead of one.
@@ -497,9 +512,9 @@ void FireRoadTool(PlayerToolManager* entityUI) {
     }
 
     int wantRuns = 1;
-    if (const char* rr = Opt().roadRuns) { int v = std::atoi(rr); if (v > 0) wantRuns = v; }
+    if (const char* rr = Opt().roadRuns) { int v = HarnessAtoi(rr); if (v > 0) wantRuns = v; }
     int runLen = 5;
-    if (const char* rl = Opt().roadLen) { int v = std::atoi(rl); if (v > 0) runLen = v; }
+    if (const char* rl = Opt().roadLen) { int v = HarnessAtoi(rl); if (v > 0) runLen = v; }
     int laid = 0, tiles = 0;
     for (int run = 0; run < wantRuns; ++run) {
         const int kRun = runLen;
@@ -611,7 +626,7 @@ void FirePastureTool(PlayerToolManager* entityUI) {
            *reinterpret_cast<void**>(tool),   // the vtable word, logged only  // CAST-OK: crash_walk
            fenced->fencedDesc, fenced->areaDesc, fenced->fenceDesc);
 
-    // Scan outward from the valley centre for a clear 8x8 block (min size is 7).
+    // Scan outward from the town centre for a clear fencedSide-square block (default 8; min size is 7).
     GameUpdateLoop* gw = GameUpdateLoop::_singleton;
     Map* mapGrid = gw ? gw->m_game : nullptr;
     MapCell* terrain = mapGrid ? mapGrid->cells.GetData() : nullptr;
@@ -622,8 +637,8 @@ void FirePastureTool(PlayerToolManager* entityUI) {
         const MapCell& c = terrain[(uintptr_t)(gridSize * row + col)];
         if (c.blocker != nullptr) return false;                              // entity in cell
         if (c.footprintCount != 0) return false;                             // occupied flag
-        uint32_t flag = 1u << (c.terrainType & 0x1f);
-        return (flag & 0x5e0) == 0;                                          // buildable terrain
+        uint32_t flag = Bits(PathBitOf(c.terrainType));
+        return (flag & Bits(PathBits::NoRoad)) == 0;                         // buildable terrain
     };
 
     // BANISHED_PASTURE_OVER_NATURALS=1: pick a rect that CONTAINS trees/rocks
@@ -649,9 +664,9 @@ void FirePastureTool(PlayerToolManager* entityUI) {
     // this port reported NO GRAVE. One 8x8 fenced cemetery already yields graves;
     // Tombstone wants 400 of them, so the area has to be repeatable and bigger.
     int fencedRuns = 1;
-    if (const char* fr = Opt().fencedRuns) { int v = std::atoi(fr); if (v > 0) fencedRuns = v; }
+    if (const char* fr = Opt().fencedRuns) { int v = HarnessAtoi(fr); if (v > 0) fencedRuns = v; }
     int fencedSide = 8;
-    if (const char* fs = Opt().fencedSide) { int v = std::atoi(fs); if (v > 0) fencedSide = v; }
+    if (const char* fs = Opt().fencedSide) { int v = HarnessAtoi(fs); if (v > 0) fencedSide = v; }
     int fencedPlaced = 0;
     // Site the areas around the TOWN, not the map centre. Two things depend on it:
     // Cemetery_FindNearestWithSlot needs ValidateCell(0xe1f) region reachability from
@@ -768,11 +783,11 @@ void FirePreviewPlacement(PlayerToolManager* entityUI) {
     // Log the controller's +0x00 before/after so we can confirm the CreateBar opens.
     {
         PlayerToolManager* controller = tool->dialogPtr;   // = EntityUI (dialog controller)
-        // field_0x00, the dialog IBP, is logged as an integer (%llx).
-        uint64_t before = controller ? reinterpret_cast<uint64_t>(controller->field_0x00) : 0;   // +0x00  // CAST-OK: ptr_int
+        // toolDialog, the dialog IBP, is logged as an integer (%llx).
+        uint64_t before = controller ? reinterpret_cast<uint64_t>(controller->toolDialog) : 0;   // +0x00  // CAST-OK: ptr_int
         // EntityUI+0x28 is the active Tool; slot 6 (+0x30) is Tool::OnKey; param 1 -> open CreateBar.
         tool->OnKey(1);
-        uint64_t after = controller ? reinterpret_cast<uint64_t>(controller->field_0x00) : 0;   // +0x00  // CAST-OK: ptr_int
+        uint64_t after = controller ? reinterpret_cast<uint64_t>(controller->toolDialog) : 0;   // +0x00  // CAST-OK: ptr_int
         fprintf(stderr, "[ToolHarness] CreateBar open probe: controller(tool+0x10)=%p dialogIBP(+0x00) "
                "before=%llx after=%llx -> %s\n", controller,
                (unsigned long long)before, (unsigned long long)after,
@@ -794,7 +809,7 @@ void FirePreviewPlacement(PlayerToolManager* entityUI) {
         // The tool FireActivatePlacement installed is the PlacementTool.
         Graphics::MeshInstance* mesh = static_cast<PlacementTool*>(tool)->meshInstance;
         if (controller && mesh &&
-            controller->field_0x00 != nullptr /*dialog open*/) {
+            controller->toolDialog != nullptr /*dialog open*/) {
             const ::Box* box = &mesh->_localBounds;   // Geometry +0x34
             // Geometry::GetTransform(mesh) -> Transform by value (member; import slot
             // 0x140151460 ?GetTransform@Geometry@Graphics@@, 0x180015800).
@@ -808,7 +823,7 @@ void FirePreviewPlacement(PlayerToolManager* entityUI) {
         } else {
             fprintf(stderr, "[ToolHarness] operator_fc60 probe skipped (controller=%p mesh=%p "
                    "dialogOpen=%d)\n", controller, mesh,
-                   controller ? (controller->field_0x00 != nullptr) : 0);
+                   controller ? (controller->toolDialog != nullptr) : 0);
         }
     }
 }
@@ -816,13 +831,12 @@ void FirePreviewPlacement(PlayerToolManager* entityUI) {
 // GUI_PLAN Keystone F, Phase 4: exercise the Utility-dialog open path (toolbar
 // case 2). A utility toolbar item (statusbar/eventlog/map/profession/limit/help)
 // carries a Description ptr at item+0x58 (a resolved Template\Utility*.rsc);
-// Toolbar_Utility_Impl finds its UIDescription child, builds a DialogInstance with
+// PlayerToolManager::ToggleUtilityDialog finds its UIDescription child, builds a DialogInstance with
 // the ToolUI child vtable, and AddDialog's it. This fires that path with a resolved
 // template as the param — proving open + subsequent-frame render are crash-free
-// without a live cursor/click. Template overridable via BANISHED_UTILITY_TEMPLATE.
-void FireUtilityDialog() {
-    const char* tmplName = Opt().utilityTemplate;
-    if (!tmplName || tmplName[0] == '\0') tmplName = "Template\\UtilityMap.rsc";
+// without a live cursor/click. Template overridable via BANISHED_UTILITY_TEMPLATE, which may
+// name several, comma separated (FireUtilityDialog below opens each in turn).
+void FireUtilityDialogOne(const char* tmplName) {
     fprintf(stderr, "[ToolHarness] resolving utility template \"%s\"...\n", tmplName);
     ComponentDescription* desc = StartTown_ResolveTemplateByPath(tmplName);
     fprintf(stderr, "[ToolHarness] utility Description -> %p\n", desc);
@@ -923,8 +937,100 @@ void FireUtilityDialog() {
     }
 }
 
+// BANISHED_UTILITY_TEMPLATE: one template, or several comma separated (tools/device_sim.sh opens the
+// Professions, Town and Event Log panels together); unset = the map.
+void FireUtilityDialog() {
+    const char* list = Opt().utilityTemplate;
+    if (!list || list[0] == '\0') list = "Template\\UtilityMap.rsc";
+    const char* at = list;
+    while (*at != '\0') {
+        const char* end = std::strchr(at, ',');
+        const size_t len = end != nullptr ? static_cast<size_t>(end - at) : std::strlen(at);
+        char name[256];
+        if (len > 0 && len < sizeof(name)) {
+            std::memcpy(name, at, len);
+            name[len] = '\0';
+            FireUtilityDialogOne(name);
+        }
+        if (end == nullptr) break;
+        at = end + 1;
+    }
+}
+
+// BANISHED_FINGER_TAP=<fx>,<fy>[,<frames>[,<hold>]] (tools/device_sim.sh): one finger put down, held <hold> frames
+// (default 1; a motion event each frame, at the same point) and lifted at that fraction of the window, <frames>
+// (default 30) after the harness fired. A long hold presses a held control (ext.touch_mode's camera buttons). The events are
+// pushed into SDL's queue, so the pump hands them to Platform::Touch's sink exactly as a touch screen's
+// would: with ext.touch_pointer on, a tap on the world under a placement tool aims it and shows the
+// action bar. Without a sink (the row off) nothing reads them.
+int   s_ft_frame = -1;   // the frame the finger goes down; -1 = not armed
+int   s_ft_step = 0;     // 0 down, 1 .. s_ft_hold move, s_ft_hold + 1 up, then done
+int   s_ft_hold = 1;     // the frames the finger stays down
+float s_ft_x = 0.5f;
+float s_ft_y = 0.5f;
+
+void ArmFingerTap(int frameNum) {
+    const char* e = Opt().fingerTap;
+    if (e == nullptr || e[0] == '\0') return;
+    float fx = 0.5f;
+    float fy = 0.5f;
+    int delay = 30;
+    int hold = 1;
+    // "%f,%f,%d,%d", read with the checked scanners (review F-087).
+    const char* p = e;
+    int n = 0;
+    if (ScanClampedFloat(p, &fx)) {
+        n = 1;
+        if (ScanLiteral(p, ',') && ScanClampedFloat(p, &fy)) {
+            n = 2;
+            if (ScanLiteral(p, ',') && ScanClampedInt(p, &delay, -kHarnessIntLimit, kHarnessIntLimit)) {
+                n = 3;
+                if (ScanLiteral(p, ',') && ScanClampedInt(p, &hold, -kHarnessIntLimit, kHarnessIntLimit))
+                    n = 4;
+            }
+        }
+    }
+    if (n < 2) {
+        fprintf(stderr, "[ToolHarness] BANISHED_FINGER_TAP=\"%s\" not <fx>,<fy>[,<frames>[,<hold>]]; no tap\n", e);
+        return;
+    }
+    // Both capped at 2^20 frames (about five hours): FingerTapTick adds 1 to the hold
+    // and the step to the frame, which overflowed for a value near INT_MAX (review F-301).
+    const int kMaxFrames = 1 << 20;
+    s_ft_hold = hold > 0 ? (hold < kMaxFrames ? hold : kMaxFrames) : 1;
+    s_ft_x = fx;
+    s_ft_y = fy;
+    s_ft_frame = frameNum + (delay > 0 ? (delay < kMaxFrames ? delay : kMaxFrames) : 1);
+    s_ft_step = 0;
+    fprintf(stderr, "[ToolHarness] finger tap armed at %.3f,%.3f for frame %d, held %d frame(s)\n", fx, fy,
+            s_ft_frame, s_ft_hold);
+}
+
+void FingerTapTick(int frameNum) {
+    if (s_ft_frame < 0 || s_ft_step > s_ft_hold + 1 || frameNum < s_ft_frame + s_ft_step) return;
+    const bool down = s_ft_step == 0;
+    const bool up = s_ft_step == s_ft_hold + 1;
+    SDL_Event ev;
+    std::memset(&ev, 0, sizeof(ev));
+    ev.type = down ? SDL_EVENT_FINGER_DOWN : (up ? SDL_EVENT_FINGER_UP : SDL_EVENT_FINGER_MOTION);
+    ev.tfinger.timestamp = SDL_GetTicksNS();
+    ev.tfinger.touchID = 0x0BA5;   // any id but SDL_MOUSE_TOUCHID / SDL_PEN_TOUCHID: a touch screen's
+    ev.tfinger.fingerID = 1;
+    ev.tfinger.x = s_ft_x;
+    ev.tfinger.y = s_ft_y;
+    ev.tfinger.pressure = up ? 0.0f : 1.0f;
+    const bool pushed = SDL_PushEvent(&ev);
+    // One line for the down, the first move and the up (a long hold sends a move every frame).
+    if (s_ft_step <= 1 || up || !pushed) {
+        fprintf(stderr, "[ToolHarness] finger %s at %.3f,%.3f (frame %d)%s\n",
+                down ? "down" : (up ? "up" : "move"), s_ft_x, s_ft_y, frameNum,
+                pushed ? "" : " -- SDL_PushEvent refused it");
+    }
+    ++s_ft_step;
+}
+
 // GUI (click building/citizen → info dialog): activate the default EditTool via the real
-// SetEditMode(pc, 0) path (mode-tree must be built — BANISHED_LIVE_TOOLS=1), then drive the
+// SetEditMode(pc, 0) path (the mode-tree must be built), then drive the
 // cursor-free select scan so an entity's info DialogInstance opens crash-free without a live
 // cursor. The live path (real mouse click) runs through EditTool::OnKey every frame.
 void FireSelectEntity(PlayerToolManager* entityUI) {
@@ -974,15 +1080,15 @@ void FireSelectCitizen(PlayerToolManager* entityUI) {
 // Shared mark-for-removal BACKEND test ("markremoval")
 // ============================================================
 // Proves the resource-removal backend end-to-end WITHOUT the ClearAreaComponent
-// (track A) or RemovalTool::CalcPath (track B, still a passthrough). It fires the
+// (track A) or RemovalTool::CalcPath (track B). It fires the
 // exact 3-step pattern the retail ClearAreaDescription_helper_7d60 (0x140117d60)
 // uses per footprint cell, on ONE real map entity:
 //   1. FUN_1400c2ea0(entity)  — MarkForRemoval: notifies each component (slot+0x38)
-//      then sets flag bit 0x400 at entity+0x40. (registered: reg_action_hunt)
+//      then sets flag bit 0x400 at entity+0x40 (ComponentEntity::MarkForRemoval).
 //   2. FUN_140003110(&removalList, count+1, &entity) — push onto EntityList's
-//      pending-removal list at +0xD0. (registered: reg_action_hunt)
+//      pending-removal list at +0xD0 (IBPArray::SetSize).
 // Then EntityList::Update Step 5 (entitylist.cpp) drains removalList every tick via
-// EntityList_RemoveEntity and clears it. This harness marks one entity, verifies the
+// EntityList::RemoveEntity and clears it. This harness marks one entity, verifies the
 // flag + list count, then logs removalList._size + the tile slot across the next
 // frames so we can watch it drain to 0 and the entity vanish. If this works, both
 // track A and track B are just front-ends onto a proven backend.
@@ -1001,6 +1107,7 @@ int      s_mr_fireFrame  = 0;
 // Pinned-panel residual-risk observer state (see FirePinPanel).
 bool     s_pin_fired     = false;
 UI::DialogController* s_pin_ctrl = nullptr;  // EntityUI controller (its +0x28 = datasource IBP)
+UI::DialogInstance* s_pin_dialog = nullptr;  // the dialog that owns s_pin_ctrl; compared, never read
 ComponentEntity* s_pin_entity    = nullptr;  // the marked-then-freed house entity ptr
 int      s_pin_fireFrame = 0;
 
@@ -1050,7 +1157,7 @@ void FireMarkRemoval() {
                 ComponentEntity* local = ent;
                 if (!local) continue;
                 uint32_t flags = local->_entityFlags;
-                if (flags & 0x400) continue;             // already marked
+                if (flags & Bits(ComponentFlags::MarkedForRemoval)) continue;             // already marked
                 uint32_t tid = Comp0TypeId(local);
                 int compCnt = local->_components._size;
                 fprintf(stderr, "[MarkRemoval] target found: cell=(%d,%d) idx=%d slot=+0x%02x entity=%p "
@@ -1095,7 +1202,7 @@ void FireMarkRemoval() {
 // interlock: one-frame removal deferral + EditTool close-on-death + per-panel
 // guards. For a PINNED panel the close-on-death is SUPPRESSED — EditTool's
 // reposition bails on ToolUI+0x40 (the pin flag) before ever reaching the close
-// (edittool.cpp:528 vs :544). So on the frame AFTER the entity is freed, the
+// (edittool.cpp:293 vs :309). So on the frame AFTER the entity is freed, the
 // controller's +0x28 datasource weak-ref dangles and the guard reads freed memory.
 //
 // This scenario reproduces exactly that window: open a founding-house info dialog,
@@ -1108,7 +1215,7 @@ void FireMarkRemoval() {
 // past +0x28, so the observation itself stays crash-free.
 UI::DialogController* GetControllerByType(UI::DialogInstance* dialog, uint32_t tid) {
     if (!dialog) return nullptr;
-    if (tid == 0 || tid == 0xFFFFFFFFu) return nullptr;
+    if (tid == 0 || tid == ::Object::kInvalidTypeId) return nullptr;
     uintptr_t buf[2] = {};
     Object::InternalPtr<UI::DialogController>* ref = ::new (buf) Object::InternalPtr<UI::DialogController>(
         dialog->GetController(tid));
@@ -1119,7 +1226,7 @@ UI::DialogController* GetControllerByType(UI::DialogInstance* dialog, uint32_t t
 void FirePinPanel(PlayerToolManager* entityUI) {
     if (!entityUI) { fprintf(stderr, "[PinPanel] ERROR: entityUI null\n"); return; }
 
-    // 1. Activate the default EditTool (mode-tree needs BANISHED_LIVE_TOOLS=1).
+    // 1. Activate the default EditTool.
     EditTool* tool = EditTool_HarnessAcquire(entityUI);   // rejects a non-EditTool
     if (!tool) { fprintf(stderr, "[PinPanel] EditTool activation FAILED (set BANISHED_LIVE_TOOLS=1)\n"); return; }
 
@@ -1168,12 +1275,13 @@ void FirePinPanel(PlayerToolManager* entityUI) {
            cntBefore, rl->_size);
 
     s_pin_ctrl      = entCtrl;
+    s_pin_dialog    = dialog;
     s_pin_entity    = local;
     s_pin_fired     = true;
 }
 
 // ============================================================
-// House-panel-open soak ("housepanel") — open G from NEXT_SESSION_BRIEF.md
+// House-panel-open soak ("housepanel") — open G from docs/history/notes/NEXT_SESSION_BRIEF.md
 // ============================================================
 // The ResidenceUI_Slot7+0x295 crash has never been explained, and the autostart
 // soak never opens a residence panel — so "the row-bound guard never fired" was
@@ -1200,18 +1308,17 @@ void FirePinPanel(PlayerToolManager* entityUI) {
 //
 // WHAT ACTUALLY POPULATES `_userData` - read, not guessed. `_userData` (+0xa8)
 // and `_userFlags` (+0xb0) are pure ctor arguments
-// (src/engine/ui/dialog_create.cpp:781). Of the sixteen exe-side
-// `fn_DialogInstance_Ctor` call sites, FIFTEEN pass `nullptr, 0`. Exactly one
-// passes a real buffer - src/game/Dialog/edittool_select.cpp:233:
+// (src/engine/ui/dialog_create.cpp:335). The select path passes a real buffer -
+// src/game/Dialog/edittool_select.cpp:138:
 //
-//     ctrlCount = *(uint32_t*)(uiCompIBP + 0x30);
-//     ctrlData  = *(void**)  (uiCompIBP + 0x28);
-//     fn_DialogInstance_Ctor(dlg, ui, extRes, &nullParent, entityPtr,
-//                            ctrlData, (int)ctrlCount);
+//     ctrlCount = bytes.GetSize();   // bytes = uiComp->data (UIComponent +0x28)
+//     ctrlData  = bytes.GetData();
+//     newDialog = ::new (storage) UI::DialogInstance(ui, uiDesc->_dialog,
+//         Object::InternalPtr<UI::DialogInstance>(), entity, ctrlData, ctrlCount);
 //
 // So `_userData` is the SELECTED ENTITY'S UIComponent settings buffer -
 // UIComponent+0x28..+0x37 is a growable byte array (data@0x28, count@0x30,
-// cap@0x34) that src/game/Component/uicomponent.cpp:127 already identifies as
+// cap@0x34) that src/game/Component/uicomponent_serialize.cpp already identifies as
 // real, serialized state. That is why `housepanel` gave DLGV entries but never a
 // buffer: the EditTool route is the right one, and the buffer on the other end
 // of it is empty because nothing in our standalone ever grows it.
@@ -1219,8 +1326,8 @@ void FirePinPanel(PlayerToolManager* entityUI) {
 // THE SUBJECT IS BUILT THE WAY THE GUARD READS IT, not faked. This route does
 // not stub `_userData` or hand OnOpened a synthetic DialogInstance: it allocates
 // a real buffer through the game's own allocator and publishes it into the field
-// the select path actually reads (reference_synthetic_subject_beats_a_fake, and
-// reference_port_must_reproduce_side_effects - a value that is not published
+// the select path actually reads (a subject built so its own field passes the
+// guard removes the dependency, so no fake is needed; a value that is not published
 // into the slot the consumer reads is invisible). Everything downstream is the
 // unmodified live path.
 //
@@ -1242,12 +1349,12 @@ static void DlgSettings_InstallBuffer(ComponentEntity* entity, int idx) {
     if (!entity || !System::MemoryAllocator::_singleton) return;   // B3R: read live (was the g_pMemAllocSingleton snapshot)
     const char* e = Opt().dlgSettingsRoute;
     if (!e || !*e || std::strcmp(e, "0") == 0) return;
-    int bytes = std::atoi(e);
+    int bytes = HarnessAtoi(e);
     if (bytes <= 1) bytes = 256;
 
-    // The same walk src/game/Dialog/edittool_select.cpp:93 does. It lives in an
-    // ANONYMOUS namespace there, so it cannot be linked against; the loop is
-    // repeated here rather than de-anonymising a file this lane does not own.
+    // The same lookup src/game/Dialog/edittool_select.cpp:125 makes with
+    // entity->FindComponent<UIComponent>(); the loop below walks the components by
+    // type id instead.
     // Entity+0x30 is the component-IBP array, +0x38 the count; a component's
     // type id is its vtable slot +0x10.
     const uint32_t tidUIComp = UIComponent::TypeId();
@@ -1308,7 +1415,7 @@ void FireHousePanel(PlayerToolManager* entityUI) {
     // picks a specific one instead.
     int houses = StartTown_GetFoundingHouseCount();
     int want = -1;
-    if (const char* e = Opt().housePanelIndex) want = std::atoi(e);
+    if (const char* e = Opt().housePanelIndex) want = HarnessAtoi(e);
     ComponentEntity* house = nullptr; int opened = 0; int pickedIdx = -1;
     for (int i = 0; i < houses && !opened; ++i) {
         if (want >= 0 && i != want) continue;
@@ -1374,7 +1481,7 @@ void FireHousePanel(PlayerToolManager* entityUI) {
 //
 // `_userData` is a DialogInstance CTOR ARGUMENT, and exactly one of the sixteen
 // exe-side ctor call sites passes anything but `nullptr, 0`:
-// src/game/Dialog/edittool_select.cpp:233, which passes the SELECTED ENTITY'S
+// src/game/Dialog/edittool_select.cpp:138, which passes the SELECTED ENTITY'S
 // UIComponent buffer (+0x28) and count (+0x30). So the first gate is not
 // "controllers" at all — it is "does the entity have a UIComponent". Nothing
 // downstream can run for an entity that has none.
@@ -1407,7 +1514,7 @@ static void FireUIComponentCensus() {
     int entities = 0, compsWalked = 0, withUI = 0, withBuffer = 0, shown = 0;
     int maxShow = 40;
     if (const char* m = Opt().uiCompCensusShow) {
-        int v = std::atoi(m); if (v >= 0) maxShow = v;
+        int v = HarnessAtoi(m); if (v >= 0) maxShow = v;
     }
 
     for (int i = 0; i < en && arr; ++i) {
@@ -1483,7 +1590,7 @@ static void FireUIComponentCensus() {
 //
 // B MUST BE AN ENTITY THAT ITSELF OPENS A DIALOG, and that is not a detail:
 // EditTool's select returns early when the entity has no UIDescription
-// (edittool_select.cpp:209), and an early return never reaches the close of the
+// (edittool_select.cpp:122), and an early return never reaches the close of the
 // previous panel. A founding house is used, because FireHousePanel already
 // proves a founding house opens one.
 //
@@ -1656,7 +1763,7 @@ void FirePasturePanel(PlayerToolManager* entityUI) {
     // This is the REAL UI path end-to-end; it retires AUTOTYPE for testing.
     const char* selEnv = Opt().pasturePanelSelect;
     if (selEnv && *selEnv && dialog) {
-        int wantItem = std::atoi(selEnv);
+        int wantItem = HarnessAtoi(selEnv);
         uint32_t tidPUI = PastureUI::TypeId();
         UI::DialogController** ctrlArr = dialog->_controllers.GetData();
         int cnt = dialog->_controllers.GetSize();
@@ -1679,7 +1786,7 @@ void FirePasturePanel(PlayerToolManager* entityUI) {
                 combo->SetCurrentItem(wantItem);
                 Object::InternalPtr<UI::Element> comboRef(combo);   // the slot takes the element's InternalPtr (its body never reads it)
                 pui->OnElementEvent(
-                    &comboRef, 0x14, 500,
+                    &comboRef, UI::EventId::SelectionChanged, 500,
                     0, 0, 0, nullptr);
                 fprintf(stderr, "[PasturePanel] SELECT fired: item=%d -> pasture type(+0x28)=%p "
                        "max(+0x40)=%d\n", wantItem,
@@ -1692,16 +1799,13 @@ void FirePasturePanel(PlayerToolManager* entityUI) {
 // ============================================================
 // BANISHED_TOOL_HARNESS=tradepanel — open the TRADING POST info panel.
 //
-// This is the observability half of Wave A. The TradeUI promotion in
-// ui_dialog_stub_factories.cpp wires the real slots but gates them behind
-// DepsReady(), and DepsReady() only runs on the FIRST SLOT DISPATCH — which needs
-// something to actually construct a TradeUI. Nothing in the autostart path clicks a
-// building, so until this exists the promotion is unobservable: "compiled and
-// deployed" is not "runs", and a stubbed accessor and a correct one produce the
-// same empty table.
+// This is the observability half of Wave A. Nothing in the autostart path clicks a
+// building, so without this route the TradeUI slots (tradeui.cpp) never dispatch:
+// "compiled and deployed" is not "runs", and a stubbed accessor and a correct one
+// produce the same empty table.
 //
 // Same shape as FirePasturePanel above: activate the EditTool, select the post's
-// entity (the real fn_EditTool_SelectEntity path an in-world click takes), then look
+// entity (the real EditTool::SelectEntity path an in-world click takes), then look
 // for a TradeUI among the resulting dialog's controllers.
 //
 // Needs a trading post in the world: BANISHED_BUILD_DEMO_TRADINGPOST=1
@@ -1811,13 +1915,13 @@ void FireOrchardPanel(PlayerToolManager* entityUI) {
     // OrchardUI slot 9 (SelectResourceUI::Slot9), which dispatches Slot11.
     const char* selEnv = Opt().orchardPanelSelect;
     if (selEnv && *selEnv) {
-        int wantItem = std::atoi(selEnv);
+        int wantItem = HarnessAtoi(selEnv);
         if (combo && items > 0) {
             if (wantItem >= items) wantItem = items - 1;
             combo->SetCurrentItem(wantItem);
             Object::InternalPtr<UI::Element> comboRef(combo);   // the slot takes the element's InternalPtr (its body never reads it)
             oui->OnElementEvent(
-                &comboRef, 0x14, 500,
+                &comboRef, UI::EventId::SelectionChanged, 500,
                 0, 0, 0, nullptr);
             fprintf(stderr, "[OrchardPanel] SELECT fired: item=%d -> orchard type(+0x60)=%llx "
                    "(%s)\n", wantItem, orchType(),
@@ -1835,9 +1939,8 @@ void FireTradePanel(PlayerToolManager* entityUI) {
     if (!tool) { fprintf(stderr, "[TradePanel] EditTool activation FAILED\n"); return; }
 
 
-    // Find the trading post by scanning the entity list for a TradeComponent. The
-    // raw .rdata type-id slot 0x1401c4b80 is unregistered in standalone, so match on
-    // the component's own vtable+0x10 GetTypeId (same approach as trade_probe.cpp).
+    // Find the trading post by scanning the entity list for a TradeComponent, matched by
+    // exact type id (comp->Type() == TradeComponent::TypeId()).
     GameUpdateLoop* gw = (GameUpdateLoop::_singleton != nullptr) ? GameUpdateLoop::_singleton : nullptr;
     if (!gw) { fprintf(stderr, "[TradePanel] gameWorld null\n"); return; }
     EntityList* entityList = gw->m_entityList;
@@ -1902,11 +2005,8 @@ void FireTradePanel(PlayerToolManager* entityUI) {
         return;
     }
 
-    // The setup slot (4) populates the element caches; if the gate let it through,
-    // tableSell(+0xC8)/tableBuy(+0xD0) become non-null. That is the single clearest
-    // signal of whether DepsReady() passed — and while the 10 leaves are unported it
-    // SHOULD read null, with the gate's own "STAYING STUBBED" block just above in
-    // stderr. Both null AND no gate message would mean the slot never dispatched.
+    // The setup slot (4, TradeUI::OnCreated in tradeui.cpp) populates the element
+    // caches, so tableSell(+0xC8)/tableBuy(+0xD0) read non-null once it has run.
     void* tableSell = tui->_tableSell;
     void* tableBuy  = tui->_tableBuy;
     fprintf(stderr, "[TradePanel] TradeUI=%p tableSell(+0xC8)=%p tableBuy(+0xD0)=%p -> setup %s\n",
@@ -1915,14 +2015,9 @@ void FireTradePanel(PlayerToolManager* entityUI) {
                                    : "did NOT run (gate held it stubbed, as expected "
                                      "while the 10 leaves are unported)");
     fflush(stderr);
-
-    // Dump the price-lookup analysis, if BANISHED_TRADE_PRICE_PROBE armed it. This
-    // runs unconditionally at the end of the tradepanel harness rather than on a
-    // sample threshold, so that "the panel opened and a520 was never called" prints
-    // as an explicit NOT-A-PASS instead of as silence.
 }
 
-// Track A: footprint-clear on placement. Runs ClearAreaComponent_FootprintSweep
+// Track A: footprint-clear on placement. Runs ClearAreaComponent::FootprintSweep
 // (the 0x140117d60 port) on each captured founding-house building, marking any
 // footprint resources for removal, then watches EntityList::Update drain them.
 void FireClearFootprint() {
@@ -1962,9 +2057,8 @@ void FireClearFootprint() {
     if (totalMarked > 0) { s_mr_fired = true; s_mr_entity = 0; s_mr_tileSlot = 0; }
 }
 
-// Track A demonstration: prove the footprint sweep marks a real resource. SA placement
-// validity rejects resource cells (unlike retail, where the terrainMask permits placing
-// over clearable resources), so we can't anchor a house on a tree here. Instead we point
+// Track A demonstration: prove the footprint sweep marks a real resource. Rather than
+// anchor a house on a tree through the placement tool (FireClearPlaceOver tries that), we point
 // a founding house's BuildComponent footprint at a resource cell, sweep, then RESTORE the
 // footprint — a safe, deterministic proof that a building whose footprint contains a
 // resource marks it for removal via the ported helper_7d60 path.
@@ -1982,15 +2076,15 @@ void FireClearPlace() {
         for (int col = 100; col <= 156 && rcRow < 0; ++col) {
             int cell = width * row + col;
             ComponentEntity* occ = tileArray[(uintptr_t)cell].occupant.Get();
-            if (occ && !(occ->_entityFlags & 0x400)) {
+            if (occ && !(occ->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
                 rcRow = row; rcCol = col; resEnt = occ;
             }
         }
     if (rcRow < 0) { fprintf(stderr, "[ClearPlace] no resource cell found near centre\n"); return; }
     fprintf(stderr, "[ClearPlace] resource at cell=(%d,%d) entity=%p\n", rcRow, rcCol, resEnt);
 
-    // 2. Get a founding house and its footprint component (the rect at +0x28). The
-    //    finder's name says Build; its type id is MapComponent's (Entity/exe_bodies.h).
+    // 2. Get a founding house and its footprint component (MapComponent, the rect at
+    //    +0x28).
     ComponentEntity* house = StartTown_GetFoundingHouseCount() > 0 ? StartTown_GetFoundingHouseEntity(0) : nullptr;
     if (!house) { fprintf(stderr, "[ClearPlace] no founding house to borrow\n"); return; }
     MapComponent* bc = house->FindComponent<MapComponent>();
@@ -2024,12 +2118,12 @@ void FireClearPlace() {
     uint32_t resFlags = resEnt->_entityFlags;
     fprintf(stderr, "[ClearPlace] marked=%d  resource flags(+0x40)=0x%08x (bit0x400 %s)  "
            "removalList.count %d -> %d\n",
-           marked, resFlags, (resFlags & 0x400) ? "SET" : "MISSING", cntBefore, cntAfter);
+           marked, resFlags, (resFlags & Bits(ComponentFlags::MarkedForRemoval)) ? "SET" : "MISSING",
+           cntBefore, cntAfter);
     if (marked > 0) { s_mr_fired = true; s_mr_entity = 0; s_mr_tileSlot = 0; }
 }
 
-// Track A step-2 demonstration: with the LIVE ClearAreaComponent enabled
-// (BANISHED_CLEAR_FOOTPRINT=1), point a founding house's footprint at a resource cell so
+// Track A step-2 demonstration: point a founding house's footprint at a resource cell so
 // the GAME'S OWN per-frame component tick (not the harness) auto-clears it. Proves the
 // full automatic chain: EntityList ticks component -> FootprintSweep -> mark -> drain.
 void FireClearLive() {
@@ -2045,7 +2139,7 @@ void FireClearLive() {
         for (int col = 100; col <= 156 && rcRow < 0; ++col) {
             int cell = width * row + col;
             ComponentEntity* occ = tileArray[(uintptr_t)cell].occupant.Get();
-            if (occ && !(occ->_entityFlags & 0x400)) {
+            if (occ && !(occ->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
                 rcRow = row; rcCol = col; resEnt = occ;
             }
         }
@@ -2078,9 +2172,9 @@ void FireClearLive() {
 // Track A refinement #2: prove SA placement OVER a resource cell. Builds a WoodHouse
 // placement tool (as FirePlacementTool), finds a resource cell near centre, and drives
 // the real CREATE path (PlacementTool_HarnessPlaceAtCell -> helper_d650 -> d580 -> f5d0)
-// AT that resource cell. With BANISHED_CLEAR_PLACE_OVER=1 the footprint validity accepts
-// the clearable-resource cell and the building materialises; without it, placement is
-// rejected (placed=0), matching retail's clearable-terrain rule. (Tool/template
+// AT that resource cell. No switch changes the footprint validity: CreateAt passes retail's
+// arguments, and the per-cell test (0x14009f5d0) never reads a cell's occupant, so placed=1/0
+// follows the footprint cells' blocker, footprint count, terrain type and height. (Tool/template
 // accessors declared at the top of this file.)
 void FireClearPlaceOver() {
     GameUpdateLoop* gw = GetGW();
@@ -2096,7 +2190,7 @@ void FireClearPlaceOver() {
         for (int col = 110; col <= 150 && rcRow < 0; ++col) {
             int cell = width * row + col;
             ComponentEntity* occ = tileArray[(uintptr_t)cell].occupant.Get();
-            if (occ && !(occ->_entityFlags & 0x400)) {
+            if (occ && !(occ->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
                 rcRow = row; rcCol = col; resEnt = occ;
             }
         }
@@ -2140,7 +2234,7 @@ void FireClearHarvest() {
         for (int col = 100; col <= 156 && rcRow < 0; ++col) {
             int cell = width * row + col;
             ComponentEntity* occ = tileArray[(uintptr_t)cell].occupant.Get();
-            if (occ && !(occ->_entityFlags & 0x400)) {
+            if (occ && !(occ->_entityFlags & Bits(ComponentFlags::MarkedForRemoval))) {
                 rcRow = row; rcCol = col; resEnt = occ;
             }
         }
@@ -2165,13 +2259,13 @@ void FireClearHarvest() {
 
     // Work scheduler: gw+0x118; primary AVL count at +0x18 (sched[6]).
     WorkScheduler* sched = gw->m_tutorial;
-    int schedBefore = sched ? sched->field_0x10.count : -1;
+    int schedBefore = sched ? sched->queueOrderTree.count : -1;
 
     fprintf(stderr, "[ClearHarvest] house[0]=%p ClearAreaComp=%p resource=(%d,%d) ent=%p — driving "
            "State0Enter (harvest dispatch)...\n", house, caComp, rcCol, rcRow, resEnt);
     ClearArea_State0Enter(caComp, nullptr);   // not-done path: sm unused
 
-    int schedAfter = sched ? sched->field_0x10.count : -1;
+    int schedAfter = sched ? sched->queueOrderTree.count : -1;
 
     // Restore footprint.
     bc->tileX0 = sCol;
@@ -2206,10 +2300,9 @@ void FireClearHarvest() {
 // Env: BANISHED_TOOL_HARNESS=upgrade
 //      BANISHED_UPGRADE_WAIT_FRAMES  poll budget before giving up (default 36000)
 //      BANISHED_UPGRADE_CLICK_DELAY  frames between opening the dialog and clicking
-//                                    (default 15 — UpgradeUI binds its button in the
-//                                    slot-8 self-heal a frame or more after the open)
-// The whole rest of the sequence is observed through the DestroySM traces
-// (BANISHED_DESTROY_TRACE=1) — this only supplies the click.
+//                                    (default 15)
+// The whole rest of the sequence is observed through the DestroySM traces — this only
+// supplies the click.
 
 // The demo foundation's owner entity (starttown.cpp; set alongside g_pConstructionDemoSite).
 extern "C" ComponentEntity* g_pConstructionDemoEntity;
@@ -2224,19 +2317,19 @@ int          s_up_openFrame  = 0;
 
 int UpgradeWaitFrames() {
     const char* e = Opt().upgradeWaitFrames;
-    int n = (e && e[0]) ? std::atoi(e) : 36000;
+    int n = (e && e[0]) ? HarnessAtoi(e) : 36000;
     return n < 60 ? 36000 : n;
 }
 // BANISHED_UPGRADE_FORCE_FRAME — see the note at the UP_WAIT_BUILT force branch.
 // 0/unset = normal behaviour (wait for the build to finish).
 int ForceUpgradeFrame() {
     const char* e = Opt().upgradeForceFrame;
-    int n = (e && e[0]) ? std::atoi(e) : 0;
+    int n = (e && e[0]) ? HarnessAtoi(e) : 0;
     return n > 0 ? n : 0;
 }
 int UpgradeClickDelay() {
     const char* e = Opt().upgradeClickDelay;
-    int n = (e && e[0]) ? std::atoi(e) : 15;
+    int n = (e && e[0]) ? HarnessAtoi(e) : 15;
     return n < 1 ? 15 : n;
 }
 
@@ -2254,7 +2347,7 @@ int UpgradeRequired(BuildComponent* bc) {
     if (!bc) return 0;
     Description* desc = bc->_description;
     if (!desc) return 0;
-    return static_cast<BuildDescription*>(desc)->_i30 *   // as Yard_Required (destroycomponent_states.cpp)
+    return static_cast<BuildDescription*>(desc)->_workRequired *   // as Yard_Required (destroycomponent_states.cpp)
            bc->costMultiplier;
 }
 
@@ -2318,7 +2411,7 @@ bool UpgradeOpenDialog() {
 
 // Fire the upgrade button: UpgradeUI vtable slot 9 (self, &srcElement, msg, id, x, y)
 // with msg 0x12 / id 33000 / src == the controller's bound button (+0x30), which is
-// exactly the event UpgradeUI_OnRemove accepts. It then writes the target template
+// exactly the event UpgradeUI::OnElementEvent accepts. It then writes the target template
 // (UpgradeUIConfig+0x20) into DestroyComponent+0x60 and pumps the BuildState SM.
 void FireUpgradeClick() {
     UI::DialogInstance* dialog = s_up_tool
@@ -2332,8 +2425,9 @@ void FireUpgradeClick() {
         return;
     }
 
-    // Slot 4 (OnCreated) binds the button into +0x30 and sets its element id. The
-    // slot-8 self-heal normally does this; drive it directly if it hasn't run.
+    // Slot 4 (OnCreated) binds the button into +0x30 and sets its element id.
+    // AddController runs it when the dialog is built; drive it directly if that
+    // left the button unbound (upgradeui.cpp:59 returns early without a target).
     if (ctrl->button == nullptr)
         ctrl->OnCreated();
 
@@ -2348,7 +2442,7 @@ void FireUpgradeClick() {
     }
     Object::InternalPtr<UI::Element> src(button);   // p2 points at the source-element pointer
     fprintf(stderr, "[Upgrade] >>> firing UpgradeUI slot 9 (msg=0x12 id=33000) <<<\n");
-    ctrl->OnElementEvent(&src, 0x12, 33000, 0, 0, 0, nullptr);
+    ctrl->OnElementEvent(&src, UI::EventId::Activated, 33000, 0, 0, 0, nullptr);
     fprintf(stderr, "[Upgrade] click delivered — follow [DestroySM] for state 3 -> 4 -> 5 "
            "and the UPGRADE SPAWN.\n");
 }
@@ -2368,7 +2462,7 @@ void UpgradeTick(int frameNum) {
         // BANISHED_UPGRADE_FORCE_FRAME=<n>: fire the click n frames after arming WITHOUT
         // waiting for the build to finish. The replacement-spawn branch needs
         // delivered != 0 and so will not run, but DestroySM state-4 enter still fires
-        // WorkPlaceComponent_EnterBuilderProfession (0x14012f520) — and mid-construction
+        // WorkPlaceComponent::EnterBuilderProfession (0x14012f520) — and mid-construction
         // is the only window where the site's WorkComponent still holds a scheduler work
         // id (+0x28 >= 0), which is the sole trigger for the profession re-key
         // (FUN_1400f8400). Once construction completes the id is cleared, so the normal
@@ -2434,6 +2528,216 @@ void UpgradeTick(int frameNum) {
 // Builders are seated by src/diag/panel_staffing_driver.cpp on unattended runs (the
 // old BANISHED_BUILDER_AUTOPOOL bypass was retired 2026-08-15); this run is much
 // faster under BANISHED_FORCE_SPEED=40.
+// ============================================================================
+// row 1261 -- BANISHED_TOOL_HARNESS=pick, the placed building and bridge
+// ============================================================================
+// D.4 LUT dropped the explicit PickingComponent::RefreshMesh after RegisterEntity in
+// PlacementTool::CreateAt (tool_base_tile.cpp) and BridgeTool::CalcPath
+// (bridgetool_calcpath.cpp): RegisterEntity's OnAdded pass (0x1400c48a0 -> slot 6
+// 0x140128b90) is the registration, as in retail. The pick route places a building and
+// a bridge through those two bodies and watches each new entity's PickingComponent:
+//   at placement (same frame): the scene gained exactly one live entry per component
+//     that registered one. A construction site's model is at meshIndex -1 then, so
+//     OnAdded's RefreshMesh registers nothing and the gain is 0.
+//   every kPickPollFrames after: once BuildComponent's RefreshMesh (0x140108b26) has
+//     given every component a mesh, each pickingId names a live entry carrying its
+//     userData, no two components share an id, the live entries carrying an owner
+//     number the components pointing at it (one mesh each, no stale one), and for
+//     every owner a ray dropped onto one of its models resolves to it the way
+//     EditTool::OnKey (0x1400fd030) picks. (Per owner, not per segment: a bridge
+//     segment's foundation-frame mesh need not cover its model's origin.)
+// Lines "[ToolHarness][pickplace] ..." / "[ToolHarness][pickbridge] ...": "AT PLACE ok",
+// then "PICK PASS"; "PICK FAIL" on a bad entry or at BANISHED_BRIDGE_WAIT_FRAMES.
+struct PickSnapshot {
+    int entities = 0;   // EntityList master array size
+    int live     = 0;   // live Picking::Scene entries (_nextFree == -2)
+};
+
+struct PickWatch {
+    const char*      route = nullptr;
+    ComponentEntity* entities[40] = {};
+    int              count = 0;
+    int              armFrame = 0;
+    int              lastPoll = 0;
+    bool             done = false;
+};
+
+const int kPickPollFrames = 60;
+PickWatch s_pickWatch[2];   // [0] pickplace, [1] pickbridge
+
+int PickLiveEntries(const Picking::Scene* scene, const void* userData) {
+    int live = 0;
+    for (int i = 0; i < scene->_entries._size; ++i) {
+        const Picking::Scene::Entry& entry = scene->_entries._data[i];
+        if (entry._nextFree != -2) continue;
+        if (userData && entry._userData != userData) continue;
+        ++live;
+    }
+    return live;
+}
+
+PickSnapshot PickTakeSnapshot() {
+    GameUpdateLoop* gw = GetGW();
+    PickSnapshot snap;
+    snap.entities = gw->m_entityList->masterArray._size;
+    snap.live = PickLiveEntries(gw->m_pickingScene, nullptr);
+    return snap;
+}
+
+// One pass over a watch's entities. Returns the number of BAD components and fills the
+// counts the caller reports (outOwners / outPicked: distinct owners, and those a ray
+// resolved); `verbose` logs every component, otherwise only a BAD one.
+int PickCheckEntities(const PickWatch& watch, bool verbose, int* outWithPicking,
+                      int* outRegistered, int* outOwners, int* outPicked) {
+    Picking::Scene* scene = GetGW()->m_pickingScene;
+    int withPicking = 0;
+    int registered = 0;
+    void* owners[40] = {};
+    bool resolved[40] = {};
+    int ownerCount = 0;
+    int bad = 0;
+    for (int i = 0; i < watch.count; ++i) {
+        ComponentEntity* entity = watch.entities[i];
+        PickingComponent* picking = entity->FindComponent<PickingComponent>();
+        ModelComponent* model = entity->FindComponent<ModelComponent>();
+        if (!picking) {
+            if (verbose)
+                fprintf(stderr, "[ToolHarness][%s]   entity %p: no PickingComponent\n",
+                        watch.route, static_cast<void*>(entity));
+            continue;
+        }
+        ++withPicking;
+        const int id = picking->pickingId;
+        void* owner = picking->userData.Get();
+        if (id < 0) {
+            if (verbose)
+                fprintf(stderr, "[ToolHarness][%s]   entity %p: pickingId=-1 (meshIndex=%d), no "
+                        "pick mesh yet\n", watch.route, static_cast<void*>(entity),
+                        model ? model->meshIndex : -99);
+            continue;
+        }
+        ++registered;
+        const bool inRange = id < scene->_entries._size;
+        const Picking::Scene::Entry* entry = inRange ? &scene->_entries._data[id] : nullptr;
+        const bool liveOwn = entry && entry->_nextFree == -2 && entry->_userData == owner;
+        int ownerComponents = 0;
+        int sameId = 0;
+        for (int j = 0; j < watch.count; ++j) {
+            PickingComponent* other = watch.entities[j]->FindComponent<PickingComponent>();
+            if (!other || other->pickingId < 0) continue;
+            if (other->userData.Get() == owner) ++ownerComponents;
+            if (other->pickingId == id) ++sameId;
+        }
+        const int ownerEntries = PickLiveEntries(scene, owner);
+
+        // Straight-down rays over a 13x13 grid, 0.5 apart, around the model's origin: a
+        // construction frame (stakes, a deck section) need not cover the origin itself.
+        // The first ray that answers this owner wins; otherwise the first hit is kept.
+        int hitId = -1;
+        void* hitData = nullptr;
+        for (int k = 0; model && k < 13 * 13 && hitData != owner; ++k) {
+            const Math::Vector3& pos = model->transform.translation;
+            const float dx = 0.5f * static_cast<float>(k % 13 - 6);
+            const float dy = 0.5f * static_cast<float>(k / 13 - 6);
+            const Math::Vector3 start(pos.x + dx, pos.y + dy, pos.z + 50.0f);
+            const Math::Vector3 dir(0.0f, 0.0f, -1.0f);
+            Math::Vector3 hitPos, hitNormal;
+            const int id2 = scene->Intersect(start, dir, Math::Scalar(400.0f), hitPos, hitNormal);
+            void* data2 = (id2 >= 0) ? scene->GetUserData(static_cast<uint32_t>(id2)) : nullptr;
+            if (data2 && (data2 == owner || !hitData)) {
+                hitId = id2;
+                hitData = data2;
+            }
+        }
+        const bool ok = liveOwn && sameId == 1 && ownerEntries == ownerComponents;
+        int slot = 0;
+        while (slot < ownerCount && owners[slot] != owner) ++slot;
+        if (slot == ownerCount) owners[ownerCount++] = owner;
+        if (hitData == owner) resolved[slot] = true;
+        if (!ok) ++bad;
+        if (verbose || !ok)
+            fprintf(stderr, "[ToolHarness][%s]   entity %p pickingId=%d live=%d userData=%p (%s) "
+                    "idUsers=%d ownerEntries=%d ownerComponents=%d meshIndex=%d ray hitId=%d -> %p "
+                    "(%s) %s\n", watch.route, static_cast<void*>(entity), id, liveOwn ? 1 : 0,
+                    owner, owner == entity ? "self" : "owner", sameId, ownerEntries,
+                    ownerComponents, model ? model->meshIndex : -99, hitId, hitData,
+                    hitData == owner ? "resolves" : (hitData ? "other entity" : "no hit"),
+                    ok ? "ok" : "BAD");
+    }
+    *outWithPicking = withPicking;
+    int picked = 0;
+    for (int k = 0; k < ownerCount; ++k) {
+        if (resolved[k]) ++picked;
+    }
+    *outRegistered = registered;
+    *outOwners = ownerCount;
+    *outPicked = picked;
+    return bad;
+}
+
+// The same-frame check after a placement; arms the watch PickTick then polls.
+void PickArm(int slot, const char* route, const PickSnapshot& before) {
+    GameUpdateLoop* gw = GetGW();
+    EntityList* list = gw->m_entityList;
+    PickWatch& watch = s_pickWatch[slot];
+    watch.route = route;
+    for (int i = before.entities; i < list->masterArray._size && watch.count < 40; ++i)
+        watch.entities[watch.count++] = list->masterArray._data[i].Get();
+    int withPicking = 0;
+    int registered = 0;
+    int owners = 0;
+    int picked = 0;
+    const int bad = PickCheckEntities(watch, true, &withPicking, &registered, &owners, &picked);
+    const int liveAfter = PickLiveEntries(gw->m_pickingScene, nullptr);
+    const int gained = liveAfter - before.live;
+    const bool ok = watch.count > 0 && bad == 0 && gained == registered;
+    fprintf(stderr, "[ToolHarness][%s] AT PLACE %s: %d new entities, %d with PickingComponent, "
+            "%d registered, scene live entries %d -> %d (+%d)\n", route, ok ? "ok" : "BAD",
+            watch.count, withPicking, registered, before.live, liveAfter, gained);
+    if (!ok) {
+        fprintf(stderr, "[ToolHarness][%s] PICK FAIL at placement\n", route);
+        watch.done = true;
+    }
+}
+
+int BridgeWaitFrames();   // below: the give-up budget, shared with the bridge route
+
+void PickTick(int frameNum) {
+    for (PickWatch& watch : s_pickWatch) {
+        if (!watch.route || watch.done) continue;
+        if (watch.armFrame == 0) {
+            watch.armFrame = frameNum;
+            watch.lastPoll = frameNum;
+            continue;
+        }
+        if (frameNum - watch.lastPoll < kPickPollFrames) continue;
+        watch.lastPoll = frameNum;
+        int withPicking = 0;
+        int registered = 0;
+        int owners = 0;
+        int picked = 0;
+        const int bad = PickCheckEntities(watch, false, &withPicking, &registered, &owners, &picked);
+        const bool complete = withPicking > 0 && registered == withPicking;
+        if (bad == 0 && !complete) {
+            if (frameNum - watch.armFrame > BridgeWaitFrames()) {
+                fprintf(stderr, "[ToolHarness][%s] PICK FAIL: %d of %d components registered "
+                        "after %d frames\n", watch.route, registered, withPicking,
+                        frameNum - watch.armFrame);
+                watch.done = true;
+            }
+            continue;
+        }
+        if (bad == 0)
+            PickCheckEntities(watch, true, &withPicking, &registered, &owners, &picked);
+        const bool pass = bad == 0 && picked == owners;
+        fprintf(stderr, "[ToolHarness][%s] PICK %s at frame %d (+%d): %d entities, %d with "
+                "PickingComponent, %d registered once each, %d of %d owners resolved by a ray\n",
+                watch.route, pass ? "PASS" : "FAIL", frameNum, frameNum - watch.armFrame,
+                watch.count, withPicking, registered, picked, owners);
+        watch.done = true;
+    }
+}
+
 extern "C" ComponentEntity* g_BridgeLastMaster;
 extern "C" ComponentEntity* g_BridgeLastSegments[32];
 extern "C" int   g_BridgeLastSegmentCount;
@@ -2444,31 +2748,32 @@ int         s_br_armFrame  = 0;
 int         s_br_lastPoll  = 0;
 bool        s_br_dumped    = false;
 bool        s_br_selected  = false;   // BANISHED_BRIDGE_SELECT fired yet?
-// BANISHED_BRIDGE_DRAG_FRAMES=N — hold the tool in the DRAGGING state (+0x28=1) over the
+// BANISHED_BRIDGE_DRAG_FRAMES=N — hold the tool in the DRAGGING state (+0x28=1 Dragging) over the
 // chosen span for N frames before committing, so BridgeTool::Draw (slot 8, the red/green
 // preview ported in bridgetool_draw.cpp) renders the multi-cell drag path rather than only
 // the single-cell hover the harness would otherwise produce.
 DragTool*   s_br_tool      = nullptr;
 int         s_br_dragStart = -1, s_br_dragEnd = -1;
 int         s_br_dragUntil = 0;
+bool        s_br_pickCheck = false;   // the pick route: check the commit's pick meshes, stop
 
 void BridgeCommit(DragTool* tool, int startCell, int endCell);
 
 int BridgeDragFrames() {
     const char* e = Opt().bridgeDragFrames;
     if (!e || !e[0]) return 0;
-    int n = std::atoi(e);
+    int n = HarnessAtoi(e);
     return (n > 0) ? n : 0;
 }
 
 int BridgePollPeriod() {
     const char* e = Opt().bridgePoll;
-    int n = (e && e[0]) ? std::atoi(e) : 600;
+    int n = (e && e[0]) ? HarnessAtoi(e) : 600;
     return n < 30 ? 600 : n;
 }
 int BridgeWaitFrames() {
     const char* e = Opt().bridgeWaitFrames;
-    int n = (e && e[0]) ? std::atoi(e) : 60000;
+    int n = (e && e[0]) ? HarnessAtoi(e) : 60000;
     return n < 600 ? 60000 : n;
 }
 
@@ -2565,11 +2870,11 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
     }
 
     // The masks ValidatePath enforces (see bridgetool_validate.cpp).
-    const uint32_t maskBody     = bridgeDesc->_u20;
-    const uint32_t maskApproach = bridgeDesc->_u24;
+    const uint32_t maskBody     = bridgeDesc->_placeBits;
+    const uint32_t maskApproach = bridgeDesc->_invalidBits;
     fprintf(stderr, "[ToolHarness][bridge]   maskBody=0x%x maskApproach=0x%x maskRequired=0x%x "
            "maskNeighbor=0x%x radius=%d\n", maskBody, maskApproach,
-           bridgeDesc->_u2c, bridgeDesc->_u30, bridgeDesc->_i34);
+           bridgeDesc->_requiredBits, bridgeDesc->_edgeBits, bridgeDesc->_edgeWidth);
 
     GameUpdateLoop* gw = GameUpdateLoop::_singleton;
     Map* mapGrid = gw ? gw->m_game : nullptr;
@@ -2580,7 +2885,7 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
     }
     const int W = mapGrid->size;
     auto bitAt = [&](int idx) -> uint32_t {
-        return 1u << (terrain[static_cast<uintptr_t>(idx)].terrainType & 0x1f);
+        return Bits(PathBitOf(terrain[static_cast<uintptr_t>(idx)].terrainType));
     };
 
     // The BridgeTool: a DragTool. CalcCost is retail [14] (+0x70). Dispatched through
@@ -2635,7 +2940,7 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
     const int kMaxAttempts = 400;
     int  wantLongest = 0;
     if (const char* e = Opt().bridgeLongest) {
-        const int v = std::atoi(e);
+        const int v = HarnessAtoi(e);
         if (v > 0) wantLongest = v;
     }
     const int kMaxBody = wantLongest ? 200 : 24;
@@ -2671,9 +2976,9 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
                         if (nCand < kMaxCand) {
                             cands[nCand++] = cand;
                         } else {
-                            // Keep the NEAREST kMaxCand: evict the current farthest rather
-                            // than dropping everything past the cap, which would silently
-                            // bias the pick towards whatever the scan happened to reach first.
+                            // Keep the best kMaxCand (NEAREST, or LONGEST in LONGEST-SPAN mode): evict the
+                            // current worst rather than dropping everything past the cap, which would
+                            // silently bias the pick towards whatever the scan happened to reach first.
                             int worst = 0;
                             if (wantLongest) {
                                 for (int q = 1; q < kMaxCand; ++q)
@@ -2691,7 +2996,8 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
             }
         }
     }
-    // Insertion sort by distance — nCand is small and this keeps the harness allocation-free.
+    // Insertion sort by distance (by length, longest first, in LONGEST-SPAN mode) — nCand is small
+    // and this keeps the harness allocation-free.
     for (int i = 1; i < nCand; ++i) {
         Cand key = cands[i];
         int j = i - 1;
@@ -2730,7 +3036,7 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
 
     // Optionally hold the drag open first so slot 8 (Draw) renders the span preview.
     if (BridgeDragFrames() > 0) {
-        bridge->dragState = 1;                               // dragState = dragging
+        bridge->dragState = DragState::Dragging;
         bridge->startCell = startCell;
         bridge->endCell   = endCell;
         s_br_tool = drag; s_br_dragStart = startCell; s_br_dragEnd = endCell;
@@ -2746,10 +3052,16 @@ void FireBridgeTool(PlayerToolManager* entityUI) {
 
 // DragTool::CalcPath (retail [13], +0x68) — the commit a drag-release makes.
 void BridgeCommit(DragTool* tool, int startCell, int endCell) {
-    tool->dragState = 0;                                     // drag released
+    tool->dragState = DragState::Idle;                       // drag released
+    const PickSnapshot pickBefore = s_br_pickCheck ? PickTakeSnapshot() : PickSnapshot();
     bool placed = tool->CalcPath(startCell, endCell);
     fprintf(stderr, "[ToolHarness][bridge] CalcPath (commit) -> %d; master=%p segments=%d\n",
            placed ? 1 : 0, g_BridgeLastMaster, g_BridgeLastSegmentCount);
+    if (s_br_pickCheck) {
+        PickArm(1, "pickbridge", pickBefore);
+        s_br_stage = BR_DONE;
+        return;
+    }
     if (!placed || g_BridgeLastSegmentCount == 0) {
         fprintf(stderr, "[ToolHarness][bridge] nothing was placed — stopping.\n");
         return;
@@ -2784,12 +3096,12 @@ void BridgeCommit(DragTool* tool, int startCell, int endCell) {
 // children, is the entity that exercises it.
 //
 // Set BANISHED_BRIDGE_SELECT=1 (optionally =N for "N frames after the commit",
-// default 120) to fire it. BANISHED_OUTLINE_TRACE=1 shows where c4a0 lands per segment.
+// default 120) to fire it.
 
 int BridgeSelectDelay() {
     const char* e = Opt().bridgeSelect;
     if (!e || !e[0] || std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0) return -1;
-    int n = std::atoi(e);
+    int n = HarnessAtoi(e);
     return (n > 1) ? n : 120;
 }
 
@@ -2903,6 +3215,7 @@ void BridgeTick(PlayerToolManager* entityUI, int frameNum) {
 // citizen's model position and points straight down (Z is up). A citizen whose pick
 // mesh was never registered (row 252's upstream finding) answers no hit.
 // Success line: "[ToolHarness][pick] PICKED citizen ... panel OPENED ... CitizenUI=1".
+// The same route then places a building and a bridge for row 1261 (PickArm / PickTick).
 void FirePick(PlayerToolManager* toolManager) {
     if (!toolManager) { fprintf(stderr, "[ToolHarness][pick] ERROR: tool manager null\n"); return; }
     EditTool* tool = EditTool_HarnessAcquire(toolManager);
@@ -2949,6 +3262,115 @@ void FirePick(PlayerToolManager* toolManager) {
     }
     fprintf(stderr, "[ToolHarness][pick] FAILED: no citizen answered its own pick ray "
             "(%d tried)\n", tried);
+}
+
+// ============================================================================
+// row 41 -- BANISHED_TOOL_HARNESS=spritecapture
+// ============================================================================
+// Retail reaches SpriteCaptureUI through Game/Toolbar.rsc's hidden "capture" entry
+// (`_visible = false`, Action Utility, hot key Camera0, autoHotKey):
+// Template/UtilityCapture.rsc, whose UIDescription inserts SpriteCaptureUI with
+// Dialog/Capture.rsc into Dialog/StandardDialog.rsc. The exe names no dialog path for
+// it (its only Dialog\ literals are MainMenu, Loading and ShiningRock). This route opens
+// it the way the toolbar's Utility action does (PlayerToolManager::ToggleUtilityDialog
+// 0x140101a80), types a file name into editCapture the way a player would, and
+// kCaptureClickDelay frames later clicks buttonCapture: DialogInstance::OnElementEvent
+// with msg 0x12 and the id OnCreated gave it (1000), so slot 9 (0x140079620) runs
+// StartCapture (0x1400792b0). OnUpdate (0x1400793a0) saves one frame later; the route
+// reports the controller state and the file SaveText wrote.
+// THE SAVE FAULTS, AS IN THE SHIPPED GAME: External::SaveText (0x1800bb9d0) writes
+// through a TextFileStream whose TextEncoding (vtable 0x1801559d0) answers CreateWriter
+// with null (0x1800b9a70, `XOR EAX,EAX; RET`), and SpriteCapture::Serialize
+// (0x1800d9530) calls through that writer unguarded (0x1800d958d). Only the toolkit's
+// Runtime-x64-profile.dll exports a TextWriter. So this mode reproduces the developer
+// tool up to that fault (known_port_issues row 41); it is not a PASS/FAIL route.
+// Lines: "... buttonCapture clicked -> pendingExternal=<non-null>", then the crash in
+// SpriteCapture::Serialize; "SAVED <path>" would mean a text writer exists.
+constexpr int kCaptureClickDelay = 60;
+constexpr int kCaptureCheckDelay = 10;
+const char* const kCaptureName = "Game/Help/Dialog/HarnessCapture";
+int                 s_sc_clickFrame = 0;
+int                 s_sc_checkFrame = 0;
+UI::DialogInstance* s_sc_dialog     = nullptr;
+SpriteCaptureUI*    s_sc_ui         = nullptr;
+
+void FireSpriteCapture(PlayerToolManager* toolManager, int frameNum) {
+    const char* kTemplate = "Template\\UtilityCapture.rsc";
+    ComponentDescription* desc = StartTown_ResolveTemplateByPath(kTemplate);
+    if (!desc) {
+        fprintf(stderr, "[ToolHarness][spritecapture] FAILED: %s did not resolve\n", kTemplate);
+        return;
+    }
+    UI::DialogInstance* dialog = toolManager->ToggleUtilityDialog(desc);   // 0x140101a80
+    SpriteCaptureUI* ui = dialog
+        ? static_cast<SpriteCaptureUI*>(dialog->GetController(SpriteCaptureUI::TypeId()).Get())
+        : nullptr;
+    fprintf(stderr, "[ToolHarness][spritecapture] %s -> dialog=%p SpriteCaptureUI=%p\n", kTemplate,
+            static_cast<void*>(dialog), static_cast<void*>(ui));
+    if (!ui) {
+        fprintf(stderr, "[ToolHarness][spritecapture] FAILED: no SpriteCaptureUI on the dialog\n");
+        return;
+    }
+    fprintf(stderr, "[ToolHarness][spritecapture] OnCreated state: editCapture=%p buttonCapture=%p "
+            "captureBox=%p box=(%d,%d)-(%d,%d) text=\"%s\"\n", static_cast<void*>(ui->editCapture),
+            static_cast<void*>(ui->buttonCapture), static_cast<void*>(ui->captureBox), ui->curX,
+            ui->curY, ui->anchorX, ui->anchorY,
+            ui->editCapture ? ui->editCapture->GetText()._data : "");
+    System::String name(kCaptureName);
+    ui->editCapture->SetText(name);
+    s_sc_dialog = dialog;
+    s_sc_ui = ui;
+    s_sc_clickFrame = frameNum + kCaptureClickDelay;
+}
+
+void SpriteCaptureTick(int frameNum) {
+    if (s_sc_clickFrame != 0 && frameNum >= s_sc_clickFrame) {
+        s_sc_clickFrame = 0;
+        Object::InternalPtr<UI::Element> button(s_sc_ui->buttonCapture);
+        // the button click
+        s_sc_dialog->OnElementEvent(&button, UI::EventId::Activated, 1000, 0, 0, 0, nullptr);
+        fprintf(stderr, "[ToolHarness][spritecapture] frame %d: buttonCapture clicked -> "
+                "pendingExternal=%p saveFrameCount=%d box=(%d,%d)-(%d,%d)\n", frameNum,
+                static_cast<void*>(s_sc_ui->pendingExternal), s_sc_ui->saveFrameCount,
+                s_sc_ui->curX, s_sc_ui->curY, s_sc_ui->anchorX, s_sc_ui->anchorY);
+        if (!s_sc_ui->pendingExternal) {
+            fprintf(stderr, "[ToolHarness][spritecapture] FAILED: the click started no capture\n");
+            return;
+        }
+        s_sc_checkFrame = frameNum + kCaptureCheckDelay;
+        return;
+    }
+    if (s_sc_checkFrame == 0 || frameNum < s_sc_checkFrame) return;
+    s_sc_checkFrame = 0;
+    // OnUpdate's own path: GetSourceDirectory + the edit text + ".rsc".
+    const System::String sourceDir = ::IO::FileSystem::_singleton->GetSourceDirectory().AsString();
+    const System::String path = sourceDir + s_sc_ui->editCapture->GetText() + ".rsc";
+    fprintf(stderr, "[ToolHarness][spritecapture] frame %d: pendingExternal=%p sourceDirectory=\"%s\"\n",
+            frameNum, static_cast<void*>(s_sc_ui->pendingExternal), sourceDir._data);
+    if (s_sc_ui->pendingExternal) {
+        fprintf(stderr, "[ToolHarness][spritecapture] FAILED: OnUpdate never reached its save arm\n");
+        return;
+    }
+    FILE* f = std::fopen(path._data, "rb");
+    if (!f) {
+        fprintf(stderr, "[ToolHarness][spritecapture] FAILED: OnUpdate saved but %s is not there\n",
+                path._data);
+        return;
+    }
+    char head[512] = {};
+    const size_t got = std::fread(head, 1, sizeof(head) - 1, f);
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::fclose(f);
+    fprintf(stderr, "[ToolHarness][spritecapture] SAVED %s (%ld bytes); head:\n", path._data, size);
+    int lines = 0;
+    for (char* line = head; line < head + got && lines < 16; ++lines) {
+        char* end = std::strchr(line, '\n');
+        if (end) *end = '\0';
+        fprintf(stderr, "[ToolHarness][spritecapture]   | %s\n", line);
+        if (!end) break;
+        line = end + 1;
+    }
 }
 
 // ============================================================================
@@ -2999,17 +3421,30 @@ void PanelCloseTick(PlayerToolManager* toolManager, int frameNum) {
         UI::DialogInstance* dialog = s_pc_dialog;
         Object::InternalPtr<UI::DialogInstance> dialogRef(dialog);
         const bool openBefore = ui->IsDialogOpen(&dialogRef);
+        // A panel that closed on its own before the scheduled click has been freed
+        // by CleanRemovedDialogs: nothing below may read it (review F-272).
+        if (!openBefore) {
+            fprintf(stderr, "[ToolHarness][panelclose] FAILED: the panel closed before the click "
+                    "(dialog=%p)\n", static_cast<void*>(dialog));
+            return;
+        }
+        // The EditTool that opened the panel is read only while it is still the
+        // current tool; a replaced tool may already be freed.
+        Tool* toolBefore = toolManager->currentTool.Get();
+        EditTool* editBefore = toolBefore == s_pc_tool ? s_pc_tool : nullptr;
         System::String closeName("buttonClose");
         Object::InternalPtr<UI::Element> closeButton = dialog->FindElement(closeName);
         fprintf(stderr, "[ToolHarness][panelclose] frame %d: dialog=%p open=%d buttonClose=%p "
                 "EditTool=%p selected=%p\n", frameNum, static_cast<void*>(dialog),
                 openBefore ? 1 : 0, static_cast<void*>(closeButton.Get()),
-                static_cast<void*>(s_pc_tool), static_cast<void*>(s_pc_tool->lastEntityRef));
+                static_cast<void*>(s_pc_tool),
+                editBefore ? static_cast<void*>(editBefore->lastEntityRef) : nullptr);
         if (!closeButton.Get()) {
             fprintf(stderr, "[ToolHarness][panelclose] FAILED: the panel has no buttonClose\n");
             return;
         }
-        dialog->OnElementEvent(&closeButton, 0x12, 1, 0, 0, 0, nullptr);   // the button click
+        // the button click
+        dialog->OnElementEvent(&closeButton, UI::EventId::Activated, 1, 0, 0, 0, nullptr);
         Tool* toolAfter = toolManager->currentTool.Get();
         EditTool* editAfter = EditTool_IsEditTool(toolAfter) ? static_cast<EditTool*>(toolAfter)
                                                              : nullptr;
@@ -3033,8 +3468,7 @@ void PanelCloseTick(PlayerToolManager* toolManager, int frameNum) {
 
 }  // namespace
 
-// GameUpdateLoop's Update hands its m_toolManager over (gameupdateloop.cpp; its local
-// declaration still spells the parameter void*, C linkage).
+// GameUpdateLoop's Update hands its m_toolManager over (gameupdateloop.cpp, C linkage).
 extern "C" void ToolHarness_Tick(PlayerToolManager* entityUI, int frameNum) {
 
     Init();
@@ -3059,21 +3493,36 @@ extern "C" void ToolHarness_Tick(PlayerToolManager* entityUI, int frameNum) {
         }
     }
 
-    // pinpanel: after the mark fires, each frame compare the RAW datasource read
-    // (+0x28, what SA_DialogEntityAlive does) against a CheckPtr-hardened read, and
-    // track when the entity actually frees. rawDS staying non-null while checkedDS
-    // nulls == the current guard would read freed memory; the CheckPtr is the fix.
+    // pinpanel: after the mark fires, each frame log the datasource read (+0x28, what
+    // SA_DialogEntityAlive does) and track when the entity actually frees, until the
+    // drain closes the dialog.
     if (s_pin_fired && s_pin_ctrl) {
         int rel = frameNum - s_pin_fireFrame;
         if (rel >= 0 && rel <= 14) {
             GameUpdateLoop* gw = GetGW();
             EntityList* el = gw ? gw->m_entityList : nullptr;
             int cnt = el ? el->removalList._size : -1;
+            // The drain closes the panel (EntityList_CloseDialogsForDyingEntities) and
+            // CleanRemovedDialogs frees it with its controllers. Once the dialog has
+            // left the open list, s_pin_ctrl points into freed memory: stop here. The
+            // check compares pointers only (review F-269).
+            Object::InternalPtr<UI::DialogInstance> dialogRef(s_pin_dialog);
+            UI::UserInterface* ui = gw ? gw->m_userInterface : nullptr;
+            if (!ui || !ui->IsDialogOpen(&dialogRef)) {
+                fprintf(stderr, "[PinPanel] +%2d frames: removalCount=%d dialog %p closed and freed "
+                        "-- probe stops\n", rel, cnt, static_cast<void*>(s_pin_dialog));
+                s_pin_ctrl   = nullptr;
+                s_pin_dialog = nullptr;
+            }
+        }
+        if (s_pin_ctrl && rel >= 0 && rel <= 14) {
+            GameUpdateLoop* gw = GetGW();
+            EntityList* el = gw ? gw->m_entityList : nullptr;
+            int cnt = el ? el->removalList._size : -1;
             UI::DialogController* ctrl = s_pin_ctrl;
             // RAW +0x28 (guard's read) — pointer only, never dereferenced here.
             void* rawDS = ctrl->_dataSource;
-            // CheckPtr-hardened read: CheckPtr a COPY of the +0x28 IBP so the probe
-            // is non-destructive; it nulls if the weak-ref's target was freed.
+            // The same +0x28 read again, logged as checkedDS (see the NOTE below).
             void* checkedDS = ctrl->_dataSource;
             // NOTE: CheckPtr does NOT null this dangling ref (the datasource weak-ref
             // isn't generation-invalidated by a raw free) — so a guard-side CheckPtr is
@@ -3098,12 +3547,13 @@ extern "C" void ToolHarness_Tick(PlayerToolManager* entityUI, int frameNum) {
         if (std::strcmp(s_toolName, "utility") == 0 ||
             std::strcmp(s_toolName, "scan") == 0) {
             const char* tmpl = Opt().utilityTemplate;
-            bool isProf = tmpl && std::strstr(tmpl, "Profession") != nullptr;
+            // The template may be a comma list (FireUtilityDialog): the map is driven when it is in it.
+            bool isMap = !tmpl || tmpl[0] == '\0' || std::strstr(tmpl, "Map") != nullptr;
             fprintf(stderr, "[ToolHarness] DELAYED rescan at frame %d (looking for %s content)...\n",
-                   frameNum, isProf ? "profession" : "minimap");
+                   frameNum, isMap ? "minimap" : "profession");
             // ProfessionUI's slot 5 already ran in AddDialog's open: not re-driven
             // (row 1200); the rescan only reports for it.
-            if (!isProf) ToolbarUtility_HarnessDriveController("MapUI", 4);
+            if (isMap) ToolbarUtility_HarnessDriveController("MapUI", 4);
         }
     }
 
@@ -3143,14 +3593,24 @@ extern "C" void ToolHarness_Tick(PlayerToolManager* entityUI, int frameNum) {
         FirePasturePanel(entityUI);
     }
 
+    // pick: the placed building's and the bridge's pick meshes (PickTick above).
+    PickTick(frameNum);
+
+    // spritecapture: the scheduled capture click and the save check.
+    SpriteCaptureTick(frameNum);
+
     // panelclose: the scheduled close click and its check (FirePanelClose above).
     if (s_pc_closeFrame != 0 || s_pc_checkFrame != 0) PanelCloseTick(entityUI, frameNum);
+
+    // BANISHED_FINGER_TAP: the scheduled finger (ArmFingerTap below).
+    FingerTapTick(frameNum);
 
     if (s_fired) return;
     if (frameNum < s_settleFrame) return;
 
     s_fired = true;
     fprintf(stderr, "[ToolHarness] firing at frame %d (tool=\"%s\")\n", frameNum, s_toolName);
+    ArmFingerTap(frameNum);
     if (std::strcmp(s_toolName, "click") == 0) {
         FireActivatePlacement(entityUI);
     } else if (std::strcmp(s_toolName, "preview") == 0) {
@@ -3165,23 +3625,43 @@ extern "C" void ToolHarness_Tick(PlayerToolManager* entityUI, int frameNum) {
         FirePastureTool(entityUI);
         int delay = 240;
         if (const char* d = Opt().pastureFullDelay) {
-            int v = std::atoi(d); if (v > 0) delay = v;
+            int v = HarnessAtoi(d); if (v > 0) delay = v;
         }
         s_pf_panelFrame = frameNum + delay;
         fprintf(stderr, "[ToolHarness][pasturefull] tool fired; panel scheduled for frame %d\n",
                s_pf_panelFrame);
     } else if (std::strcmp(s_toolName, "placement") == 0) {
-        FirePlacementTool();
+        FirePlacementTool(-1, -1);
     } else if (std::strcmp(s_toolName, "select") == 0) {
         FireSelectEntity(entityUI);
     } else if (std::strcmp(s_toolName, "selectcitizen") == 0) {
         FireSelectCitizen(entityUI);
     } else if (std::strcmp(s_toolName, "pick") == 0) {
         FirePick(entityUI);
+        // Row 1261: a building placed through PlacementTool::CreateAt, then a bridge
+        // through BridgeTool::CalcPath (BridgeCommit checks it).
+        const PickSnapshot before = PickTakeSnapshot();
+        // Next to the first founding house, so the builders reach the site.
+        MapComponent* houseMap = StartTown_GetFoundingHouseCount() > 0
+            ? StartTown_GetFoundingHouseEntity(0)->FindComponent<MapComponent>() : nullptr;
+        if (houseMap)
+            FirePlacementTool(houseMap->tileY0, houseMap->tileX0 + 8);
+        else
+            FirePlacementTool(-1, -1);
+        PickArm(0, "pickplace", before);
+        s_br_pickCheck = true;
+        FireBridgeTool(entityUI);
+    } else if (std::strcmp(s_toolName, "spritecapture") == 0) {
+        FireSpriteCapture(entityUI, frameNum);
     } else if (std::strcmp(s_toolName, "panelclose") == 0) {
         FirePanelClose(entityUI, frameNum);
     } else if (std::strcmp(s_toolName, "utility") == 0) {
         FireUtilityDialog();
+        // tools/device_sim.sh: a building armed in the same run, so the panels and the placement
+        // ghost (and, with BANISHED_FINGER_TAP, ext.touch_pointer's action bar) share one frame.
+        if (const char* e = Opt().placementTemplate) {
+            if (e[0] != '\0') FireActivatePlacement(entityUI);
+        }
     } else if (std::strcmp(s_toolName, "markremoval") == 0) {
         s_mr_fireFrame = frameNum;
         FireMarkRemoval();

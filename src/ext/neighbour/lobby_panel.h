@@ -18,12 +18,12 @@ class ClimateGenerator;
 
 namespace Neighbour {
 
-constexpr int32_t kMultiplayerMenuButtonId = 14;   // after Extensions (13)
+constexpr int32_t kMultiplayerMenuButtonId = 15;   // after Extensions (13) and Game files (14, ext.phone_menu)
 
 // EXT SEAM, MainMenuDialog::OnOpened (beside ExtensionsDialog_AttachMenuButton): the button, on
 // the front-end menu only (not the pause menu, not under the gate's forced faithful profile).
 void Lobby_AttachMenuButton(MainMenuDialog* menu);
-// The button's click (MainMenuDialog::OnElementEvent, id 14), or a refused create coming back:
+// The button's click (MainMenuDialog::OnElementEvent, id 15), or a refused create coming back:
 // `note` (when not empty) is shown in the lobby's status line.
 void Lobby_Open(MainMenuDialog* menu, const std::string& note);
 

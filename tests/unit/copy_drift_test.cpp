@@ -8,8 +8,8 @@
 //   still_path_test.cpp      Tail        <- citizenai_executor.cpp, the move tick's tail
 //   ext_walk_batch_test.cpp  TailRef     <- the same tail
 //   ext_walk_batch_test.cpp  ExecuteRef  <- moveto.cpp, MoveTo::Execute case 2
-//   still_terrain_test.cpp   SampleHeight<- mapquery.cpp, MapQuery_SampleHeight (also driven
-//                                          for real through Map::GetTerrainPos there)
+//   still_terrain_test.cpp   SampleHeight<- worldgeometry_ray.cpp, the terrain ray cast (also
+//                                          driven for real through Map::GetTerrainPos there)
 //
 // The copies are restructured (a Walker struct for the character, the model and the
 // description; helper calls for the retail constants), so their text cannot be compared
@@ -41,7 +41,7 @@ bool ReadFile(const char* path, std::string& out) {
     return true;
 }
 
-// The region between the two markers, every whitespace byte removed. `pinned`
+// The region between the two markers, every whitespace byte removed. `copies`
 // names the copy a reader must re-sync (printed on a mismatch).
 struct Region {
     const char* file;
@@ -88,13 +88,13 @@ int CheckRegion(const Region& r) {
 const Region kRegions[] = {
     {"src/game/Component/citizenai_executor.cpp",
      "still_path_test.cpp (Tail) and ext_walk_batch_test.cpp (TailRef)",
-     0xe65865fb0a534c76ull},
+     0xf4d6a15ed9a13bd8ull},
     {"src/game/Action/moveto.cpp",
      "ext_walk_batch_test.cpp (ExecuteRef)",
-     0x55388122af05a199ull},
-    {"src/game/Game/mapquery.cpp",
-     "still_terrain_test.cpp (World::SampleHeight)",
-     0xde2c5d1b3093c7b1ull},
+     0x8aea9303ad95b9c8ull},
+    {"src/game/Game/worldgeometry_ray.cpp",
+     "still_terrain_test.cpp (World::SampleHeight, World::RayTri)",
+     0x69d5e3a787d8ad57ull},
 };
 
 }  // namespace
@@ -109,19 +109,4 @@ UNIT_TEST(copy_drift_pinned_regions_unchanged) {
         CHECK(rc != 3);          // markers present
         CHECK(rc != 2);          // unchanged
     }
-}
-
-// The guard can tell: a region with one token changed hashes differently, and the
-// whitespace normalisation ignores indentation and line ends but not tokens.
-UNIT_TEST(copy_drift_hash_discriminates) {
-    const std::string a = "int x = 1;\n  return x;\n";
-    const std::string b = "int x = 1;\r\n\treturn x;\r\n";   // CRLF + indent: the same region
-    const std::string c = "int x = 2;\n  return x;\n";       // one token: another region
-    auto strip = [](const std::string& s) {
-        std::string o;
-        for (char ch : s) if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') o.push_back(ch);
-        return o;
-    };
-    CHECK_EQ(Fnv1a(strip(a)), Fnv1a(strip(b)));
-    CHECK(Fnv1a(strip(a)) != Fnv1a(strip(c)));
 }

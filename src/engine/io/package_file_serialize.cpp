@@ -8,10 +8,8 @@
 // **Runtime-x64.dll** (retail), read instruction by instruction. Not the
 // profile build, and not Ghidra's decompiled C — this body is nothing but
 // indirect vtable calls through byte offsets, which is exactly the shape
-// Ghidra's C output drops arguments at
-// (reference_ghidra_c_output_vs_disassembly.md), and IO vtable offsets are the
-// one family measured to DIFFER between the two builds
-// (reference_encoding_vtable_offsets_differ_between_builds.md). Every slot
+// Ghidra's C output drops arguments at, and IO vtable offsets are the
+// one family measured to DIFFER between the two builds. Every slot
 // number here comes from `rt::io::rw_vtbl` / `rt::io::encoding_vtbl`, which
 // Wave 4 pinned against the shipped retail bytes.
 //
@@ -25,8 +23,8 @@
 //   1800b60ea  String::Serialize  +0x40  name
 //   1800b60ff  String::Serialize  +0x48  author
 //   1800b610c  String::Serialize  +0x50  description
-//   1800b6119  String::Serialize  +0x58  _string58
-//   1800b6126  String::Serialize  +0x60  _string60
+//   1800b6119  String::Serialize  +0x58  _icon
+//   1800b6126  String::Serialize  +0x60  _preview
 //   1800b6139  rw kScalarInt      +0x6c  userVersion
 //   1800b614d  rw kScalarInt      +0x70  priority
 //   1800b6167  rw kScalarInt      (a LOCAL copy of +0x28 — see below)
@@ -70,55 +68,37 @@
 //
 // The `[reading only]` guard is retail's, at 0x1800b6175 / 0x1800b61b5 /
 // 0x1800b6234: `CMP dword ptr [ser.stream + 0x8],0x0 ; JNZ past`. `direction ==
-// 0` is reading (src/engine/io/Serializer.h:230).
+// 0` is reading (`rt::io::kDirectionReading`, src/engine/io/Serializer.h).
 //
 // ---------------------------------------------------------------------------
-// CALLEES — what is ours, what is a DOOR, and what this port COSTS
+// CALLEES
 // ---------------------------------------------------------------------------
 //   0x1800c9930  ?Serialize@String@System@@QEAAXAEAVSerializer@IO@@@Z
-//                DOOR, by address. The same door goal_serialize.cpp:147 and
-//                elementdescription_serialize.cpp:155 already open — not a new
-//                edge on the cutover surface, an existing one reused.
+//                System::String::Serialize.
 //   0x180029a80  Array<String>::SetSize (unexported, two-argument form)
-//                PORTED — src/engine/collection/array.cpp:2055 registers it,
-//                so ResolveAddr (registry-first) hands back OUR body.
+//                rtcoll::RtColl_ArraySetSize_180029a80 (collection/Collection.h).
 //   0x180029510  Array<uint>::SetSize (unexported)
-//                PORTED — array.cpp:2002.
+//                rtcoll::RtColl_ArraySetSize_180029510.
 //   0x180029bb0  Array-of-String serialize (unexported, ~680 bytes)
-//                PORTED — BATCH 8b, src/engine/io/text_codec.cpp registers it,
-//                so ResolveAddr (registry-first) hands back OUR body. It WAS a
-//                new address door this file opened, and the door was honest;
-//                it is now closed rather than merely declared.
+//                RtIo_SerializeStringArray, src/engine/io/text_codec.cpp.
 //
 // SO THIS PORT GREW THE CUTOVER SURFACE BY ONE FUNCTION for a day, and that was
-// stated here rather than discovered later: the pattern is
-// reference_porting_can_grow_the_cutover_surface.md. The trade it weighed —
+// stated here rather than discovered later: porting a caller makes its unported
+// callees newly called. The trade it weighed —
 // "reproducing a 680-byte UTF-8/UTF-16 transcoder to avoid one door is not a
 // better trade" — was the right call at the time and is now moot: the
 // transcoder came with the four text-codec internals, which had to be ported
 // anyway for TextFileStream.
 //
 // ---------------------------------------------------------------------------
-// ORACLE — the emission oracle, WRITING direction, FULL replay
+// THE WRITE PATH MUTATES NOTHING
 // ---------------------------------------------------------------------------
-// "No oracle possible" has been wrong four times across three waves for exactly
-// this shape (reference_write_path_serialize_is_replayable.md), and it is wrong
-// here too. On the write path this body mutates NOTHING:
+// On the write path this body changes no field:
 //   * the three `SetSize` calls are behind retail's own reading-only guard;
 //   * `String::Serialize` on the write path emits and does not touch the field;
 //   * 0x180029bb0 on the write path takes its `direction != 0` arm at
 //     0x180029c44 and 0x180029c66 and reduces to `kScalarUInt(len|0x80000000)`
 //     then `kArrayChar(len, data)` per element — emission only.
-// So NO PREFIX STOP is needed; the whole body replays.
-//
-// **NO GAMEPLAY ROUTE, AND THAT IS NOT THE SAME AS NO ORACLE**
-// (reference_no_route_is_not_no_oracle.md). Nothing in the game writes a .pkg —
-// that is the ToolKit's job — so this body has no natural caller and would
-// report `calls=0` forever. It is therefore driven from
-// `RtIo_PackageFile_SweepProbe` (package_file.cpp), which runs at the tail of
-// LoadPackages with every mounted package fully populated, i.e. against REAL
-// subjects rather than a fabricated one. The probe is gated on
-// the old DLL-era switch and does nothing otherwise.
 // ============================================================================
 
 #include <cstdint>
@@ -163,6 +143,22 @@ void RecArrayUInt(::IO::ReaderWriter* rw, int32_t n, uint32_t* data) {
     rw->SerializeUIntArray(n, data, nullptr);                    // +0x40
 }
 
+// NOT RETAIL (hardening, review F-072): retail sizes the three arrays below from the counts
+// as read, so a .pkm asking for 0x7fffffff strings or icon words ends the game in
+// FatalOutOfMemory (and a negative one destroys below the buffer). Every element takes at
+// least four bytes of the stream (a string's length word, an icon uint), so a count the
+// bytes left cannot hold is a corrupt record: it reads as 0. Valid data always fits. A
+// stream that reports no size (GetSize 0) is not capped.
+int32_t CountTheStreamCanHold(const ::IO::Stream* s, int32_t n) {
+    const int64_t size = static_cast<int64_t>(s->GetSize());
+    if (size == 0)
+        return n;
+    const int64_t left = size - static_cast<int64_t>(s->GetCurrentPos());
+    if (n < 0 || static_cast<int64_t>(n) * 4 > left)
+        return 0;
+    return n;
+}
+
 }  // namespace
 
 // ENDGAME B.3.9 IO: the ?Serialize@PackageFile slot door and its registration
@@ -191,16 +187,16 @@ void RecArrayUInt(::IO::ReaderWriter* rw, int32_t n, uint32_t* data) {
 namespace IO {
 
 bool PackageFile::Serialize(IO::Stream& streamv) {
-    // LEFT: the slot's parameter is `void*` (Object::External's slot 5 in
-    // src/engine/object/External.h, read-only to this block).
+    // The slot's parameter is `IO::Stream&` (Object::External's slot 5 in
+    // src/engine/object/External.h).
     Serializer ser(streamv, 0);          // 1800b60ca..e6
     ReaderWriter* const rw = ser._readerWriter;
 
     _name.Serialize(ser);                                      // 1800b60ea
     _author.Serialize(ser);                                    // 1800b60ff
     _description.Serialize(ser);                               // 1800b610c
-    _string58.Serialize(ser);                                  // 1800b6119
-    _string60.Serialize(ser);                                  // 1800b6126
+    _icon.Serialize(ser);                                  // 1800b6119
+    _preview.Serialize(ser);                                  // 1800b6126
 
     RecInt(rw, &_userVersion);                // 1800b6139
     RecInt(rw, &_priority);                   // 1800b614d
@@ -209,18 +205,22 @@ bool PackageFile::Serialize(IO::Stream& streamv) {
     // LOCAL, size the array from it on the reading side only, then hand the
     // element walker the count and the data pointer. See the banner.
     {
-        int32_t n = _stringArray20._size;                         // 1800b6153
+        int32_t n = _includeList._size;                         // 1800b6153
         RecInt(rw, &n);                                           // 1800b6167
-        if (ser._stream->_direction == rt::io::kDirectionReading)  // 1800b6171
-            rtcoll::RtColl_ArraySetSize_180029a80(&_stringArray20, n);  // 1800b617e
-        RtIo_SerializeStringArray(&ser, n, _stringArray20._data, nullptr);  // 1800b618e
+        if (ser._stream->_direction == rt::io::kDirectionReading) {  // 1800b6171
+            n = CountTheStreamCanHold(ser._stream, n);              // F-072, not retail
+            rtcoll::RtColl_ArraySetSize_180029a80(&_includeList, n);  // 1800b617e
+        }
+        RtIo_SerializeStringArray(&ser, n, _includeList._data, nullptr);  // 1800b618e
     }
     {
-        int32_t m = _stringArray30._size;                         // 1800b6193
+        int32_t m = _excludeList._size;                         // 1800b6193
         RecInt(rw, &m);                                           // 1800b61a7
-        if (ser._stream->_direction == rt::io::kDirectionReading)  // 1800b61b1
-            rtcoll::RtColl_ArraySetSize_180029a80(&_stringArray30, m);  // 1800b61be
-        RtIo_SerializeStringArray(&ser, m, _stringArray30._data, nullptr);  // 1800b61ce
+        if (ser._stream->_direction == rt::io::kDirectionReading) {  // 1800b61b1
+            m = CountTheStreamCanHold(ser._stream, m);              // F-072, not retail
+            rtcoll::RtColl_ArraySetSize_180029a80(&_excludeList, m);  // 1800b61be
+        }
+        RtIo_SerializeStringArray(&ser, m, _excludeList._data, nullptr);  // 1800b61ce
     }
 
     RecBool(rw, &_overridable);               // 1800b61e4
@@ -230,8 +230,10 @@ bool PackageFile::Serialize(IO::Stream& streamv) {
     {
         int32_t k = _iconData._size;                                 // 1800b620f
         RecInt(rw, &k);                                           // 1800b6226
-        if (ser._stream->_direction == rt::io::kDirectionReading)  // 1800b6230
+        if (ser._stream->_direction == rt::io::kDirectionReading) {  // 1800b6230
+            k = CountTheStreamCanHold(ser._stream, k);              // F-072, not retail
             rtcoll::RtColl_ArraySetSize_180029510(&_iconData, k);       // 1800b6240
+        }
         RecArrayUInt(rw, k, _iconData._data);                          // 1800b6259
     }
 

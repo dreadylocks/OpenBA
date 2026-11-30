@@ -24,34 +24,21 @@
 //                          event 7  cd90 : ALLOW  = Accept (convert to citizens) -> 2
 //                          event 8  cd20 : DENY   = Dismiss (send them home)     -> 2
 //
-// The Allow/Deny buttons of the town hall's "Nomads" tab (ImmigrationUI_Slot9,
+// The Allow/Deny buttons of the town hall's "Nomads" tab (ImmigrationUI::OnElementEvent,
 // immigrationui.cpp) post events 7/8 through the StateMachineComponent node — the
 // same node-vtable slot 2 (PostEvent) the Dispatcher below implements.
 //
 // Component layout (retail ctor 0x14004e640): ImmigrationComponent.h.
 // ImmigrationDescription: ImmigrationDescription.h (fields named from their use here).
 //
-// Opt-in: BANISHED_LIVE_IMMIGRATION (or the global live-components switch). Default off keeps
-// the component inert exactly as before this port.
-//
-// Test fixtures (all env-gated, byte-unchanged when unset — NOT retail behaviour):
-//   BANISHED_NOMAD_TRACE=1            stderr trace of every state/event/spawn/accept
-//   BANISHED_NOMAD_TIMER_SCALE=<f>    multiply the 2..6-year wait timer (0.001 = now)
-//   BANISHED_NOMAD_ANY_SEASON=1       ignore the spring window and the autumn leave
-//   BANISHED_NOMAD_AUTOACCEPT=<n>     n ticks after the group is waiting, post the
-//                                     ALLOW event (7) through the SM node, exactly
-//                                     as the Allow button does; a NEGATIVE n posts
-//                                     DENY (event 8) after |n| ticks instead
-//
 // Faithful offset-by-offset port of 0x14004cd00 .. 0x14004e4b0 and 0x140050030 /
 // 0x1400501a0 (nomad -> citizen conversion).
-//
-// LEFT (B.4 P2 COMP-45): the Pf_ / ModelComponent bodies owned by other blocks take
-// int64_t / uintptr_t receivers (wave X); the controller hands the tick its time as void*.
 
 // graphics/*.h FIRST: they pull src/engine/volume/Volume.h, whose global-scope
 // `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()` once <windows.h> has
-// been seen through resolve.h.  ENDGAME B.3.5 caller batch I2.
+// been seen.  ENDGAME B.3.5 caller batch I2.
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C)
+#include "ext/family_tree/family_tree.h"
 #include "graphics/Mesh.h"
 #include "Component/ResidenceComponent.h"   // B.3.8 CB1a (TypeId)
 #include "Component/NomadDescription.h"   // B.3.8 CB1a (TypeId)
@@ -76,10 +63,10 @@
 #include "Game/Map.h"
 #include "Game/Calendar.h"
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
-#include "Action/exe_bodies.h"            // Pf_*, ActCNR_NR_SetVariant_1253d0
+#include "Action/exe_bodies.h"
 #include "Component/exe_bodies.h"
-#include "Game/exe_bodies.h"              // Reimpl_MapGetTerrainPos, EventLog_AddEvent
-#include "Player/exe_bodies.h"            // ToolTile_SetTransformFromYaw_3870
+#include "Game/exe_bodies.h"
+#include "Player/exe_bodies.h"
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
 #include "ext/neighbour/continents_world.h"   // EXT SEAM: Neighbour::Continents::NomadLanding (NOT RETAIL)
@@ -104,10 +91,10 @@ constexpr float kYawRange        = 180.0f;   // DAT_140172220
 
 // ---------------------------------------------------------------- helpers, by name (B3R)
 //   0x140003ea0 FindComponent<StateMachineComponent>
-//   0x140122e20 Pf_EntityResolvePos_2e20 (Entity_impl_2e20)   0x140123070 Pf_RecursiveChildSum_123070
+//   0x140122e20 InteractComponent::NodePosition                0x140123070 InteractComponent::NodeCount
 //   0x1400c3720 ComponentEntity(ComponentDescription*)
-//   0x1400c48a0 EntityList_RegisterEntity_Impl                 0x14009c480 Pf_ZoneRefresh_9c480
-//   0x140003870 ToolTile_SetTransformFromYaw_3870              0x1401253d0 ActCNR_NR_SetVariant_1253d0
+//   0x1400c48a0 EntityList::RegisterEntity                     0x14009c480 Map::FillZones
+//   0x140003870 ModelComponent::SetTransformFromYaw            0x1401253d0 ModelComponent::SelectMesh
 //   0x140117080 CitizenComponent::Initialize
 //   0x140002ed0 FindComponent<InteractComponent> (the engine_funcs global that bound it
 //               was misnamed fn_Entity_FindComponent_Position)
@@ -118,7 +105,6 @@ constexpr float kYawRange        = 180.0f;   // DAT_140172220
 // globals are not all registered in standalone; see the ImmigrationUI stub note).
 uint32_t TidImmDesc()   { static uint32_t t = 0; if (!t) t = ImmigrationDescription::TypeId(); return t; }
 uint32_t TidNomadDesc() { static uint32_t t = 0; if (!t) t = NomadDescription::TypeId();       return t; }
-uint32_t TidResidence() { static uint32_t t = 0; if (!t) t = ResidenceComponent::TypeId();     return t; }
 uint32_t TidCitDesc()   { static uint32_t t = 0; if (!t) t = CitizenDescription::TypeId();     return t; }
 // cell 0x1401c7938 (TypeId_InteractDescription_FC) always fell back to
 // InteractDescription::TypeId() unconditionally once filled; converting by cell
@@ -133,17 +119,14 @@ inline Map*     Grid(GameUpdateLoop* gw) { return gw->m_game; }   // +0xF8
 // desc = comp->_description if IsDerivedFrom(ImmigrationDescription) else null — retail
 // dereferences the null; a town hall without its description is a broken template.
 ImmigrationDescription* ImmDesc(ImmigrationComponent* comp) {
+    // IsDerivedFrom on the unguarded description, CMOVNZ (e.g. 0x14004d0f7..0x14004d120).
     Description* d = comp->_description;
-    if (d && ::Object::IsDerivedFromNullSafe(d, TidImmDesc())) return static_cast<ImmigrationDescription*>(d);
-    static bool warned = false;
-    if (!warned) { warned = true; std::fprintf(stderr, "[ImmCtrl] comp=%p has no ImmigrationDescription (desc=%p tid=%08x)\n", static_cast<void*>(comp), static_cast<void*>(d), TidImmDesc()); std::fflush(stderr); }
-    return nullptr;
+    return d->IsDerivedFrom(TidImmDesc()) ? static_cast<ImmigrationDescription*>(d) : nullptr;
 }
 
 // The month of the in-game year: the clock at gw+0x128 holds {year int, Time-in-year}.
 int MonthOfYear(GameUpdateLoop* gw) {
-    Calendar* clock = gw->m_dayCounter;   // +0x128
-    if (!clock) return 0;
+    Calendar* clock = gw->m_dayCounter;   // +0x128, read unguarded (0x14004d119)
     float secs = clock->yearTime.AsSeconds();   // +0x08
     int m = static_cast<int>((secs / kSecondsPerYear) * kMonthsPerYear);
     if (m > 11) m = 0;
@@ -152,12 +135,11 @@ int MonthOfYear(GameUpdateLoop* gw) {
 
 // Post an event to an entity's StateMachineComponent through its node vtable slot 2,
 // the exact call shape retail uses: node->PostEvent(node, &sm, curIdx, eventId).
+// Retail tests none of the entity, the component or the node (Dismiss 0x14004d394, Accept
+// 0x14004d615): a group member always carries its StateMachineComponent.
 void PostEventToEntity(ComponentEntity* entity, int eventId) {
-    if (!entity) return;
     StateMachineComponent* smc = entity->FindComponent<StateMachineComponent>();   // 0x140003ea0
-    if (!smc) return;
     ControllerComponent::Controller* node = smc->stateMachine.current;
-    if (!node) return;
     node->PostEvent(   // slot 2
         &smc->stateMachine, smc->stateMachine.activeState, eventId);
 }
@@ -172,13 +154,12 @@ void PostEventToEntity(ComponentEntity* entity, int eventId) {
 bool ImmigrationComponent::CanAccept() {
     GameUpdateLoop* gw = GW();
     ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return false;
     CitizenBehavior* tm = TownMgr(gw);
     if (tm->citizens._size < desc->_minPopulation) return false;
     int req = desc->_requiredBuildingCount;
     if (req < 1) return true;
     // The +0x160 template bucket tree (key compared as an unsigned qword, 0x1400172f0).
-    TemplateBucket* root = tm->field_0x160._root;
+    TemplateBucket* root = tm->entitiesByTemplate._root;
     ComponentDescription** keys = desc->_requiredBuildings;
     for (int i = 0; i < req; ++i) {
         ComponentDescription* key = keys[i];
@@ -197,12 +178,11 @@ bool ImmigrationComponent::CanAccept() {
 // FindSpawnCell — port of 0x14004e270
 // Up to 50 tries: a random cell within desc+0x5c of (x, y) that is walkable
 // (flag bit in 0xe07) and — after a zone refresh — in the same pathing zone
-// (tile+0x26) as the town hall's cell, or on a zone-less bridge/road class (0x1e0).
+// (tile+0x26) as the town hall's cell, or either cell is of a zone-less type (0x1e0).
 // ============================================================
 int ImmigrationComponent::FindSpawnCell(int x, int y, int hallCell) {
     GameUpdateLoop* gw = GW();
-    ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return -1;
+    ImmigrationDescription* desc = ImmDesc(this);   // read unguarded (0x14004e2c4 / 0x14004e2d0)
     System::Random* rng = gw->m_random;
     Map* grid = Grid(gw);
     const int W = grid->size;
@@ -214,18 +194,18 @@ int ImmigrationComponent::FindSpawnCell(int x, int y, int hallCell) {
         if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
         int c = W * cy + cx;
         const MapCell* tiles = grid->cells.GetData();   // Map +0x80
-        uint32_t fc = 1u << (tiles[static_cast<uintptr_t>(c)].terrainType & 0x1f);
-        if ((fc & 0xe07u) == 0) continue;
+        uint32_t fc = 1u << (static_cast<uint8_t>(tiles[static_cast<uintptr_t>(c)].terrainType) & 0x1f);
+        if ((fc & Bits(PathBits::Access)) == 0) continue;
         grid->FillZones();   // 0x14009c480 (RCX only)
         tiles = grid->cells.GetData();
         const MapCell* tc = &tiles[static_cast<uintptr_t>(c)];
         const MapCell* th = &tiles[static_cast<uintptr_t>(hallCell)];
-        uint32_t mh = 1u << (th->terrainType & 0x1f);
-        uint32_t mc = 1u << (tc->terrainType & 0x1f);
+        uint32_t mh = 1u << (static_cast<uint8_t>(th->terrainType) & 0x1f);
+        uint32_t mc = 1u << (static_cast<uint8_t>(tc->terrainType) & 0x1f);
         uint32_t u = mc | mh;
-        uint32_t u8 = u | 0xe1fu;
+        uint32_t u8 = u | Bits(PathBits::Walk);
         if ((u8 & mc) && (u8 & mh)) {
-            if (u & 0x1e0u) return c;
+            if (u & Bits(PathBits::Zoneless)) return c;
             int16_t zc = static_cast<int16_t>(tc->zone);   // +0x26
             int16_t zh = static_cast<int16_t>(th->zone);
             if (zc != 0 && zh != 0 && zc == zh) return c;
@@ -243,10 +223,10 @@ int ImmigrationComponent::FindSpawnCell(int x, int y, int hallCell) {
 void NomadComponent::Init(const Object::InternalPtr<ComponentEntity>* hallEntity, const Math::Vector3* spawn,
                           const Math::Vector3* meet) {
     GameUpdateLoop* gw = GW();
-    if (!gw) return;
+    // The description through CMOVNZ, the model and the material read with no test
+    // (0x140050078, 0x1400500dd, 0x140050138 / 0x14005013e).
     Description* nd = _description;
-    NomadDescription* ndesc = (nd && ::Object::IsDerivedFromNullSafe(nd, TidNomadDesc()))
-                                  ? static_cast<NomadDescription*>(nd) : nullptr;
+    NomadDescription* ndesc = nd->IsDerivedFrom(TidNomadDesc()) ? static_cast<NomadDescription*>(nd) : nullptr;
     hall = *hallEntity;
     spawnPoint = *spawn;
     meetPoint = *meet;
@@ -254,16 +234,13 @@ void NomadComponent::Init(const Object::InternalPtr<ComponentEntity>* hallEntity
     gender = static_cast<int32_t>(rng->Rand(2u));
 
     ModelComponent* model = _entity->FindComponent<ModelComponent>();   // DAT_1401c7a50
-    if (!model) return;
     float yaw = rng->RandFloatTol() * kYawRange;
     model->SetTransformFromYaw(&spawnPoint, yaw);   // 0x140003870
     model->SelectMesh(// 0x1401253d0
                     static_cast<uint16_t>(gender), 0);
-    if (ndesc) {
-        Graphics::MaterialInstance* mat = (gender == 0) ? ndesc->_materialGender0 : ndesc->_materialGender1;
-        model->meshInstance
-            .SetMaterialInstance(0, Object::ExternalPtr<Graphics::MaterialInstance>(mat));
-    }
+    Graphics::MaterialInstance* mat = (gender == 0) ? ndesc->_materialGender0 : ndesc->_materialGender1;
+    model->meshInstance
+        .SetMaterialInstance(0, Object::ExternalPtr<Graphics::MaterialInstance>(mat));
 }
 
 // ============================================================
@@ -275,8 +252,7 @@ void NomadComponent::Init(const Object::InternalPtr<ComponentEntity>* hallEntity
 // ============================================================
 void ImmigrationComponent::Spawn() {
     GameUpdateLoop* gw = GW();
-    ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return;
+    ImmigrationDescription* desc = ImmDesc(this);   // read unguarded (0x14004dbe0, the first +0x5c read)
     System::Random* rng = gw->m_random;
     Map* grid = Grid(gw);
     const int W = grid->size;
@@ -322,21 +298,20 @@ void ImmigrationComponent::Spawn() {
     // Empty household slots across every registered house (townMgr+0x20/+0x28).
     int emptySlots = 0;
     {
-        int nh = tm->field_0x20._size;
-        Object::InternalPtr<ComponentEntity>* houses = tm->field_0x20._data;
+        int nh = tm->residences._size;
+        Object::InternalPtr<ComponentEntity>* houses = tm->residences._data;
         for (int i = 0; i < nh; ++i) {
             ComponentEntity* h = houses[i].Get();
-            ResidenceComponent* rc = (h && TidResidence())
-                                         ? h->FindComponent<ResidenceComponent>() : nullptr;
-            if (!rc) continue;
+            // Neither the house nor its ResidenceComponent is tested (0x14004de75, the +0x58 read).
+            ResidenceComponent* rc = h->FindComponent<ResidenceComponent>();
             int slots = rc->residentSlots._size;
             const ResidenceComponent::Family* arr = rc->residentSlots._data;   // +0x50, stride 0x10
             for (int s = 0; s < slots; ++s)
                 if (arr[static_cast<uintptr_t>(s)]._size == 0) ++emptySlots;   // Family +0x08
         }
     }
-    // Retail calls Rand(emptySlots*2) unguarded; skipped only when the range is 0.
-    int extra = (emptySlots > 0) ? static_cast<int>(rng->Rand(static_cast<uint32_t>(emptySlots * 2))) : 0;
+    // Retail calls Rand(emptySlots*2) unguarded; Rand(0) returns 0 without drawing.
+    int extra = static_cast<int>(rng->Rand(static_cast<uint32_t>(emptySlots * 2)));
     int n = extra + static_cast<int>(static_cast<float>(pop) * (fRand * (fHi - fLo) + fLo));
     if (n < 2) n = 2;
 
@@ -347,9 +322,9 @@ void ImmigrationComponent::Spawn() {
 
         // A random "use point" on the town hall for this nomad to stand at.
         Description* idesc = pc->_description;
-        InteractDescription* id = (idesc && ::Object::IsDerivedFromNullSafe(idesc, TidInteractDesc()))
+        InteractDescription* id = idesc->IsDerivedFrom(TidInteractDesc())
                                       ? static_cast<InteractDescription*>(idesc) : nullptr;
-        uint32_t nPts = id ? static_cast<uint32_t>(id->_createNodes.count) : 0;
+        uint32_t nPts = static_cast<uint32_t>(id->_createNodes.count);   // +0x50, unguarded
         int nChildren = pc->useLocations._size;
         for (int ci = 0; ci < nChildren; ++ci) {
             nPts += static_cast<uint32_t>(pc->useLocations[ci].Get()->NodeCount(2));   // 0x140123070
@@ -369,15 +344,14 @@ void ImmigrationComponent::Spawn() {
         grid->GetTerrainPos(&spawn.x, cellPos, '\0', nullptr);
 
         // Bind its NomadComponent to this hall and drop it into the world.
-        NomadComponent* nomad = ent ? ent->FindComponent<NomadComponent>() : nullptr;
-        if (nomad) nomad->Init(&_entity, &spawn, &meet);   // 0x140050030
-        if (ent) {
-            int category = ent->_description->_category;
-            Object::InternalPtr<ComponentEntity> regIBP = ent;
-            gw->m_entityList->RegisterEntity(&regIBP, category);
-        }
+        // Neither the clone nor its NomadComponent is tested (0x14004e127).
+        NomadComponent* nomad = ent->FindComponent<NomadComponent>();
+        nomad->Init(&_entity, &spawn, &meet);   // 0x140050030
+        int category = ent->_description->_category;
+        Object::InternalPtr<ComponentEntity> regIBP = ent;
+        gw->m_entityList->RegisterEntity(&regIBP, category);
         // Append to the group array (+0x58/+0x60/+0x64) — retail inlines this
-        // DynArray8 push; the registered resize does the same growth policy.
+        // DynArray8 push; SetSizeFill below does the same growth policy.
         int count = group._size;
         ComponentEntity* pushIBP = ent;
         // exe 0x140003110 IS Collection::Array<void*>::SetSize(n, fill) (kSpec_PtrZero).
@@ -393,7 +367,7 @@ void ImmigrationComponent::Dismiss() {
     int n = group._size;
     Object::InternalPtr<ComponentEntity>* arr = group._data;
     for (int i = 0; i < n; ++i) {
-        PostEventToEntity(arr[i].Get(), 1);
+        PostEventToEntity(arr[i].Get(), SmId(NomadEvent::Leave));
     }
     if (arr) System::MemoryAllocator::MemFree(arr);
     group._data = nullptr;
@@ -410,39 +384,33 @@ void ImmigrationComponent::Dismiss() {
 CitizenComponent* NomadComponent::ConvertToCitizen(CitizenComponent** out, CitizenComponent* const* parent,
                                                    int genderArg, char isChild) {
     GameUpdateLoop* gw = GW();
-    *out = nullptr;
-    if (!gw) return nullptr;
+    // Retail tests none of the nomad description, the citizen, its description, the
+    // nomad's model or the parent slot (0x1400501a0: +0x20, +0x18, +0x50 / +0x54, +0x158
+    // and *param_3 all read unguarded).
     Description* nd = _description;
-    NomadDescription* ndesc = (nd && ::Object::IsDerivedFromNullSafe(nd, TidNomadDesc()))
-                                  ? static_cast<NomadDescription*>(nd) : nullptr;
-    if (!ndesc) return nullptr;
+    NomadDescription* ndesc = nd->IsDerivedFrom(TidNomadDesc()) ? static_cast<NomadDescription*>(nd) : nullptr;
     System::Random* rng = gw->m_random;
 
     void* mem = System::MemoryAllocator::MemAlloc(0x48, 8);
     ComponentEntity* ent = mem ? new (mem) ComponentEntity(ndesc->_citizen) : nullptr;   // 0x1400c3720
     *out = ent->FindComponent<CitizenComponent>();
     CitizenComponent* cit = *out;
-    if (!cit) return nullptr;
     Description* cd = cit->_description;
-    CitizenDescription* cdesc = (cd && ::Object::IsDerivedFromNullSafe(cd, TidCitDesc()))
-                                    ? static_cast<CitizenDescription*>(cd) : nullptr;
+    CitizenDescription* cdesc = cd->IsDerivedFrom(TidCitDesc()) ? static_cast<CitizenDescription*>(cd) : nullptr;
 
     // Spawn the citizen where the nomad stands (its model transform translation).
     ModelComponent* model = _entity->FindComponent<ModelComponent>();
-    Math::Vector3 pos(0.0f, 0.0f, 0.0f);
-    if (model) {
-        pos = model->transform.translation;
-    }
+    Math::Vector3 pos = model->transform.translation;
     float age;
-    float aLo = cdesc ? cdesc->minPregnancyAge : 0.0f;
-    float aHi = cdesc ? cdesc->maxPregnancyAge : 0.0f;
+    float aLo = cdesc->minPregnancyAge;
+    float aHi = cdesc->maxPregnancyAge;
     if (isChild == 0) age = rng->RandFloat() * (aHi - aLo) + aLo;
     else              age = rng->RandFloat() * aLo;
     uint32_t r = rng->Rand(1u);
     char flag = (r == 0 || isChild != 0) ? 0 : 1;
-    Profession* key = gw->m_professionList->field_0x30;
+    Profession* key = gw->m_professionList->laborerProfession;
     cit->Initialize(&pos, static_cast<uint32_t>(genderArg), isChild, age, flag,
-                    parent ? *parent : nullptr, key);   // 0x140117080
+                    *parent, key);   // 0x140117080
 
     Object::InternalPtr<ComponentEntity> regIBP = ent;
     {
@@ -462,19 +430,18 @@ CitizenComponent* NomadComponent::ConvertToCitizen(CitizenComponent** out, Citiz
 // ============================================================
 void ImmigrationComponent::Accept() {
     GameUpdateLoop* gw = GW();
-    ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return;
+    ImmigrationDescription* desc = ImmDesc(this);   // read unguarded (0x14004d450: +0x60 / +0x64)
     CitizenBehavior* tm = TownMgr(gw);
 
     float chance = desc->_diseaseChance;
-    if (tm->field_0x1A8 < chance) tm->field_0x1A8 = chance;
+    if (tm->diseaseRisk < chance) tm->diseaseRisk = chance;
     System::Time dur;
     dur._ticks = 0;
     RtSystem_Time_Ctor(&dur, static_cast<float>(desc->_diseaseMonths) * kSecondsPerMonth);
-    if (tm->field_0x1A0._ticks < dur._ticks) tm->field_0x1A0._ticks = dur._ticks;
+    if (tm->diseaseRiskTimer._ticks < dur._ticks) tm->diseaseRiskTimer._ticks = dur._ticks;
 
     const int n = group._size;
-    TownMgr(gw)->field_0x1B0 += n;
+    TownMgr(gw)->totalNomadsAccepted += n;
 
     Object::InternalPtr<ComponentEntity>* arr = group._data;
     auto nomadAt = [&](int i) -> ComponentEntity* {
@@ -482,10 +449,10 @@ void ImmigrationComponent::Accept() {
     };
     auto convert = [&](int i, CitizenComponent* const* parent, int gender, char child) -> CitizenComponent* {
         ComponentEntity* ent = nomadAt(i);
-        NomadComponent* nomad = ent ? ent->FindComponent<NomadComponent>() : nullptr;
+        NomadComponent* nomad = ent->FindComponent<NomadComponent>();
         CitizenComponent* cit = nullptr;
         nomad->ConvertToCitizen(&cit, parent, gender, child);   // 0x1400501a0 (unguarded, as the tree's)
-        PostEventToEntity(nomadAt(i), 0);
+        PostEventToEntity(nomadAt(i), SmId(NomadEvent::Destroy));
         return cit;
     };
 
@@ -496,8 +463,11 @@ void ImmigrationComponent::Accept() {
         if (i + 1 >= n) break;
         CitizenComponent* nullIBP2 = nullptr;
         CitizenComponent* b = convert(i + 1, &nullIBP2, 0, 0);
-        if (b) b->spouse = a;
-        if (a) a->spouse = b;
+        b->spouse = a;   // both written unguarded (after 0x14004d745)
+        a->spouse = b;
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/FAMILYTREE.md): ext.family_tree (class C), an
+        // immigrant couple
+        Ext::FamilyTree::OnMarried(a, b);
         if (i + 2 >= n) break;
         CitizenComponent* parent = b;
         convert(i + 2, &parent, genderC, 1);
@@ -521,11 +491,11 @@ void ImmigrationComponent::Accept() {
 
 // state 2 IDLE — enter 0x14004d290 (returns 0), tick 0x14004d220 (returns 1)
 char ImmigrationComponent::EnterIdle(StateMachine* sm) {
-    if (CanAccept()) ::ControllerLive::RequestStateTransition(sm, 0xf);
+    if (CanAccept()) ::ControllerLive::RequestStateTransition(sm, BuildingState::ImmigrationWaiting);
     return 0;
 }
 char ImmigrationComponent::TickIdle(StateMachine* sm) {
-    if (CanAccept()) ::ControllerLive::RequestStateTransition(sm, 0xf);
+    if (CanAccept()) ::ControllerLive::RequestStateTransition(sm, BuildingState::ImmigrationWaiting);
     return 1;
 }
 
@@ -533,12 +503,10 @@ char ImmigrationComponent::TickIdle(StateMachine* sm) {
 char ImmigrationComponent::EnterWaiting() {
     GameUpdateLoop* gw = GW();
     ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return 0;
     float r = gw->m_random->RandFloat();
     float months = r * desc->_waitRandomMonths + desc->_waitMonths;
     float secs = months * kSecondsPerMonth;
     System::Time t;
-    t._ticks = 0;
     RtSystem_Time_Ctor(&t, secs);
     waitTimer = t;
     return 0;
@@ -547,13 +515,13 @@ char ImmigrationComponent::EnterWaiting() {
 char ImmigrationComponent::TickWaiting(StateMachine* sm, const System::Time* time) {
     GameUpdateLoop* gw = GW();
     ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return 1;
-    waitTimer._ticks -= time ? time->_ticks : 0;
+    waitTimer._ticks -= time->_ticks;   // 0x14004d0ea / 0x14004d0f3
     int month = MonthOfYear(gw);
     bool inSeason = (desc->_arrivalMonthFirst <= month && month <= desc->_arrivalMonthLast);
     if (waitTimer._ticks < 1 && inSeason) {
         bool ok = CanAccept();
-        ::ControllerLive::RequestStateTransition(sm, ok ? 0x10 : 2);
+        ::ControllerLive::RequestStateTransition(
+            sm, ok ? BuildingState::ImmigrationArriving : BuildingState::Built);
     }
     return 1;
 }
@@ -577,7 +545,8 @@ char ImmigrationComponent::TickArriving() {
 // event 6 0x14004cff0: a nomad reached the hall
 char ImmigrationComponent::OnArrived(StateMachine* sm) {
     int32_t arrived = ++arrivedCount;
-    if (arrived == group._size) ::ControllerLive::RequestStateTransition(sm, 0x11);
+    if (arrived == group._size)
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::ImmigrationAnswer);
     return 1;
 }
 // transition 0x10/0x11 -> 3 handler 0x14004cd00: dismiss on the way out
@@ -588,33 +557,30 @@ void ImmigrationComponent::OnLeaveGroup() {
 // state 0x11 WAITING FOR AN ANSWER — enter 0x14004ceb0: the event-log line
 char ImmigrationComponent::EnterAnswer() {
     GameUpdateLoop* gw = GW();
-    if (gw) {
-        Object::InternalPtr<ComponentEntity> ownerIBP(_entity);
-        gw->m_eventNotifier->AddEvent(0xe, 2, &ownerIBP);
-    }
+    Object::InternalPtr<ComponentEntity> ownerIBP(_entity);
+    gw->m_eventNotifier->AddEvent(0xe, 2, &ownerIBP);   // retail inlines it (0x14004cece..)
     return 1;
 }
 // tick 0x14004ce00: past the leave month -> dismiss -> 2
 char ImmigrationComponent::TickAnswer(StateMachine* sm) {
     GameUpdateLoop* gw = GW();
     ImmigrationDescription* desc = ImmDesc(this);
-    if (!gw || !desc) return 1;
     if (desc->_leaveMonth <= MonthOfYear(gw)) {
         Dismiss();   // 0x14004d300
-        ::ControllerLive::RequestStateTransition(sm, 2);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     }
     return 1;
 }
 // event 7 0x14004cd90: ALLOW
 char ImmigrationComponent::OnAllow(StateMachine* sm) {
     Accept();   // 0x14004d450
-    ::ControllerLive::RequestStateTransition(sm, 2);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     return 1;
 }
 // event 8 0x14004cd20: DENY
 char ImmigrationComponent::OnDeny(StateMachine* sm) {
     Dismiss();   // 0x14004d300
-    ::ControllerLive::RequestStateTransition(sm, 2);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Built);
     return 1;
 }
 
@@ -654,27 +620,32 @@ extern "C" void ImmigrationCtrl_PopulateTable() {
     auto& t = ImmigrationDispatch::table;
     if (t.count != 0) return;
     // sub_7ba0(id, ENTER, p3, p4, TICK) -> {id, enter@+0x08, trans38@+0x18}
-    TableRegisterState(t, 2, &ImmEnterIdle, nullptr,
+    TableRegisterState(t, BuildingState::Built, &ImmEnterIdle, nullptr,
                        &ImmTickIdle, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 0xf, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::ImmigrationWaiting, nullptr);
 
-    TableRegisterState(t, 0xf, &ImmEnterWaiting, nullptr,
+    TableRegisterState(t, BuildingState::ImmigrationWaiting, &ImmEnterWaiting, nullptr,
                        &ImmTickWaiting, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 0x10, nullptr);
-    TableAddTransition(t, 2, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::ImmigrationArriving, nullptr);
+    TableAddTransition(t, BuildingState::Built, nullptr);
 
-    TableRegisterState(t, 0x10, &ImmEnterArriving, nullptr,
+    TableRegisterState(t, BuildingState::ImmigrationArriving, &ImmEnterArriving, nullptr,
                        &ImmTickArriving, nullptr);
-    TableAddTransition(t, 3, &ImmOnLeaveGroup);
-    TableAddTransition(t, 0x11, nullptr);
-    TableAddEvent(t, 6, &ImmOnArrived);
+    TableAddTransition(t, BuildingState::Demolish, &ImmOnLeaveGroup);
+    TableAddTransition(t, BuildingState::ImmigrationAnswer, nullptr);
+    // NOT RETAIL: fix.nomad_arrival's way back to idle when every member of the group gave up
+    // (docs/retail_bugs.md §22, nomadcomponent_states.cpp NomadLeaveHall). Retail lists {3, 0x11}.
+    // The table is built before settings are read, so the entry is always here and only the
+    // row makes the request. Appended last, so the indices of 3 and 0x11 are retail's.
+    TableAddTransition(t, BuildingState::Built, nullptr);
+    TableAddEvent(t, BuildingEvent::ImmigrantsArrived, &ImmOnArrived);
 
-    TableRegisterState(t, 0x11, &ImmEnterAnswer, nullptr,
+    TableRegisterState(t, BuildingState::ImmigrationAnswer, &ImmEnterAnswer, nullptr,
                        &ImmTickAnswer, nullptr);
-    TableAddTransition(t, 3, &ImmOnLeaveGroup);
-    TableAddTransition(t, 2, nullptr);
-    TableAddEvent(t, 7, &ImmOnAllow);
-    TableAddEvent(t, 8, &ImmOnDeny);
+    TableAddTransition(t, BuildingState::Demolish, &ImmOnLeaveGroup);
+    TableAddTransition(t, BuildingState::Built, nullptr);
+    TableAddEvent(t, BuildingEvent::AllowImmigrants, &ImmOnAllow);
+    TableAddEvent(t, BuildingEvent::DenyImmigrants, &ImmOnDeny);
 }

@@ -3,7 +3,7 @@
 //
 // Purpose: exercise the ONE arm of MarketWork slot 4 (0x1400eff80) that has never
 // executed — stage 3's SURPLUS SHED (retail 0x1400f09eb..0x1400f0be0, our
-// marketwork.cpp "gate=SURPLUS_SHED"). That arm fires only when
+// marketwork.cpp "shed a per-resource SURPLUS" block). That arm fires only when
 //
 //     want * 2.0  <  inMarket * (1/capacity)              [0x140172174 = 2.0]
 //
@@ -27,7 +27,7 @@
 // because that is the cheapest one to push over 2x while staying under (1).
 //
 // Injection uses the same faithful primitive the retail resource seeder uses,
-// AddItem 0x14012d000 (registered) — which, as town_storage_seed.cpp records,
+// AddItem 0x14012d000 (StorageComponent::AddItem) — which, as town_storage_seed.cpp records,
 // checks nothing about capacity. The market's own accept mask (+0x3c) IS
 // honoured here so we never park a material in a slot the market would refuse.
 //
@@ -41,17 +41,17 @@
 //                                    shot). The shed arm carries the surplus off,
 //                                    so a period lets the arm fire repeatedly.
 //
-// Trace lines are [MarketOverstock]; pair with BANISHED_MARKETBST_TRACE=1 to see
-// the resulting "gate=SURPLUS_SHED" from marketwork.cpp.
+// Trace lines are [MarketOverstock].
 
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include "Object/factory_registration.h"
 #include "Component/MarketComponent.h"
 #include "Component/MarketDescription.h"
 #include "Component/RawMaterialDescription.h"
 #include "Component/StorageComponent.h"
-#include "Action/exe_bodies.h"   // StorageAdd (0x14012d000)
+#include "Action/exe_bodies.h"
 #include "Component/ComponentDescription.h"   // B4: the template's sub-descriptions
 #include "Entity/CitizenBehavior.h"           // B4: the town's material templates
 #include "Entity/ComponentEntity.h"           // B4: the component array by name
@@ -69,20 +69,23 @@ static int OverstockPct() {          // -1 = disabled
     if (v == -2) {
         const char* e = Opt().marketOverstock;
         if (!e || !*e || e[0] == '0') { v = -1; }
-        else { int n = atoi(e); v = (n > 100) ? n : 260; }
+        else { int n = HarnessAtoi(e); v = (n > 100) ? n : 260; }
+        // At most 1000x the want: the need computation casts targetSat * want *
+        // capacity to int, out of range (undefined) for a huge percent (review F-284).
+        if (v > 100000) v = 100000;
     }
     return v;
 }
 static int OverstockFrame() {
     static int v = -1;
     if (v < 0) { const char* e = Opt().marketOverstockFrame;
-                 v = (e && *e) ? atoi(e) : 2400; if (v < 1) v = 1; }
+                 v = (e && *e) ? HarnessAtoi(e) : 2400; if (v < 1) v = 1; }
     return v;
 }
 static int OverstockPeriod() {
     static int v = -1;
     if (v < 0) { const char* e = Opt().marketOverstockPeriod;
-                 v = (e && *e) ? atoi(e) : 0; if (v < 0) v = 0; }
+                 v = (e && *e) ? HarnessAtoi(e) : 0; if (v < 0) v = 0; }
     return v;
 }
 
@@ -269,8 +272,8 @@ static void DoOverstock(int frameNum) {
     ComponentDescription* tmpl = nullptr;
     int unitSize = 0;
     {
-        const int tc = town->field_0x110._size;                                  // +0x118
-        ComponentDescription** ta = town->field_0x110._data;                     // +0x110
+        const int tc = town->knownRawMaterials._size;                                  // +0x118
+        ComponentDescription** ta = town->knownRawMaterials._data;                     // +0x110
         for (int t = 0; t < tc; ++t) {
             ComponentDescription* cand = ta[t];
             // Found by IsDerivedFrom(RawMaterialDescription).

@@ -15,11 +15,11 @@
 //   Highwaymen wants 2,000 stone-paved road tiles, which is the same problem two
 //   orders of magnitude larger.
 //
-// The mechanism is the one src/game/Game/starttown.cpp already uses for every
-// structure it places (its "instant-path FALLBACK"): a StateMachineComponent carries
-// its CURRENT state at +0x50 and its PENDING state at +0x52 (0xff = nothing pending),
-// and stamping pending = 2 makes the next tick enter the built state through the
-// component's own state machine. Nothing here writes a mesh, a stock level or a
+// The mechanism is the structure's own state machine: a StateMachineComponent carries
+// its CURRENT state at +0x50 and its PENDING state at +0x52 (0xff = nothing pending).
+// A structure in state 8 (Construct) gets its BuildComponent progress (+0x48) saturated,
+// so State8Update's own completion test requests 8->2 (Built); any other unbuilt
+// structure gets pending = 8. Nothing here writes a mesh, a stock level or a stat
 // counter -- the state machine does the finishing, and every stat that then moves is
 // computed by ported retail code from a genuinely-built structure.
 //
@@ -33,9 +33,11 @@
 #include "Object/factory_registration.h"
 #include "Component/BuildComponent.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"
 #include "Entity/ComponentEntity.h"   // B4: the component array by name
 #include "Entity/EntityList.h"        // B4: GameUpdateLoop::m_entityList
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -49,7 +51,7 @@ void Init() {
     if (s_interval != -2) return;
     const char* e = Opt().finishBuilds;
     if (!e || !e[0] || e[0] == '0') { s_interval = -1; return; }
-    const int v = std::atoi(e);
+    const int v = HarnessAtoi(e);
     s_interval = (v > 1) ? v : 600;
     std::fprintf(stderr, "[FinishBuilds] armed: every %d frames, stamp pending state 2 on "
                          "every unbuilt structure (test fixture, stands in for builders "
@@ -97,7 +99,10 @@ extern "C" void FinishBuildsHarness_Tick(int frameNum) {
         if (!sm) continue;
         const int cur  = sm->stateMachine.currentInput;    // +0x50
         const int pend = sm->stateMachine.pendingState;    // +0x52
-        if (cur == 2 || pend == 2) { ++alreadyBuilt; continue; }
+        if (cur == SmId(BuildingState::Built) || pend == SmId(BuildingState::Built)) {
+            ++alreadyBuilt;
+            continue;
+        }
 
         // Drive the BuildComponent's OWN completion rather than poking the state.
         // Stamping pending = 2 works for a start-town structure the placer spawns
@@ -110,14 +115,14 @@ extern "C" void FinishBuildsHarness_Tick(int frameNum) {
         //   state 1  -> request 8 (materials treated as delivered)
         //   state 8  -> stamp progress at the target, which is what State8Update's own
         //               completion test reads before it requests 8->2
-        if (cur == 8) {
+        if (cur == SmId(BuildingState::Construct)) {
             // bc+0x48 is progress, bc+0x4c the build multiplier. State8Update completes
             // on progress >= target; a saturated progress satisfies that whatever the
             // target works out to, and the transition is still made by retail code.
             bc->laborProgress = 0x40000000;            // +0x48
             ++stamped;
         } else {
-            sm->stateMachine.pendingState = 8;         // +0x52
+            sm->stateMachine.pendingState = StateByte(BuildingState::Construct);   // +0x52
             ++stamped;
         }
     }

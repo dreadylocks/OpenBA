@@ -4,7 +4,7 @@
 //
 // `HealerComponent` as a real C++ class with a compiler-generated vtable and its
 // state controller as an EMBEDDED MEMBER (B38_RULES.md D1-D6; there is no
-// multiple inheritance). The engine/types POD is a forwarder to this file.
+// multiple inheritance).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §2 and §6, bytes read 2026-09-26):
 //   reflected "HealerComponent", parent "ControllerComponent", ti 0x1401c4330
@@ -44,12 +44,12 @@ public:
     ~HealerComponent() override;                                  // [0]  0x140006660
     void          Persist(IO::Stream& stream) override;                 // [3]  0x14004aeb0
     void          OnRemove() override;                            // [7]  0x14004ae70
-    int         GetDefaultState() const override { return 2; }  // [16] 0x1400026c0
+    int         GetDefaultState() const override { return SmId(BuildingState::Built); }  // [16] 0x1400026c0
     Controller* GetController() override { return &_controller; }  // [17] 0x140004080
 
     // state handlers (the controller hands them its owner, node+0x18)
-    char  StateBuiltEnter();                                      // 0x14004ae30 (state 2)
-    char  StateDemolishEnter();                                   // 0x14004adf0 (state 3)
+    char  StateBuiltEnter();                                      // 0x14004ae30 (state Built)
+    char  StateDemolishEnter();                                   // 0x14004adf0 (state Demolish)
 
     // PUBLIC while the ported bodies read them at raw offsets (B38 decision 1).
     StateController _controller;   // +0x28 the embedded controller (D6)

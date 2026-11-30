@@ -16,7 +16,7 @@
 #include <cstdint>
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Work/exe_bodies.h"   // WorkBase_FindComponent_6270
+#include "Work/exe_bodies.h"
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch A
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +36,7 @@
 #include "Entity/CitizenBehavior.h"
 #include "Game/Map.h"
 #include "ext/registry.h"             // Ext::Fix().tavern_counter
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
 
 // ============================================================
 // Helpers, called by name (B3R)
@@ -52,8 +53,7 @@
 // workplace, used by the "needs staff" arm of IsActive.
 // 0x140006270 WorkBase_FindComponent_6270(entity, outIBP) -- the storage, "needs goods" arm.
 // IsDerivedFrom (slot 0x140152a98) is Object::Base::IsDerivedFrom.
-// DAT_1401c3dd8 (the game world) is read through g_pGameWorldSingleton, the engine_funcs
-// global bound to the same cell.
+// DAT_1401c3dd8 (the game world) is GameUpdateLoop::_singleton.
 //
 // ENDGAME B.3.9 C1 (D5): 0x1401c42f8 (HappinessDescription) and 0x1401c7cb8
 // (RawMaterialDescription, whose +0x5c flags the goods test masks) are read
@@ -81,11 +81,10 @@
 //   }
 
 // ============================================================
-// Reimpl of FUN_14004a300 (FishingComponent_impl_a300: notify the population
-//   manager of a fishing tile, mapping the description's mode to a state id)
+// Reimpl of FUN_14004a300 (Ghidra FishingComponent_impl_a300: stamp / lift this
+//   building's influence disk, mapping the description's mode to a state id)
 // ============================================================
-// Despite the local typedef/function names (borrowed from the fishing lane's
-// near-identical shape), this reads a HappinessDescription off owner+0x18 (type
+// This reads a HappinessDescription off owner+0x18 (type
 // 0x1401c42f8 -- INVENTORY_C Table 1 says HappinessDescription, not
 // "FishingDescription" as the old comment guessed), locates the RadiusDescription
 // (type 0x1401c4870 -- Table 1, not a generic "fishing-target component") on the
@@ -117,7 +116,7 @@ void Map::StampInfluence(int state, int cx, int cy, int r, short delta) {
                     if (ix >= 0 && yy >= 0 && ix < width && yy < width &&
                         dy * dy + dx * dx <= r * r) {
                         // MapCell +0x1C, the nine per-state bytes, indexed by `state`
-                        uint8_t* cell = &grid[(int64_t)(width * yy + ix)].field_0x1C[(int64_t)state];
+                        uint8_t* cell = &grid[(int64_t)(width * yy + ix)].influenceCounts[(int64_t)state];
                         *cell = (uint8_t)(*cell + (uint8_t)delta);
                     }
                     ix++;
@@ -128,7 +127,7 @@ void Map::StampInfluence(int state, int cx, int cy, int r, short delta) {
             dy--;
         } while (yy <= cy + r);
     }
-    field_0x90[state] = (short)(field_0x90[state] + delta);
+    influenceTotals[state] = (short)(influenceTotals[state] + delta);
 }
 
 // Retail's `IsDerivedFrom(p, tid) ? p : nullptr` idiom on a component's description.
@@ -384,17 +383,17 @@ static void HappinessComponent_PopulateStateTable() {
     using namespace ::ControllerLive;
     auto& t = HappinessCtrlDispatch::table;
     if (t.count != 0) return;                      // idempotent
-    TableRegisterState(t, 2, &Happiness_StateBuiltEnter,
+    TableRegisterState(t, BuildingState::Built, &Happiness_StateBuiltEnter,
                        nullptr, &Happiness_StateBuiltPerFrame, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableRegisterState(t, 13, &Happiness_StateBuiltEnter,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableRegisterState(t, BuildingState::Producing, &Happiness_StateBuiltEnter,
                        nullptr, &Happiness_StateBuiltPerFrame, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableRegisterState(t, 3, &Happiness_StateDemolishEnter,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableRegisterState(t, BuildingState::Demolish, &Happiness_StateDemolishEnter,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
 }
 static const bool s_happinessStateTableBuilt = (HappinessComponent_PopulateStateTable(), true);
 
@@ -432,11 +431,11 @@ void HappinessComponent::Persist(IO::Stream& stream) {
 }
 
 // [7] 0x14004aa20 — if registered: ERASE this component from the happiness list
-// at (gameWorld+0xF0)+0x50, set the entity index to -1, clear the flag.
+// at (gameWorld+0xF0)+0x50, lift the influence disk (UpdateInfluence(-1)), clear the flag.
 //
 // This said "Push" until 2026-08-25 and the function was called OnCreate. Both
 // were wrong and they were the SAME wrong: 0x140002cc0 is DynArray8_EraseByValue,
-// so a slot that erases, sets the entity index to -1 and clears the registered
+// so a slot that erases, lifts the influence disk and clears the registered
 // flag is the REMOVE side.
 void HappinessComponent::OnRemove() {
     if (!registered) return;
@@ -486,6 +485,10 @@ void HappinessComponent::OnMessage(int message, void* /*data*/, uint32_t /*arg0*
         if ((desc->_goodsFlags & rawMat->_flags) != 0 && item->_count - item->_reserve >= 1) {
             // FIX tavern_counter: the corrected arm loads the material before the subtract;
             // the faithful arm re-reads the row after it, as retail does (0x14004a8e6).
+            if (Ext::MapOverlays::g_on) {
+                // ext.map_overlays: one good spent (ale and the like), at the building; read before the subtract
+                Ext::MapOverlays::OnConsumedAt(item->_resource, _entity.Get(), 1);
+            }
             const ComponentDescription* spent;
             if (fixTavernCounter) {
                 spent = item->_resource;
@@ -497,7 +500,7 @@ void HappinessComponent::OnMessage(int message, void* /*data*/, uint32_t /*arg0*
             CitizenBehavior* town = GameUpdateLoop::_singleton->m_citizenList;
             int category = ResourceCategory(spent);                 // 0x140088f90
             if (category >= 0)
-                town->professionResources._data[category].field_0x0C += 1;
+                town->professionResources._data[category].consumedCount += 1;
             return;
         }
     }

@@ -16,12 +16,15 @@
 #include "ui/TextElement.h"
 #include "ui/ImageElement.h"
 #include "ui/ButtonElement.h"
+#include "ui/CheckElement.h"
+#include "ui/ComboElement.h"
 #include "ui/ElementDescription.h"
 #include "ui/Element.h"
 #include "ui/DialogInstance.h"
 #include "ui/UserInterface.h"
 #include "ui/TabElement.h"
 #include "input/Input.h"
+#include "Game/inputbindings.h"   // GameKey (the KeyMap ids)
 #include "ui/Sprite.h"
 #include "ui/SpriteSheet.h"
 #include "ui/StringTable.h"
@@ -35,8 +38,10 @@
 #include "system/MemoryAllocator.h"
 #include "Game/GameUpdateLoop.h"
 #include "Game/Toolbar.h"
+#include "Component/ComponentDescription.h"   // a tool button's user data (the template its tool builds from)
 
 #include "ext/toolbar/toolbar.h"
+#include "ext/road_upgrade/road_upgrade.h"   // the roads group's tool button
 #include "ext/registry.h"
 #include "ext/ui/find_element.h"
 #include "ext/toolbar/window_state.h"   // SavedWindow(): open / where / which page, the host record
@@ -44,6 +49,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <new>
 #include <string>
 #include <vector>
@@ -159,7 +165,7 @@ public:
         }
         if (UI::Element* handle = FindElement(System::String("borderTitle")).Get()) {
             handle->SetElementId(0);
-            handle->SetFlagsOnOff(0x10000, 0);
+            handle->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
         }
 
         // One tab per active extension page.
@@ -242,21 +248,30 @@ public:
         UI::DialogInstance::OnClosed();
     }
 
-    void OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg, int32_t id, int32_t c,
+    void OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId msg, int32_t id, int32_t c,
                         int32_t d, int32_t e, void* userData) override {
         // The utility window's behaviour, as ToolUI::OnElementEvent (toolui.cpp): a press on the
         // title bar starts a drag, a release ends it, focus events bring the window to the front, the
         // close button closes it.
-        if (msg == 2 && id == 0) {
+        if (msg == UI::EventId::LeftPress && id == 0) {
             _dragging = true;
             _dragOffsetX = c - _upperLeftX;
             _dragOffsetY = d - _upperLeftY;
-        } else if (msg == 5) {
+        } else if (msg == UI::EventId::LeftRelease) {
             _dragging = false;
-        } else if (msg > 7 && msg < 0x0B) {
+        } else if (msg >= UI::EventId::DialogLeftPress && msg <= UI::EventId::DialogMiddlePress) {
             Object::InternalPtr<UI::DialogInstance> self(this);
             _ui->BringDialogToFront(&self);
-        } else if (msg == 0x12) {
+        } else if (msg == UI::EventId::Activated || msg == UI::EventId::SelectionChanged) {
+            // A combo box is a button: its click (0x12) only opens the list, and the pick comes from the
+            // list as 0x14 (ComboDialog::OnElementEvent). A page hears a combo when something is picked,
+            // not when the list is opened or closed again; every other control, as before, on its click.
+            const bool isCombo = ::Object::IsDerivedFromNullSafe(element->Get(), UI::ComboElement::TypeId());
+            if (isCombo != (msg == UI::EventId::SelectionChanged)) {
+                Object::InternalPtr<UI::Element> copy = *element;
+                UI::DialogInstance::OnElementEvent(&copy, msg, id, c, d, e, userData);
+                return;
+            }
             if (id == 1) {
                 Object::InternalPtr<UI::DialogInstance> self(this);
                 _ui->CloseDialog(&self);
@@ -280,13 +295,19 @@ public:
     void OnUpdate(const System::Time& time) override {
         UI::DialogInstance::OnUpdate(time);
         RecordShownPage();
+        if (_tabs != nullptr) {
+            const int32_t showing = _tabs->GetActiveTab();
+            for (const OpenPage& p : _pages) {
+                if (p.tab == showing && p.contribution->tick != nullptr) p.contribution->tick();
+            }
+        }
         if (!_dragging || Input::Configuration::_singleton == nullptr) {
             return;
         }
         const Input::KeyMap* keyMap = Input::Configuration::_singleton->_keyMap;
         const float scale = _ui->_uiScale;
-        const int keyX = static_cast<int>(keyMap->GetValue(0, 0));
-        const int keyY = static_cast<int>(keyMap->GetValue(0, 1));
+        const int keyX = static_cast<int>(keyMap->GetValue(0, ToUnderlying(GameKey::MouseX)));
+        const int keyY = static_cast<int>(keyMap->GetValue(0, ToUnderlying(GameKey::MouseY)));
         int x = static_cast<int>(static_cast<float>(keyX) * scale) - _dragOffsetX;
         int y = static_cast<int>(static_cast<float>(keyY) * scale) - _dragOffsetY;
         if (x < 0) {
@@ -298,9 +319,22 @@ public:
         SetUpperLeft(x, y, false);
         SavedWindow().x = x;
         SavedWindow().y = y;
-        if (keyMap->GetValue(0, 5) == 0) {
+        if (keyMap->GetValue(0, ToUnderlying(GameKey::MouseLeft)) == 0) {
             _dragging = false;
         }
+    }
+
+    // Shows the page with this id and puts the window in front.
+    void ActivatePage(const char* pageId) {
+        if (_tabs == nullptr) return;
+        for (const OpenPage& p : _pages) {
+            if (std::string(p.contribution->id) == pageId) {
+                _tabs->SetActiveTab(p.tab);
+                break;
+            }
+        }
+        Object::InternalPtr<UI::DialogInstance> self(this);
+        _ui->BringDialogToFront(&self);
     }
 
 private:
@@ -357,6 +391,16 @@ void OpenWindow(UI::UserInterface* ui) {
 }
 
 }  // namespace
+
+void ShowPage(UI::UserInterface* ui, const char* pageId) {
+    if (ui == nullptr || pageId == nullptr) return;
+    SavedWindow().page = pageId;   // a window that opens now starts on it
+    if (g_open != nullptr) {
+        g_open->ActivatePage(pageId);
+        return;
+    }
+    OpenWindow(ui);
+}
 
 UI::String OurString(const char* key) {
     UI::StringTable* table = OurStringTable();
@@ -424,32 +468,62 @@ const ToolButton* const* ToolButtons(int* n) {
     return kButtons;
 }
 
-// What the last InsertAt placed, in slot order: null = the window's button. Style takes them in turn.
-std::vector<const ToolButton*> g_plan;
-size_t g_planNext = 0;
+// One of our buttons the last InsertAt placed.
+enum class Kind { Window, RoadUpgrade, Tool };
+struct Planned {
+    Kind kind;
+    const ToolButton* tool;   // Kind::Tool only
+};
+// What the last InsertAt placed, in slot order: ButtonTemplate and Style read it by ordinal.
+std::vector<Planned> g_plan;
+
+const Planned* PlanAt(int ordinal) {
+    if (ordinal < 0 || static_cast<size_t>(ordinal) >= g_plan.size()) {
+        return nullptr;
+    }
+    return &g_plan[static_cast<size_t>(ordinal)];
+}
+
+bool NameIs(const UI::Element* button, const char* name) {
+    return button != nullptr && button->_name != nullptr && std::strcmp(button->_name, name) == 0;
+}
 
 }  // namespace
 
 int InsertAt(const ::Toolbar* group, const ::Toolbar* const* items, int n, int* slots, int capacity) {
     g_plan.clear();
-    g_planNext = 0;
     if (GameUpdateLoop::_singleton == nullptr || GateProfileForced()) {
         return 0;
     }
     struct Want {
-        int32_t priority;
-        const ToolButton* tool;
+        int slot;
+        Planned what;
     };
     std::vector<Want> wants;
+    // The slot before the group's first item with a higher sort priority (Toolbar +0x50).
+    auto slotFor = [items, n](int32_t priority) {
+        for (int i = 0; i < n; ++i) {
+            if (items[i] != nullptr && items[i]->sortPriority > priority) {
+                return i;
+            }
+        }
+        return n;
+    };
     const std::string name = GroupName(group);
     if (name == "reports" && Offered()) {
-        wants.push_back({ kToolbarSortPriority, nullptr });
+        wants.push_back({ slotFor(kToolbarSortPriority), { Kind::Window, nullptr } });
+    }
+    // ext.road_upgrade's tool button, in the group that holds the road tools (found by its tools, not by its
+    // name: a mod may rename or regroup them). It names its own slot: the one after the road it upgrades to.
+    const int road = RoadUpgrade::InsertAt(group, items, n);
+    if (road >= 0) {
+        wants.push_back({ road, { Kind::RoadUpgrade, nullptr } });
     }
     int toolCount = 0;
     const ToolButton* const* tools = ToolButtons(&toolCount);
     for (int t = 0; t < toolCount; ++t) {
         if (name == tools[t]->group && tools[t]->offered()) {
-            wants.push_back({ tools[t]->sortPriority, tools[t] });
+            wants.push_back({ slotFor(tools[t]->sortPriority), { Kind::Tool, tools[t] } });
         }
     }
     if (wants.empty()) {
@@ -460,11 +534,11 @@ int InsertAt(const ::Toolbar* group, const ::Toolbar* const* items, int n, int* 
                      "no extension buttons\n");
         return 0;
     }
-    // Ascending priority gives ascending slots; equal priorities keep the order above.
+    // Ascending slots; buttons that share one keep the order above.
     for (size_t i = 1; i < wants.size(); ++i) {
         Want key = wants[i];
         size_t j = i;
-        while (j > 0 && wants[j - 1].priority > key.priority) {
+        while (j > 0 && wants[j - 1].slot > key.slot) {
             wants[j] = wants[j - 1];
             --j;
         }
@@ -475,38 +549,52 @@ int InsertAt(const ::Toolbar* group, const ::Toolbar* const* items, int n, int* 
         if (count >= capacity) {
             break;
         }
-        int at = n;
-        for (int i = 0; i < n; ++i) {
-            if (items[i] != nullptr && items[i]->_field50 > w.priority) {
-                at = i;
-                break;
-            }
-        }
-        slots[count] = at;
-        g_plan.push_back(w.tool);
+        slots[count] = w.slot;
+        g_plan.push_back(w.what);
         ++count;
-        std::fprintf(stderr, "[ExtToolbar] button '%s' goes at slot %d of %d in group '%s'\n",
-                     w.tool != nullptr ? w.tool->name : kWindowButtonName, at, n, name.c_str());
+        const char* label = w.what.kind == Kind::Tool          ? w.what.tool->name
+                            : w.what.kind == Kind::RoadUpgrade ? RoadUpgrade::kButtonName
+                                                               : kWindowButtonName;
+        std::fprintf(stderr, "[ExtToolbar] button '%s' goes at slot %d of %d in group '%s'\n", label, w.slot, n,
+                     name.c_str());
     }
     return count;
 }
 
-void Style(UI::Element* button, int32_t index) {
-    const ToolButton* tool = nullptr;
-    if (g_planNext < g_plan.size()) {
-        tool = g_plan[g_planNext];
-        ++g_planNext;
-    }
+int ButtonTemplate(int ordinal) {
+    // a tool button looks and holds like the group's own tool buttons (2); the others are utilities (3)
+    const Planned* p = PlanAt(ordinal);
+    return (p != nullptr && p->kind == Kind::RoadUpgrade) ? 2 : 3;
+}
+
+void Style(UI::Element* button, int32_t index, int ordinal) {
+    const Planned* p = PlanAt(ordinal);
+    const Kind kind = p != nullptr ? p->kind : Kind::Window;
+    const ToolButton* tool = (p != nullptr && kind == Kind::Tool) ? p->tool : nullptr;
     if (!::Object::IsDerivedFromNullSafe(button, UI::ButtonElement::TypeId())) {
-        std::fprintf(stderr, "[ExtToolbar] template 3 clone is not a ButtonElement\n");
+        std::fprintf(stderr, "[ExtToolbar] template %d clone is not a ButtonElement\n", ButtonTemplate(ordinal));
         return;
     }
+    const char* name = kWindowButtonName;
+    const char* tip = "ExtensionsWindowTip";
+    const char* spriteName = "ToolbarExtensions";
+    if (kind == Kind::RoadUpgrade) {
+        name = RoadUpgrade::kButtonName;
+        tip = RoadUpgrade::kButtonTip;
+        spriteName = RoadUpgrade::kButtonSprite;
+    } else if (tool != nullptr) {
+        name = tool->name;
+        tip = tool->tooltip;
+        spriteName = tool->sprite;
+    }
     UI::ButtonElement* b = static_cast<UI::ButtonElement*>(button);
-    button->SetName(System::String(tool != nullptr ? tool->name : kWindowButtonName));
+    button->SetName(System::String(name));
     b->SetElementId(index);
-    b->SetUserData(nullptr);
-    b->SetToolTip(OurString(tool != nullptr ? tool->tooltip : "ExtensionsWindowTip"));
-    b->SetFlagsOnOff(0x10000, 0);
+    // a tool button carries the template its tool builds from, as the group's own tool buttons do: the
+    // tooltip's cost lines are read from it (BuildRequirementUI::OnCreated, and ToolTipOpened below)
+    b->SetUserData(kind == Kind::RoadUpgrade ? RoadUpgrade::Target() : nullptr);
+    b->SetToolTip(OurString(tip));
+    b->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
     UI::SpriteSheet* sheet = OurSpriteSheet();
     if (sheet == nullptr) {
         return;
@@ -517,8 +605,8 @@ void Style(UI::Element* button, int32_t index) {
         if (!::Object::IsDerivedFromNullSafe(child, UI::ImageElement::TypeId())) {
             continue;
         }
-        UI::Sprite sprite(Object::ExternalPtr<UI::SpriteSheet>(sheet),
-                          System::String(tool != nullptr ? tool->sprite : "ToolbarExtensions"));
+        const System::String spriteString(spriteName);
+        UI::Sprite sprite(Object::ExternalPtr<UI::SpriteSheet>(sheet), spriteString);
         if (sprite.IsValid()) {
             static_cast<UI::ImageElement*>(child)->SetSprite(&sprite);
         }
@@ -526,16 +614,50 @@ void Style(UI::Element* button, int32_t index) {
 }
 
 void Click(UI::UserInterface* ui, UI::Element* button) {
-    const std::string name = (button != nullptr && button->_name != nullptr) ? button->_name : "";
+    UI::CheckElement* check = ::Object::IsDerivedFromNullSafe(button, UI::CheckElement::TypeId())
+                                  ? static_cast<UI::CheckElement*>(button)
+                                  : nullptr;
+    if (NameIs(button, RoadUpgrade::kButtonName)) {
+        RoadUpgrade::Click(check);   // a tool button: it stays pressed while its tool is the one in use
+        return;
+    }
+    // The other buttons are released at once (the window's own close button can close it too).
+    if (check != nullptr) {
+        check->_checked = 0;
+    }
     int toolCount = 0;
     const ToolButton* const* tools = ToolButtons(&toolCount);
     for (int t = 0; t < toolCount; ++t) {
-        if (name == tools[t]->name) {
+        if (NameIs(button, tools[t]->name)) {
             tools[t]->click();
             return;
         }
     }
     Toggle(ui);   // the window's button
+}
+
+void ToolTipOpened(UI::Element* button, UI::DialogInstance* tip) {
+    if (button == nullptr || tip == nullptr || !NameIs(button, RoadUpgrade::kButtonName)) {
+        return;
+    }
+    UI::Element* title = tip->FindElement(System::String("textTitle")).Get();
+    if (::Object::IsDerivedFromNullSafe(title, UI::TextElement::TypeId())) {
+        const UI::String text = OurString(RoadUpgrade::kButtonTitle);
+        static_cast<UI::TextElement*>(title)->SetText(&text);
+    }
+    UI::Element* hotKey = tip->FindElement(System::String("textHotKey")).Get();
+    if (hotKey != nullptr) {
+        hotKey->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+    }
+}
+
+void SyncButton(UI::Element* button) {
+    if (!NameIs(button, RoadUpgrade::kButtonName)) {
+        return;
+    }
+    if (::Object::IsDerivedFromNullSafe(button, UI::CheckElement::TypeId())) {
+        RoadUpgrade::SyncButton(static_cast<UI::CheckElement*>(button));
+    }
 }
 
 }  // namespace Toolbar

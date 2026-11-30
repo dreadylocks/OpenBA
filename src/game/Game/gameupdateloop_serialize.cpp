@@ -52,6 +52,7 @@
 #include "Entity/EntityList.h"
 #include "Game/PlayerToolManager.h"
 #include "Game/Minimap.h"
+#include "Game/minimap_bounds.h"   // review S-009: the counts Minimap::Serialize accepts on load
 #include "Game/WeatherSimulation.h"
 #include "Game/WeatherParticleGeometry.h"   // the effect slots' class
 #include "Game/EventLog.h"            // B4 GAME-a: the pointees the serializer reads by name
@@ -81,7 +82,7 @@
 #include "audio/Audio.h"                      // ENDGAME B.3.7 callers (K4)
 #include "object/External.h"   // ENDGAME B.3.9 SS2: Object::ExternalFactory::_singleton
 #include "Game/exe_bodies.h"
-#include "Action/exe_bodies.h"         // ActHunt_DynArraySetCount_3110
+#include "Action/exe_bodies.h"         // 0x140003110: Collection::Array<InternalPtr<T>>::SetSize (callers call the member)
 #include "Dialog/exe_bodies.h"         // Avl38SetInsert (0x140014890)
 #include "Player/exe_bodies.h"         // Avl38Retrace (0x140025920)
 #include "system/Filename.h"
@@ -98,15 +99,17 @@
 #include "ext/registry.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTSAVE.md): the B / C lock from the save
 #include "ext/savetail.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EXTSAVE.md): the block-1 tail manifest
 #include "ext/async_save_compress/async_save_compress.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/HITCH_SAVE.md): ext.async_save_compress, the save arm
-#include "ext/rock_seat/rock_seat.h"   // FIX rock_seat (NOT RETAIL, docs/extensions/handins/ROCKSEAT.md): the post-load seat
+#include "ext/radius_all/radius_all.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/RADIUSALL.md): ext.radius_all, its circles out of a save
+#include "ext/tool_names/tool_names.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/TOOLNAMES.md): ext.tool_names, the ids of its notes at a save
+#include "ext/rock_seat/rock_seat.h"  // FIX rock_seat (NOT RETAIL, docs/extensions/handins/ROCKSEAT.md): the post-load seat
 #include <string>
 #include <vector>
 #include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
 
 // src/game/Game/minimap_upload.cpp — ports FUN_1400a4e80 + the CopyToTexture tail.
 extern "C" void Minimap_CreateAndUpload(Minimap* mapObj);
-// src/game/Game/weather_particles.cpp — ports FUN_1400942c0 (enable half; the
-// ambient-audio entity spawn is not ported there yet — see WeatherSim_Serialize).
+// src/game/Game/weather_particles.cpp — ports FUN_1400942c0 (enable also registers
+// the effect's ambient-sound entity).
 extern "C" void WeatherEffect_SetEnabled(WeatherSimulation* sim, int slot, int enable);
 
 namespace {
@@ -116,15 +119,15 @@ namespace {
 // GetPathForReferenceId, FindOrLoad) and Object::InternalFactory
 // (ResetPersistState, ClearPersistState). The exe helpers:
 //   0x1400194a0 / 0x140019ec0 / 0x14001a0c0 / 0x1400192a0
-//       Reimpl_ExternalPtr_Serialize_{ClimateGenerator,MapGenerator,TerrainGenerator,
-//       EnvironmentDesc}                                          (Game/exe_bodies.h)
-//   0x1400988c0 Reimpl_Transform_SerializeWrapper (PlayerController, +0xE0)
-//   0x1400c44a0 EntityList_Serialize (+0xE8)                   (Entity/entitylist_funcs.h)
-//   0x1400b04d0 Reimpl_TradeWork_impl_04d0 (WorldGeometry, +0x110)
+//       ::Object::SerializeExternal<ClimateGenerator / MapGenerator / TerrainGenerator /
+//       EnvironmentDescription>
+//   0x1400988c0 PlayerController::Serialize (+0xE0)
+//   0x1400c44a0 EntityList::Serialize (+0xE8)                  (Entity/EntityList.h)
+//   0x1400b04d0 WorldGeometry::Serialize (+0x110)
 //   0x14008f760 / 0x14008f580 CitizenBehavior::Serialize / PostLoad (+0xF0)
-//   0x14009f100 GameGrid_Serialize_9f100 (+0xF8), 0x1400f9240 Goals_Serialize_f9240 (+0x118)
-//   0x140003110 ActHunt_DynArraySetCount_3110                  (Action/exe_bodies.h)
-//   0x1400021d0 Reimpl_Array_Resize_Stride04, 0x140002340 Reimpl_ExternalPtr_Serialize_StringTable
+//   0x14009f100 Map::Serialize (+0xF8), 0x1400f9240 WorkScheduler::Serialize (+0x118)
+//   0x140003110 Collection::Array<T>::SetSizeFill (the EntityList staging lists)
+//   0x1400021d0 Collection::Array<T>::SetSize, 0x140002340 ::Object::SerializeExternal<ComponentDescription>
 //   0x140014890 Avl38SetInsert (PinnedToolNode wrapper)        (Dialog/exe_bodies.h)
 //   0x140025920 Avl38Retrace                                   (Player/exe_bodies.h)
 // The "[GUL::Serialize] resolved:" stderr line went with the caches.
@@ -179,7 +182,7 @@ namespace {
 // (stride 0x28). Version-1 section; entries capped at the LAST 200.
 void EventLog::Serialize(IO::Stream& stream) {
     IO::Serializer ser(stream, 1);
-    ser.Serialize(6, field_0x10, nullptr);
+    ser.Serialize(6, notifyCategories, nullptr);
     if (ser.GetVersion() > 0) {
         int total = entries.GetSize();
         int capped = total > 200 ? 200 : total;
@@ -211,25 +214,24 @@ void EventLog::Serialize(IO::Stream& stream) {
 // serialized via the already-ported 0x1400194a0); +0x10/+0x14 ints; +0x18
 // float; +0x1c Vector4; +0x2c,+0x30,+0x44,+0x48 floats; +0x4c int; +0x50
 // {geo*}[count at +0x58] active-effect slots. On load an active slot is
-// re-created via the ported WeatherEffect_SetEnabled(sim, i, 1) — NOTE: the
-// retail create (FUN_1400942c0) also spawns the effect's ambient-audio entity;
-// that half is not in the port yet (audio ambience will be silent after load).
-// Then each active geo's +0xc4 (intensity) and +0xc0 floats round-trip.
+// re-created via the ported WeatherEffect_SetEnabled(sim, i, 1), which also
+// spawns the effect's ambient-audio entity, as retail's 0x1400942c0 does.
+// Then each active geo's +0xc4 (fade direction) and +0xc0 (intensity) floats round-trip.
 void WeatherSimulation::Serialize(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
 
     ::Object::SerializeExternal<EnvironmentDescription>(ser, environment);   // 0x1400192a0
     ::Object::SerializeExternal<ClimateGenerator>(ser, climate);      // 0x1400194a0
 
-    ser.Serialize(field_0x10, nullptr);
-    ser.Serialize(field_0x14, nullptr);
+    ser.Serialize(reinterpret_cast<int32_t&>(weatherType), nullptr);
+    ser.Serialize(rainLevel, nullptr);
     ser.Serialize(temperature, nullptr);
     // ?Serialize@Vector4@Math@@QEAAXAEAVSerializer@IO@@@Z  retail 0x18001d360
-    field_0x1C.Serialize(ser);
-    ser.Serialize(field_0x2C, nullptr);
-    ser.Serialize(field_0x30, nullptr);
-    ser.Serialize(field_0x44, nullptr);
-    ser.Serialize(field_0x48, nullptr);
+    terrainWeatherParams.Serialize(ser);
+    ser.Serialize(meanTemperature, nullptr);
+    ser.Serialize(meanTemperatureTarget, nullptr);
+    ser.Serialize(rainChanceBias, nullptr);
+    ser.Serialize(rainChanceBiasTarget, nullptr);
     ser.Serialize(seasonStep, nullptr);
 
     int slotCount = effects.GetSize();
@@ -339,8 +341,11 @@ static void IbpTree_Serialize_e470(TrackedEntityNode** root, int32_t* countField
             int a = 0, b = 0;
             bool used = false;
             keyPtr.Object::InternalBasePtr::Serialize(*serializer);
-            ComponentEntity* key = keyPtr.Get();
-            if (key && !::Object::IsDerivedFromNullSafe(key, s_tidCompEnt)) key = nullptr;   // 0x14002e4dd: no type-id test (row 1164)
+            // NOT RETAIL (F-143): null and type tests on the held Internal*; the
+            // ComponentEntity* is taken only once they pass. The answer is the same.
+            ComponentEntity* key = nullptr;
+            if (!keyPtr.IsNull() && ::Object::IsDerivedFromNullSafe(keyPtr, s_tidCompEnt))   // 0x14002e4dd: no type-id test (row 1164)
+                key = keyPtr.Get();
             serializer->Serialize(a, nullptr);
             serializer->Serialize(b, nullptr);
             serializer->Serialize(used, nullptr);
@@ -399,8 +404,8 @@ static void IbpTree_Serialize_e470(TrackedEntityNode** root, int32_t* countField
         if (!cur) return;
         while (cur->left) cur = cur->left;
         while (cur) {
-            cur->key.InternalBasePtr::Serialize(*serializer);   // InternalBasePtr::Serialize (0x14002e470)
-            if (cur->key.Get() && !::Object::IsDerivedFromNullSafe(cur->key.Get(), s_tidCompEnt))   // 0x14002e6cf: no type-id test (row 1164)
+            cur->key.InternalBasePtr::Serialize(*serializer);   // InternalBasePtr::Serialize (IAT 0x140152aa0)
+            if (!cur->key.IsNull() && !::Object::IsDerivedFromNullSafe(cur->key, s_tidCompEnt))   // 0x14002e6cf: no type-id test (row 1164)
                 cur->key = nullptr;
             serializer->Serialize(cur->x, nullptr);
             serializer->Serialize(cur->y, nullptr);
@@ -431,13 +436,13 @@ static void IbpTree_Serialize_e470(TrackedEntityNode** root, int32_t* countField
 void PlayerToolManager::Serialize(IO::Stream& stream) {
     IO::Serializer ser(stream, 2);
     ser.Serialize(paused, nullptr);
-    ser.Serialize(field_0x34, nullptr);
-    ser.Serialize(field_0x3C, nullptr);
-    ser.Serialize(field_0x40, nullptr);
-    ser.Serialize(field_0x44, nullptr);
-    GoalRefTree_Serialize_e2e0(&field_0x50, &ser);
+    ser.Serialize(gameSpeed, nullptr);
+    ser.Serialize(zoomTarget, nullptr);
+    ser.Serialize(pitchTarget, nullptr);
+    ser.Serialize(manualPitch, nullptr);
+    GoalRefTree_Serialize_e2e0(&pinnedToolDialogs, &ser);
     if (ser.GetVersion() > 0) {
-        IbpTree_Serialize_e470(&field_0x60.root, &field_0x60.count, &ser);
+        IbpTree_Serialize_e470(&trackedEntities.root, &trackedEntities.count, &ser);
     }
     if (ser.GetVersion() > 1) {
         int count = cameraViews.GetSize();
@@ -445,13 +450,15 @@ void PlayerToolManager::Serialize(IO::Stream& stream) {
         if (!IsSaving(&stream)) {
             cameraViews.SetSize(count);   // 0x14002e000
         }
-        for (uint32_t i = 0; i < (uint32_t)count; i++) {
+        // Retail 0x140102a19..0x140102a25: MOV EAX,[count] / TEST EAX,EAX / JLE past the
+        // loop / MOV EDI,EAX: a signed count, so a save's count <= 0 runs no element.
+        for (int i = 0; i < count; i++) {
             PlayerCameraView& e = cameraViews[i];
             // ?Serialize@Vector3@Math@@QEAAXAEAVSerializer@IO@@@Z  retail 0x1800150e0
             e.position.Serialize(ser);
-            ser.Serialize(e.field_0x0C, nullptr);
-            ser.Serialize(e.field_0x10, nullptr);
-            ser.Serialize(e.field_0x14, nullptr);
+            ser.Serialize(e.yaw, nullptr);
+            ser.Serialize(e.pitch, nullptr);
+            ser.Serialize(e.distance, nullptr);
             ser.Serialize(e.used, nullptr);
         }
     }
@@ -481,6 +488,19 @@ void Minimap::Serialize(IO::Stream& stream) {
 
     ser.Serialize(size, nullptr);
 
+    // NOT RETAIL (review S-009): retail trusts the three counts; arrays that do not hold
+    // size * size pixels each are refused before the upload reads them
+    // (MinimapBounds::PixelsCoverSize), through retail's own fatal error box, as Map::Serialize
+    // refuses a damaged map (review F-026).
+    if (!IsSaving(&stream) && !MinimapBounds::PixelsCoverSize(size, overlayPixels._size, terrainPixels._size)) {
+        fprintf(stderr, "[Minimap::Serialize] FATAL: edge %d, %d overlay / %d terrain pixels\n", size,
+                overlayPixels._size, terrainPixels._size);
+        fflush(stderr);
+        System::Error::SetText("This save's minimap is damaged and cannot be loaded.", true);
+        System::Error::Display();   // the box; _stopApplication then exits the process
+        return;
+    }
+
     if (!IsSaving(&stream)) {
         Minimap_CreateAndUpload(this);
     }
@@ -491,7 +511,7 @@ void Minimap::Serialize(IO::Stream& stream) {
 // ============================================================
 // LOAD ONLY. For each entity: vcall +0x58 (post-load fixup) on every
 // component, write the EntityList backptr at entity+0x10, then enrol the
-// entity in the two update lists (+0x88 per-frame, +0x98 per-tick) when its
+// entity in the two staging lists (+0x88 update, +0x98 post-update) when its
 // flag word +0x40 has bit 2 / bit 4 set (DynArray8_ResizeFill append).
 static void EntityList_PostLoad_c4730(EntityList* el, IO::Stream* stream) {
     if (stream->GetDirection() != IO::kReading) return;   // save direction: no-op
@@ -516,12 +536,12 @@ static void EntityList_PostLoad_c4730(EntityList* el, IO::Stream* stream) {
             // Retail re-reads the owner it has just stored.
             EntityList* owner = e->_entityList;
             uint32_t flags = e->_entityFlags;
-            if (flags & 4) {
+            if (flags & Bits(ComponentFlags::Tick)) {
                 ::Object::InternalPtr<ComponentEntity> ibp;   // the zeroed slot the placement ctor fills
                 new (&ibp) ::Object::InternalBasePtr(e);   // ComponentEntity is-an Object::Internal (its one base)
                 owner->stagingUpdate.SetSizeFill(owner->stagingUpdate._size + 1, &ibp);   // 0x140003110
             }
-            if (flags & 0x10) {
+            if (flags & Bits(ComponentFlags::PostUpdate)) {
                 ::Object::InternalPtr<ComponentEntity> ibp;   // the zeroed slot the placement ctor fills
                 new (&ibp) ::Object::InternalBasePtr(e);   // ComponentEntity is-an Object::Internal (its one base)
                 owner->stagingPostUpdate.SetSizeFill(owner->stagingPostUpdate._size + 1, &ibp);   // 0x140003110
@@ -542,7 +562,7 @@ static void EntityList_PostLoad_c4730(EntityList* el, IO::Stream* stream) {
 // here. It established that the achievement IBP at self+0x150 is ABSENT in the
 // tutorial stream (present=0), so retail returns early and that IBP is NOT the
 // one that faulted -- the real desync was a skipped GoalInstance::Persist (see
-// standalone/reg_goal.cpp). Removed once standalone/persistobject_probe.cpp
+// src/engine/achievement/goal_serialize.cpp). Removed once a PersistObject probe
 // could report the same thing by detouring PersistObject itself, which does not
 // require standing in for any retail code.
 
@@ -570,6 +590,17 @@ void GameUpdateLoop::SerializeAllHead(IO::Stream& stream, SerializeScope& scope)
     fprintf(stderr, "[GUL::Serialize] %s ENTER self=%p stream=%p\n",
             IsSaving(&stream) ? "SAVE" : "LOAD", static_cast<void*>(this), static_cast<void*>(&stream));
     fflush(stderr);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/RADIUSALL.md): ext.radius_all's circles are terrain decals,
+    // which WorldGeometry serialises: they are taken out before a save is written (a no-op with none shown).
+    if (IsSaving(&stream)) {
+        Ext::RadiusAll::BeforeSave();
+    }
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TOOLNAMES.md): ext.tool_names (class C), its notes take
+    // each citizen's entity id as it is at the save (an id moves when another entity is removed)
+    if (IsSaving(&stream) && Ext::Ext().tool_names) {
+        Ext::ToolNames::BeforeSave();
+    }
 
     extFactory->EnableReferenceMode(true);
     // The Serializer's lifetime ends right after reference mode is switched off (the body's
@@ -615,7 +646,10 @@ void GameUpdateLoop::SerializeAllHead(IO::Stream& stream, SerializeScope& scope)
             if (refCount > 0 && refCount < (1 << 20)) {
                 extFactory->EnableReferenceMode(false);
                 int loaded = 0, missing = 0;
-                for (int id = 0; id < refCount; ++id) {
+                // SerializeReferenceTable numbers the table from ONE (its write path,
+                // 1800bcdf4), so the ids a save holds are 1..refCount; id 0 is never
+                // in the map and starting there would skip the last resource.
+                for (int id = 1; id <= refCount; ++id) {
                     void* fname[1] = { nullptr };
                     System::Filename* path = ::new (static_cast<void*>(fname)) System::Filename(
                         extFactory->GetPathForReferenceId((unsigned int)id));
@@ -668,16 +702,14 @@ void GameUpdateLoop::SerializeAllHead(IO::Stream& stream, SerializeScope& scope)
     ser.Serialize(m_scenarioCompleted, nullptr);
 
 
-    // NB: a diagnostic stand-in for this call (AchIbpPeek, below) established
-    // that the achievement IBP is ABSENT in the tutorial stream (present=0), so
-    // retail returns early here and this IBP is NOT the one that faults. Kept
-    // out of the live path — the PersistObject probe reports the same thing
-    // without replacing any retail code.
+    // NB: a diagnostic stand-in for this call established that the achievement
+    // IBP is ABSENT in the tutorial stream (present=0), so retail returns early
+    // here and this IBP is NOT the one that faults.
     m_scenarioInstance.Object::InternalBasePtr::Serialize(ser);
     // 0x140095bef-0x140095c0e: retail's own null test, then IsDerivedFrom and a
     // null store; no test of the type id (row 1247).
-    if (m_scenarioInstance.Get() != nullptr &&
-        !::Object::IsDerivedFromNullSafe(m_scenarioInstance.Get(), Achievement::AchievementInstance::TypeId()))
+    if (!m_scenarioInstance.IsNull() &&
+        !::Object::IsDerivedFromNullSafe(m_scenarioInstance, Achievement::AchievementInstance::TypeId()))
         m_scenarioInstance = nullptr;
 
     // 0x140095c19-0x140095c26: AchievementManager::Persist, no test of the
@@ -686,8 +718,7 @@ void GameUpdateLoop::SerializeAllHead(IO::Stream& stream, SerializeScope& scope)
     // AchievementManager::Persist (Runtime 0x18009e910) builds its own encoding
     // from stream+0x10 via vtable +0x18, so a peek through the serializer reads
     // a different object and returns 0xAAAAAAAA even on a save that loads
-    // perfectly. That false reading cost a full detour of this investigation;
-    // the PersistObject probe measures the real arguments instead.
+    // perfectly. That false reading cost a full detour of this investigation.
     ::Achievement::AchievementManager::_singleton->Persist(stream);
     m_animationManager->Serialize(ser);
     m_audioScene->Serialize(ser);
@@ -718,7 +749,7 @@ void GameUpdateLoop::SerializeAllBody(IO::Stream& stream, SerializeScope& scope)
     m_tutorial->Serialize(stream);                                                   // 0x1400f9240
     m_toolManager->Serialize(stream);                                                // 0x140102920
 
-    // Day counter (+0x128): { int day; Time accumulated } — version-0 section.
+    // The year clock (m_dayCounter, +0x128): { int year; Time yearTime } — version-0 section.
     {
         Calendar* dc = m_dayCounter;
         IO::Serializer ser0(stream, 0);
@@ -780,6 +811,8 @@ void GameUpdateLoop::SerializeAllBody(IO::Stream& stream, SerializeScope& scope)
 // ExtensionsDialog::ReloadGame) keeps the request lock too: its manifest is the
 // set the player just changed. The records of extensions turned off are dropped
 // (the missing-mod paradigm); one turned on starts with empty state.
+// A record of a retired row (src/ext/registry.h RETIRED ROWS) at or below the
+// last formatVersion it was written at is logged and dropped before the lock.
 // A manifest this build cannot honour -- an unknown id, a formatVersion newer
 // than ours, a damaged chunk -- is FATAL through retail's own error box
 // (System::Error::SetText(.., true) + Display: the box, then exit), because the
@@ -841,6 +874,15 @@ static void ExtSave_ReadTail(GameUpdateLoop* owner, IO::CompressedMemoryStream* 
         text += ").";
         ExtSave_Fatal(text);
         return;
+    }
+    // EXT SEAM (NOT RETAIL, docs/extensions/DESIGN.md section 3 "Retiring a row"): the records of retired rows
+    // (src/ext/registry.h RETIRED ROWS) passed Validate; they are not in the lock set and carry nothing to apply.
+    std::vector<std::string> retired;
+    Ext::SaveTail::DropRetired(records, &retired);
+    for (const std::string& id : retired) {
+        const Ext::RetiredEntry* r = Ext::FindRetired(id.c_str());
+        fprintf(stderr, "[ExtSave] record ext:%s of a retired row -- ignored (%s)\n", id.c_str(),
+                r != nullptr ? r->fate : "?");
     }
     if (Ext::LockKeepsRequest()) {
         // An in-game B / C change: the request lock from Load stands. Only the records of
@@ -1011,6 +1053,10 @@ extern "C" void GameUpdateLoop_SaveRoundtripCheck(GameUpdateLoop* self, Save::Sa
         fprintf(stderr, "[Roundtrip] RESULT=ERROR decompress loaded=%d resaved=%d\n", okA, okB);
         fflush(stderr);
         fresh._data = nullptr;   // not freed on this arm (the probe's behaviour before)
+        // Both raw images go back on this arm too (review 2026-11-03, F-084: clang-analyzer
+        // unix.Malloc); a failed Open left its pointer null, and free(nullptr) is a no-op.
+        std::free(a);
+        std::free(b);
         return;
     }
     RoundtripDump("standalone_roundtrip_loaded.bin",  a, an);

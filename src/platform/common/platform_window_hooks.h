@@ -23,8 +23,9 @@ namespace Window {
 
 // Called by Create before SDL_CreateWindow. May change the client size it will ask for
 // (width / height are in/out, SDL points) and sets the application-specific SDL window
-// flags OR-ed onto SDL_WINDOW_HIDDEN: the graphics-API flag (SDL_WINDOW_VULKAN where the
-// renderer is DXVK, SDL_WINDOW_METAL on Apple) and, on Apple, the high-pixel-density
+// flags OR-ed onto SDL_WINDOW_HIDDEN: the graphics-API flag (the render backend's on Windows and
+// Apple, Render::GraphicsWindowFlags: none for DX11, SDL_WINDOW_VULKAN for Vulkan,
+// SDL_WINDOW_METAL for Metal; SDL_WINDOW_VULKAN on Linux) and, on Apple, the high-pixel-density
 // request. Also the place for hints that must be set before the window exists.
 uint64_t PrepareCreate(int32_t* width, int32_t* height);
 
@@ -49,13 +50,56 @@ void ApplyInitialWindowGeometry(SDL_Window* window, int savedX, int savedY, int 
 
 // The primary display as the Options resolution list needs it, in engine PIXELS: the usable
 // area less a title bar (maxW / maxH) and the display's own size (nativeW / nativeH).
-// The only caller is the Metal backend (src/render/metal, the renderer PR).
+// Callers: the Metal and Vulkan backends (src/render/metal/backend.mm, src/render/vulkan/device.cpp).
 // All zero when unknown (BuildResolutionList then does not filter).
 void QueryScreenForModes(int* maxW, int* maxH, int* nativeW, int* nativeH);
 
 // The pixel density of the game window (display_sdl.cpp's PixelDensity of the one window);
 // 1.0 before it exists. For code that has no SDL_Window (display_density.cpp).
 float GamePixelDensity();
+
+// P7, the render scale: engine pixels per window pixel, in (0, 1]. The SDL backend multiplies it into
+// PixelDensity and into every window pixel size it reports (Sdl::WindowSizeInEnginePixels), so the
+// engine's back buffer, the client rect, the cursor and the size events all agree on the smaller
+// size, and the renderer scales the frame up to the window when it presents. 1.0 on Windows, Linux
+// and macOS; Android reads `VideoRenderScale` (a percent, 25..100) from the user's settings.cfg once
+// (the phone's first-run file seeds 50: half resolution, docs/vulkan/PLAN.md §1). P8: any thread
+// (the Vulkan backend reads it where it rebuilds the swap chain); SetRenderScale changes it.
+float RenderScale();
+
+// P8: whether the render scale can be changed in a run (the Options dialog's Render scale row,
+// src/ext/enhanced_tab/render_scale_entry.cpp): true on Android, false on Windows, Linux and macOS,
+// whose RenderScale stays 1.0 (a desktop's present path does not scale the frame; the row is shown
+// disabled there).
+bool RenderScaleAdjustable();
+
+// P8: the render scale from now on, a percent (25..100; out of range is ignored). Main thread. The
+// caller raises Video::Device::settingsChanged, so the next frame's settings change rebuilds the back
+// buffer, the targets and the swap chain at the new size (the Vulkan backend's
+// ApplyEngineSettingsChange reads the window's size through RenderScale), and records the key
+// (`VideoRenderScale`) so the next start opens at it. A no-op where not RenderScaleAdjustable.
+void SetRenderScale(int percent);
+
+// P8: true where the game's surface is the whole screen at its own size and refresh, whatever the
+// engine's Video configuration says: Android (an activity's window; the Vulkan backend republishes the
+// window's size as the back buffer and never sets a display mode). There retail's Options rows
+// Resolution, Refresh rate and Fullscreen change nothing; ext.phone_menu disables them and keeps VSync
+// on (src/ext/phone_menu/video_rows.cpp). False on Windows, Linux and macOS.
+bool FixedDisplaySurface();
+
+// P12: the frame rate the game is paced to, told to the display. The frame limiter calls it with
+// each ceiling it paces to (src/app/frame_limiter.cpp SetCeiling; 0 = not paced). Android passes it
+// to ANativeWindow_setFrameRate on the window's current native window (API 30, resolved at run
+// time, so a minSdk 29 device ignores it): SurfaceFlinger then switches a variable-rate panel to
+// that rate (a 120 Hz panel runs at 60 under the phone's default cap), which halves the display's
+// power and makes FIFO itself pace the game, instead of the limiter's sleep landing on every other
+// vsync. Nothing to do on Windows, Linux and macOS (the display keeps its mode). Any thread.
+void SetPreferredFrameRate(float fps);
+
+// P12: the last SetPreferredFrameRate again, on the window's current native window: a trip to the
+// background and back gives the window a new native window that knows nothing of the rate. The
+// Vulkan backend calls it where it makes a swap chain. Nothing to do off Android.
+void ReapplyPreferredFrameRate();
 
 }  // namespace Window
 }  // namespace Platform

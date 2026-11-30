@@ -51,6 +51,7 @@
 #include "platform_window.h"
 #include "window_messages.h"
 #include "window_sdl_internal.h"
+#include "platform_window_hooks.h"   // RenderScale (P7)
 #include "platform_input_hooks.h"
 
 #include <SDL3/SDL_events.h>
@@ -83,7 +84,7 @@ std::deque<WindowMessage>  g_rawMessages;
 void ClientSizeInPixels(int32_t* w, int32_t* h) {
     int iw = 0;
     int ih = 0;
-    if (SDL_Window* win = Sdl::GameWindow()) SDL_GetWindowSizeInPixels(win, &iw, &ih);
+    Sdl::WindowSizeInEnginePixels(Sdl::GameWindow(), &iw, &ih);   // P7: times the render scale
     *w = iw;
     *h = ih;
 }
@@ -101,6 +102,11 @@ WindowEvent FromSdl(const SDL_Event& ev) {
             e.kind   = WindowEventKind::SizeChanged;
             e.width  = ev.window.data1;
             e.height = ev.window.data2;
+            if (RenderScale() != 1.0f) {
+                // P7: the event's pixel size, in engine pixels (WindowSizeInEnginePixels).
+                e.width  = static_cast<int32_t>(static_cast<float>(ev.window.data1) * RenderScale() + 0.5f);
+                e.height = static_cast<int32_t>(static_cast<float>(ev.window.data2) * RenderScale() + 0.5f);
+            }
             if (SDL_Window* win = Sdl::GameWindow())
                 e.maximized = (SDL_GetWindowFlags(win) & SDL_WINDOW_MAXIMIZED) != 0;
             break;
@@ -192,7 +198,43 @@ void SetMessageObserver(MessageObserver observer) {
     g_observer = observer;
 }
 
+namespace {
+// NOT RETAIL (platform_window.h SetFullscreenChordHandler). Main thread (the pump).
+FullscreenChordHandler g_fullscreenChord = nullptr;
+
+bool IsFullscreenChord(const SDL_Event& ev) {
+    if (ev.type != SDL_EVENT_KEY_DOWN || ev.key.repeat) return false;
+    if (ev.key.scancode != SDL_SCANCODE_RETURN && ev.key.scancode != SDL_SCANCODE_KP_ENTER) return false;
+    return (ev.key.mod & SDL_KMOD_ALT) != 0 && (ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) == 0;
+}
+}  // namespace
+
+void SetFullscreenChordHandler(FullscreenChordHandler handler) {
+    g_fullscreenChord = handler;
+}
+
 }  // namespace Window
+
+namespace {
+// P11: the source of the last pointer event (Input::PointerIsTouch). Main thread (the pump).
+bool g_pointerTouch = false;
+
+void NotePointerSource(const SDL_Event& ev) {
+    if (ev.type == SDL_EVENT_FINGER_DOWN || ev.type == SDL_EVENT_FINGER_UP || ev.type == SDL_EVENT_FINGER_MOTION) {
+        g_pointerTouch = true;   // ext.touch_pointer's sink turns SDL's touch-to-mouse emulation off
+    } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+        g_pointerTouch = ev.motion.which == SDL_TOUCH_MOUSEID;
+    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        g_pointerTouch = ev.button.which == SDL_TOUCH_MOUSEID;
+    }
+}
+}  // namespace
+
+namespace Input {
+bool PointerIsTouch() {
+    return g_pointerTouch;
+}
+}  // namespace Input
 
 bool Pump(Window::MessageHandler handler) {
     using namespace Window;
@@ -206,11 +248,20 @@ bool Pump(Window::MessageHandler handler) {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         Input::PreprocessPumpEvent(&ev);
+        NotePointerSource(ev);   // NOT RETAIL (P11): Input::PointerIsTouch (before the sink eats fingers)
+        // NOT RETAIL (platform_touch.h, docs/android/P11_TOUCH_POINTER.md): with ext.touch_pointer's
+        // sink set, the finger events are its own. No sink: false, retail's path.
+        if (Touch::Sdl::ObservePumpEvent(ev)) continue;
 #if BANISHED_TWEAK_OVERLAY
         // The toggle key, and while the overlay is open its mouse / keyboard events (the game sees none).
         if (Diag::TweakOverlay::OnSdlEvent(ev)) continue;
 #endif
         if (Input::ConsumePumpEvent(ev)) continue;
+        // NOT RETAIL (ext.fullscreen_mode): Alt+Enter. No handler: retail's path.
+        if (g_fullscreenChord != nullptr && IsFullscreenChord(ev)) {
+            g_fullscreenChord();
+            continue;
+        }
         WindowMessage msgs[kMaxMessagesPerEvent];
         const int n = TranslateWindowEvent(FromSdl(ev), window, msgs);
         for (int i = 0; i < n; ++i) {

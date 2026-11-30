@@ -30,6 +30,7 @@
 
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_video.h>
 
 #include <cstring>
@@ -71,8 +72,12 @@ FrameBorders CurrentFrame(SDL_Window* w) {
     const int framed = (flags & SDL_WINDOW_BORDERLESS) ? 0 : 1;
     if ((flags & SDL_WINDOW_MINIMIZED) == 0) {
         int top = 0, left = 0, bottom = 0, right = 0;
+        // A restore from a minimise can still be in flight here: SDL has cleared MINIMIZED
+        // but Windows still reports the iconic window rect (160 x 28 at -32000), so the
+        // frame comes out negative and OuterToClient nearly doubled the window (4960 x 2852
+        // for a 2560 x 1440 fullscreen restore). Such a measurement keeps the last good one.
         if (SDL_GetWindowBordersSize(w, &top, &left, &bottom, &right) &&
-            (framed == 0 || (top | left | bottom | right) != 0)) {
+            UsableFrameMeasurement(FrameBorders{top, left, bottom, right}, framed != 0)) {
             g_frame[framed]     = FrameBorders{top, left, bottom, right};
             g_haveFrame[framed] = true;
         }
@@ -102,7 +107,7 @@ void GetClientRect(void* /*window*/, Rect* out) {
     if (w == nullptr) return;
     if (SDL_GetWindowFlags(w) & SDL_WINDOW_MINIMIZED) return;
     int cw = 0, ch = 0;
-    SDL_GetWindowSizeInPixels(w, &cw, &ch);
+    Sdl::WindowSizeInEnginePixels(w, &cw, &ch);
     out->right  = cw;
     out->bottom = ch;
 }
@@ -114,7 +119,7 @@ void GetWindowRect(void* /*window*/, Rect* out) {
     if (w == nullptr) return;
     int x = 0, y = 0, cw = 0, ch = 0;
     SDL_GetWindowPosition(w, &x, &y);
-    SDL_GetWindowSizeInPixels(w, &cw, &ch);
+    Sdl::WindowSizeInEnginePixels(w, &cw, &ch);
     const float d = PixelDensity(w);
     out->left   = PointsToPixels(static_cast<float>(x), d);
     out->top    = PointsToPixels(static_cast<float>(y), d);
@@ -182,6 +187,14 @@ void SetWindowPos(void* /*window*/, ZOrder insertAfter, int32_t x, int32_t y,
     SDL_Window* w = Sdl::GameWindow();
     if (w == nullptr) return;
     if (insertAfter == ZOrder::NoTopmost) SDL_SetWindowAlwaysOnTop(w, false);
+    // The fullscreen branch (the borderless window over the monitor) from a MAXIMISED window: SDL
+    // would hold the size back until a restore, leaving a "fullscreen" of the work area with the
+    // taskbar showing, where retail's SetWindowPos sized the window at once. Restored first, so
+    // the request below applies; the window comes back from fullscreen not maximised.
+    if (insertAfter == ZOrder::Top && (SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) != 0) {
+        SDL_RestoreWindow(w);
+        SDL_SyncWindow(w);
+    }
     // The engine's outer rect is in pixels; SDL takes points, and the frame it reports is
     // already in points.
     const float d = PixelDensity(w);
@@ -222,7 +235,7 @@ void GetMonitorRect(void* monitor, Rect* out) {
                                             nullptr);
         if (hmon == nullptr || hmon != monitor) continue;
 #else
-        // dxvk-native has no HMONITOR; its DXGI output maps to the window's display.
+        // No HMONITOR off Windows: the output is the window's display.
         (void)monitor;
         SDL_Window* w = Sdl::GameWindow();
         if (w == nullptr || SDL_GetDisplayForWindow(w) != ids[i]) continue;
@@ -284,17 +297,68 @@ int32_t GetCurrentDisplayRefreshHz() {
     return static_cast<int32_t>(mode->refresh_rate + 0.5f);
 }
 
+int32_t GetDisplayRefreshRates(int32_t (*rates)[2], int32_t cap) {
+    int modeCount = 0;
+    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), &modeCount);
+    if (modes == nullptr) return 0;
+    int32_t count = 0;
+    for (int i = 0; i < modeCount; ++i) {
+        const SDL_DisplayMode* m = modes[i];
+        int32_t num = m->refresh_rate_numerator;
+        int32_t den = m->refresh_rate_denominator;
+        if (num <= 0 || den <= 0) {
+            // No exact rate: the float, in whole Hz.
+            if (m->refresh_rate <= 1.0f) continue;
+            num = static_cast<int32_t>(m->refresh_rate + 0.5f);
+            den = 1;
+        }
+        // One entry per whole Hz the Options combo shows (num / den): a display lists 59.94 and 60
+        // under several sizes; the first exact pair seen for that Hz is kept.
+        const int32_t hz = num / den;
+        int32_t at = 0;
+        while (at < count && rates[at][0] / rates[at][1] < hz) ++at;
+        if (at < count && rates[at][0] / rates[at][1] == hz) continue;
+        if (count == cap) continue;
+        for (int32_t k = count; k > at; --k) {
+            rates[k][0] = rates[k - 1][0];
+            rates[k][1] = rates[k - 1][1];
+        }
+        rates[at][0] = num;
+        rates[at][1] = den;
+        ++count;
+    }
+    SDL_free(modes);
+    return count;
+}
+
 
 // window_sdl_internal.h. The one body of the window's pixel density: back-buffer pixels per
 // SDL point. SDL answers 1.0 for a window created without SDL_WINDOW_HIGH_PIXEL_DENSITY
-// (every Windows and Linux window), so this is the identity there.
+// (every Windows and Linux window), so this is the identity there. P7: times the render scale
+// (platform_window_hooks.h RenderScale, 1.0 but on Android), so a smaller back buffer and every
+// coordinate the engine sees agree.
 float PixelDensity(SDL_Window* window) {
+    float d = 1.0f;
     if (window != nullptr) {
-        const float d = SDL_GetWindowPixelDensity(window);
-        if (d > 0.0f) return d;
+        const float sdl = SDL_GetWindowPixelDensity(window);
+        if (sdl > 0.0f) d = sdl;
     }
-    return 1.0f;
+    return d * RenderScale();
 }
+
+namespace Sdl {
+
+// window_sdl_internal.h (P7): SDL's pixel size of the window, times the render scale.
+void WindowSizeInEnginePixels(SDL_Window* window, int* w, int* h) {
+    int pw = 0;
+    int ph = 0;
+    if (window != nullptr) SDL_GetWindowSizeInPixels(window, &pw, &ph);
+    const float scale = RenderScale();
+    *w = scale == 1.0f ? pw : static_cast<int>(static_cast<float>(pw) * scale + 0.5f);
+    *h = scale == 1.0f ? ph : static_cast<int>(static_cast<float>(ph) * scale + 0.5f);
+}
+
+}  // namespace Sdl
 
 }  // namespace Window
 }  // namespace Platform

@@ -6,8 +6,8 @@
 // ============================================================================
 //
 // Retail Runtime-x64.dll, image base 0x180000000. Every offset below was read
-// from the DISASSEMBLY (not Ghidra's decompiled C — see
-// reference_ghidra_c_output_vs_disassembly.md) of the KeyMap point-lookup
+// from the DISASSEMBLY (not Ghidra's decompiled C, which misreports derefs, sign
+// extension and arguments) of the KeyMap point-lookup
 // members, Device::GetValue/Pressed/Released/ResetState, and
 // Configuration::Load/Save (all listed with retail addresses in
 // docs/history/runtime_port/WAVE8_LANE_D.md sec. 1).
@@ -55,6 +55,17 @@ namespace Input {
 // `RegisterInput`'s disassembly (0x1800a7e70: the stack blob built at
 // [RSP+0x20]..[RSP+0x37] before the call to the node-insert helper 0x180023060).
 struct Binding {
+    // device[slot] of an unbound slot (reads as int8 -1).
+    static constexpr uint8_t kUnboundDevice         = 0xFF;
+    // The settings.cfg value of a slot is `device << kDeviceShift | inputId`
+    // (binding_value.h, keymap_save.cpp).
+    static constexpr int32_t kDeviceShift           = 8;
+    static constexpr int32_t kValueUnbound          = -1;     // the settings value of an unbound slot
+    static constexpr int32_t kValueAbsent           = -2;     // the key is missing: the default stays
+    // The largest device byte that is still >= 0 as an int8: bytes 3..0x7F are
+    // invalid, 0x80..0xFF read as negative (unbound).
+    static constexpr int32_t kMaxPositiveDeviceByte = 0x7F;
+
     uint8_t     id;            // +0x00 — BST key, UNSIGNED byte compare
     uint8_t     exclusive;     // +0x01 — RegisterInput's `bool exclusive` param, verbatim
     uint8_t     _pad02[6];     // +0x02..+0x07 — never written by RegisterInput; garbage
@@ -150,7 +161,7 @@ public:
     ~KeyMap();                                                      // 0x180022970  not ported
     KeyMap& operator=(const KeyMap& other);                         // 0x180022a40  not ported
     // The unexported deleting destructor 0x180053440 is the free function
-    // `RtInput_KeyMap_DeletingDtor` (keymap_save.cpp), registered by address.
+    // `RtInput_KeyMap_DeletingDtor` (keymap_save.cpp), called by name.
 
     // ---- the 0x18 bytes -----------------------------------------------------
     // +0x00 — was `_disableKeyboardCount`, named for its observed effect: when
@@ -183,8 +194,8 @@ static_assert(offsetof(KeyMap, _pad14) == 0x14, "KeyMap::_pad14");
 // Load (0x1800e0c80) and Save (0x1800e0c00), which agree on all three offsets
 // and the registry key names.
 //
-// `?_singleton@Configuration@Input@@0PEAV12@EA` (0x1801fe768) STAYS a data slot
-// read through RT_DATA_SLOT until the end of B.3 (carry-over 5).
+// `?_singleton@Configuration@Input@@0PEAV12@EA` (0x1801fe768) is the class static
+// `Configuration::_singleton` (below), defined in input.cpp.
 // ============================================================================
 class Configuration {
 public:
@@ -203,10 +214,8 @@ public:
     void SetMouseDisplay(bool enable);               // 0x18000d860  not ported
     Configuration& operator=(const Configuration& other);  // 0x18000d870  not ported
     static Configuration* Get();                     // 0x18000d890  not ported
-    // ?_singleton@Configuration@Input@@0PEAV12@EA (0x1801fe768) — the class static (ENDGAME B.3.9 ENG, B39_RULES D7).
-    // The namespace's *PortInit redirects the minted storage row onto it, so
-    // the name door, the address door and this member are the same bytes.
-    // PUBLIC while foreign readers still reach the row through the doors.
+    // ?_singleton@Configuration@Input@@0PEAV12@EA (0x1801fe768) — the class static (ENDGAME B.3.9 ENG, B39_RULES D7),
+    // defined in input.cpp and set by Ctor_InputConfiguration (singleton_ctors.cpp).
     static Configuration* _singleton;
     void Shutdown();                                 // 0x1800e0d00  not ported
 

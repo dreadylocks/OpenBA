@@ -4,7 +4,7 @@
 //
 // `??_7ProgressElement@UI@@6B@` (retail 0x180159180):
 //
-//   0  vector deleting dtor  0x180078150  -> deleting_dtor.cpp row (this batch)
+//   0  vector deleting dtor  0x180078150  -> ProgressElement.h (the class's own)
 //   1  TypeName              0x180077d40  here
 //   2  Type                  0x180077d20  here
 //   4  ComputeSize           0x1801198f0  here
@@ -17,8 +17,7 @@
 // the background colour and the two floats, every one written by the ctor).
 //
 // ENDGAME B.3.6 block C5: the five slot bodies MOVED into the members of the
-// real `UI::ProgressElement`; each registered door is a one-line QUALIFIED
-// delegation. The ctor / dtor stay doors (B4b-2).
+// real `UI::ProgressElement`.
 //
 // ~ProgressElement does NOT restamp the vtable — it is a bare tail jump to
 // ~Element (five instructions at 0x180077ef0, disassembled). That asymmetry
@@ -60,7 +59,7 @@ namespace UI {
 // [4] ?ComputeSize@ProgressElement@UI@@UEAAXXZ   0x1801198f0
 // ---------------------------------------------------------------------------
 void ProgressElement::ComputeSize() {
-    if ((_flags & kFlagNeedsSizeCalc) == 0) return;
+    if ((_flags & UI::kElementFlagNeedsSizeCalc) == 0) return;
 
     const int32_t fillW  = _fillLeft.Width() + _fillMiddle.Width() + _fillRight.Width();
     int32_t trackW = _trackLeft.Width() + _trackMiddle.Width() + _trackRight.Width();
@@ -82,7 +81,7 @@ void ProgressElement::ComputeSize() {
     if (spriteH < fillH) spriteH = fillH;
     if (height  < spriteH) height = spriteH;
 
-    _flags &= ~kFlagNeedsSizeCalc;
+    _flags &= ~UI::kElementFlagNeedsSizeCalc;
     _layoutHeight = height;
 }
 
@@ -106,18 +105,22 @@ void ProgressElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t
     const int32_t aw = (right  - _rightPad)  - px;
 
     // Only the vertical stretch bit is tested; the width always stretches.
-    if ((_flags & kFlagStretchY) != 0) h = ah;
+    if ((_flags & UI::kElementFlagAlignArg2) != 0) h = ah;
 
     switch (align) {
-        case 2: case 5: case 8:
+        case ElementDescription::TopRight:
+        case ElementDescription::MidRight:
+        case ElementDescription::BottomRight:
             px = (right - _rightPad) - aw;
             break;
         default:
             break;
     }
-    if (align > 2) {
-        if (align < 6)      py = ((ah >> 1) - (h >> 1)) + py;
-        else if (align < 9) py = (bottom - _bottomPad) - h;
+    if (align > ElementDescription::TopRight) {
+        if (align < ElementDescription::BottomLeft)
+            py = ((ah >> 1) - (h >> 1)) + py;
+        else if (align <= ElementDescription::BottomRight)
+            py = (bottom - _bottomPad) - h;
     }
 
     _layoutLeft   = px;
@@ -140,17 +143,17 @@ void ProgressElement::ComputeLayout(int32_t x, int32_t y, int32_t right, int32_t
     uint32_t color;
     if (_currentValue == 0.0f) {
         if (_fillLeft.spriteIndex < 0) {
-            color = 0xffffffffu;
+            color = System::kColorWhite;
         } else {
             left += _fillLeft.Width();
-            color = 0xffffffffu;
+            color = System::kColorWhite;
         }
     } else {
         const int32_t capW = _fillRight.Width();
         if (barW + cw < (_layoutRight - left) - capW) {
-            color = 0xffffffffu;
+            color = System::kColorWhite;
         } else {
-            color = 0xff000000u;
+            color = System::kColorBlack;
             left  = (left - _fillRight.Width()) - cw;
         }
         left += barW;
@@ -174,18 +177,18 @@ void ProgressElement::Draw(SpriteContext& context, uint8_t alpha) const {
         _border->Draw(context, alpha);
 
     uint32_t raw = _backgroundColor;
-    if ((_flags & kFlagDimColor) != 0) alpha >>= 1;
+    if ((_flags & UI::kElementFlagDimColor) != 0) alpha >>= 1;
     const uint32_t trackColor = ModulateColor(raw, alpha);
 
     raw = _color;
-    if ((_flags & kFlagDimColor) != 0) alpha >>= 1;
+    if ((_flags & UI::kElementFlagDimColor) != 0) alpha >>= 1;
     const uint32_t fillColor = ModulateColor(raw, alpha);
 
     const int32_t left   = _layoutLeft;
     const int32_t top    = _layoutTop;
     const int32_t rightX = _layoutRight;
 
-    // UI::SpriteContext::AddSprite (block D's class) — by address, doors stay.
+    // UI::SpriteContext::AddSprite (block D's class), a direct member call.
     context.AddSprite(_trackLeft, left, top, trackColor);
 
     const int32_t midH   = _trackMiddle.Height();

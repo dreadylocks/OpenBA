@@ -4,21 +4,21 @@
 // FencedTool (0x70 bytes) extends DragTool (0x38 bytes).
 // Handles fenced area placement (pasture, crop fields).
 //
-// Vtable at 0x1401605d0 (15 slots). Four are reimplemented here:
-//   Slot0  Dtor      (0x140026930) — scalar deleting destructor
-//   Slot5  Shutdown2  (0x1400dccc0) — cleanup scene object and mesh
-//   Slot6  OnKey      (0x1400dcbe0) — wraps DragTool::OnKey + rotation handling
-//   Slot9  Shutdown   (0x1400dcd10) — remove scene object + call base shutdown
-//
-// Remaining slots (Startup, Serialize, Draw, CalcPath, CalcCost) are too complex
-// (many unresolved helpers: MeshInstance, Transform, entity creation, fence segment
-// calculation) and are not reimplemented here.
+// Vtable at 0x1401605d0 (15 slots). Defined here:
+//   Slot4  Startup   (0x1400dcd50) — resolve the 3 descriptions + RotationSetting
+//   Slot5  Shutdown  (0x1400dccc0) — cleanup scene object and mesh
+//   Slot6  OnKey     (0x1400dcbe0) — wraps DragTool::OnKey + rotation handling
+//   Slot7  Update    (0x1400dcad0) — fence preview mesh management
+//   Slot8  Draw      (0x1400dc440)
+//   Slot9  OnCancel  (0x1400dcd10) — remove scene object + call DragTool::OnCancel
+//   Slot11 GetSettingType (0x140026920), Slot14 CalcCost (0x1400db490)
+// Slot13 CalcPath (0x1400dae00) is in fencedtool_calcpath.cpp.
 //
 // Decompiled from Application-x64.exe.
 
 // The runtime type headers come FIRST: they pull src/engine/volume/Volume.h,
 // whose global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()`
-// once <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 batch I2.
+// once <windows.h> has been seen.  ENDGAME B.3.5 batch I2.
 #include "ext/neighbour/shared_map.h"   // EXT SEAM: ext.neighbour M2 claims + mirrors (NOT RETAIL)
 #include "graphics/Scene.h"
 #include "graphics/Mesh.h"
@@ -47,10 +47,11 @@
 #include <cmath>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "input/Input.h"       // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 
 
 // ============================================================
-// FencedTool::Shutdown2 (vtable +0x28, Slot5)
+// FencedTool::Shutdown (vtable +0x28, Slot5)
 // ============================================================
 // Removes the fence preview from the scene and destroys the mesh instance.
 // Original: 0x1400dccc0
@@ -84,7 +85,10 @@ static inline const Input::KeyMap* GetKeyMap() {
 //   - KeyMap::Pressed(0, 0x14) = rotate clockwise: increment rotation,
 //     wrap from 4 to 0
 //
-// Rotation value stored at rotationSetting(+0x50)->rotation (+0x10).
+// Rotation value stored at rotationSetting(+0x50)->rotation (+0x10), read with no null
+// test (0x1400dcc1f MOV RAX,[RBX] / 0x1400dcc25 DEC dword ptr [RAX+0x10]; the CW arm at
+// 0x1400dcc77 / 0x1400dcc7d): Startup always resolves it, since SelectTool creates the
+// RotationSetting GetSettingType names (review F-217).
 // Always returns 1 (event consumed).
 // Original: 0x1400dcbe0
 // DragTool::OnKey is our own port (dragtool.cpp) — called by symbol (a direct call
@@ -98,10 +102,9 @@ char FencedTool::OnKey(char key) {
     const Input::KeyMap* keyMap = GetKeyMap();
 
     // Check rotate counter-clockwise (key 0x13)
-    bool rotLeft = keyMap->Pressed(0, 0x13);
+    bool rotLeft = keyMap->Pressed(0, ToUnderlying(GameKey::StructureLeft));
     if (rotLeft) {
         RotationSetting* rotSetting = rotationSetting;
-        if (!rotSetting) return 0;   // SA guard: no RotationSetting wired
         rotSetting->rotation = rotSetting->rotation - 1;
 
         if (rotationSetting->rotation < 0) {
@@ -109,11 +112,10 @@ char FencedTool::OnKey(char key) {
         }
     } else {
         // Check rotate clockwise (key 0x14)
-        bool rotRight = keyMap->Pressed(0, 0x14);
+        bool rotRight = keyMap->Pressed(0, ToUnderlying(GameKey::StructureRight));
         if (rotRight) {
             RotationSetting* rotSetting = rotationSetting;
-            if (!rotSetting) return 0;   // SA guard: no RotationSetting wired
-            rotSetting->rotation = rotSetting->rotation + 1;
+                rotSetting->rotation = rotSetting->rotation + 1;
 
             if (rotationSetting->rotation > 3) {
                 rotationSetting->rotation = 0;
@@ -159,7 +161,7 @@ void FencedTool::Update(const System::Time* /*param2*/, char param3) {
     // Initialize local offset vector to {0, 0, 0}
     float offset[3] = {0.0f, 0.0f, 0.0f};
 
-    if (param3 != 0 && dragState != 0) {
+    if (param3 != 0 && dragState != DragState::Idle) {
         // Placement parameters — outputs from the anchor calc
         uint32_t outParam2 = 0;
         uint32_t outParam3 = 0;
@@ -167,7 +169,7 @@ void FencedTool::Update(const System::Time* /*param2*/, char param3) {
         uint32_t outParam5 = 0;
         uint32_t outYaw = 0;   // the yaw's bits (degrees) 0x1400dbf90 stores for rotations 0..3
 
-        // 0x1400dbf90 returns uint64_t; the door read AL as the bool.
+        // 0x1400dbf90 returns uint64_t; only AL is read as the bool.
         bool valid = static_cast<uint8_t>(CalcAnchor(
             &outParam2, &outParam3, &outParam4, &outParam5,
             offset, &outYaw)) != 0;
@@ -226,8 +228,8 @@ void FencedTool::Update(const System::Time* /*param2*/, char param3) {
 
 // ============================================================
 // CalcCost helpers, called by name:
-//   0x14009f3e0 Reimpl_MapGetTerrainPos (Game/exe_bodies.h) -- terrain height query
-//   0x1400dbf90 PlayerEdit_FencedAnchorCalc_dbf90 (Player/exe_bodies.h) --
+//   0x14009f3e0 Map::GetTerrainPos (Game/Map.h) -- terrain height query
+//   0x1400dbf90 FencedTool::CalcAnchor (Player/FencedTool.h) --
 //               anchor/rotation adjustment
 // ============================================================
 
@@ -273,17 +275,17 @@ int FencedTool::CalcCost(int startCell, int endCell,
 
     // Read size constraints from description
     const CreateFencedDescription* desc = fencedDesc;
-    int minW = desc->_i60;
-    int minH = desc->_i64;
+    int minW = desc->_minWidth;
+    int minH = desc->_minHeight;
     if (width < minW || height < minH) return 1;  // Too small
 
-    int maxW = desc->_i58;
-    int maxH = desc->_i5c;
+    int maxW = desc->_maxWidth;
+    int maxH = desc->_maxHeight;
     if (maxW < width || maxH < height) return 2;  // Too large
 
     // Read terrain type mask and allowed entity type
-    uint32_t terrainMask = desc->_u20;
-    const ComponentDescription* allowedEntityType = desc->_ref70;
+    uint32_t terrainMask = desc->_placeBits;
+    const ComponentDescription* allowedEntityType = desc->_allowAndRemove;
 
     // Cell data base pointer
     const MapCell* cellDataBase = mapGrid->cells.GetData();
@@ -305,7 +307,7 @@ int FencedTool::CalcCost(int startCell, int endCell,
             if (Neighbour::SharedMap::PeerHoldsCell(static_cast<uint32_t>(cellIdx))) { allValid = false; break; }
 
             // Check terrain type mask
-            uint8_t terrainByte = cellPtr->terrainType;
+            uint8_t terrainByte = static_cast<uint8_t>(cellPtr->terrainType);
             if ((~terrainMask & (1u << (terrainByte & 0x1f))) != 0) {
                 allValid = false; break;
             }
@@ -360,10 +362,10 @@ int FencedTool::CalcCost(int startCell, int endCell,
 
     // Check the owner's constraint rectangle
     const PlayerToolManager* toolState = dialogPtr;
-    if (toolState->field_0x80) {
+    if (toolState->tutorialRestricted) {
         int mw = gameWorld->m_game->size;
-        int storedStart = toolState->field_0x98;
-        int storedEnd   = toolState->field_0x9C;
+        int storedStart = toolState->tutorialStartCell;
+        int storedEnd   = toolState->tutorialEndCell;
         if (minCol != (uint32_t)(storedStart % mw)) return 3;
         if (minRow != (uint32_t)(storedStart / mw)) return 3;
         if (effectiveMaxCol != (uint32_t)(storedEnd % mw)) return 3;
@@ -388,7 +390,7 @@ using TileArray = Collection::Array<ToolTileRecord>;
 
 // ============================================================
 // Draw helpers: 0x140101270 PlayerRay_ScreenToCell_101270 (the cell under the
-// cursor), 0x14009f3e0 Reimpl_MapGetTerrainPos (terrain height query),
+// cursor), 0x14009f3e0 Map::GetTerrainPos (terrain height query),
 // 0x1401008c0 PlayerTileRender_DrawOverlay_08c0 (the tile overlay submit).
 // ============================================================
 
@@ -401,7 +403,7 @@ using TileArray = Collection::Array<ToolTileRecord>;
 //   Phase 2 (preview): While dragging, renders the rectangular preview area with
 //     per-tile terrain/height validation (green=valid, red=invalid).
 //
-// Both phases build arrays of 0x14-byte TileRecords and call fn_TileRender.
+// Both phases build arrays of 0x14-byte ToolTileRecord entries and call PlayerTileRender_DrawOverlay_08c0.
 // Original: 0x1400dc440
 void FencedTool::Draw(Video::Context* context, char param3) {
     const PlayerToolManager* dialog = dialogPtr;
@@ -409,9 +411,9 @@ void FencedTool::Draw(Video::Context* context, char param3) {
     int mapWidth = mapGrid->size;
 
     // ---- Phase 1: the owner's constraint rectangle ----
-    if (dialog->field_0x80) {
-        int storedStart = dialog->field_0x98;
-        int storedEnd   = dialog->field_0x9C;
+    if (dialog->tutorialRestricted) {
+        int storedStart = dialog->tutorialStartCell;
+        int storedEnd   = dialog->tutorialEndCell;
 
         int startCol = storedStart / mapWidth;
         int startRow = storedStart % mapWidth;
@@ -438,11 +440,11 @@ void FencedTool::Draw(Video::Context* context, char param3) {
         // editTiles / lineArray are released by ~Array at scope exit.
     }
 
-    // ---- Phase 2: Preview (only when not param3 and actively dragging) ----
+    // ---- Phase 2: Preview (only when not param3: the drag rect, or the cursor cell when idle) ----
     if (param3 != '\0') return;
 
     int startCell, endCell;
-    if (dragState != 0) {
+    if (dragState != DragState::Idle) {
         startCell = this->startCell;
         endCell   = this->endCell;
     } else {
@@ -472,14 +474,14 @@ void FencedTool::Draw(Video::Context* context, char param3) {
     // Check size constraints from description
     const CreateFencedDescription* desc = fencedDesc;
     bool tooLarge = false;
-    if (width > desc->_i58 || height > desc->_i5c) {
+    if (width > desc->_maxWidth || height > desc->_maxHeight) {
         tooLarge = true;
     }
 
     // Read terrain info for per-cell validation
     const MapCell* cellDataBase = mapGrid->cells.GetData();
-    uint32_t terrainMask = desc->_u20;
-    const ComponentDescription* allowedEntityType = desc->_ref70;
+    uint32_t terrainMask = desc->_placeBits;
+    const ComponentDescription* allowedEntityType = desc->_allowAndRemove;
 
     // Build a placement validity bitmap (using System::String pattern from decompilation)
     // The original builds a string-like structure for the grid. We simplify to direct checks.
@@ -502,7 +504,7 @@ void FencedTool::Draw(Video::Context* context, char param3) {
                 const MapCell* cellPtr = &cellDataBase[cellIdx];
 
                 // Terrain type check
-                uint8_t terrainByte = cellPtr->terrainType;
+                uint8_t terrainByte = static_cast<uint8_t>(cellPtr->terrainType);
                 if ((~terrainMask & (1u << (terrainByte & 0x1f))) != 0) {
                     valid = false;
                 } else {
@@ -567,10 +569,6 @@ after_check:
     // previewTiles / lineArray are released by ~Array at scope exit.
 }
 
-// ============================================================
-// Local function pointers for Startup
-// ============================================================
-
 
 // ============================================================
 // Helper: search a description's sub-descriptions for T
@@ -603,7 +601,7 @@ static T* FencedFindComponent(const ComponentDescription* entity) {
 
 // The section-0 template of a CreateFencedDescription (+0x28, ExternalPtr[6]).
 static const ComponentDescription* FencedSection0(const CreateFencedDescription* desc) {
-    return desc->_refs[0];
+    return desc->_sections[0];
 }
 
 // ============================================================
@@ -618,7 +616,7 @@ static const ComponentDescription* FencedSection0(const CreateFencedDescription*
 //   2. MapDescription (cell 0x1401c7a18) on the tool group -> this->areaDesc (+0x40)
 //   3. ModelDescription (cell 0x1401c7a88) on fencedDesc's section 0 -> this->fenceDesc (+0x48)
 //   4. CreatePlacedDescription (cell 0x1401c7468) on fencedDesc's section 0 ->
-//      this->_field5C, _field60
+//      this->footprintWidth (+0x5C), footprintDepth (+0x60)
 //
 // Also resolves RotationSetting IBP from toolSetting and allocates MeshInstance.
 // Original: 0x1400dcd50
@@ -653,14 +651,14 @@ void FencedTool::Startup() {
     // 5. Find CreatePlacedDescription on fencedDesc's section 0 -> read +0x44 and +0x48
     const CreatePlacedDescription* sizeDesc1 =
         FencedFindComponent<CreatePlacedDescription>(FencedSection0(this->fencedDesc));
-    // Read field +0x44 from CreatePlacedDescription -> this->_field5C
-    _field5C = static_cast<uint32_t>(sizeDesc1->_i44);
+    // Read field +0x44 from CreatePlacedDescription -> this->footprintWidth
+    footprintWidth = static_cast<uint32_t>(sizeDesc1->_width);
 
     // Find CreatePlacedDescription again for +0x48 (original code does two separate lookups)
     const CreatePlacedDescription* sizeDesc2 =
         FencedFindComponent<CreatePlacedDescription>(FencedSection0(this->fencedDesc));
-    // Read field +0x48 from CreatePlacedDescription -> this->_field60
-    _field60 = static_cast<uint32_t>(sizeDesc2->_i48);
+    // Read field +0x48 from CreatePlacedDescription -> this->footprintDepth
+    footprintDepth = static_cast<uint32_t>(sizeDesc2->_height);
 
     // 6. Allocate MeshInstance (0x120 bytes, alignment 8)
     void* meshMem = System::MemoryAllocator::MemAlloc(0x120, 8);
@@ -693,23 +691,6 @@ void FencedTool::Startup() {
 // FencedTool::CalcPath (vtable +0x68, Slot13)
 // ============================================================
 // Creates fence entities along the drag rectangle perimeter.
-//
-// This function is extremely complex (~150 lines decompiled) and depends on
-// ~15 unresolved helper functions:
-//   - FUN_1400dbf90: anchor/rotation calculation (already resolved as s_fn_FencedTool_AnchorCalc)
-//   - ComponentEntity_CopyCtor: entity deep-copy
-//   - FUN_140004680: entity component accessor
-//   - FUN_140004740: entity component accessor (different type)
-//   - FUN_1401018d0: set cell range on entity
-//   - Entity_ClearPathQueue: clear entity path queue
-//   - Math::Transform::FromYawPitchOffset: build rotation transform
-//   - Math::Transform::operator=: copy transform
-//   - Graphics::Geometry::SetTransform: apply transform to geometry
-//   - FencedTool_helper_90d0: link fence entity to main entity
-//   - FUN_140003110: append entity to internal list
-//   - FUN_1400c48a0: register entity with world entity list
-//   - FencedTool_Slot13_sub_bc80: place corner fence posts (4 calls)
-//   - FencedTool_Slot13_sub_b8c0: place side fence segments (4 calls)
 //
 // PORTED 2026-07-30: full reimplementation in fencedtool_calcpath.cpp (master
 // entity + shelter + corner/edge/gate fence pieces via MultiObject). The old

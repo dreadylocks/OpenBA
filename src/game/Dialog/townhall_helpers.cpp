@@ -1,10 +1,7 @@
 // src/game/Dialog/townhall_helpers.cpp
 //
 // Faithful ports of the small exe helper functions the TownHallUI reimplementation
-// (townhallui.cpp) reaches through engine_funcs fn_* pointers. Those pointers
-// resolve NULL unless the address is registered, which left the town-hall panel's
-// setup/refresh dead. reg (standalone/reg_townhallui.cpp) maps each exe address to
-// these ports.
+// (townhallui.cpp) calls.
 //
 //   0x14006abf0  GroupRating_Init      — cache "whole"/"half" heart/star ImageElements
 //   0x14006aed0  GroupRating_Update    — show N whole + optional half icon from value/max
@@ -45,7 +42,7 @@
 #include "Dialog/exe_bodies.h"
 #include "Dialog/TownHallUI.h"   // TownHallInventoryEntry
 #include "Dialog/introsort24.h"  // the inventory sorts' introsort core
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc
 
 // B4 X-G1-2b / Y GAMEB: the entry points take their retail objects.
 
@@ -167,7 +164,7 @@ const rtcoll::ArraySpec kSpec_ProfessionRow = {          // exe 0x140015800
 // [startTick, endTick] (clamped to [0, count-1]).
 // ===========================================================================
 int CitizenBehavior::QueryProductionStat(int seriesIdx, int startTick, int endTick) const {
-    const Collection::Array<int32_t>* seriesBase = field_0x150._data;
+    const Collection::Array<int32_t>* seriesBase = statHistory._data;
     if (!seriesBase) return 0;
     const Collection::Array<int32_t>& series = seriesBase[seriesIdx];
     const int32_t* data = series.GetData();
@@ -271,7 +268,7 @@ void CitizenBehavior::RemoveWorker(const Profession* profession) {
     // Row 1142: the loop singleton and its ProfessionList are read with no test
     // (0x140091199 MOV RAX,[0x1401c3dd8]; 0x1400911a6 MOV RDI,[RAX+0xb0];
     // 0x1400911b0 MOV RDI,[RDI+0x30]).
-    Profession* laborer = GameUpdateLoop::_singleton->m_professionList->field_0x30;
+    Profession* laborer = GameUpdateLoop::_singleton->m_professionList->laborerProfession;
     // `profession` is the ExternalPtr<Profession> the callers hold (compared as an unsigned qword).
 
     // Pass 1: idle (no-workplace) adult worker of this profession.
@@ -286,7 +283,7 @@ void CitizenBehavior::RemoveWorker(const Profession* profession) {
 
     // Pass 2: the profession's tree node — the workplace with the most
     // rostered workers.
-    ProfessionBucket* node = field_0x100._root;
+    ProfessionBucket* node = workplacesByProfession._root;
     ProfessionBucket* found = nullptr;
     while (node) {
         const Profession* k = node->element.key;

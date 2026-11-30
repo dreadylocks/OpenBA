@@ -57,19 +57,31 @@ using WeatherEffectArray  = Collection::Array<Graphics::Geometry*, Collection::D
 using WeatherEmitterArray = Collection::Array<ComponentEntity*, Collection::DefaultAllocator,
                                               Collection::ExplicitSpec<&rtcoll::kSpec_PtrZero>>;
 
+// +0x10: the sky the climate roll picked for this keyframe (WeatherTypeStateMachine,
+// FUN_1400935f0, walks 0..3 against ClimateGenerator::_climateData[month * 4 + type]). The
+// status bar shows one icon per value (rain, cloudy, partly sunny, sunny; Rain below
+// freezing shows the snow icon). Only Rain enables the precipitation effects and the
+// ambient spawn roll; SetEffectEnabled / the debug UI write Rain on show, Sunny on hide.
+enum class WeatherType : int32_t {
+    Rain        = 0,   // raises rainLevel by one per roll
+    Cloudy      = 1,
+    PartlySunny = 2,
+    Sunny       = 3,   // the roll's last value; lowers rainLevel by one
+};
+
 class WeatherSimulation {
 public:
     EnvironmentDescription* environment;     // +0x00 ExternalPtr ("Environment/Environment.rsc")
     ClimateGenerator*       climate;         // +0x08 ExternalPtr (GameUpdateLoop::m_climateConfig)
-    int32_t                 field_0x10;      // +0x10 (Serialize int); non-zero stops snow and the disaster roll
-    int32_t                 field_0x14;      // +0x14 ctor 4 (Serialize int)
+    WeatherType             weatherType;     // +0x10 (Serialize int); non-Rain stops snow and the disaster roll
+    int32_t                 rainLevel;      // +0x14 ctor 4 (Serialize int)
     float                   temperature;     // +0x18 (Serialize float); CitizenComponent::Update's cold test
-    Math::Vector4           field_0x1C;      // +0x1C (Vector4::Serialize); ctor zero (0x140093fa3 / 0x140093fa7)
-    float                   field_0x2C;      // +0x2C eases toward field_0x30 (Update)
-    float                   field_0x30;      // +0x30 target (Bind: climate+0x34)
+    Math::Vector4           terrainWeatherParams;      // +0x1C (Vector4::Serialize); ctor zero (0x140093fa3 / 0x140093fa7)
+    float                   meanTemperature;      // +0x2C eases toward meanTemperatureTarget (Update)
+    float                   meanTemperatureTarget;      // +0x30 target (Bind: climate+0x34)
     RtUtility::PerlinNoise  noise;           // +0x34 ctor PerlinNoise(0.25, 4, rand, rand)
-    float                   field_0x44;      // +0x44 eases toward field_0x48 (Update)
-    float                   field_0x48;      // +0x48
+    float                   rainChanceBias;      // +0x44 eases toward rainChanceBiasTarget (Update)
+    float                   rainChanceBiasTarget;      // +0x48
     int32_t                 seasonStep;      // +0x4C 0..47 from Calendar::yearTime (ctor -1)
     WeatherEffectArray      effects;         // +0x50 the weather particle effects (env+0x30 of them); ctor zero 0x140094008 / 0x14009400c
     WeatherEmitterArray     emitters;        // +0x60 Array<InternalPtr<ComponentEntity>>: each effect's sound entity; ctor zero 0x140094010 / 0x140094014
@@ -88,6 +100,11 @@ public:
     // B.4 GAME-c (bodies in weather_sim.cpp / weather_particles.cpp)
     void Update(const System::Time* time);              // 0x1400944e0 (the per-tick sim)
     void SetEffectEnabled(int slot, bool enable);       // 0x1400942c0
+    // The block retail inlines in both functions above (NOT RETAIL as a function;
+    // SetEffectEnabled passes 0, Update the effect's +0xC0 intensity): emitters[slot]'s
+    // AmbientEmitterComponent slot 0 takes `volume`, and a playing one is re-voiced
+    // through the world Audio::Scene. Body in weather_particles.cpp.
+    void SetEmitterVolume(int slot, float volume);
     // Per rendered frame (GameUpdateLoop::Draw): lighting, fog, sun and the four
     // terrain weather floats (bodies in weather_sun.cpp).
     void DrawUpdate(Video::Context& context);                     // 0x1400938d0
@@ -99,15 +116,16 @@ public:
 static_assert(sizeof(WeatherSimulation) == 0x78, "WeatherSimulation is 0x78 (Load MemAlloc(0x78, 8))");
 static_assert(offsetof(WeatherSimulation, environment) == 0x00, "WeatherSimulation::environment @ +0x00");
 static_assert(offsetof(WeatherSimulation, climate) == 0x08, "WeatherSimulation::climate @ +0x08");
-static_assert(offsetof(WeatherSimulation, field_0x10) == 0x10, "WeatherSimulation +0x10");
-static_assert(offsetof(WeatherSimulation, field_0x14) == 0x14, "WeatherSimulation +0x14");
+static_assert(sizeof(WeatherType) == 4, "WeatherType is the int32_t at +0x10");
+static_assert(offsetof(WeatherSimulation, weatherType) == 0x10, "WeatherSimulation::weatherType @ +0x10");
+static_assert(offsetof(WeatherSimulation, rainLevel) == 0x14, "WeatherSimulation +0x14");
 static_assert(offsetof(WeatherSimulation, temperature) == 0x18, "WeatherSimulation::temperature @ +0x18");
-static_assert(offsetof(WeatherSimulation, field_0x1C) == 0x1C, "WeatherSimulation +0x1C");
-static_assert(offsetof(WeatherSimulation, field_0x2C) == 0x2C, "WeatherSimulation +0x2C");
-static_assert(offsetof(WeatherSimulation, field_0x30) == 0x30, "WeatherSimulation +0x30");
+static_assert(offsetof(WeatherSimulation, terrainWeatherParams) == 0x1C, "WeatherSimulation +0x1C");
+static_assert(offsetof(WeatherSimulation, meanTemperature) == 0x2C, "WeatherSimulation +0x2C");
+static_assert(offsetof(WeatherSimulation, meanTemperatureTarget) == 0x30, "WeatherSimulation +0x30");
 static_assert(offsetof(WeatherSimulation, noise) == 0x34, "WeatherSimulation::noise @ +0x34");
-static_assert(offsetof(WeatherSimulation, field_0x44) == 0x44, "WeatherSimulation +0x44");
-static_assert(offsetof(WeatherSimulation, field_0x48) == 0x48, "WeatherSimulation +0x48");
+static_assert(offsetof(WeatherSimulation, rainChanceBias) == 0x44, "WeatherSimulation +0x44");
+static_assert(offsetof(WeatherSimulation, rainChanceBiasTarget) == 0x48, "WeatherSimulation +0x48");
 static_assert(offsetof(WeatherSimulation, seasonStep) == 0x4C, "WeatherSimulation::seasonStep @ +0x4C");
 static_assert(offsetof(WeatherSimulation, effects) == 0x50, "WeatherSimulation::effects @ +0x50");
 static_assert(offsetof(WeatherSimulation, emitters) == 0x60, "WeatherSimulation::emitters @ +0x60");

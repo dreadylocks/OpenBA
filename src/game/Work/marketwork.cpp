@@ -69,6 +69,8 @@
 #include "collection/Collection.h"
 #include "Action/PathSearch.h"   // RawArray (PickBestDropTarget)
 #include "Action/PickupStoredRawMaterial.h"   // AddMaterial 0x1400ca230 on the path result
+#include "ext/registry.h"                    // Ext::Fix().stable_order
+#include "ext/stable_order/stable_order.h"   // FIX stable_order (NOT RETAIL): Cleanup's cancel order
 
 // ============================================================
 // Sub-functions, called by name (B3R; the module exe_bodies.h headers)
@@ -99,10 +101,9 @@
 // i.e. ERASE the entry keyed by param_2, and return false. It is NOT an "add" —
 // the old comment here said "Add entity to BST" purely because sub_aaa0 was
 // mis-named "insert". Verified 2026-08-22 by decompiling 0x1400eff60.
-// (The slot's key parameter is void* in Work.h: LEFT.)
 //
 int MarketWork::OnComplete(CitizenComponent** param2, ComponentEntity** /*arg2*/, int /*arg3*/) {
-    MarketBst_aaa0(&_field48, param2);
+    MarketBst_aaa0(&_claims, param2);
     return false;
 }
 
@@ -120,7 +121,7 @@ int MarketWork::OnComplete(CitizenComponent** param2, ComponentEntity** /*arg2*/
 // Verified by decompiling 0x1400eff50 and 0x1400eff60 — both call 0x14002aaa0.
 //
 int MarketWork::OnCancel(CitizenComponent** param2, ComponentEntity** /*arg2*/, int /*arg3*/) {
-    MarketBst_aaa0(&_field48, param2);
+    MarketBst_aaa0(&_claims, param2);
     return 0;
 }
 
@@ -132,11 +133,11 @@ int MarketWork::OnCancel(CitizenComponent** param2, ComponentEntity** /*arg2*/, 
 // citizen, its CharacterComponent (+0x278), the action list (+0x48) is cleared.
 //
 int MarketWork::Cleanup() {
-    int count = _field48.count;
+    int count = _claims.count;
 
     while (count > 0) {
         // Find leftmost node in the claim tree
-        ClaimNode* node = _field48.root;
+        ClaimNode* node = _claims.root;
         ClaimNode* leftmost = node;
         while (node != nullptr) {
             leftmost = node;
@@ -145,9 +146,18 @@ int MarketWork::Cleanup() {
 
         // Cancel the work item: the claiming citizen's action list
         CitizenComponent* citizen = leftmost->element.citizen.Get();
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // the claims are keyed by the citizen's pointer, so retail (0x1400f1ca0) cancels the lowest
+        // ADDRESS first. With the row on, the claim whose citizen has the lowest entity id.
+        if (Ext::Fix().stable_order) {
+            ClaimNode* first = Ext::StableOrder::MinNodeById(_claims.root, [](const ClaimNode* n) {
+                return Ext::StableOrder::EntityIdOf(n->element.citizen.Get());
+            });
+            citizen = first->element.citizen.Get();
+        }
         citizen->character->actionStack.Clear();
 
-        count = _field48.count;
+        count = _claims.count;
     }
     return 0;
 }
@@ -162,7 +172,7 @@ int MarketWork::Cleanup() {
 // Uses MarketWork_sub_ac40 for the removal (not CitizenAI_impl_a6e0).
 //
 int MarketWork::Validate() {
-    ClaimNode* root = _field48.root;
+    ClaimNode* root = _claims.root;
     CitizenComponent** removeArr = nullptr;
     uint32_t removeCount = 0;
     uint32_t removeCapacity = 0;
@@ -248,13 +258,13 @@ int MarketWork::Validate() {
     if (removeCount > 0) {
         for (uint32_t i = 0; i < removeCount; i++) {
             // Find and remove the node with this key
-            ClaimNode* searchNode = _field48.root;
+            ClaimNode* searchNode = _claims.root;
             while (searchNode != nullptr) {
                 if (removeArr[i] < searchNode->element.citizen.Get()) {
                     searchNode = searchNode->left;
                 } else {
                     if (removeArr[i] <= searchNode->element.citizen.Get()) {
-                        MarketBst_ac40(&_field48, searchNode);
+                        MarketBst_ac40(&_claims, searchNode);
                         break;
                     }
                     searchNode = searchNode->right;
@@ -276,7 +286,7 @@ int MarketWork::Validate() {
 // profession (+0x48) into the return slot. IDENTICAL pattern to other Work classes.
 //
 Profession** MarketWork::GetTarget(Profession** outPtr) {
-    WorkPlaceComponent* workPlace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workPlace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workPlace->profession;
     return outPtr;
 }
@@ -337,7 +347,7 @@ void MarketWork::Persist(IO::Stream& stream) {
                 //          always-null data pointer of that temporary.
                 ClaimNode* outIbp = nullptr;
                 CarryList vecDesc = {nullptr, 0, 0};
-                MarketBst_a9f0(&_field48, &outIbp, &node->element, &vecDesc);
+                MarketBst_a9f0(&_claims, &outIbp, &node->element, &vecDesc);
                 vecDesc.data = nullptr;
                 vecDesc.count = 0;
                 vecDesc.capacity = 0;
@@ -371,7 +381,7 @@ void MarketWork::Persist(IO::Stream& stream) {
         }
     } else {
         // NEW format: call MarketWork_helper_b290 directly
-        MarketBst_b290(&_field48, &serializer);
+        MarketBst_b290(&_claims, &serializer);
     }
 }
 
@@ -379,12 +389,12 @@ void MarketWork::Persist(IO::Stream& stream) {
 // ============================================================
 // MarketWork::Execute (slot 4) -- STAGE 1 dependencies
 // ============================================================
-// Retail 0x1400eff80 is ~1408 decompiled lines and is being landed in stages.
+// Retail 0x1400eff80 is ~1408 decompiled lines, ported in five stages.
 // STAGE 1 is the entry block, 0x1400eff80 .. 0x1400f021f: the guards, the two
 // cheap "return 1" rejections and the "citizen is already carrying, go deliver"
-// arm that returns 2. Everything past 0x1400f021f (the demand array, the two
-// qsorts, the candidate scoring and the FindPath/TransferToCarrier claim) is
-// NOT ported yet and is represented by a single "keep walking" return 0.
+// arm that returns 2. Stages 2..5 cover everything past 0x1400f021f (the demand
+// array, the two qsorts, the candidate scoring and the FindPath/TransferToCarrier
+// claim).
 //
 // Ghidra names this MarketWork_Serialize. It is not serialization.
 //
@@ -396,7 +406,7 @@ void MarketWork::Persist(IO::Stream& stream) {
 //   0x1400bf790 FindPath         0x140087fb0 EntityAnchorCell       0x14009c480 ZoneRefresh
 //   0x14009f810 IsDstReachable   0x140132010 sqrtf                  0x14012d5d0 FindBestAdjacentCell
 //   0x1400ca230 TransferToCarrier
-// DAT_1401c3dd8 is g_pGameWorldSingleton (engine_funcs.h).
+// DAT_1401c3dd8 is GameUpdateLoop::_singleton (Game/GameUpdateLoop.h).
 //
 // ENDGAME B.3.9 D5: every type-id cell Slot4 reads (DAT_1401c44f0 = MarketComponent,
 // DAT_1401c4528 = MarketDescription, and the rest below) is read BY CELL through the
@@ -487,7 +497,7 @@ static MW_SupplyNode* MW_TreeFind(MW_SupplyNode* root, ComponentDescription* key
 // WHICH storage entity holds WHICH material type that the town resource registry
 // (townMgr+0x110) never learned about. Retail's invariant is "every type in any storage
 // list was registered"; when it breaks here the culprit is whatever deposited the
-// material without RawMaterialComponent_RegisterRawMaterial, not this walk. First seen
+// material without CitizenBehavior::RegisterRawMaterial, not this walk. First seen
 // in the BANISHED_STRESS town (2026-09-03) at loop C, frame ~8400.
 static void MW_ReportTreeMiss(const char* site, int entityIdx, const void* entityIBP,
                               ComponentDescription* resType, RawMaterialDescription* rawMat,
@@ -503,7 +513,7 @@ static void MW_ReportTreeMiss(const char* site, int entityIdx, const void* entit
             path[i] = '\0';
         }
     }
-    const int regCount = town->field_0x110._size;
+    const int regCount = town->knownRawMaterials._size;
     fprintf(stderr, "[MarketWork::Execute] TREE MISS at %s: storage entity[%d]=%p holds resType=%p "
             "(%s) rawMatDesc=%p flags=0x%x -- not among the %d types in townMgr+0x110; "
             "about to fault faithfully\n",
@@ -540,11 +550,11 @@ static void MW_Stage2Teardown(MW_SupplyTree* tree, MarketWork::DemandList* recor
 // address while being dispatched by nothing. It was deleted 2026-08-22: two ports of
 // one retail function drift apart and the dead copy accumulates stale notes (its
 // header still described the BST block as "BLOCKED", long after that stopped being
-// true). See reference_one_retail_fn_ported_twice_diverges.
+// true).
 //
-// PORTING SPEC for whoever lands the 1408-line body, recovered from the ONLY call
+// The calling contract of the 1408-line body, recovered from the ONLY call
 // site — the citizen idle claim-walk, retail 0x1400f7b60 (ported as Helper_sub_7b60,
-// citizenai_housing_idle.cpp:506, vcall at :527):
+// citizenai_housing_idle.cpp:452, vcall at :463):
 //
 //     uVar2 = (**(code **)(*(longlong *)*plVar4 + 0x20))(work, local_res18, param_1 + 0x130);
 //     if (uVar2 == 2) return 1;                       // CLAIMED -> stop the walk
@@ -569,10 +579,9 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     // EDI = MarketWork+0x50, the claim count = citizens already claimed by this
     // market. self+0x18 is the market's WorkComponent; its +0x30 is a lazily-filled
     // cache of "how many haulers may work here at once", computed by CalcMaxWorkers
-    // (0x14012e5c0). Full -> 1 = examined but declined. (The tree has two ports of 0x14012e5c0 that differ; the one
-    // called here takes the component as an integer: LEFT.)
-    const int claimed = _field48.count;
-    WorkComponent* workComp = field_18.Get();
+    // (0x14012e5c0). Full -> 1 = examined but declined.
+    const int claimed = _claims.count;
+    WorkComponent* workComp = _workComponent.Get();
     if (workComp->workState == 0) {
         workComp->workState = workComp->CalcMaxWorkers();
     }
@@ -598,13 +607,13 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     // self+0x10 is the market Entity: its MarketComponent (retail keeps a strong ref
     // for the rest of the body), then the component's Description narrowed to
     // MarketDescription.
-    MarketComponent* marketComp = field_10->FindComponent<MarketComponent>();
+    MarketComponent* marketComp = _entity->FindComponent<MarketComponent>();
     Description* descRaw = marketComp->_description;
     MarketDescription* marketDesc = Object::IsDerivedFromNullSafe(descRaw, MarketDescription::TypeId())
         ? static_cast<MarketDescription*>(descRaw) : nullptr;
 
     // --- 0x1400f011c..0x1400f0132: the market's own StorageComponent ------
-    StorageComponent* marketStorage = field_10->FindComponent<StorageComponent>();
+    StorageComponent* marketStorage = _entity->FindComponent<StorageComponent>();
 
     // --- 0x1400f0132..0x1400f01c5: the citizen's terrain cell index -------
     // The map's size is the edge length; the citizen's CharacterComponent (+0x278)
@@ -627,7 +636,6 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     const int cellIdx = cellY * dim + cellX;
 
     // --- 0x1400f01c8..0x1400f01da: how much the citizen can still carry ---
-    // (0x140116540 takes the citizen as an integer: LEFT.)
     const int freeCarry = (*citizenSlot)->FreeStorageCapacity();
 
     // --- 0x1400f01dd..0x1400f0219: market already full enough -------------
@@ -667,9 +675,9 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
 
     MW_SupplyTree tree = {nullptr, 0, 0};
     {
-        const int typeCount = town->field_0x110._size;
+        const int typeCount = town->knownRawMaterials._size;
         for (int i = 0; i < typeCount; ++i) {
-            ComponentDescription* key = town->field_0x110._data[i];
+            ComponentDescription* key = town->knownRawMaterials._data[i];
 
             MW_SupplyNode* root = tree.root;
             if (root == nullptr) {
@@ -780,7 +788,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     // records take unitSize*qty -- checked at 0x1400f0626 (ADD [RAX+0x10],R8D)
     // versus 0x1400f0648 (ADD [RDX],R9D).
     {
-        ClaimNode* node = _field48.root;
+        ClaimNode* node = _claims.root;
         if (node != nullptr) {
             while (node->left != nullptr)
                 node = node->left;
@@ -829,12 +837,12 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     // available stock. Tree and records both take the plain unitSize*available
     // here (0x1400f0907 / 0x1400f0928).
     {
-        const int entityCount = town->field_0x00._size;
+        const int entityCount = town->storageLocations._size;
         for (int e = 0; e < entityCount; ++e) {
-            ComponentEntity* entity = town->field_0x00._data[e].Get();
+            ComponentEntity* entity = town->storageLocations._data[e].Get();
             StorageComponent* storage = entity->FindComponent<StorageComponent>();
 
-            entity = town->field_0x00._data[e].Get();
+            entity = town->storageLocations._data[e].Get();
             ConsumeProduceComponent* consumeProduce = entity->FindComponent<ConsumeProduceComponent>();
 
             if (consumeProduce != nullptr) continue;   // 0x1400f0812: has a consumer -> skip
@@ -934,7 +942,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
             // descriptor's capacity field. (0x14008d590 takes the town, the resource
             // and the position by name.)
             float destPos[3] = {0.0f, 0.0f, 0.0f};
-            Object::InternalPtr<ComponentEntity> exclude = field_10;  // this market
+            Object::InternalPtr<ComponentEntity> exclude = _entity;  // this market
             ComponentEntity* found = nullptr;
             town->PickBestDropTarget(
                                &found,
@@ -945,7 +953,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
             // ============ THE CLAIM (retail returns 2 from here) ============
             // 0x1400f0be3: a random interact point on the MARKET, weighted by the
             // InteractDescription's use-node count plus each part's recursive sum.
-            InteractComponent* interact = field_10->FindComponent<InteractComponent>();
+            InteractComponent* interact = _entity->FindComponent<InteractComponent>();
             Description* icDescRaw = interact->_description;
             InteractDescription* icDesc = Object::IsDerivedFromNullSafe(icDescRaw, InteractDescription::TypeId())
                 ? static_cast<InteractDescription*>(icDescRaw) : nullptr;
@@ -959,27 +967,27 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
             interact->NodePosition(&marketPos, 0, static_cast<int>(roll), nullptr);   // 0x140122e20
 
             // 0x1400f0d57..0x1400f0ddc: build the citizen's action chain.
-            // Arg 8 is the resource TYPE ENTITY POINTER, full 64 bits -- see the
-            // engine_funcs.h note; it was truncated to 32 once before and crashed.
+            // Arg 8 is the resource TYPE ENTITY POINTER, full 64 bits; it was
+            // truncated to 32 once before and crashed.
             ComponentEntity* pathDest = found;                    // where to deliver
-            ComponentEntity* pathSrc = field_10.Get();                  // this market
+            ComponentEntity* pathSrc = _entity.Get();                  // this market
             CitizenComponent* pathWalker = *citizenSlot;
             ::Object::InternalPtr<Action> pathOut;   // retail discards this handle on this arm
-            const int pathType = field_20;
+            const int pathType = _workId;
             WorkAct_GatherRawMatCtor_bf790(&pathOut, &pathWalker, pathType, &pathDest, destPos,
                           &pathSrc, &marketPos.x, resType, take,
                           0, 1, '\0', 0, 1);
 
             // 0x1400f0de1..0x1400f0e2a: stamp the citizen.
-            const int pathTypeAfter = field_20;
+            const int pathTypeAfter = _workId;
             CitizenComponent* citizen3 = *citizenSlot;
             Profession* tgtVal = nullptr;
             GetTarget(&tgtVal);                     // 0x1400f0e03 MOV RAX,[RAX]
-            citizen3->field_0x30   = pathTypeAfter;
-            citizen3->statusFlags |= 4;
-            citizen3->field_0xB0   = 0;
+            citizen3->lastWorkId   = pathTypeAfter;
+            citizen3->statusFlags |= Bits(CitizenStatus::TaskDone);
+            citizen3->lastErrand   = CitizenErrand::None;
             if (tgtVal == citizen3->profession && pathTypeAfter >= 0) {
-                citizen3->happinessFlags |= 0x20000;
+                citizen3->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
             }
 
             // 0x1400f0e2a..0x1400f0e51: record the claim in MarketWork's OWN tree.
@@ -991,7 +999,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
             // exactly as in the v0 save-migration path in Serialize above.
             CarryList vecDesc = {nullptr, 0, 0};
             ClaimNode* claimNode = nullptr;
-            MarketBst_a9f0(&_field48, &claimNode, citizenSlot, &vecDesc);
+            MarketBst_a9f0(&_claims, &claimNode, citizenSlot, &vecDesc);
             System::MemoryAllocator::MemFree(nullptr);
             vecDesc.data = nullptr;
             vecDesc.count = 0;
@@ -1018,10 +1026,10 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     int  result     = 1;      // uVar29 / R10D
     int  bestIndex  = -1;     // local_160, 0x1400f0e87 MOV dword [RBP-0x68],0xffffffff
     float bestScore = 0.0f;   // 0x1400f0e8e XORPS XMM6,XMM6
-    const int townEntityCount = town->field_0x00._size;
+    const int townEntityCount = town->storageLocations._size;
 
     for (int e = 0; e < townEntityCount; ++e) {
-        Object::InternalPtr<ComponentEntity>* const townEntities = town->field_0x00._data;
+        Object::InternalPtr<ComponentEntity>* const townEntities = town->storageLocations._data;
 
         StorageComponent* candStorage = townEntities[e]->FindComponent<StorageComponent>();
         MapComponent* candMap = townEntities[e]->FindComponent<MapComponent>();
@@ -1048,9 +1056,9 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
         // Cell records live at map->cells, stride 0x30 (LEA r,[r+r*2]; SHL 4).
         const MapCell& cellSrc = map->cells.GetData()[cellIdx];
         const MapCell& cellDst = map->cells.GetData()[candCell];
-        const uint32_t bitDst = 1u << (cellDst.terrainType & 0x1f);
-        const uint32_t bitSrc = 1u << (cellSrc.terrainType & 0x1f);
-        const uint32_t mask   = (bitSrc | bitDst) | 0xe1fu;
+        const uint32_t bitDst = Bits(PathBitOf(cellDst.terrainType));
+        const uint32_t bitSrc = Bits(PathBitOf(cellSrc.terrainType));
+        const uint32_t mask   = (bitSrc | bitDst) | Bits(PathBits::Walk);
         // ⚠ These two tests are PROVABLY DEAD in retail: `mask` is OR'd with both
         // bits before being TESTed against each of them, so TEST is always
         // non-zero and neither JZ is ever taken (0x1400f1119 / 0x1400f1121).
@@ -1062,7 +1070,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
         // only when one of the two cells' own layer bit lands in 5..8. When it
         // does, the pair is accepted outright; otherwise both cells must carry a
         // non-zero zone and the two zones must match.
-        if ((mask & 0x1e0u) == 0) {
+        if ((mask & Bits(PathBits::Zoneless)) == 0) {
             const uint16_t regionSrc = cellSrc.zone;
             if (regionSrc == 0) continue;
             const uint16_t regionDst = cellDst.zone;
@@ -1123,7 +1131,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
     // STAGE 5 -- take list, path, transfer, claim.  retail 0x1400f13a3..0x1400f1c15
     // ======================================================================
     if (bestIndex >= 0) {   // 0x1400f0e8a-era check: local_160 < 0 -> straight to epilogue
-        ComponentEntity* const winner = town->field_0x00._data[bestIndex].Get();
+        ComponentEntity* const winner = town->storageLocations._data[bestIndex].Get();
         StorageComponent* winStorage = winner->FindComponent<StorageComponent>();
 
         // --- 0x1400f1425..0x1400f16a0: build the take list ------------------
@@ -1194,7 +1202,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
         if (takeList.count > 1) MarketBst_ba70(takeList.data, takeList.count);
 
         // --- 0x1400f16a5..0x1400f18c0: two interact points -------------------
-        InteractComponent* mic = field_10->FindComponent<InteractComponent>();
+        InteractComponent* mic = _entity->FindComponent<InteractComponent>();
         Description* micDescRaw = mic->_description;
         InteractDescription* micDesc = Object::IsDerivedFromNullSafe(micDescRaw, InteractDescription::TypeId())
             ? static_cast<InteractDescription*>(micDescRaw) : nullptr;
@@ -1266,25 +1274,25 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
             // Retail builds each FindPath argument as InternalBasePtr() + Copy
             // (0x140152ac0 / 0x140152ab8: an 8-byte copy, not refcounted).
             ComponentEntity* pathWinner = winner;
-            ComponentEntity* pathMarket = field_10.Get();
+            ComponentEntity* pathMarket = _entity.Get();
             CitizenComponent* pathCitizen = *citizenSlot;
 
             // Note the direction: SRC is the winner (pick up there), DEST is the
             // market (drop off here) -- the mirror of the S3 shed arm. Args 8/9 are
             // 0 and -1 here, not a material template and a count.
             ::Object::InternalPtr<Action> pathOut2;
-            const int pathType2 = field_20;
+            const int pathType2 = _workId;
             WorkAct_GatherRawMatCtor_bf790(&pathOut2, &pathCitizen, pathType2, &pathMarket, &marketPos2.x,
                           &pathWinner, winnerPos, nullptr, -1, 0, 1, '\0', 0, 1);
 
             CitizenComponent* citizen5 = *citizenSlot;
             Profession* tgtVal2 = nullptr;
             GetTarget(&tgtVal2);
-            citizen5->field_0x30   = pathType2;
-            citizen5->statusFlags |= 4;
-            citizen5->field_0xB0   = 0;
+            citizen5->lastWorkId   = pathType2;
+            citizen5->statusFlags |= Bits(CitizenStatus::TaskDone);
+            citizen5->lastErrand   = CitizenErrand::None;
             if (tgtVal2 == citizen5->profession && pathType2 >= 0) {
-                citizen5->happinessFlags |= 0x20000;
+                citizen5->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
             }
 
             // 0x1400ca230 (was its ActChild_TransferToCarrier_ca230 forwarder): the path
@@ -1295,7 +1303,7 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
             }
 
             ClaimNode* claimNode = nullptr;
-            MarketBst_a9f0(&_field48, &claimNode, citizenSlot, &carry);
+            MarketBst_a9f0(&_claims, &claimNode, citizenSlot, &carry);
             result = 2;
 
         }
@@ -1327,12 +1335,12 @@ int MarketWork::Execute(CitizenComponent** citizenSlot, System::Time* ctx) {
 // MarketWork dtor (inlined in retail slot 0 0x14002a910). The stamps and the `~Internal` call are the compiler's chain.
 MarketWork::~MarketWork() {
     // Free the claim tree using market-specific cleanup
-    ClaimNode* bstRoot = _field48.root;
+    ClaimNode* bstRoot = _claims.root;
     if (bstRoot != nullptr) {
         // FUN_14002af40 recursively frees left, right, then the node's carry list,
         // zeros it, frees the node
-        WorkLeaf_MarketTreeCleanup_2af40(&_field48.root, bstRoot->left);
-        WorkLeaf_MarketTreeCleanup_2af40(&_field48.root, bstRoot->right);
+        WorkLeaf_MarketTreeCleanup_2af40(&_claims.root, bstRoot->left);
+        WorkLeaf_MarketTreeCleanup_2af40(&_claims.root, bstRoot->right);
         // Free root node's carry list and the root itself
         Carry* rootData = bstRoot->element.carries.data;
         if (rootData) {
@@ -1342,26 +1350,25 @@ MarketWork::~MarketWork() {
     }
 
     // Zero out the tree root and count
-    _field48.root = nullptr;
-    _field48.count = 0;
+    _claims.root = nullptr;
+    _claims.count = 0;
 
 }
 
 
 
 // ============================================================
-// MarketWork::Slot11 -- returns (this->_field50 > 0), retail 0x140029860
+// MarketWork::Slot11 -- returns (this->_claims.count > 0), retail 0x140029860
 // ============================================================
-// 9 bytes, too small to hook.
 int MarketWork::GetPriority() {
-    return _field48.count > 0 ? 1 : 0;
+    return _claims.count > 0 ? 1 : 0;
 }
 
 
 
 // Ctor 0x1400f1f70: `??0Internal`, the Work base fields, the leaf fields zeroed (the
 // two stamps are the compiler's).
-MarketWork::MarketWork() : Work(), _field48{nullptr, 0} {
+MarketWork::MarketWork() : Work(), _claims{nullptr, 0} {
 }
 
 // ============================================================

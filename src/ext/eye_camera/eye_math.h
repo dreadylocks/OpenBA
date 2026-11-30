@@ -11,7 +11,7 @@
 //     = (-sin H, cos H, 0), and Math::Vector3::Heading() inverts it.
 //   * A citizen's model rotation is a pure Z rotation built by the move tick
 //     (CharacterComponent_MoveTick_1094c0, citizenai_executor.cpp) as
-//     q = (0, 0, -sin(Y/2), cos(Y/2)) with Y = heading + CharacterDescription::_f24
+//     q = (0, 0, -sin(Y/2), cos(Y/2)) with Y = heading + CharacterDescription::_headingOffset
 //     (the description's model yaw offset); ModelYawFromQuaternion inverts it.
 //   * Units: world units. A tile is one unit, and the shipped citizen mesh
 //     (data0.pkg Models\Citizen\CitizenMaleMesh_resource.crs, its bounding box
@@ -72,6 +72,9 @@ Vec3 Forward(float headingDegrees);
 // brings the eye closer; the result is clamped to [0, kMaxDistance].
 float ZoomDistance(float distance, int zoomDir);
 
+// A continuous zoom of `steps` (+ in, fractional): distance - steps * kDistanceStep, clamped the same way.
+float ZoomDistanceBy(float distance, float steps);
+
 // The eye and its look-at point for a citizen standing at `feet` facing
 // `headingDegrees`, drawn at `modelScale` (the age scale, see CONVENTIONS: the
 // eye sits at kEyeHeight * modelScale, kFaceForward * modelScale ahead).
@@ -108,8 +111,8 @@ void Step(Smooth& s, const Vec3& feet, float heading, float distance, float dt);
 // object's index changes whenever it was last and something else died). `hint`
 // is the index it had; when the table no longer holds it there, the table is
 // searched by pointer value (nothing is dereferenced). -1 = not in the table:
-// the object was destroyed (~Internal removes it). The caller checks the
-// generation once the slot names the object (an address reused by a new one).
+// a destroyed object never is (~Internal removes it), and a live one can drop
+// out of it (EYECAM.md §10.2).
 template <class Slot>
 int FollowSlot(const Slot* slots, int count, const void* object, int hint) {
     if (hint >= 0 && hint < count && slots[hint] == object) return hint;

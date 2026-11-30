@@ -4,6 +4,7 @@
 #include "retire_pool.h"
 #include "shader_cache.h"
 #include "inline_bytes.h"
+#include "draw_bounds.h"
 #include "device_support.h"
 #include "platform/common/platform_window_hooks.h"
 #include "system/Error.h"
@@ -15,6 +16,7 @@
 #include "share_gpu_data/share_create.h"
 #include "create_on_demand/lazy_create.h"
 #include "seeded_create.h"
+#include "depth_bias.h"
 #include "video/Device.h"
 #include "platform/common/cursor_image.h"
 #include "video/Buffers.h"
@@ -41,7 +43,7 @@
 #include <memory>
 #include <atomic>
 #include <dispatch/dispatch.h>
-// Serial single-sample baseline: translated DXBC and native Metal draw encoding.
+// Translated DXBC and native Metal draw encoding.
 namespace VideoMetal {
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
@@ -56,6 +58,15 @@ static std::recursive_mutex stateMutex;
 using StateGuard = std::lock_guard<std::recursive_mutex>;
 
 static id<MTLCommandBuffer> commands;
+// GPU FRAME TIME: the last presented frame's GPU span, us (-1: none completed yet). Written by the
+// command buffer's completion handler (Metal's own thread), read by the render thread.
+static std::atomic<long long> gpuFrameUs{-1};
+bool GpuFrameTime(long long* us) {
+    const long long v = gpuFrameUs.load(std::memory_order_relaxed);
+    if (v < 0) return false;
+    *us = v;
+    return true;
+}
 static id<MTLRenderCommandEncoder> activeEncoder;
 static id<MTLTexture> encoderColor, encoderDepth;
 static id<MTLRenderPipelineState> activePipeline;
@@ -246,6 +257,11 @@ static void RenameBuffer(id<MTLBuffer> __strong& buffer, bool preserve) {
             InvalidateExpanded(fresh);
         } else {
             fresh = NewBuffer(previous.length, "rename");
+            if (!fresh) {
+                // The allocation failed (nil): keep the busy buffer and write it in place. A frame still in flight
+                // may show the new contents early; a nil buffer would take a NULL write and lose the binding.
+                return;
+            }
         }
         if (preserve) {
             memcpy(fresh.contents, previous.contents, previous.length);
@@ -395,10 +411,10 @@ static id<MTLRenderPipelineState> Pipeline() {
     desc.stencilAttachmentPixelFormat = desc.depthAttachmentPixelFormat;
     desc.rasterSampleCount = samples;
     auto state = CachedPipeline(desc, bound.vs, bound.ps, true);
-    if (state) {
-        pipelines.Insert(key, state, { vf, pf, layout, blendKey });
-        if (pipelines.Size() <= 15) fprintf(stderr, "[Metal] pipeline %zu created\n", pipelines.Size());
-    }
+    // A descriptor Metal rejected is cached as nil too: the draws that bind it are skipped without compiling it
+    // (and printing its error) again on every draw. The entry goes with its owners like any other.
+    pipelines.Insert(key, state, { vf, pf, layout, blendKey });
+    if (state && pipelines.Size() <= 15) fprintf(stderr, "[Metal] pipeline %zu created\n", pipelines.Size());
     return state;
 }
 // DXMT's SM50 tables contain GPU addresses/resource IDs, indexed in qwords by
@@ -456,7 +472,7 @@ static void Draw(Video::Context* ctx, int primitive, int count, int instances, b
         auto targetSamples = targetColor ? targetColor.sampleCount : (targetDepth ? targetDepth.sampleCount : 1);
         TreePasses::BlendGuard treeBlend(
             bound.ps,
-            bound.blend.blendingEnabled || (targetSamples <= 1 && TreePasses::IsCoverage(bound.ps)));
+            bound.blend.blendingEnabled || (targetSamples <= 1 && TreePasses::IsCoverage(bound.ps)), bound.vs);
         auto pipeline = Pipeline();
         if (!pipeline) {
             return;
@@ -540,10 +556,12 @@ static void Draw(Video::Context* ctx, int primitive, int count, int instances, b
                 continue;
             }
             size_t begin = bound.vertexOffsets[slot];
-            if (begin >= source.length) {
-                continue;   // an offset past the end has nothing to expand (and would underflow the count)
+            // Nothing to expand for an offset past the end, or for a layout offset that puts the UChar4 outside
+            // the vertex (the layout comes from the resource; draw_bounds.h). The draw goes on with slot 7 unbound.
+            size_t n = WidenCount(source.length, begin, stride, a.offset);
+            if (!n) {
+                continue;
             }
-            size_t n = (source.length - begin) / stride;
             std::string key;
             auto address = source.gpuAddress;
             Key(key, address);
@@ -573,6 +591,9 @@ static void Draw(Video::Context* ctx, int primitive, int count, int instances, b
             int32_t* dst = inlineStorage;
             if (!inlineBytes) {
                 expanded = NewBuffer(expandedBytes, "expanded-vertex");
+                if (!expanded) {
+                    continue;   // the allocation failed (nil): no expansion this draw, as for the other skips
+                }
                 dst = static_cast<int32_t*>(expanded.contents);
             }
             memset(dst, 0, expandedBytes);
@@ -598,8 +619,10 @@ static void Draw(Video::Context* ctx, int primitive, int count, int instances, b
         }
         MTLPrimitiveType type = primitive == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle;
         if (indexed) {
-            NSUInteger offset = NSUInteger(ctx->_indexOffset) + NSUInteger(start) * 2;
-            if (indexBuffer && offset + NSUInteger(count) * 2 <= indexBuffer.length) {
+            // The start index, count and index-buffer offset come from mesh records: a negative one is refused
+            // instead of wrapping the unsigned sum back inside the buffer (draw_bounds.h).
+            size_t offset = 0;
+            if (indexBuffer && IndexRange(ctx->_indexOffset, start, count, indexBuffer.length, &offset)) {
                 [enc drawIndexedPrimitives:type
                                 indexCount:count
                                  indexType:MTLIndexTypeUInt16
@@ -780,6 +803,11 @@ void Present() {
           if (cb.error) {
               fprintf(stderr, "[Metal] command error: %s\n", cb.error.localizedDescription.UTF8String);
           }
+          // GPU FRAME TIME (metal_entry.h GpuFrameTime): the presented frame's own GPU span.
+          const double gpuSeconds = cb.GPUEndTime - cb.GPUStartTime;
+          if (gpuSeconds > 0.0) {
+              gpuFrameUs.store(static_cast<long long>(gpuSeconds * 1e6 + 0.5), std::memory_order_relaxed);
+          }
           dispatch_semaphore_signal(semaphore);
         }];
         [commands commit];   // the error, if any, is reported by the completion handler above (it is nil this early)
@@ -805,7 +833,8 @@ void Present() {
             statSem = statDrawable = statPipeline = statBuffer = 0;
             statPipelinesNew = 0;
         }
-        if (++frames == 1 || frames % 300 == 0) {
+        ++frames;
+        if (Opt().metalStats && (frames == 1 || frames % 300 == 0)) {
             fprintf(stderr, "[Metal] frame=%u status=%lu pipelines=%zu draws=%llu indexed=%llu instanced=%llu\n",
                     frames, (unsigned long)commands.status, pipelines.Size(), (unsigned long long)totalDraws,
                     (unsigned long long)indexedDraws, (unsigned long long)instancedDraws);
@@ -1156,6 +1185,16 @@ bool ContextData::BeginCommands() {
             return false;
         }
         auto dev = Video::Device::_singleton;
+        // EXT SEAM (NOT RETAIL, Device.h _extReplayBegin): a replayed frame's begin rebuilds nothing.
+        if (Video::Device::_extReplayBegin) {
+            int rw = 0;
+            int rh = 0;
+            SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(dev->windowHandle), &rw, &rh);
+            CGSize now = layer.drawableSize;
+            if (dev->settingsChanged || rw <= 0 || rh <= 0 || now.width != rw || now.height != rh) {
+                return false;
+            }
+        }
         if (dev->settingsChanged) {
             // Ends the encoder and rebuilds the dynamic targets: shared state, so under the device lock (taken
             // here and dropped before the in-flight semaphore wait; no GPU wait happens inside).
@@ -1277,8 +1316,9 @@ void ContextData::Finish() {
     Present();
     _owner->_device->Unlock();
 }
-void ContextData::Clear(unsigned flags, unsigned color, float depth, int stencil) {
-    if (flags & 1) clearColor = color;
+void ContextData::Clear(Video::ClearFlags flags, unsigned color, float depth, int stencil) {
+    const uint32_t bits = static_cast<uint32_t>(flags);
+    if (bits & static_cast<uint32_t>(Video::ClearFlags::Color)) clearColor = color;
     BindRenderBuffer();
     if (!commands) return;
     EndEncoder();
@@ -1286,18 +1326,21 @@ void ContextData::Clear(unsigned flags, unsigned color, float depth, int stencil
     if (targetColor) {
         auto a = pass.colorAttachments[0];
         a.texture = targetColor;
-        a.loadAction = (flags & 1) ? MTLLoadActionClear : MTLLoadActionLoad;
+        a.loadAction = (bits & static_cast<uint32_t>(Video::ClearFlags::Color)) ? MTLLoadActionClear
+                                                                                : MTLLoadActionLoad;
         a.storeAction = MTLStoreActionStore;
         a.clearColor = MTLClearColorMake(((color >> 16) & 255) / 255., ((color >> 8) & 255) / 255.,
                                          (color & 255) / 255., (color >> 24) / 255.);
     }
     if (targetDepth) {
         pass.depthAttachment.texture = targetDepth;
-        pass.depthAttachment.loadAction = (flags & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.depthAttachment.loadAction =
+            (bits & static_cast<uint32_t>(Video::ClearFlags::Depth)) ? MTLLoadActionClear : MTLLoadActionLoad;
         pass.depthAttachment.storeAction = MTLStoreActionStore;
         pass.depthAttachment.clearDepth = depth;
         pass.stencilAttachment.texture = targetDepth;
-        pass.stencilAttachment.loadAction = (flags & 4) ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.stencilAttachment.loadAction =
+            (bits & static_cast<uint32_t>(Video::ClearFlags::Stencil)) ? MTLLoadActionClear : MTLLoadActionLoad;
         pass.stencilAttachment.storeAction = MTLStoreActionStore;
         pass.stencilAttachment.clearStencil = stencil;
     }
@@ -1317,8 +1360,9 @@ void ContextData::BindViewport() {}
 void ContextData::BindScissor() {}
 void ContextData::BindTransforms() {
     auto c = _owner;
-    if (c->_dirty & 0x4000) c->_transformConstants.Bind(*c, c->_transforms, 0, c->_transformCount << 6);
-    if (c->_unknown0024 > 0) c->_boneConstants.Bind(*c, c->_boneAndProjectionStaging, 0, 0x0cc0);
+    if (c->_dirty & RtVideo::kDirtyTransformConstants)
+        c->_transformConstants.Bind(*c, c->_transforms, 0, c->_transformCount << 6);
+    if (c->_boneCount > 0) c->_boneConstants.Bind(*c, c->_boneAndProjectionStaging, 0, 0x0cc0);
 }
 void ContextData::BindTextureNone(int slot) {
     if (slot >= 0 && slot < 31) {
@@ -1352,21 +1396,21 @@ bool ContextData::BeginVertices(int vertexCount, int vertexStride) {
     if (vertexCount < 0 || vertexStride <= 0) return false;
     auto c = _owner;
     c->_dynamicVertexStride = vertexStride;
-    c->_unknown2104 = vertexCount;
+    c->_dynamicVertexCount = vertexCount;
     c->_dynamicVertexCursor =
-        static_cast<uint8_t*>(c->_dynamicVertexBuffer->Lock(vertexCount * vertexStride, c->_unknown2100));
-    c->_unknown2108 = c->_dynamicVertexCursor;
+        static_cast<uint8_t*>(c->_dynamicVertexBuffer->Lock(vertexCount * vertexStride, c->_dynamicVertexOffset));
+    c->_dynamicVertexBase = c->_dynamicVertexCursor;
     return c->_dynamicVertexCursor != nullptr;
 }
 void ContextData::EndVertices(int primitiveType) {
     auto c = _owner;
     c->_dynamicVertexCursor = nullptr;
     c->_dynamicVertexBuffer->Unlock();
-    c->SetVertexBuffer(c->_dynamicVertexBuffer, 0, c->_unknown2100, c->_dynamicVertexStride);
+    c->SetVertexBuffer(c->_dynamicVertexBuffer, 0, c->_dynamicVertexOffset, c->_dynamicVertexStride);
     c->BindResources();
-    Draw(c, primitiveType, c->_unknown2104, 1, false, 0, 0);
-    c->_trianglesSubmitted += c->_unknown2104 / 3;
-    c->_verticesSubmitted += c->_unknown2104;
+    Draw(c, primitiveType, c->_dynamicVertexCount, 1, false, 0, 0);
+    c->_trianglesSubmitted += c->_dynamicVertexCount / 3;
+    c->_verticesSubmitted += c->_dynamicVertexCount;
     c->_drawsSubmitted++;
     c->_objectsSubmitted++;
 }
@@ -1380,9 +1424,9 @@ bool ContextData::BeginInstancedIndexedVertices(int vertexCount, int vertexStrid
     if (!BeginVertices(vertexCount, vertexStride) || indexCount < 0) return false;
     auto c = _owner;
     c->_instanceCount = instanceCount;
-    c->_unknown2124 = indexCount;
-    c->_dynamicIndexCursor = static_cast<uint16_t*>(c->_dynamicIndexBuffer->Lock(indexCount * 2, c->_unknown2120));
-    c->_unknown2128 = c->_dynamicIndexCursor;
+    c->_dynamicIndexCount = indexCount;
+    c->_dynamicIndexCursor = static_cast<uint16_t*>(c->_dynamicIndexBuffer->Lock(indexCount * 2, c->_dynamicIndexOffset));
+    c->_dynamicIndexBase = c->_dynamicIndexCursor;
     return c->_dynamicIndexCursor != nullptr;
 }
 void ContextData::EndInstancedIndexedVertices(int primitiveType) {
@@ -1391,13 +1435,13 @@ void ContextData::EndInstancedIndexedVertices(int primitiveType) {
     c->_dynamicIndexBuffer->Unlock();
     c->_dynamicVertexCursor = nullptr;
     c->_dynamicVertexBuffer->Unlock();
-    c->SetVertexBuffer(c->_dynamicVertexBuffer, 0, c->_unknown2100, c->_dynamicVertexStride);
-    if (c->_indexBuffer != c->_dynamicIndexBuffer || c->_indexOffset != c->_unknown2120) {
-        c->_dirty |= 0x10;
+    c->SetVertexBuffer(c->_dynamicVertexBuffer, 0, c->_dynamicVertexOffset, c->_dynamicVertexStride);
+    if (c->_indexBuffer != c->_dynamicIndexBuffer || c->_indexOffset != c->_dynamicIndexOffset) {
+        c->_dirty |= RtVideo::kDirtyIndexBuffer;
         c->_indexBuffer = c->_dynamicIndexBuffer;
-        c->_indexOffset = c->_unknown2120;
+        c->_indexOffset = c->_dynamicIndexOffset;
     }
-    DrawIndexed(primitiveType, 0, c->_unknown2104, 0, c->_unknown2124, c->_instanceCount);
+    DrawIndexed(primitiveType, 0, c->_dynamicVertexCount, 0, c->_dynamicIndexCount, c->_instanceCount);
 }
 ImageBufferData::~ImageBufferData() {
     CreateOnDemand::Forget(this);   // NOT RETAIL (ext.create_on_demand): no first-use create after this
@@ -1660,7 +1704,7 @@ void ImageBufferData::Bind(void* context, unsigned slot) {
     // NOT RETAIL (ext.create_on_demand): the first bind of a deferred texture makes it; a made one pays the
     // nil test. The scope stamps the use and keeps an eviction away until the bind is done.
     CreateOnDemand::UseScope use(this);
-    if (!texture) CreateOnDemand::Ensure(this);
+    if (!CreateOnDemand::Made(&texture)) CreateOnDemand::Ensure(this);
     if (slot >= 31) return;
     bound.images[slot] = texture;
     bound.samplers[slot] = sampler;
@@ -1671,21 +1715,6 @@ void ImageBufferData::Bind(void* context, unsigned slot) {
         if (!pointSampler) pointSampler = MakeSampler(_owner, texture.mipmapLevelCount, true);
         if (pointSampler) bound.samplers[slot] = pointSampler;
     }
-}
-bool ImageBufferData::Update(void* data, int width, int height) {
-    CreateOnDemand::UseScope use(this);           // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
-    if (!texture) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
-    if (!texture || !data || width <= 0 || height <= 0 || width > int(texture.width) ||
-        height > int(texture.height))
-        return false;
-    int f = int(_owner->_format);
-    if (f < 3 || f == 7) return false;
-    // NOT RETAIL (ext.share_gpu_data, ext.compress_ao): a shared texture is never written (D3D11 refuses its
-    // IMMUTABLE one), and a BC4 texture does not hold the R8 rows the engine would write.
-    if (shared || texture.pixelFormat == MTLPixelFormatBC4_RUnorm) return false;
-    size_t row = width * (f == 3 || f == 4 ? 1 : 4);
-    [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:data bytesPerRow:row];
-    return true;
 }
 // Holds the device lock (recursive) for a scope: see NewCommands for why every user of `commands` needs it.
 struct DeviceLockScope {
@@ -1701,9 +1730,54 @@ struct DeviceLockScope {
         }
     }
 };
+// The rows go through a staging buffer and a blit in the command stream, as D3D11's UpdateSubresource orders the
+// write between the draws around it. A CPU replaceRegion wrote the live texture while up to kFramesInFlight
+// committed frames could still be sampling it. Mid-frame the blit goes on the frame's command buffer (draws
+// encoded before it see the old rows, later ones the new); between frames on a command buffer of its own,
+// committed at once, so it runs after the frames already queued and before the next one.
+bool ImageBufferData::Update(void* data, int width, int height) {
+    CreateOnDemand::UseScope use(this);           // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
+    // NOT RETAIL (ext.create_on_demand): an acquire load
+    if (!CreateOnDemand::Made(&texture)) CreateOnDemand::Ensure(this);
+    if (!texture || !data || width <= 0 || height <= 0 || width > int(texture.width) ||
+        height > int(texture.height))
+        return false;
+    int f = int(_owner->_format);
+    if (f < 3 || f == 7) return false;
+    // NOT RETAIL (ext.share_gpu_data, ext.compress_ao): a shared texture is never written (D3D11 refuses its
+    // IMMUTABLE one), and a BC4 texture does not hold the R8 rows the engine would write.
+    if (shared || texture.pixelFormat == MTLPixelFormatBC4_RUnorm) return false;
+    size_t row = width * (f == 3 || f == 4 ? 1 : 4);
+    @autoreleasepool {
+        DeviceLockScope deviceLock;   // `commands` and the encoder state, as in Read
+        auto staging = NewBuffer(row * height, "image-update");
+        if (!staging) {
+            return false;
+        }
+        memcpy(staging.contents, data, row * height);
+        EndEncoder();
+        auto cb = commands ? commands : [queue commandBuffer];
+        auto blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:staging
+                   sourceOffset:0
+              sourceBytesPerRow:row
+            sourceBytesPerImage:0
+                     sourceSize:MTLSizeMake(width, height, 1)
+                      toTexture:texture
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        if (cb != commands) {
+            [cb commit];
+        }
+    }
+    return true;
+}
 bool ImageBufferData::Read(void* dst, int width, int height) {
     CreateOnDemand::UseScope use(this);           // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
-    if (!texture) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand), before the device lock
+    // NOT RETAIL (ext.create_on_demand), before the device lock: an acquire load
+    if (!CreateOnDemand::Made(&texture)) CreateOnDemand::Ensure(this);
     // Main thread with the render thread on: the lock keeps this whole body (it ends and commits the frame's
     // current segment and starts the next one) out of the render thread's encoding.
     DeviceLockScope deviceLock;
@@ -1790,14 +1864,14 @@ static void SerializeBuffer(Data* self, IO::Serializer* serializer, bool index) 
     // NOT RETAIL (ext.create_on_demand): no eviction while this reads `buffer`, and the save arm's deferred
     // buffer is made first.
     CreateOnDemand::UseScope use(self);
-    if (!loading && !self->buffer) CreateOnDemand::Ensure(self);
+    if (!loading && !CreateOnDemand::Made(&self->buffer)) CreateOnDemand::Ensure(self);
     serializer->Serialize(owner->dynamic, nullptr);
     serializer->Serialize(owner->size, nullptr);
     if (loading && owner->size > 0) {
         // EXT SEAM (NOT RETAIL, docs/extensions/handins/CREATEONDEMAND.md): ext.create_on_demand -- a static
         // buffer read from a packed resource file is not read: its create waits for its first use, and the
         // stream skips the payload. The owner already holds the size / dynamic Create would store.
-        if (CreateOnDemand::Requested() && owner->dynamic == 0 && !self->buffer) {
+        if (CreateOnDemand::Requested() && owner->dynamic == 0 && !CreateOnDemand::Made(&self->buffer)) {
             self->cursor = 0;
             if (CreateOnDemand::DeferBuffer(self, serializer->_stream, index, uint32_t(owner->size), &self->buffer,
                                             &self->shared))
@@ -1838,7 +1912,8 @@ bool IndexBufferData::Create(uint32_t sizeBytes, uint8_t dynamic, const void* da
 }
 bool IndexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const void* src) {
     CreateOnDemand::UseScope use(this);          // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (!buffer) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load
+    if (!CreateOnDemand::Made(&buffer)) CreateOnDemand::Ensure(this);
     if (sizeBytes < 0 || offsetBytes < 0 || !buffer || size_t(offsetBytes) + sizeBytes > buffer.length ||
         (!src && sizeBytes))
         return false;
@@ -1857,7 +1932,8 @@ bool IndexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const void
 }
 void* IndexBufferData::Lock(int32_t sizeBytes, int32_t* outByteOffset) {
     CreateOnDemand::UseScope use(this);          // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (!buffer) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load
+    if (!CreateOnDemand::Made(&buffer)) CreateOnDemand::Ensure(this);
     if (!buffer || sizeBytes < 0 || size_t(sizeBytes) > buffer.length) return nullptr;
     // NOT RETAIL (ext.share_gpu_data): a shared buffer is never written; D3D11's Map fails on its
     // IMMUTABLE buffer and Lock returns null.
@@ -1883,7 +1959,8 @@ void* IndexBufferData::Lock(int32_t sizeBytes, int32_t* outByteOffset) {
 void IndexBufferData::Unlock() {}
 void IndexBufferData::Bind(void* context) {
     CreateOnDemand::UseScope use(this);          // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
-    if (!buffer) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand): before the state lock
+    // NOT RETAIL (ext.create_on_demand): before the state lock: an acquire load
+    if (!CreateOnDemand::Made(&buffer)) CreateOnDemand::Ensure(this);
     StateGuard guard(stateMutex);
     bound.index = buffer;
 }
@@ -1919,7 +1996,8 @@ bool VertexBufferData::Create(uint32_t sizeBytes, uint8_t dynamic, const void* d
 }
 bool VertexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const void* src) {
     CreateOnDemand::UseScope use(this);          // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (!buffer) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load
+    if (!CreateOnDemand::Made(&buffer)) CreateOnDemand::Ensure(this);
     if (sizeBytes < 0 || offsetBytes < 0 || !buffer || size_t(offsetBytes) + sizeBytes > buffer.length ||
         (!src && sizeBytes))
         return false;
@@ -1938,7 +2016,8 @@ bool VertexBufferData::SetData(int32_t sizeBytes, int32_t offsetBytes, const voi
 }
 void* VertexBufferData::Lock(int32_t sizeBytes, int32_t* outByteOffset) {
     CreateOnDemand::UseScope use(this);          // NOT RETAIL (ext.create_on_demand): no eviction meanwhile
-    if (!buffer) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load
+    if (!CreateOnDemand::Made(&buffer)) CreateOnDemand::Ensure(this);
     if (!buffer || sizeBytes < 0 || size_t(sizeBytes) > buffer.length) return nullptr;
     // NOT RETAIL (ext.share_gpu_data): a shared buffer is never written; D3D11's Map fails on its
     // IMMUTABLE buffer and Lock returns null.
@@ -1966,7 +2045,7 @@ void VertexBufferData::Bind(void* context, uint32_t startSlot, uint32_t offsetBy
     // NOT RETAIL (ext.create_on_demand): the first bind of a deferred buffer makes it (before the state lock);
     // a made one pays the nil test. The scope stamps the use and keeps an eviction away until the bind is done.
     CreateOnDemand::UseScope use(this);
-    if (!buffer) CreateOnDemand::Ensure(this);
+    if (!CreateOnDemand::Made(&buffer)) CreateOnDemand::Ensure(this);
     if (startSlot < 31) {
         StateGuard guard(stateMutex);
         bound.vertex[startSlot] = buffer;
@@ -2189,13 +2268,13 @@ bool RenderStateData::Create() {
 void RenderStateData::Bind(void* context) {
     bound.depth = depthState;
     bound.blend = blend;
-    bound.scissor = _owner->_flag70 != 0;
+    bound.scissor = _owner->_scissorEnable != 0;
     const MTLCullMode modes[] = { MTLCullModeFront, MTLCullModeBack, MTLCullModeNone };
     bound.cull = modes[std::clamp<int>(_owner->_cullMode, 0, 2)];
     bound.fill = _owner->_fillMode ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
     // Match DX11 RenderStateData: engine bias is normalized to D24 units,
     // and slope bias is stored in 1/4096 units. Metal also takes rasterizer units.
-    bound.bias = float(int(_owner->_depth.bias * 16777215.0f));
+    bound.bias = float(Render::DepthBiasUnits(_owner->_depth.bias));
     bound.slopeBias = _owner->_depth.slopeBias * 4096.0f;
     bound.stencilReference = _owner->_stencil.reference;
 }

@@ -41,8 +41,8 @@
 #include <cstdio>
 #include <new>
 
-// Array resize helpers — the bodies registered at the four exe addresses
-// (address_registry.cpp), called directly. The old lazily-resolved pointers
+// Array resize helpers — each array's Collection::Array::SetSize at the four exe
+// addresses, called directly. The old lazily-resolved pointers
 // (a non-atomic first-call cache, B6-5) resolved to exactly these.
 
 // ============================================================
@@ -73,9 +73,9 @@ bool NameDatabase::Serialize(IO::Stream& stream) {
     if (c1 > 0) {
         NameDatabaseEntry* p = _array1.GetData();   // element0
         for (int i = 0; i < c1; ++i) {
-            ser.SerializeBytes(4, &p[i].field_0x00, nullptr);   // field0: 4 raw bytes
-            ser.Serialize(p[i].field_0x04, nullptr);           // field1: uchar
-            ser.Serialize(p[i].field_0x08, nullptr);           // field2: uint
+            ser.SerializeBytes(4, &p[i].context, nullptr);   // field0: 4 raw bytes
+            ser.Serialize(p[i].isWordEnd, nullptr);           // field1: uchar
+            ser.Serialize(p[i].nextCharMask, nullptr);           // field2: uint
         }
     }
 

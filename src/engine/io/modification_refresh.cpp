@@ -1,6 +1,6 @@
 // ============================================================================
 // src/engine/io/modification_refresh.cpp — WAVE 9 LANE MOD (second pass)
-// ?RefreshList@Modification@IO@@QEAAXXZ, 0x1800af5f0 — the live cutover wall
+// ?RefreshList@Modification@IO@@QEAAXXZ, 0x1800af5f0
 // ============================================================================
 //
 // WHY THIS FILE EXISTS
@@ -17,17 +17,14 @@
 // `IO::PackageFile` and calls `ReadPackfile` on it, and on 2026-09-07
 // `??0PackageFile@IO@@QEAA@XZ` resolved to NULL — it was attempt 14's wall.
 // Porting a body that cannot be exercised produces a `calls=0` green line over
-// unverified code, which is the failure `reference_uncalled_port_is_not_
-// verified.md` exists to prevent.
+// unverified code: a port with zero calls is unverified, not clean.
 //
 // THAT BLOCKER IS GONE, AND IT WAS RE-DERIVED HERE RATHER THAN INHERITED
-// (`reference_holdback_blockers_are_stale_check_them_first.md`). Lane PKG2
-// ported the constructor and the leaf accessors (src/engine/io/
-// package_file.cpp:838 `RegisterRuntimeExport("??0PackageFile@IO@@QEAA@XZ")`
-// plus `RegisterRuntimeAddr(0x1800b4440)`), and lane PKG3 ported ReadPackfile
-// itself (src/engine/io/package_file_read.cpp:999-1001). Both doors, both
-// rows. So RefreshList's PackageFile dependency is satisfied and this body can
-// be both run and diffed.
+// (a stated holdback blocker is re-checked, never assumed). Lane PKG2
+// ported the constructor (src/engine/io/PackageFile.h) and the leaf accessors
+// (src/engine/io/package_file.cpp), and lane PKG3 ported ReadPackfile itself
+// (src/engine/io/package_file_read.cpp). So RefreshList's PackageFile
+// dependency is satisfied.
 //
 // ---------------------------------------------------------------------------
 // WHAT THIS FILE PORTS — eight rows
@@ -44,6 +41,9 @@
 //   | 0x180025580 | ?GetPreviewData@PackageFile@IO@@           |    20  |
 //   | 0x18007f034 | the registry-string integer parse helper   |     3  |
 //
+// 0x180028610 is `ModList::SetSize` over kSpec_Mod (modification.cpp); the
+// retrace and the two rotations are in modification_avl8.cpp.
+//
 // RefreshList is 934 instructions, not the "~450" the first pass's holdback
 // note estimated from a decompile's line count. The difference is what MSVC
 // inlined into this one body: the whole `Set<Filename>` insert, the same tree's
@@ -53,100 +53,27 @@
 // retail's C is open-coded in the instruction stream.
 //
 // ---------------------------------------------------------------------------
-// WHAT THIS FILE DECLINES, WITH THE MEASURED REASON  (the honest half)
+// RefreshList's CALLEES PORTED IN OTHER FILES
 // ---------------------------------------------------------------------------
-// RefreshList's call closure is 22 distinct addresses. 14 were already
-// registered before this lane started; this file closes 5 of the remaining 8
-// (0x180028610, 0x1800274c0, 0x180025530, 0x180025580, 0x18007f034) plus the
-// two rotations the fix-up needs and RefreshList itself. THREE REMAIN, each
-// declined for a reason measured today rather than inherited:
-//
-//   0x1800b4540  ??1PackageFile@IO@@UEAA@XZ (ord 639) — 87 instructions. NOT
-//     THIS LANE'S ROW: src/engine/io/package_file.cpp:925 already names it as
-//     lane PKG2's next wall, "(5 unported callees)". Writing it here would
-//     duplicate a scoped row, and a duplicate `RegisterRuntimeAddr` is
-//     last-binding-wins — it silently makes one of the two bodies dead code
-//     (`reference_grep_for_the_port_before_writing_it.md`).
-//
-//   0x1800accc0  ?CloseFile@FileSystem@IO@@ (ord 1726) — 56 instructions, and
-//     lane PKG2's own document claims it (`WAVE9_LANE_PKG2.md:944`, "the
-//     teardown half"). It also OPENS a door rather than closing one: it calls
-//     0x1800ae020, which nothing in the tree registers. A lane that closes one
-//     door and opens one has not moved the count.
-//
-//   0x180028760  the Array<Mod> introsort — NO LONGER DECLINED. BATCH 8b
-//     ported it and its small-range pass (0x180028fc0) in
-//     src/engine/io/modification_sort.cpp; the third door it named,
-//     0x1800c98a0 (`String::StrCompare`), was already ported in
-//     src/engine/system/string.cpp. The objection recorded here — that the
-//     population ties and so the SWAP SEQUENCE, not sortedness, decides which
-//     record wins — was right, and is the reason that port TRANSCRIBES the
-//     shipped MSVC sort skeleton (../collection/introsort_msvc.h) rather than
-//     substituting one. What was wrong was the conclusion that a
-//     replayed-permutation probe had to come first: a transcription of the
-//     bytes needs no corpus to justify it.
-//
-// So with the DLL PRESENT this body is complete and diffable; at cutover it
-// moves the wall from `RefreshList` to those three. The set-diff is in
-// docs/history/runtime_port/WAVE9_LANE_MOD2.md and is honest about that.
+//   0x1800b4540  ??1PackageFile@IO@@UEAA@XZ (ord 639) —
+//     src/engine/io/package_file_dtor.cpp.
+//   0x1800accc0  ?CloseFile@FileSystem@IO@@ (ord 1726) —
+//     src/engine/io/filesystem_createfile.cpp.
+//   0x180028760  the Array<Mod> introsort and its small-range pass
+//     (0x180028fc0) — src/engine/io/modification_sort.cpp. The population
+//     ties, so the SWAP SEQUENCE, not sortedness, decides which record wins;
+//     that port TRANSCRIBES the shipped MSVC sort skeleton
+//     (../collection/introsort_msvc.h) rather than substituting one.
 //
 // ---------------------------------------------------------------------------
-// THE ORACLE — and why RefreshList is replayable when it does not look it
+// WHY RefreshList IS IDEMPOTENT
 // ---------------------------------------------------------------------------
 // RefreshList destroys and rebuilds `this->mods` from scratch: it frees every
 // record, re-scans the pack directory, re-reads every .pkm header and re-reads
-// the registry. Nothing about it can be restored-and-replayed byte-wise, and a
-// byte compare of the result is meaningless because the two runs allocate
-// different heap blocks.
-//
-// It IS replayable in the sense that matters, for a reason visible in its first
-// instruction: `CALL 0x180010b80` destroys the existing array UNCONDITIONALLY,
-// before anything else. The function is therefore idempotent over the pair
-// (pack directory, registry) — which is exactly what the game relies on when
-// the mods dialog's Ok calls it a second time. So:
-//
-//     run OURS  -> photograph the resulting list BY VALUE
-//     run THEIRS on the same object (it re-destroys and rebuilds)
-//     photograph again -> compare the two photographs
-//
-// Retail's run is the one that LANDS, the same property SaveList's oracle has:
-// a diffing run's live behaviour is retail's behaviour.
-//
-// The photograph is BY VALUE, never by pointer, because every String and every
-// Set node in the second run is a different heap block:
-//
-//     count, and per mod: strcmp(name), strcmp(author), strcmp(description),
-//     strcmp(file), enabled, order, version, userVersion, iconWidth,
-//     iconHeight, crc, icon.size, preview.size, files.size, set.count,
-//     the SET'S IN-ORDER KEY SEQUENCE (strcmp, node by node), and
-//     the FILES ARRAY's contents (strcmp, element by element).
-//
-// The in-order key sequence is the term that makes this non-tautological for
-// the part of the body hardest to get right. The set is an AVL tree built by an
-// inlined insert plus a retrace (0x1800274c0) plus two rotations, and a
-// rebalance bug does not change the SET of keys — it changes the tree.
-// Comparing the in-order walk catches a tree that lost, duplicated or
-// misordered a node; comparing `set.count` alongside catches a count that
-// drifted from the tree. WHAT IT CANNOT CATCH is a wrong rotation that still
-// leaves a valid BST over the same keys with the same count — a differently
-// SHAPED but equally correct tree. That is stated rather than papered over.
-//
-// EFFECTIVENESS CONTROL. `the diff oracle` records how many calls actually built
-// something (count > 0). A run whose pack directory holds no .pkm produces
-// `divergences=0` over an empty list — a green line meaning "never ran", which
-// is precisely `reference_uniform_population_is_not_a_verification.md`. The
-// measurement section of WAVE9_LANE_MOD2.md quotes the work count, and a zero
-// there invalidates the run rather than being explained away.
-//
-// NEGATIVE CONTROL. `the old DLL-era switch=<n>` perturbs OUR photograph after
-// it is taken and before the compare — 1 flips mods[0].enabled, 2 flips a
-// bit in the LAST KEY of the first set's in-order walk, 3 bumps
-// mods[0].order, 4 drops a key from that walk. Crucially 2 is what reaches
-// `set.inorder`, the term the AVL port rests on: the first draft of this
-// probe had only the DROP case, which fires on the length check before the
-// key walk ever runs, so the tree-shape term had no control at all. Each must
-// make the shadow FAIL and name the term it broke. A control that cannot fire
-// is worse than none (`reference_probe_needs_an_effectiveness_control.md`).
+// the registry. Its first instruction, `CALL 0x180010b80`, destroys the existing
+// array UNCONDITIONALLY, before anything else, so the function is idempotent
+// over the pair (pack directory, registry) — which is exactly what the game
+// relies on when the mods dialog's Ok calls it a second time.
 //
 // ---------------------------------------------------------------------------
 // THE DELIBERATE DEVIATIONS FROM THE INSTRUCTION STREAM
@@ -188,6 +115,7 @@
 #include "system/MemoryAllocator.h"
 #include "rt_libm.h"        // rtcrt::StrICmp
 #include "system/Configuration.h"   // io/Persistence.h: RtIo::SettingsSet
+#include "load_time.h"   // [LoadTime] stamps (NOT RETAIL, print-only; block LOADSTAMP)
 
 namespace RtIO {
 
@@ -199,9 +127,8 @@ namespace RtIO {
 // elements and (B.4 acceptance MOD) `Mod::file` are `System::Filename`.
 
 // ---------------------------------------------------------------------------
-// Borrowed from modification.cpp (same lane, same kill switch). Declared rather
-// than re-implemented: two copies of a refcount idiom is how one of them
-// drifts — the near-miss modification.cpp §4 records about RtString_AdoptInline.
+// The refcount helpers RefreshList uses. RefCount forwards to String.h's
+// accessor (RtSystem::StringRefCount), as modification.cpp's copy of it does.
 // ---------------------------------------------------------------------------
 // (0x180011110 / 0x180011220, the two Array operator= bodies RefreshList
 // calls, are declared by Modification.h; Mod's copy ctor 0x1800101e0 and its
@@ -258,31 +185,24 @@ int ModStrICmp(const char* a, const char* b) {
 // (ENDGAME B.3.2 closing pass)
 // ===========================================================================
 //
-// The three bodies above ARE the ported core for element width 8 / node 0x28,
-// and they were the last width `Collection::Set<T>` could not reach: the
-// template's `AvlOps` carried 0x10, 0x18 and 0x30 and fell through to
-// `AvlGeneric` for 8. These three forwarders are what set_core.cpp's are for
-// the other three widths, and they live HERE, next to the bodies, rather than
-// in set_core.cpp: that file's rule is that it is the only place that knows the
-// three node TYPES, and this node type belongs to IO::Modification.
-//
-// NOTHING IS RE-DERIVED. `AvlRotateLeft`/`AvlRotateRight`/the retrace are
-// unchanged above, still registered at 0x180027e20 / 0x180027f50 / 0x1800274c0,
-// and still reached by address by anything that wants them that way.
+// The three bodies in modification_avl8.cpp ARE the ported core for element
+// width 8 / node 0x28. `AvlOps<NodeT, 0x8>` (Collection.h) hands its Retrace to
+// RtColl_SetInsertFixup_1800274c0 by name; the two rotations are reached only
+// from inside that retrace.
 //
 // THE RETRACE TAKES `&set.root`. Retail's `CMP RDX,[RCX]` reads RCX as a
 // pointer to the root SLOT, and the template hands its `Set*`; `_root` is at
 // +0x00, so the two are the same address. The other three widths' cores take
 // the set and read `set->root` themselves — a spelling difference, not a
-// behavioural one, and it is why these forwarders cast rather than offset.
+// behavioural one, and it is why `AvlOps<NodeT, 0x8>::Retrace` casts rather than offsets.
 namespace Collection {
 namespace detail {
 
 // PortedRetrace8 (the 0x1800274c0 forwarder) was deleted in B.4 wave X: the
-// template calls RtColl_SetInsertFixup_1800274c0 above by name.
+// template calls RtColl_SetInsertFixup_1800274c0 (modification_avl8.cpp) by name.
 // PortedRotateLeft8 / PortedRotateRight8 (0x180027e20 / 0x180027f50 forwarders)
 // were deleted in B.4 P2 R-IO: no caller was left; the two rotations are
-// reached only from the retrace above.
+// reached only from that retrace.
 
 // (B.4 acceptance MOD: `KeyTraits<System::Filename>` -- the Filename null
 // state the descent tests -- moved to Modification.h, beside the set type.)
@@ -319,7 +239,7 @@ namespace RtIO {
 //
 // The `ADD RCX,RDI ; JZ` at 0x180028695 tests the ELEMENT address, not the
 // buffer, and is retail's only protection against a failed MemAlloc.
-// Transcribed, not hoisted — modification.cpp §4.
+// Transcribed, not hoisted — modification.cpp's growth-rule note says why.
 //
 // B.4 acceptance MOD: that is `rtcoll::SetSizeCore` driven by `kSpec_Mod`
 // (modification.cpp) -- the same grow rule, the same `realloced ? 0 : oldSize`
@@ -345,9 +265,9 @@ namespace RtIO {
 // `?$Array@I` (unsigned int) for the icon, `?$Array@E` (unsigned char) for the
 // preview — which is why the two call different assigns.
 // ENDGAME B.3.4 PACKAGE+FS commit 3: both bodies are now members of the real
-// `IO::PackageFile`, at the bottom of this file. Both doors keep their names
-// and both registrations and delegate. Neither is a virtual slot -- they are
-// `QEBA` -- so the qualification below is for the reader, not for dispatch.
+// `IO::PackageFile`, at the bottom of this file. Neither is a virtual slot --
+// they are `QEBA` -- so the qualified calls in RefreshList are for the reader,
+// not for dispatch.
 // (B.4 R-IO: the two doors `RtIo_PackageFile_GetIconData` /
 // `RtIo_PackageFile_GetPreviewData` had one caller, RefreshList below, which
 // calls the members directly now; the doors are deleted.)
@@ -357,11 +277,10 @@ namespace RtIO {
 // ===========================================================================
 //     XOR EDX,EDX ; LEA R8D,[RDX+0xa] ; JMP 0x180083e18
 // a bare tail-jump to CRT `strtol(s, NULL, 10)`. That identification is not new
-// here: WAVE4_LANE_C.md:167 and src/engine/io/persistence.cpp:127 both record
-// it, and keymap_load.cpp:270 and video/device.cpp:773 already call std::strtol
-// for the same address. This row exists to give the ADDRESS a door — the three
-// existing sites call std::strtol inline, so nothing had registered
-// 0x18007f034 and a by-address caller (this one) would find null at cutover.
+// here: docs/history/runtime_port/WAVE4_LANE_C.md:167 and
+// src/engine/io/persistence.cpp:137 both record it, and keymap_load.cpp:267
+// calls std::strtol for the same address. RefreshList's `ModIndex_` read calls
+// this body by name.
 extern "C" int RtCrt_ParseInt10_18007f034(const char* s) {
     return static_cast<int>(std::strtol(s, nullptr, 10));
 }
@@ -372,20 +291,20 @@ extern "C" int RtCrt_ParseInt10_18007f034(const char* s) {
 
 // B3R RT-IO: the fourteen callees below were function-pointer statics filled
 // through address doors; every one is called by name now (FileSystem /
-// PackageFile / String / Filename members, RtSystem_ConfigMap_Find,
+// PackageFile / String / Filename members, the settings map's `Find`,
 // RtColl_ArraySetSizeFill_180026880, RtIo_Modification_SortMods).
 
 // The `Mod` int columns, named from the PackageFile fields RefreshList copies
-// them out of (0x1800afaba..0x1800afade and 0x1800afc8e). Modification.h calls
-// them i18/i1c/i24/i28/i2c because the lifecycle triple that pinned the layout
-// only ever COPIES them; this is the body that gives them meaning, so the
-// mapping is recorded here rather than renaming a header three files include:
+// them out of (0x1800afaba..0x1800afade and 0x1800afc8e). Modification.h called
+// them i18/i1c/i24/i28/i2c (by offset) because the lifecycle triple that pinned the layout
+// only ever COPIES them; this is the body that gives them meaning, and the
+// header now carries these names:
 //
-//     Mod::i18 <- PackageFile +0x68   ?GetVersion@      (0x1800253d0)
-//     Mod::i1c <- PackageFile +0x6c   ?GetUserVersion@  (0x1800253e0)
-//     Mod::i24 <- PackageFile +0x78   ?GetIconWidth@    (0x180025510)
-//     Mod::i28 <- PackageFile +0x7c   ?GetIconHeight@   (0x180025520)
-//     Mod::i2c <- PackageFile +0xa8   ?GetCRC@          (0x180025500)
+//     Mod::version     <- PackageFile +0x68   ?GetVersion@      (0x1800253d0)
+//     Mod::userVersion <- PackageFile +0x6c   ?GetUserVersion@  (0x1800253e0)
+//     Mod::iconWidth   <- PackageFile +0x78   ?GetIconWidth@    (0x180025510)
+//     Mod::iconHeight  <- PackageFile +0x7c   ?GetIconHeight@   (0x180025520)
+//     Mod::crc         <- PackageFile +0xa8   ?GetCRC@          (0x180025500)
 //     Mod::order starts at 0 and is overwritten from "ModIndex_<stem>".
 
 }  // namespace RtIO
@@ -426,13 +345,11 @@ void Modification::RefreshList() {
         *arr = _savedMods;                                   // 0x180010110
         return;
     }
+    LoadTime::Stamp("mods.refresh");   // NOT RETAIL: print-only (the disk scan of the .pkm files)
 
 
-    // The two singletons retail loads at 0x1800af648 / 0x1800af64f. Read through
-    // the exported data slots rather than the raw addresses so a standalone run
-    // sees the objects Engine::Startup actually constructed.
-    // (ENDGAME B.3.9 IO (D7): the class statics; the address of a static is
-    // never null, so the two slot tests the doors carried are gone.)
+    // The two singletons retail loads at 0x1800af648 / 0x1800af64f
+    // (ENDGAME B.3.9 IO (D7): the class statics).
     ::IO::FileSystem* const  fs   = ::IO::FileSystem::_singleton;
     ::IO::Persistence* const pers = ::IO::Persistence::_singleton;
 
@@ -456,136 +373,10 @@ void Modification::RefreshList() {
        // retail released packDir then pattern too (0x1800af6b4, 0x1800af6ef).
 
 
-    // -----------------------------------------------------------------------
-    // LOOP 1 — one iteration per .pkm found (0x1800af790 .. 0x1800b019f)
-    // -----------------------------------------------------------------------
-    System::Filename* const foundData = found.data;
-    for (int32_t i = 0; i < found.size; ++i) {
-        // The stack Mod, zeroed member by member at 0x1800af790..0x1800af7d7:
-        // Mod's default ctor, which leaves +0x24/+0x28/+0x2c (icon width, icon
-        // height, crc) and the padding at +0x51..+0x57 unwritten, as retail
-        // does (every path that APPENDS the record writes all three first and
-        // the two early-out paths destroy it without reading them). Its
-        // destructor (0x180011460) runs at the end of each iteration, the
-        // `continue`s included -- retail's three ~Mod sites.
-        Mod mod;
-        Mod* const m = &mod;
-
-        // 0x1800af7df — m.file = found[i], by reference, then normalised. A
-        // single AdjustDelimiters after a shared-assign on an object that
-        // starts null is `Filename::operator=(const Filename&)`, 0x180006770
-        // (Filename.h's DELIMITERS note; `m->file` was just zeroed above, and
-        // the exemplar treats a freshly-zeroed member the same way --
-        // filesystem_setupdirs.cpp's `sourceDirectory`/`dataDirectory`).
-        m->file = foundData[i];
-
-        // 0x1800af830..0x1800af8e6 — the inlined PackageFile constructor:
-        // ENDGAME B.3.9 IO, the class's real constructor on the same stack
-        // storage (the store list the banner compares, in the same order).
-        alignas(16) uint8_t pkgStorage[0xF0];
-        IO::PackageFile* const pkgObj = ::new (static_cast<void*>(pkgStorage)) IO::PackageFile();
-
-        const bool read = pkgObj->IO::PackageFile::ReadPackfile(foundData[i]);   // 0x1800b46b0
-        // 0x1800af923 — `platform` (+0x74) non-zero means the package is not for
-        // this build, and retail CLOSES THE FILE before discarding it. The
-        // ReadPackfile-failed path does NOT close: there the file never opened.
-        if (!read) {
-            pkgObj->IO::PackageFile::~PackageFile();           // 0x1800b4540
-            continue;                                            // ~mod: 0x180011460
-        }
-        if (pkgObj->_platform != 0) {                            // +0x74
-            fs->CloseFile(pkgObj->_file);                        // 0x1800accc0, +0xC0
-            pkgObj->IO::PackageFile::~PackageFile();
-            continue;                                            // ~mod
-        }
-
-        // 0x1800af941 — the three String accessors. Each fills a temporary the
-        // caller must release; the member takes a REFERENCE to the same block,
-        // which is why the temporary's release comes after the member assign.
-        {
-            // `tmp` is the class purely for its own RAII release. GetName's
-            // by-value String is constructed into it, over the null the default
-            // ctor left, exactly as the door that stood here did.
-            System::Filename tmp;
-            ::new (&tmp.AsString()) System::String(pkgObj->IO::PackageFile::GetName());       // 0x180025310
-            m->name = tmp.AsString();   // String::operator= (release, adopt)
-        }  // ~tmp releases here, retail's release after the assign
-        {
-            System::Filename tmp;
-            ::new (&tmp.AsString()) System::String(pkgObj->IO::PackageFile::GetAuthor());     // 0x180025350
-            m->author = tmp.AsString();   // String::operator= (release, adopt)
-        }  // ~tmp releases here
-        {
-            System::Filename tmp;
-            ::new (&tmp.AsString()) System::String(pkgObj->IO::PackageFile::GetDescription());  // 0x180025390
-            m->description = tmp.AsString();   // String::operator= (release, adopt)
-        }
-
-        // 0x1800afaba — the four ints that come straight off the header.
-        m->i18 = pkgObj->_version;       // +0x68
-        m->i1c = pkgObj->_userVersion;   // +0x6c
-        m->i24 = pkgObj->_iconWidth;     // +0x78
-        m->i28 = pkgObj->_iconHeight;    // +0x7c
-
-        // 0x1800afae2 — the icon, then the preview. Each arrives in a temporary
-        // Array this body hands to the member's operator= and then frees.
-        // The temporary's ~Array is the inline free and the three zero stores
-        // (0x1800afb71..0x1800afbb6), at the end of each block.
-        {
-            Collection::Array<uint32_t> tmp = pkgObj->IO::PackageFile::GetIconData();   // 0x180025530
-            if (&m->ints != &tmp) RtColl_ArrayI32Assign_180011110(&m->ints, &tmp);
-        }
-        {
-            Collection::Array<uint8_t> tmp = pkgObj->IO::PackageFile::GetPreviewData(); // 0x180025580
-            if (&m->bytes != &tmp) RtColl_ArrayU8Assign_180011220(&m->bytes, &tmp);
-        }
-
-        m->i2c   = static_cast<int32_t>(pkgObj->_crc);            // +0xa8 crc  0x1800afc8e
-        m->order = 0;                                             //      0x1800afc98
-
-        // -------------------------------------------------------------------
-        // LOOP 1a — every path inside the package, inserted into the mod's AVL
-        // set (0x1800afcb0 .. 0x1800aff1d). The insert is INLINE in retail; only
-        // the retrace is a call.
-        //
-        // The two comparison arms are ASYMMETRIC about nulls and both
-        // asymmetries are retail's: a null NODE key stops the leftward descent
-        // and sends the walk right, while a null SEARCH key descends LEFT in the
-        // first arm and ends the walk with NO INSERT in the second.
-        // -------------------------------------------------------------------
-        const int32_t entryCount = pkgObj->_entries._size;       // +0xb8
-        for (int32_t e = 0; e < entryCount; ++e) {
-            // GetFileName's by-value return is constructed straight into `key`
-            // (the hidden return slot).
-            System::Filename key(pkgObj->IO::PackageFile::GetFileName(e));   // 0x180025450
-
-            // ENDGAME B.3.2 closing pass: the 70 lines retail inlined here are
-            // `Collection::Set<System::Filename, FilenameICompare>::Insert`, arm
-            // for arm — the template's `InsertCorePattern` IS this descent (its
-            // banner names 0x180030380 / 0x18002a170 / 0x180025c70 / 0x1800275e0
-            // as the other four copies of it), and `AvlOps<Node, 0x8>` is the
-            // retrace and the two rotations THIS FILE ports at 0x1800274c0 /
-            // 0x180027e20 / 0x180027f50. Nothing moved to a different body.
-            //
-            // Every asymmetry the transcription called out survives in the
-            // template and is worth naming once more, because each is one `if`:
-            //   * empty tree (0x1800afccc): the count is incremented and the
-            //     root stored EVEN IF THE ALLOCATION FAILED — `InsertCorePattern`
-            //     stores whatever `AllocNode` returned, null included.
-            //   * a null NODE key skips the left test; a null SEARCH key
-            //     descends LEFT in the first arm and reports EQUAL (no insert,
-            //     no count) in the second — `KeyTraits<System::Filename>` above
-            //     plus the pattern's two arms.
-            //   * the retrace starts at the PARENT of the new node and takes a
-            //     SLOT, re-read after every rotation.
-            //   * a duplicate key returns the existing node and does not count.
-            m->set.Insert(key);
-            // ~key releases here, retail's 0x1800afeb5 release -- the last
-            // statement of the loop body, exactly where retail's release sat.
-        }
-
-        fs->CloseFile(pkgObj->_file);                            // 0x1800aff2a, +0xC0
-
+    // 0x1800aff3d .. 0x1800b0113: the registry part of loop 1 and the append, verbatim (a lambda only
+    // so that ext.menu_entry's cached record goes through the very same lines; the read path calls
+    // it where the lines stood, before ~PackageFile).
+    auto applySettings = [&](Mod* const m) {
         // 0x1800aff3d — the registry key stem: the mod's path with its directory
         // stripped, kept alive across the temporary's release. `nameRef`
         // outlives the scope deliberately, same idiom as SaveList's `ref`
@@ -640,6 +431,163 @@ void Modification::RefreshList() {
         arr->SetSize(arr->_size + 1, *m);                        // 0x180028610
 
         ReleaseInto(&nameRef);                                   // 0x1800b0113
+    };
+
+    // -----------------------------------------------------------------------
+    // LOOP 1 — one iteration per .pkm found (0x1800af790 .. 0x1800b019f)
+    // -----------------------------------------------------------------------
+    System::Filename* const foundData = found.data;
+    for (int32_t i = 0; i < found.size; ++i) {
+        // The stack Mod, zeroed member by member at 0x1800af790..0x1800af7d7:
+        // Mod's default ctor, which leaves +0x24/+0x28/+0x2c (icon width, icon
+        // height, crc) and the padding at +0x51..+0x57 unwritten, as retail
+        // does (every path that APPENDS the record writes all three first and
+        // the two early-out paths destroy it without reading them). Its
+        // destructor (0x180011460) runs at the end of each iteration, the
+        // `continue`s included -- retail's three ~Mod sites.
+        Mod mod;
+        Mod* const m = &mod;
+
+        // 0x1800af7df — m.file = found[i], by reference, then normalised. A
+        // single AdjustDelimiters after a shared-assign on an object that
+        // starts null is `Filename::operator=(const Filename&)`, 0x180006770
+        // (Filename.h's DELIMITERS note; `m->file` was just zeroed above, and
+        // the exemplar treats a freshly-zeroed member the same way --
+        // filesystem_setupdirs.cpp's `sourceDirectory`/`dataDirectory`).
+        m->file = foundData[i];
+
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/MENUENTRY.md): ext.menu_entry fills the record
+        // of a .pkm unchanged since the last scan (name, size, write time) without reading it, or
+        // reports it as one retail discards; the settings part runs as retail's.
+        if (_extModCached != nullptr) {
+            const int cached = _extModCached(foundData[i], *m);
+            if (cached == kModSkipped)
+                continue;
+            if (cached == kModFilled) {
+                applySettings(m);
+                continue;
+            }
+        }
+
+        // 0x1800af830..0x1800af8e6 — the inlined PackageFile constructor:
+        // ENDGAME B.3.9 IO, the class's real constructor on the same stack
+        // storage (the store list the banner compares, in the same order).
+        alignas(16) uint8_t pkgStorage[0xF0];
+        IO::PackageFile* const pkgObj = ::new (static_cast<void*>(pkgStorage)) IO::PackageFile();
+
+        const bool read = pkgObj->IO::PackageFile::ReadPackfile(foundData[i]);   // 0x1800b46b0
+        // 0x1800af923 — `platform` (+0x74) non-zero means the package is not for
+        // this build, and retail CLOSES THE FILE before discarding it. The
+        // ReadPackfile-failed path does NOT close: there the file never opened.
+        if (!read) {
+            pkgObj->IO::PackageFile::~PackageFile();           // 0x1800b4540
+            if (_extModStored != nullptr)   // EXT SEAM (MENUENTRY.md): a discarded file
+                _extModStored(foundData[i], nullptr);
+            continue;                                            // ~mod: 0x180011460
+        }
+        if (pkgObj->_platform != 0) {                            // +0x74
+            fs->CloseFile(pkgObj->_file);                        // 0x1800accc0, +0xC0
+            pkgObj->IO::PackageFile::~PackageFile();
+            if (_extModStored != nullptr)   // EXT SEAM (MENUENTRY.md): a discarded file
+                _extModStored(foundData[i], nullptr);
+            continue;                                            // ~mod
+        }
+
+        // 0x1800af941 — the three String accessors. Each fills a temporary the
+        // caller must release; the member takes a REFERENCE to the same block,
+        // which is why the temporary's release comes after the member assign.
+        {
+            // `tmp` is the class purely for its own RAII release. GetName's
+            // by-value String is constructed into it, over the null the default
+            // ctor left, exactly as the door that stood here did.
+            System::Filename tmp;
+            ::new (&tmp.AsString()) System::String(pkgObj->IO::PackageFile::GetName());       // 0x180025310
+            m->name = tmp.AsString();   // String::operator= (release, adopt)
+        }  // ~tmp releases here, retail's release after the assign
+        {
+            System::Filename tmp;
+            ::new (&tmp.AsString()) System::String(pkgObj->IO::PackageFile::GetAuthor());     // 0x180025350
+            m->author = tmp.AsString();   // String::operator= (release, adopt)
+        }  // ~tmp releases here
+        {
+            System::Filename tmp;
+            ::new (&tmp.AsString()) System::String(pkgObj->IO::PackageFile::GetDescription());  // 0x180025390
+            m->description = tmp.AsString();   // String::operator= (release, adopt)
+        }
+
+        // 0x1800afaba — the four ints that come straight off the header.
+        m->version = pkgObj->_version;       // +0x68
+        m->userVersion = pkgObj->_userVersion;   // +0x6c
+        m->iconWidth = pkgObj->_iconWidth;     // +0x78
+        m->iconHeight = pkgObj->_iconHeight;    // +0x7c
+
+        // 0x1800afae2 — the icon, then the preview. Each arrives in a temporary
+        // Array this body hands to the member's operator= and then frees.
+        // The temporary's ~Array is the inline free and the three zero stores
+        // (0x1800afb71..0x1800afbb6), at the end of each block.
+        {
+            Collection::Array<uint32_t> tmp = pkgObj->IO::PackageFile::GetIconData();   // 0x180025530
+            if (&m->ints != &tmp) RtColl_ArrayI32Assign_180011110(&m->ints, &tmp);
+        }
+        {
+            Collection::Array<uint8_t> tmp = pkgObj->IO::PackageFile::GetPreviewData(); // 0x180025580
+            if (&m->bytes != &tmp) RtColl_ArrayU8Assign_180011220(&m->bytes, &tmp);
+        }
+
+        m->crc   = static_cast<int32_t>(pkgObj->_crc);            // +0xa8 crc  0x1800afc8e
+        m->order = 0;                                             //      0x1800afc98
+
+        // -------------------------------------------------------------------
+        // LOOP 1a — every path inside the package, inserted into the mod's AVL
+        // set (0x1800afcb0 .. 0x1800aff1d). The insert is INLINE in retail; only
+        // the retrace is a call.
+        //
+        // The two comparison arms are ASYMMETRIC about nulls and both
+        // asymmetries are retail's: a null NODE key stops the leftward descent
+        // and sends the walk right, while a null SEARCH key descends LEFT in the
+        // first arm and ends the walk with NO INSERT in the second.
+        // -------------------------------------------------------------------
+        const int32_t entryCount = pkgObj->_entries._size;       // +0xb8
+        for (int32_t e = 0; e < entryCount; ++e) {
+            // GetFileName's by-value return is constructed straight into `key`
+            // (the hidden return slot).
+            System::Filename key(pkgObj->IO::PackageFile::GetFileName(e));   // 0x180025450
+
+            // ENDGAME B.3.2 closing pass: the 70 lines retail inlined here are
+            // `Collection::Set<System::Filename, FilenameICompare>::Insert`, arm
+            // for arm — the template's `InsertCorePattern` IS this descent (its
+            // banner names 0x180030380 / 0x18002a170 / 0x180025c70 / 0x1800275e0
+            // as the other four copies of it), and `AvlOps<Node, 0x8>` is the
+            // retrace and the two rotations modification_avl8.cpp ports at
+            // 0x1800274c0 / 0x180027e20 / 0x180027f50. Nothing moved to a different body.
+            //
+            // Every asymmetry the transcription called out survives in the
+            // template and is worth naming once more, because each is one `if`:
+            //   * empty tree (0x1800afccc): the count is incremented and the
+            //     root stored EVEN IF THE ALLOCATION FAILED — `InsertCorePattern`
+            //     stores whatever `AllocNode` returned, null included.
+            //   * a null NODE key skips the left test; a null SEARCH key
+            //     descends LEFT in the first arm and reports EQUAL (no insert,
+            //     no count) in the second — `KeyTraits<System::Filename>` (Modification.h)
+            //     plus the pattern's two arms.
+            //   * the retrace starts at the PARENT of the new node and takes a
+            //     SLOT, re-read after every rotation.
+            //   * a duplicate key returns the existing node and does not count.
+            m->set.Insert(key);
+            // ~key releases here, retail's 0x1800afeb5 release -- the last
+            // statement of the loop body, exactly where retail's release sat.
+        }
+
+        fs->CloseFile(pkgObj->_file);                            // 0x1800aff2a, +0xC0
+
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/MENUENTRY.md): the record as read, before the
+        // settings part (enabled 0, order 0), for the next scan of an unchanged .pkm.
+        if (_extModStored != nullptr)
+            _extModStored(foundData[i], m);
+
+        // 0x1800aff3d .. 0x1800b0113 -- the settings part and the append, moved verbatim into
+        // `applySettings` above (ext.menu_entry serves a cached record through the same lines).
+        applySettings(m);
         pkgObj->IO::PackageFile::~PackageFile();                // 0x1800b0172 ~PackageFile
         // ~mod at the end of the iteration: 0x1800b017c
     }
@@ -658,7 +606,12 @@ void Modification::RefreshList() {
     // leftmost node, then take the successor repeatedly (leftmost of the right
     // subtree, else climb while we are a right child).
     // -----------------------------------------------------------------------
-    for (int32_t i = 0; i < _mods._size; ++i) {
+    LoadTime::Stamp("mods.refresh.overrides");   // NOT RETAIL: print-only (loop 2)
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/MENUENTRY.md): ext.menu_entry rebuilds every
+    // mod's `files` from the last scan when the same .pkm files (name, size, write time) were found
+    // in the same order; the loop then runs over no mod.
+    const bool overridesRestored = _extOverridesRestore != nullptr && _extOverridesRestore(*this);
+    for (int32_t i = 0; !overridesRestored && i < _mods._size; ++i) {
         for (int32_t j = 0; j < _mods._size; ++j) {
             if (i == j) continue;                                // CMP R13,R15 ; JZ
             Mod* const mods = arr->_data;                        // re-read, as retail does
@@ -709,6 +662,8 @@ void Modification::RefreshList() {
             }
         }
     }
+    if (!overridesRestored && _extOverridesBuilt != nullptr)   // EXT SEAM (MENUENTRY.md)
+        _extOverridesBuilt(*this);
 
     // 0x1800b0338 — the sort. PORTED (BATCH 8b,
     // src/engine/io/modification_sort.cpp), called by name. The third
@@ -723,10 +678,8 @@ void Modification::RefreshList() {
     for (int32_t i = 0; i < found.size; ++i) ReleaseInto(&foundData[i]._data);
     ::System::MemoryAllocator::MemFree(found.data);
     found.data = nullptr; found.size = 0; found.capacity = 0;
+    LoadTime::Stamp("mods.refresh.done");   // NOT RETAIL: print-only
 
-    // -----------------------------------------------------------------------
-    // The oracle. See the banner for why running theirs SECOND is legal here.
-    // -----------------------------------------------------------------------
 }
 
 }  // namespace IO
@@ -735,10 +688,10 @@ void Modification::RefreshList() {
 // ENDGAME B.3.4 PACKAGE+FS — `IO::PackageFile`'s two counted-array getters
 // ============================================================================
 // Defined outside `namespace RtIO` because a member of `IO::X` must appear in a
-// namespace ENCLOSING the class (B34_BRIEFS section A.2). They stay in THIS
-// file because this is where their doors and their registrations have always
-// been, and because the two `Collection::Array<T>::operator=` instantiations
-// they call are this file's, reached by address.
+// namespace ENCLOSING the class (B34_BRIEFS section A.2). The two
+// `Collection::Array<T>::operator=` bodies they call are modification.cpp's
+// (`RtColl_ArrayI32Assign_180011110` / `RtColl_ArrayU8Assign_180011220`),
+// declared by Modification.h.
 namespace IO {
 
 // The self-compare (`LEA RDX,[RCX+0x80]` / `CMP RBX,RDX`) can only be true if a

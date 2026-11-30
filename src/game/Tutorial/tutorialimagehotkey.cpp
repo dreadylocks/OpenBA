@@ -48,15 +48,15 @@ static const Toolbar* ResolvedToolbar(const NamedExternalRef& ref) {
 namespace Game { void Hotkey_BuildKeyName(UI::String* retval, int device, int keyIndex); }
 
 // ============================================================
-// Exe helpers, resolved PER CALL (ENDGAME B.3.8, B6-5: the loader thread
+// Exe helpers, called by name (ENDGAME B.3.8, B6-5: the loader thread
 // serializes tutorial resources; no first-call cache)
 // ============================================================
 
 // TutorialImage External ref serialize helper (0x140027ad0)
-// called by name: TutBase_SerializeImageRef (Tutorial/exe_bodies.h)
+// called by name: ::Object::SerializeExternal<UI::ElementDescription> (object/External.h)
 
 // FUN_140027de0 — resolves hotkey string to External ref via ExternalFactory
-// called by name: TutBase_ResolveToolbarRef (Tutorial/exe_bodies.h)
+// called by name: NamedExternalRef::ResolveToolbar (Object/NamedExternalRef.h)
 
 // ============================================================
 // Construction / destruction (ENDGAME B.3.8 block GOAL)
@@ -91,9 +91,9 @@ bool TutorialImageHotKey::Serialize(IO::Stream& stream) {
     // Serialize String at +0x30
     hotkeyRef.name.Serialize(ser2);
 
-    // If loading (version == 0), resolve the hotkey string to an External ref
-    int version = ser2.GetVersion();
-    if (version == 0) {
+    // On a read, resolve the hotkey string to an External ref: retail tests the
+    // STREAM DIRECTION, not the record version (0x1400e0540: [[serializer]+8] == 0).
+    if (static_cast<int>(ser2.GetDirection()) == 0) {
         hotkeyRef.ResolveToolbar();
     }
     return true;
@@ -150,7 +150,7 @@ Object::InternalPtr<UI::Element>* TutorialImageHotKey::CreateElement(Object::Int
     const Toolbar* resolvedRef = ResolvedToolbar(hotkeyRef);
     int keyId = 0;
     if (resolvedRef)
-        keyId = resolvedRef->_field40;
+        keyId = resolvedRef->shortcutKey;
 
     // 10. Get device type for this key
     int deviceType = 0;
@@ -167,11 +167,9 @@ Object::InternalPtr<UI::Element>* TutorialImageHotKey::CreateElement(Object::Int
 
     // 13. Get key name as UI::String (a zeroed buffer, as the tree's was)
     UI::String uiStr(Object::ExternalPtr<UI::StringTable>(nullptr), 0);
-    // LANE1 row 36: 0x140099c20 is unregistered, so fn_GetInputKeyName was
-    // permanently null and every tutorial key name rendered blank. The function is
-    // already ported byte-for-byte as Hotkey_BuildKeyName (hotkeytooltipui.cpp);
-    // retail's param_1 is the KeyMap container and that port looks up the same
-    // *g_pKeyMapSingleton, so this is the identical call, not a fourth copy.
+    // 0x140099c20 is ported byte-for-byte as Hotkey_BuildKeyName (hotkeytooltipui.cpp);
+    // retail's param_1 is the KeyMap container, and that port reads the same keyNames
+    // table through g_gameContainer, so this is the identical call, not a fourth copy.
     Game::Hotkey_BuildKeyName(&uiStr, deviceType, inputIndex);
 
     // 14. Set text on the TextElement

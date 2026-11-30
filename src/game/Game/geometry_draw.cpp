@@ -23,7 +23,7 @@
 
 // ENDGAME B.3.5 batch K1: the runtime type headers come FIRST — they reach
 // src/engine/volume/Volume.h, whose global-scope `struct Rectangle` is hidden by
-// <wingdi.h>'s `Rectangle()` once <windows.h> has been seen through resolve.h.
+// <wingdi.h>'s `Rectangle()` once <windows.h> has been seen.
 #include "Game/WorldGeometry.h"
 #include "Game/WorldGeometryElements.h"
 #include "graphics/Geometry.h"
@@ -36,14 +36,18 @@
 #include "system/Value.h"
 #include "object/External.h"
 #include "Game/exe_bodies.h"
-#include "Work/exe_bodies.h"      // WorkBase_TreeNodeFree_14c30 (0x140014c30)
+#include "Work/exe_bodies.h"      // WorkBase_TreeNodeFree (0x140014c30)
 #include "math/Math.h"
 #include "volume/Volume.h"        // RtVolume_Frustum_MulTransform3
 #include "volume/frustum_cull.h"  // CULLROUTE: the prepared table (Contains, retail 0x1800f8e80)
 #include "Game/exe_constants.h"   // kRdata_*
 #include "ext/render_culling/render_culling.h"
 #include "ext/terrain_batch/terrain_batch.h"   // ext.terrain_batch: the row merge + the shadow chunk cull
-#include "Object/exe_type.h"   // DEFINE_EXE_VTABLE
+#include "ext/better_water/better_water.h"     // ext.better_water: the shore pass after a water range
+#include "ext/winter_ice/winter_ice.h"         // ext.winter_ice: the ice pass after a water range
+#include "ext/terrain_late/terrain_late.h"     // ext.terrain_late: the late terrain's less-test state
+#include "ext/registry.h"                      // Ext::Fix().reflection_hills
+#include "ext/reflection_hills/reflection_hills.h"   // fix.reflection_hills: the reflection group's chunk box
 #include "object/Internal.h"   // Object::detail::InternalMemFree
 #include <atomic>
 #include <cstdint>
@@ -74,6 +78,9 @@ std::atomic<bool> s_itemDrawLogged{false};
 // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINBATCH.md): null unless ext.terrain_batch
 // is registered for this run (registry_boot.cpp); then the row's live bool.
 const bool* WorldGeometry::_extTerrainBatch = nullptr;
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINLATE.md): null unless ext.terrain_late is
+// registered for this run (Ext::TerrainLate::Sync); then the row's live bool.
+const bool* WorldGeometry::_extTerrainLate = nullptr;
 
 
 // ============================================================
@@ -107,6 +114,9 @@ WorldGeometry::~WorldGeometry() {
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINBATCH.md): ext.terrain_batch frees
     // this geometry's run index buffer.
     if (_extTerrainBatch != nullptr) Ext::TerrainBatch::Forget(*this);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERWATER.md): ext.better_water's shore strip
+    // goes with its geometry (nothing to do unless a strip was ever built).
+    Ext::BetterWater::Forget(*this);
     // +0x148: the height ImageBuffer, deleted through its own slot 0 with
     // flags 1 (retail: MOV RAX,[RCX]; MOV EDX,1; CALL [RAX]).
     if (_heightImage) {
@@ -137,6 +147,9 @@ void WorldGeometry::OnVideoError() {
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINBATCH.md): ext.terrain_batch's run
     // index buffer loses its device half too (the restart's BuildTerrainMesh rebuilds it).
     if (_extTerrainBatch != nullptr) Ext::TerrainBatch::OnVideoError(*this);
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERWATER.md): the shore strip's buffers lose
+    // their device half too (its next draw makes them again).
+    Ext::BetterWater::OnVideoError(*this);
 }
 
 // 0x1400b0c50 (read in Ghidra): new companions on the new device through the
@@ -210,7 +223,10 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
     ::Frustum localFrustum = {};
     // worldFrustum = cameraFrustum * cameraTransform3
     RtVolume_Frustum_MulTransform3(&cameraFrustum, &worldFrustum, &cameraTransform3);
-    Ext::RenderCulling::SetWorldFrustum(&worldFrustum);   // [PerfX] the sim-side off-screen test uses this frame's planes
+    // [PerfX] the sim-side off-screen test uses this frame's planes. This body runs once per draw group
+    // (the sun's shadow map, the main view, the water's reflection), each with its own cull camera: the
+    // group's shader tells the extension which one it is handed.
+    Ext::RenderCulling::SetWorldFrustum(&worldFrustum, renderer.GetShader());
     // localFrustum = worldFrustum * geometryInverseTransform3
     RtVolume_Frustum_MulTransform3(&worldFrustum, &localFrustum, &selfInvTransform3);
 
@@ -238,6 +254,10 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
     //   zmin = -16.0f                             zmax = -16.0f + 32.0f = 16.0f
     float zMin = kChunkZMin;
     float zMax = kChunkZMin + kChunkZRange;
+    // FIX SEAM (NOT RETAIL, docs/retail_bugs.md section 35): fix.reflection_hills gives the reflection's
+    // group a chunk box as tall as the ground can be, so a hill across the water is not dropped from the
+    // mirrored view. Row off, or any other group: retail's zMax as it stands. Read once per call.
+    zMax = Ext::ReflectionHills::ChunkZMax(Ext::Fix().reflection_hills, renderer.GetShader(), zMax);
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINBATCH.md): with ext.terrain_batch on
     // and its run buffer ready, the same chunk tests emit one item per run of visible chunks in
@@ -257,8 +277,8 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
                 float ymax = ymin + chunkSizeF;
                 const ::Box box = { { xmin, ymin, zMin }, { xmax, ymax, zMax } };
 
-                uint32_t r = FrustumCull_Test(&localPlanes, &box, 0x3F, cullVerify);
-                if (r != 0x40) {
+                uint32_t r = FrustumCull_Test(&localPlanes, &box, Bits(FrustumPlanes::All), cullVerify);
+                if (r != Bits(FrustumPlanes::Outside)) {
                     uint16_t key2 = static_cast<uint16_t>((i << 6) | j);
                     renderer.AddDrawItem(this, matInst0, materialKey, key2, 0.0f, uvScale, 1, nullptr, 0);
                 }
@@ -279,7 +299,7 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
     const Graphics::MaterialInstance* matInst1 = _waterMaterialA;    // +0x150
     for (int idx = 0; idx < countA; ++idx) {
         uint16_t key1 = static_cast<uint16_t>(idx | 0x3900);
-        uint16_t key2 = static_cast<uint16_t>(idx | 0x6000);
+        uint16_t key2 = static_cast<uint16_t>(idx | DrawKey::kModeRiverRange);
         renderer.AddDrawItem(this, matInst1, key1, key2, 0.0f, uvScale, 1, nullptr, 0);
     }
 
@@ -287,8 +307,17 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
     const Graphics::MaterialInstance* matInst2 = _waterMaterialB;    // +0x158
     for (int idx = 0; idx < countB; ++idx) {
         uint16_t key1 = static_cast<uint16_t>(idx | 0x4000);
-        uint16_t key2 = static_cast<uint16_t>(idx | 0x8000);
+        uint16_t key2 = static_cast<uint16_t>(idx | DrawKey::kModeLakeRange);
         renderer.AddDrawItem(this, matInst2, key1, key2, 0.0f, uvScale, 1, nullptr, 0);
+    }
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERWATER.md section 7): ext.better_water Fancy's
+    // shore strip, one item with the river material sorted after every water range (its sort key
+    // above the lakes' 0x4000 | index), mode 0x6000 with a range index retail never reaches; Draw
+    // below hands it to DrawStrip. Only where retail drew river ranges with that material itself.
+    if (countA > 0 && Ext::BetterWater::StripEnabled()) {
+        renderer.AddDrawItem(this, matInst1, Ext::BetterWater::kStripSortKey, Ext::BetterWater::kStripDrawKey,
+                             0.0f, uvScale, 1, nullptr, 0);
     }
 
     // +0x1F0 — the decals.
@@ -305,12 +334,12 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
         const ::Box box = { { xmin, ymin, 0.0f }, { xmax, ymax, 0.0f } };
 
         ++decalBoxes;
-        uint32_t r = FrustumCull_Test(&localPlanes, &box, 0x3F, cullVerify);
-        if (r == 0x40) continue;
+        uint32_t r = FrustumCull_Test(&localPlanes, &box, Bits(FrustumPlanes::All), cullVerify);
+        if (r == Bits(FrustumPlanes::Outside)) continue;
 
         // key1 = 1 normally; 3 if +0x5D is set.
         uint16_t key1 = b.alternateKey ? 3 : 1;
-        uint16_t key2 = static_cast<uint16_t>(idx | 0x2000);
+        uint16_t key2 = static_cast<uint16_t>(idx | DrawKey::kModeDecal);
         renderer.AddDrawItem(this, b.material,
                              key1, key2, 0.0f, uvScale, 1, nullptr, 0);
     }
@@ -330,10 +359,10 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
         const ::Box box = { { xmin, ymin, 0.0f }, { xmax, ymax, 0.0f } };
 
         ++roadBoxes;
-        uint32_t r = FrustumCull_Test(&localPlanes, &box, 0x3F, cullVerify);
-        if (r == 0x40) continue;
+        uint32_t r = FrustumCull_Test(&localPlanes, &box, Bits(FrustumPlanes::All), cullVerify);
+        if (r == Bits(FrustumPlanes::Outside)) continue;
 
-        uint16_t key2 = static_cast<uint16_t>(idx | 0x4000);
+        uint16_t key2 = static_cast<uint16_t>(idx | DrawKey::kModeRoad);
         renderer.AddDrawItem(this, b.material,
                              2, key2, 0.0f, uvScale, 1, nullptr, 0);
     }
@@ -352,7 +381,7 @@ void WorldGeometry::AddDrawItems(const Graphics::Scene& /*scene*/,
 // in 0xE000 to choose draw mode).
 void WorldGeometry::Draw(Video::Context& context, const Graphics::Camera& /*camera*/,
                          Graphics::ExternalPtrHandle /*material*/,
-                         float param5, int a, int /*b*/, int /*c*/) const {
+                         float param5, int a, int shaderIndex, int /*c*/) const {
     const uint32_t param6 = static_cast<uint32_t>(a);
 
     if (!s_itemDrawLogged.exchange(true)) {
@@ -377,8 +406,8 @@ void WorldGeometry::Draw(Video::Context& context, const Graphics::Camera& /*came
     context.SetColor(color);
 
     // 4. Branch on the high 3 bits (0xE000) of param6.
-    uint32_t key = param6 & 0xFFFF1FFFu;     // local index
-    uint32_t mode = param6 & 0xE000u;        // draw-mode selector
+    uint32_t key = param6 & DrawKey::kIndexMask;   // local index
+    uint32_t mode = param6 & DrawKey::kModeMask;   // draw-mode selector
 
     // Indexed draw of one batch's vertices and indices through the context's
     // dynamic buffers (the 0x2000 and 0x4000 branches).
@@ -401,13 +430,13 @@ void WorldGeometry::Draw(Video::Context& context, const Graphics::Camera& /*came
         context.EndIndexedVertices(0);
     };
 
-    if (mode == 0x2000) {
+    if (mode == DrawKey::kModeDecal) {
         GeometryBatch* base = _decals._data;
         if (!base) return;
         IndexedDrawFromBatch(base[static_cast<int>(key)]);
         return;
     }
-    if (mode == 0x4000) {
+    if (mode == DrawKey::kModeRoad) {
         GeometryBatch* base = _roadBatches._data;
         if (!base) return;
         IndexedDrawFromBatch(base[static_cast<int>(key)]);
@@ -418,7 +447,7 @@ void WorldGeometry::Draw(Video::Context& context, const Graphics::Camera& /*came
     // 0x10 when the bound buffer or its offset differs.
     auto BindIndexBuffer = [&](const Video::IndexBuffer* ib) {
         if (context._indexBuffer != ib || context._indexOffset != 0) {
-            context._dirty |= 0x10;
+            context._dirty |= RtVideo::kDirtyIndexBuffer;
             context._indexBuffer = ib;
             context._indexOffset = 0;
         }
@@ -426,26 +455,55 @@ void WorldGeometry::Draw(Video::Context& context, const Graphics::Camera& /*came
 
     // The contour vertex/index buffers, then DrawIndexed from one range record.
     auto DrawContourRange = [&](const GeometryDrawRange* ranges) {
-        context.SetVertexBuffer(&_waterVertexBuffer, 0, 0, 0x10);
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERWATER.md section 9): with ext.better_water on,
+        // a copy of the water mesh whose lakes fade out where a river leaves them (null: retail's buffer).
+        const Video::VertexBuffer* faded = Ext::BetterWater::WaterVertices(*this);
+        context.SetVertexBuffer(faded != nullptr ? faded : &_waterVertexBuffer, 0, 0, 0x10);
         BindIndexBuffer(&_waterIndexBuffer);
         const GeometryDrawRange& range = ranges[static_cast<int>(key)];
         // DrawIndexed(context, primType=0, [1], [2], [0], [3], 1)
         // Original order at LAB_1400aed0e: (param_2, 0, iVar7, iVar8, iVar9, iVar10, 1)
         //   iVar7 = arr[1], iVar8 = arr[2], iVar9 = arr[0], iVar10 = arr[3].
         context.DrawIndexed(0, range.values[1], range.values[2], range.values[0], range.values[3], 1);
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERWATER.md): ext.better_water draws the
+        // range once more with its shore pixel program over retail's water, then rebinds the water's.
+        if (Ext::BetterWater::Enabled()) {
+            const Ext::BetterWater::Kind kind =
+                mode == DrawKey::kModeLakeRange ? Ext::BetterWater::Kind::Lake : Ext::BetterWater::Kind::River;
+            Ext::BetterWater::DrawShore(context, kind, range.values[1], range.values[2], range.values[0],
+                                        range.values[3]);
+        }
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/WINTERICE.md): ext.winter_ice draws a water range
+        // (0x6000 rivers, 0x8000 lakes) once more with its ice pixel program while there is ice.
+        if (Ext::WinterIce::Drawing(*this)) {
+            Ext::WinterIce::DrawIce(context, range.values[1], range.values[2], range.values[0], range.values[3]);
+        }
     };
 
-    if (mode == 0x8000) {
+    if (mode == DrawKey::kModeLakeRange) {
         const GeometryDrawRange* ranges = _contourRangesB.data;   // +0x1D0
         if (!ranges) return;
         DrawContourRange(ranges);
         return;
     }
-    if (mode == 0x6000) {
+    if (mode == DrawKey::kModeRiverRange) {
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERWATER.md section 7): the shore strip's
+        // item (AddDrawItems above), not a range.
+        if (key == Ext::BetterWater::kStripIndex) {
+            Ext::BetterWater::DrawStrip(*this, context);
+            return;
+        }
         const GeometryDrawRange* ranges = _contourRangesA.data;   // +0x1C0
         if (!ranges) return;
         DrawContourRange(ranges);
         return;
+    }
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINLATE.md): with ext.terrain_late on, the main
+    // entry's terrain draws after the other opaque items; its chunk and run draws in the Normal shader
+    // (DrawItemList's shader index) take the terrain state with the less test. Not the 0xA000 overlay.
+    if (_extTerrainLate != nullptr && *_extTerrainLate && shaderIndex == 0 && mode != 0xA000u) {
+        Ext::TerrainLate::BindLateState(context, *this);
     }
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/TERRAINBATCH.md): a run item of

@@ -16,10 +16,10 @@
 //
 // Methods implemented:
 //   Slot4 (0x1400ECCD0) -- main crop harvest assignment logic
-//   Slot6 (0x1400ECC20) -- tree insert with paired slot removal
-//   Slot7 (0x1400ECB60) -- mark cell valid, remove paired entry
+//   Slot6 (0x1400ECC20) -- remove the primary and paired cells' claim nodes
+//   Slot7 (0x1400ECB60) -- remove both claim nodes, mark both cells valid
 //   Slot8 (0x1400ED270) -- CancelAll
-//   Slot9 (0x1400EC930) -- RemoveInvalid (hook disabled, bug class 2)
+//   Slot9 (0x1400EC930) -- RemoveInvalid
 //   Slot10 (0x1400ED2F0) -- GetWorkEntity
 //   Serialize (0x1400ED350) -- serialization
 //   ScalarDtor body (0x1400ED410) -- destructor
@@ -66,20 +66,20 @@
 //   0x1400052c0 FindComponent NaturalResource       ComponentEntity::FindComponent<NaturalResourceComponent>
 //   0x14012c3f0 status icon flag                    StatusIconComponent::SetFlag
 //   0x14012e5c0 CalcMaxWorkers                      WorkComponent::CalcMaxWorkers
-//   0x14009ccf0 Map_FindNearestPassable             WorkGrid_FindCell_9ccf0
-//   0x1400a00f0 Map_CanPathTo                       WorkBase_ValidateCell_a00f0
+//   0x14009ccf0 Map_FindNearestPassable             Map::FindCell
+//   0x1400a00f0 Map_CanPathTo                       Map::ValidateCell
 //               (a uint64 whose low byte is the bool; read through uint8_t)
-//   0x14009f3e0 GetTerrainPos                       Reimpl_MapGetTerrainPos
+//   0x14009f3e0 GetTerrainPos                       Map::GetTerrainPos
 //   0x1400c1530 harvest action chain ctor           WorkAct_HarvestAreaCtor_c1530
 //   0x140029a40 / 0x14001ca60 / 0x140029de0 cell BST insert / remove / serialize
 //                                                   WorkCellBST_Insert_9a40 / _Remove_ca60 / _Serialize_9de0
 //   0x1400f7100 ValidateTask                        Work::ValidateTask
-//   0x1400c5400 cancel work                         WorkBase_TaskListCleanup_c5400
+//   0x1400c5400 cancel work                         ActionStack::Clear
 //   0x140002e10 FindComponent WorkPlaceComponent    ComponentEntity::FindComponent<WorkPlaceComponent>
-//   0x14000e320 BST recursive free                  WorkBase_TreeNodeFree_e320
+//   0x14000e320 BST recursive free                  the `_cells` member's ~Set
 //   MemAlloc                                        System::MemoryAllocator::MemAlloc
 //   DAT_140172114 = 0.5f                            kRdata_140172114
-// 0x14000a590 (Array<bool>::SetSize) is `_field58.SetSize`.
+// 0x14000a590 (Array<bool>::SetSize) is `_slotsAvailable.SetSize`.
 
 
 // ============================================================
@@ -115,8 +115,8 @@ static HarvestArea::ClaimNode* BST_Find(HarvestArea::ClaimNode* root, int key) {
 //
 // Harvest-assignment census counters. State 11 posts this work and its Execute runs
 // every frame; "runs but produces nothing" has EIGHT possible causes here and they need
-// different fixes, so each is counted separately. Two of them (atCapacity, workerCap)
-// return before the cell loop is even reached.
+// different fixes. Two of them (atCapacity, workerCap) return before the cell loop is
+// even reached; the no-pass and no-path counters are never incremented.
 static long long g_ha_calls = 0, g_ha_auto = 0, g_ha_cap = 0, g_ha_wcap = 0,
                  g_ha_nomark = 0, g_ha_inbst = 0, g_ha_noent = 0;
 [[maybe_unused]] static long long g_ha_nopass = 0;
@@ -140,9 +140,9 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     }
 
     // Step 2: Find components (0x140003050 WorkComponent, 0x140005380 CropFieldComponent)
-    WorkComponent* matDesc = field_10->FindComponent<WorkComponent>();
+    WorkComponent* matDesc = _entity->FindComponent<WorkComponent>();
 
-    CropFieldComponent* cropField = field_10->FindComponent<CropFieldComponent>();
+    CropFieldComponent* cropField = _entity->FindComponent<CropFieldComponent>();
 
     // The crop field's description
     Description* descObj = cropField->_description;
@@ -157,7 +157,7 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     bool atCapacity = resEntry.maxCount <= resEntry.currentCount;
 
     // The status icon's flag 2 from the capacity (0x140002f90, 0x14012c3f0)
-    StatusIconComponent* statusIcon = field_10->FindComponent<StatusIconComponent>();
+    StatusIconComponent* statusIcon = _entity->FindComponent<StatusIconComponent>();
     statusIcon->SetFlag(2, atCapacity ? 1 : 0);
 
     if (atCapacity) {
@@ -165,8 +165,7 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
         return 1;
     }
 
-    // Check tree count vs max workers (the tree's port of 0x14012e5c0 called here takes
-    // the component as an integer: LEFT)
+    // Check tree count vs max workers (0x14012e5c0, WorkComponent::CalcMaxWorkers)
     int treeCount = _cells._count;
     if (matDesc->workState == 0) {
         int maxWorkers = matDesc->CalcMaxWorkers();
@@ -179,7 +178,7 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
 
     // Step 3: Setup iteration
     Map* map = gameWorld->m_game;
-    // The map helpers (0x14009ccf0, 0x1400a00f0) take the map as int*: LEFT.
+    // The map helpers (0x14009ccf0, 0x1400a00f0) are Map::FindCell / Map::ValidateCell.
     Map* mapGrid = map;
 
     // Get citizen position
@@ -194,13 +193,13 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
     if (citizenCellY >= mapSz) citizenCellY = mapSz - 1;
     uint32_t citizenGridCell = mapSz * citizenCellY + citizenCellX;
 
-    int fieldCellCount = _field58._size;
+    int fieldCellCount = _slotsAvailable._size;
 
     if (fieldCellCount > 0) {
         int cellIdx2 = 1; // paired cell index starts at 1
         for (int i = 0; i < fieldCellCount; i++) {
             // Check if this cell's validity flag is set
-            bool* validityArray = _field58._data;
+            bool* validityArray = _slotsAvailable._data;
             if (validityArray[i] == 0) {
                 ++g_ha_nomark;
                 goto next_cell;
@@ -248,10 +247,11 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
 
                     // Check pathfinding from cell to citizen
                     int srcCellIdx = cropField->slots._data[i].cell;
-                    int nearestCell = mapGrid->FindCell(srcCellIdx, citizenGridCell, 0xe0f);
+                    int nearestCell =
+                        mapGrid->FindCell(srcCellIdx, citizenGridCell, PathBits::Walk & ~PathBits::Obstacle);
 
                     if (nearestCell >= 0) {
-                        uint64_t canPath = (uint64_t)static_cast<uint8_t>(mapGrid->ValidateCell(0xe1f, citizenGridCell, nearestCell));   // the bool door read AL
+                        uint64_t canPath = (uint64_t)static_cast<uint8_t>(mapGrid->ValidateCell(PathBits::Walk, citizenGridCell, nearestCell));   // the low byte (AL) is the bool
                         if ((char)canPath != 0) {
                             // Check NaturalResourceComponent on entity
                             // natRes must be contiguous: the action ctor 0x1400c1530
@@ -304,7 +304,7 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
 
                                 WorkAct_HarvestAreaCtor_c1530(
                                     actionBuf,                    // citizenIBP
-                                    field_20,                     // priority
+                                    _workId,                     // priority
                                     harvestMode,                  // 1=single, 2=paired
                                     natRes,                       // target NatRes array (harvestMode entries)
                                     pathPos,                      // position
@@ -312,18 +312,18 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
                                     0);                           // param7
 
                                 // Assign work and register with AI
-                                int priority = field_20;
+                                int priority = _workId;
                                 CitizenComponent* citizenEnt = *citizenIBP;
 
                                 Profession* workEnt = nullptr;
                                 GetTarget(&workEnt);
 
-                                citizenEnt->statusFlags |= 4;
-                                citizenEnt->field_0x30 = priority;
-                                citizenEnt->field_0xB0 = 0;
+                                citizenEnt->statusFlags |= Bits(CitizenStatus::TaskDone);
+                                citizenEnt->lastWorkId = priority;
+                                citizenEnt->lastErrand = CitizenErrand::None;
 
                                 if (workEnt == citizenEnt->profession && priority >= 0) {
-                                    citizenEnt->happinessFlags |= 0x20000;
+                                    citizenEnt->happinessFlags |= CitizenComponent::kHappinessWorkedOwnProfession;
                                 }
 
                                 // Insert {cell, citizen} into the claim tree (the helper
@@ -370,7 +370,7 @@ int HarvestArea::Execute(CitizenComponent** citizenIBP, System::Time* /*context*
 
 
 // Shared by slots 6 and 7: find `key` in the claim tree at +0x48 and remove it if
-// present (the helper takes the container as uintptr_t*: LEFT).
+// present.
 static void HarvestArea_RemoveCellNode(HarvestArea* self, int key) {
     HarvestArea::ClaimNode* node = self->_cells._root;
     while (node != nullptr) {
@@ -404,7 +404,7 @@ int HarvestArea::OnComplete(CitizenComponent** /*param2*/, ComponentEntity** /*p
     int pairedIdx  = (int)((param4 >> 16) & 0xFFFF);
 
     HarvestArea_RemoveCellNode(this, primaryIdx);
-    if (pairedIdx < _field58._size) {
+    if (pairedIdx < _slotsAvailable._size) {
         HarvestArea_RemoveCellNode(this, pairedIdx);
     }
     return 0;
@@ -440,10 +440,10 @@ int HarvestArea::OnCancel(CitizenComponent** /*param2*/, ComponentEntity** /*par
     HarvestArea_RemoveCellNode(this, primaryIdx);
 
     // Cancelled: the cell goes back in the pool.
-    bool* validityArray = _field58._data;
+    bool* validityArray = _slotsAvailable._data;
     validityArray[primaryIdx] = 1;
 
-    if (pairedIdx < _field58._size) {
+    if (pairedIdx < _slotsAvailable._size) {
         validityArray[pairedIdx] = 1;
         HarvestArea_RemoveCellNode(this, pairedIdx);
     }
@@ -483,8 +483,6 @@ int HarvestArea::Cleanup() {
 // ============================================================
 // HarvestArea::Slot9 -- RemoveInvalid
 // ============================================================
-// Hook DISABLED (bug class 2: MOV RAX,RSP in prologue).
-// Implemented for standalone exe.
 //
 // Iterates the claim tree in-order, validates each entry via FUN_1400f7100,
 // collects invalid ones, then removes them from the tree.
@@ -553,7 +551,7 @@ int HarvestArea::Validate() {
             }
 
             // Mark validity flag
-            bool* validityArray = _field58._data;
+            bool* validityArray = _slotsAvailable._data;
             validityArray[node->element.slot] = 1;
         }
 
@@ -585,8 +583,7 @@ int HarvestArea::Validate() {
     }
 
 cleanup:
-    // Remove collected invalid nodes from the tree (the helper takes the container as
-    // uintptr_t*: LEFT)
+    // Remove collected invalid nodes from the tree
     if ((int)collectCount > 0) {
         for (uint32_t k = 0; k < collectCount; k++) {
             ClaimNode* bstNode = *root;
@@ -613,7 +610,7 @@ cleanup:
 // its profession (+0x48) into the return slot.
 // ============================================================
 Profession** HarvestArea::GetTarget(Profession** outPtr) {
-    WorkPlaceComponent* workPlace = field_10->FindComponent<WorkPlaceComponent>();
+    WorkPlaceComponent* workPlace = _entity->FindComponent<WorkPlaceComponent>();
     *outPtr = workPlace->profession;
     return outPtr;
 }
@@ -640,14 +637,14 @@ void HarvestArea::Persist(IO::Stream& stream) {
     WorkCellBST_Serialize_9de0(&_cells, &serializer2);
 
     // Serialize field cell count at +0x60
-    int cellCount = _field58._size;
+    int cellCount = _slotsAvailable._size;
     int cellCountBuf[2] = { cellCount, 0 };
     serializer2.Serialize(cellCountBuf[0], nullptr);
 
     // If reading (serializer mode == 0), resize validity array.
     // 0x14000a590 == Collection::Array<bool>::SetSize.
     if (static_cast<int>(serializer2.GetDirection()) == 0) {   // IO::Serializer::GetDirection, retail 0x180006210
-        _field58.SetSize(cellCountBuf[0]);
+        _slotsAvailable.SetSize(cellCountBuf[0]);
     }
 
     // Serialize validity array through the BOOL-ARRAY door.
@@ -659,21 +656,21 @@ void HarvestArea::Persist(IO::Stream& stream) {
     //     1400ed3e4  MOV EDX,dword ptr [RSP + 0x60] ; the count
     //     1400ed3e8  LEA RCX,[RSP + 0x28]           ; the Serializer
     //     1400ed3ed  CALL qword ptr [0x140151458]
-    // 0x140151458 is `?Serialize@Serializer@IO@@QEAAXHPEA_NPEBD@Z`
-    // (address_registry.cpp:1163), the four-parameter (int n, bool*, const char*)
-    // array door at rw_vtbl::kArrayBool. It is NOT 0x140152ac8, which is what the
+    // 0x140151458 is `?Serialize@Serializer@IO@@QEAAXHPEA_NPEBD@Z`,
+    // the four-parameter (int n, bool*, const char*)
+    // array overload at rw_vtbl::kArrayBool. It is NOT 0x140152ac8, which is what the
     // old `s_fn_Serializer_SerializeBoolArray` alias (removed with its door in the
     // B.3.4a closing sweep) pointed at — that is the THREE-parameter
     // `Serialize(int&)` scalar door, so the old call put the COUNT in the register
     // the scalar body dereferences as `int*`.
-    serializer2.Serialize(cellCountBuf[0], _field58._data, nullptr);   // slot 0x140151458 = bool-array door
+    serializer2.Serialize(cellCountBuf[0], _slotsAvailable._data, nullptr);   // slot 0x140151458 = bool-array door
 }
 
 
 // The HarvestArea / AutoPickupWork / Work stamps and the `~Internal` call are the
 // compiler's chain.
 HarvestArea::~HarvestArea() {
-    // The +0x58 flags are the `_field58` member's ~Array (MemFree, then +0x58 = +0x60 = 0),
+    // The +0x58 flags are the `_slotsAvailable` member's ~Array (MemFree, then +0x58 = +0x60 = 0),
     // then the +0x48 set's Clear is the `_cells` member's ~Set: reverse declaration order
     // after this empty body (0x1400ed410).
 }

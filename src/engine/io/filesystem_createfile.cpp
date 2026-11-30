@@ -32,8 +32,7 @@
 // Wave 18 lane VRES said about the rows that produced this lane.
 //
 // Two of the three are `AEAA` — PRIVATE, not unexported. This DLL exports its
-// private members and `?PlatformCreateFile@` is ordinal 3357
-// (`reference_aeaa_is_private_not_unexported.md`).
+// private members and `?PlatformCreateFile@` is ordinal 3357.
 //
 // ---------------------------------------------------------------------------
 // THE FACT THAT DECIDES ALL OF THIS: A WRITE GOES TO %TEMP% FIRST
@@ -74,7 +73,7 @@
 // THREADS E.5; its Win32 calls are Platform:: primitives now (platform_file.h:
 // DirCreate, FileCreateTemp, FileClose, FileDelete, FileMove). The Win32 entry
 // points retail calls were read out of Runtime-x64.dll's OWN import table with
-// `pefile` — `tools/dispatch_slot_map.py` is for the EXE's imports:
+// `pefile`:
 //
 //     0x18014b0c8 CreateDirectoryW   0x18014b340 GetTempPathW
 //     0x18014b338 GetTempFileNameW   0x18014b320 CreateFileW
@@ -97,8 +96,8 @@
 #include "collection/avl_trees.h"      // rtavl::SubtreeFree
 #include "io/packfile_fold_index.h"   // block PATHINDEX: the hash index beside _packfileIndex
 
-#include <new>        // placement new into the retail hidden return slot
-#include <utility>    // std::move -- the pointer steal out of a POD out-param
+#include <new>
+#include <utility>
 
 // ENDGAME B.3.1 step 2: the two lane-String entry points this file
 // forward-declared here — `RtSystem_Filename_AdjustDelimiters` (0x1800c6970)
@@ -121,47 +120,16 @@ namespace {
 // AVL subtree free at 0x180008340 is rtavl::SubtreeFree (avl_trees.cpp). Both
 // are called by name (B3R RT-IO).
 //
-// ENDGAME B.3.2 step 2 (2026-09-13) — NOT CONVERTED to `Collection::Set<T>`,
-// deliberately. `FileSystem::packfileIndexRoot`/`packfileIndexCount` (+0x40/
-// +0x48) ARE a `Collection::Set<T>` header in every way that matters here, and
-// 0x180008340 IS `Set<T>::DestroySubtree` (avl_trees.cpp names it: "the
-// recursive subtree free"). What blocks the conversion:
-//   1. the element (`PackfileIndexNode`'s {key, packIndex, fileIndex}) is
-//      released ASYMMETRICALLY — only the `key` slot (a raw `const char*`, not
-//      a `System::String`) is `Release()`d, the packed {packIndex,fileIndex}
-//      qword is not. `Set<T>::DestroySubtree` calls `n->element.~T()`, a real
-//      C++ destructor over the WHOLE element; expressing "release only one
-//      raw-pointer field" would need a hand-written element type with a
-//      matching destructor, which is new class design, not a call-site swap.
-//   2. `packfileIndexRoot`/`Count` are two loose fields, not a typed member —
-//      other files reach the same tree by raw node pointer (`node[3]`/
-//      `node[4]` walks in filesystem.cpp, filesystem_find.cpp,
-//      filesystem_openfile.cpp, filesystem_packages.cpp), none of which
-//      are in this batch, so retyping the header field is out of scope.
-// The member that would be needed: `Collection::Set<PackfileIndexElem>` where
-// `PackfileIndexElem`'s destructor implements the key-only String release
-// (`StringReleaseInline`), once that type exists and the other four files'
-// raw walks are converted alongside it.
+// `_packfileIndex` (+0x40/+0x48) is the raw {root, count} header
+// `RtIO::PackfileIndexTree` (FileSystem.h), not a `Collection::Set<T>`; its nodes
+// are `Collection::Set<PackfileIndexPair>::Node` and ~FileSystem frees them with
+// rtavl::SubtreeFree (0x180008340).
 
 }  // namespace
 
-// ============================================================================
-// ATTENDANCE COUNTERS - see the note in file_stream.cpp. `calls=` is the half
-// the static door screen cannot answer, and a registered-but-never-entered body
-// looks identical to a working one without it.
-//
-// `createOk` / `createFail` and `closeRenamed` are EFFECTIVENESS counters, not
-// call counts: they say which BRANCH ran. `calls=N worked=0` is the shape that
-// means the body ran every time and always took the arm nothing covers
-// (`reference_calls_zero_can_mean_always_took_the_uncovered_branch.md`).
-// ============================================================================
-struct FsCreateCounters {
-    uint64_t createPath, createPathDirs;
-    uint64_t closeFile, platClose, closeRenamed;
-    uint64_t createFileW, platCreate, createOk, createFail;
-    uint64_t fsDtor;
-};
-FsCreateCounters g_fcc{};
+// The port-only attendance counters `g_fcc` that stood here are deleted (review
+// F-140, the same race as file_stream.cpp's): nothing read them, and CreateFileW /
+// CloseFile run on the Persistence worker and the Loader as well as the main thread.
 
 // ============================================================================
 // IO::FileSystem::CreatePath(Filename const&) const       retail 0x1800ae430
@@ -187,14 +155,8 @@ FsCreateCounters g_fcc{};
 //     touches no field — which is why `?Create@FileStream@` can and does call
 //     it on the singleton rather than on anything of its own.
 // ============================================================================
-// ENDGAME B.3.4 PACKAGE+FS commit 5a: the body is now
-// `IO::FileSystem::CreatePath`, at the bottom of this file. The door keeps its
-// name, its signature (file_stream.cpp forward-declares and calls it) and both
-// registration lines, and delegates. No qualified `IO::` call is needed:
-// `IO::FileSystem` has no vtable at all (src/engine/io/FileSystem.h), so
-// B34_BRIEFS section A.1's re-entry hazard cannot arise.
-// B.4 R-IO: the `RtIo_FileSystem_CreatePath` door is gone; its caller calls
-// the member.
+// The body is the member `IO::FileSystem::CreatePath`, in the `namespace IO`
+// block below.
 
 // ============================================================================
 // IO::FileSystem::PlatformCreateFile(FileInfo&, Filename const&)
@@ -223,33 +185,11 @@ FsCreateCounters g_fcc{};
 // (-1 nothing, -2 loose, otherwise a packed (packIndex<<24)|fileIndex).
 //
 // GetTempFileNameW's prefix comes from the .rdata literal at 0x1801557e8, which
-// READS AS `L"SRS"` (53 00 52 00 53 00 00 00 — Shining Rock Software). It is
-// still fetched live through the address door rather than spelled here: it is an
-// unexported literal, and a transcription of it is a guess no static check
-// could catch. The bytes are quoted so a reader can see the door was verified.
+// READS AS `L"SRS"` (53 00 52 00 53 00 00 00 — Shining Rock Software); the body
+// spells it as `kTempPrefix`.
 // ============================================================================
 // The body is the member `IO::FileSystem::PlatformCreateFile`, at the bottom of
 // this file (`AEAA`, private, in retail).
-
-// ENDGAME B.3.4 PACKAGE+FS commit 5a: the remaining doors of this file,
-// gathered here so every one of them is a single delegating line and the
-// retail bodies are all in the one `namespace IO` block below. Each keeps its
-// name, its signature — `CreateFileW` keeps the (self, hidden-return-slot,
-// path) form and `CloseFile` is called cross-file by file_stream.cpp,
-// text_file_stream.cpp, persistence_saveinfo_job.cpp and
-// persistence_worker.cpp — and its registration lines, unchanged.
-// B.4 R-IO: the `RtIo_FileSystem_CreateFileW` / `RtIo_FileSystem_CloseFile`
-// doors are gone; every caller calls the member on `IO::FileSystem::_singleton`.
-
-// Read by file_stream_cutover_probe.cpp, which prints attendance beside the
-// door verdicts so a reader cannot see one without the other.
-void RtIoFileSystemCreateFileCounters(unsigned long long* out) {
-    out[0]=g_fcc.createPath;   out[1]=g_fcc.createPathDirs;
-    out[2]=g_fcc.createFileW;  out[3]=g_fcc.platCreate;
-    out[4]=g_fcc.createOk;     out[5]=g_fcc.createFail;
-    out[6]=g_fcc.closeFile;    out[7]=g_fcc.platClose;
-    out[8]=g_fcc.closeRenamed; out[9]=g_fcc.fsDtor;
-}
 
 }  // namespace RtIO
 
@@ -258,9 +198,7 @@ void RtIoFileSystemCreateFileCounters(unsigned long long* out) {
 // ============================================================================
 // Defined outside `namespace RtIO` because a member of `IO::X` must appear in a
 // namespace ENCLOSING the class (B34_BRIEFS section A.2); these bodies reach
-// this translation unit's `RtIO`-scoped names — the anonymous-namespace
-// helpers `WideStr`/`WideFromString`/`WideRelease`, the
-// attendance counters `g_fcc`, and the `using`-ed System names — as `RtIO::X`.
+// this translation unit's `RtIO`-scoped names as `RtIO::X`.
 // Every POD is spelled `RtIO::` or `RtSystem::` and every real class `System::`
 // (B34_RULES section 7.2).
 //
@@ -268,13 +206,11 @@ void RtIoFileSystemCreateFileCounters(unsigned long long* out) {
 // of the two cross-body calls (`CloseFile` to `PlatformCloseFile`, `CreateFileW`
 // to `PlatformCreateFile`, both now member calls rather than door calls —
 // neither ever went through a resolve door). Same Win32 calls, same order, same
-// discarded results, same early-out positions, same counter bumps, same
-// destructor order.
+// discarded results, same early-out positions, same destructor order.
 namespace IO {
 
 bool FileSystem::CreatePath(const System::Filename& pathRef) const {
     const System::Filename* const path = &pathRef;
-    ++RtIO::g_fcc.createPath;
     // detail 4 — retail reads no field of `this`
 
     // Retail passes the Filename straight into String's members, which is what
@@ -282,7 +218,6 @@ bool FileSystem::CreatePath(const System::Filename& pathRef) const {
     const System::String& src = path->AsString();
     const int32_t len = src.GetLength();                    // 1800ae459
 
-    int32_t created = 0;
     for (int32_t i = 0; i < len; ++i) {                     // 1800ae467/62e
         const char c = src._data[i];                        // 1800ae473
         if (c != '\\' && c != '/') continue;                // 1800ae477/47d
@@ -295,7 +230,6 @@ bool FileSystem::CreatePath(const System::Filename& pathRef) const {
 
         const System::WideString w(dir);                    // 1800ae53f: 0x1800cab50
         Platform::DirCreate(w._data);                       // 1800ae54a CreateDirectoryW — result DISCARDED
-        ++created; ++RtIO::g_fcc.createPathDirs;
         // ~w (1800ae551..5bd), then ~dir (0x1800ae5bd): reverse declaration order.
     }
 
@@ -305,7 +239,6 @@ bool FileSystem::CreatePath(const System::Filename& pathRef) const {
 bool FileSystem::PlatformCreateFile(RtIO::FileInfo& infoRef,
                                     const System::Filename& path) {
     RtIO::FileInfo* const info = &infoRef;
-    ++RtIO::g_fcc.platCreate;
 
     // The three-character prefix retail passes to GetTempFileNameW: the .rdata
     // bytes at 0x1801557e8 are `53 00 52 00 53 00 00 00` = L"SRS" (Shining Rock
@@ -323,11 +256,10 @@ bool FileSystem::PlatformCreateFile(RtIO::FileInfo& infoRef,
     // `LEA RAX,[h-1] ; CMP RAX,-3 ; JA fail`: the unsigned `h - 1 > 2^64 - 3`
     // holds for exactly h == 0 and h == -1, i.e. NULL and INVALID_HANDLE_VALUE.
     if (h == nullptr || h == Platform::kInvalidFileHandle) { // 1800adee9..f0
-        ++RtIO::g_fcc.createFail;
         return false;                                        // 1800adffa
     }
 
-    info->handle = -2;                                       // 1800adef6 — LOOSE
+    info->handle = RtIO::FileInfo::kHandleLoose;             // 1800adef6 — LOOSE
 
     // temp path -> _name0, via WideString::Set / AsUTF8 / AdjustDelimiters.
     // B.4 Z MIRROR2 (`behaviour:`, known_port_issues row 582, disassembly
@@ -348,7 +280,6 @@ bool FileSystem::PlatformCreateFile(RtIO::FileInfo& infoRef,
     // the CALLER's path -> _name1
     info->_name1 = path;                                     // 1800adfea/f1
 
-    ++RtIO::g_fcc.createOk;
     return true;                                             // 1800adff6
 }
 
@@ -370,8 +301,6 @@ bool FileSystem::PlatformCreateFile(RtIO::FileInfo& infoRef,
 // by the bool.
 // ============================================================================
 RtIO::FileInfo FileSystem::CreateFileW(const System::Filename& path) {
-    ++RtIO::g_fcc.createFileW;
-
     // FileInfo's default ctor in the hidden return slot (1800acc6c..91: the
     // four fields, the two Filename() null stores 0x180006220, then winHandle;
     // +0x04 untouched, exactly as in ??0FileStream's prologue).
@@ -408,8 +337,6 @@ RtIO::FileInfo FileSystem::CreateFileW(const System::Filename& path) {
 // ============================================================================
 void FileSystem::PlatformCloseFile(RtIO::FileInfo& infoRef) {
     RtIO::FileInfo* const info = &infoRef;
-    ++RtIO::g_fcc.platClose;
-
     if (info->winHandle == Platform::kInvalidFileHandle) return;               // 1800ae03d/41
 
     PackedMapRelease(info->winHandle);   // MAPREAD (NOT RETAIL): unmap first (FileSystem.h)
@@ -418,8 +345,6 @@ void FileSystem::PlatformCloseFile(RtIO::FileInfo& infoRef) {
 
     if (!info->_name0._data) return;                         // 1800ae059/5f
     if (RtSystem::StringLength(info->_name0._data) == 0) return;  // 1800ae065/69
-
-    ++RtIO::g_fcc.closeRenamed;
 
     // 3. delete the destination
     {
@@ -458,14 +383,11 @@ void FileSystem::PlatformCloseFile(RtIO::FileInfo& infoRef) {
 // hand-written clear does not have.
 //
 // The temporary leaves +0x04 unwritten, so the assignment copies a dword of
-// retail's own stack garbage into the caller's FileInfo. That is faithful and
-// it is why filesystem_openfile.cpp's oracle already excludes +0x04
-// (`reference_oracle_must_not_compare_unwritten_bytes.md`).
+// retail's own stack garbage into the caller's FileInfo. That is faithful, as
+// in filesystem_openfile.cpp section 4.
 // ============================================================================
 void FileSystem::CloseFile(RtIO::FileInfo& infoRef) {
     RtIO::FileInfo* const info = &infoRef;
-    ++RtIO::g_fcc.closeFile;
-
     PlatformCloseFile(*info);                        // 1800accde
 
     // FileInfo's default ctor on the temporary (1800acce3..acd0b: the four
@@ -473,21 +395,12 @@ void FileSystem::CloseFile(RtIO::FileInfo& infoRef) {
     // NOT written), FileInfo::operator= (1800acd1a), then ~FileInfo on the
     // temporary (1800acd20 +0x28 first, 1800acd50 +0x20).
     *info = RtIO::FileInfo();
-
-    // ---- NOT PART OF THE PORT ------------------------------------------
-    // A one-shot trigger for file_stream_slots_probe.cpp, which needs a LIVE
-    // FileSystem singleton (it builds its paths through GetSaveDirectory) and
-    // therefore cannot run from RuntimePortInit or from an atexit handler.
-    //
-    // This body is the latest-and-most-attended anchor this lane owns: 2854
-    // calls on the gameplay route, all of them after the package mount. Call
-    // 2000 is arbitrary but comfortably inside that. It is gated on the probe's
 }
 
 // ============================================================================
 // IO::FileSystem::~FileSystem                             retail 0x1800ac6d0
 // ============================================================================
-// Six steps, in retail's order:
+// Five steps, in retail's order:
 //   1. SubtreeFree(&packfileIndexRoot, packfileIndexRoot)    1800ac6ff
 //   2. packfileIndexRoot = null; packfileIndexCount = 0      1800ac706/09
 //   3. ~Array<Filename>(&userPackFilenames)  (+0x30)         1800ac710
@@ -505,16 +418,14 @@ void FileSystem::CloseFile(RtIO::FileInfo& infoRef) {
 // release the PackageFile* elements. That is retail: `ClosePackages` owns those
 // and has already run. A port that "helpfully" destroyed the elements here
 // would double-free every mounted package
-// (`reference_a_written_recipe_can_be_wrong.md` is exactly this shape — two
-// destructors that look interchangeable and are not).
+// (two destructors that look interchangeable and are not, so each is ported
+// from its own disassembly).
 // ============================================================================
 // STEP 5 IS THE COMPILER'S. The three directories are `System::Filename`
 // members (B4 X-R3): they are destroyed after this body, in reverse
 // declaration order (+0x10, +0x08, +0x00), which is retail's 0x1800ac720 ..
 // 0x1800ac79c, each under its own unwind state as member destructors are.
 FileSystem::~FileSystem() {
-    ++RtIO::g_fcc.fsDtor;
-
     // Step 1. The tree object is (root, count) at +0x40/+0x48; retail passes
     // its ADDRESS as `this` and the root as the node.
     ::IO::PackIndexClear(&_packfileIndex);   // NOT RETAIL (block PATHINDEX): the nodes go next
@@ -523,7 +434,7 @@ FileSystem::~FileSystem() {
     _packfileIndex.root  = nullptr;                    // 1800ac706
     _packfileIndex.count = 0;                          // 1800ac709
 
-    // Step 3 — Array<Filename>, ported by modification.cpp and registered.
+    // Step 3 — Array<Filename>, ported by modification.cpp.
     RtIO::RtColl_ArrayFilenameDtor_1800098d0(&_userPackFilenames);   // 1800ac710
 
     // Step 4 — ~Array<PackageFile*> (0x1800097f0, called at 1800ac71a): the

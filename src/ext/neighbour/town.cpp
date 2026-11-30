@@ -60,8 +60,8 @@ template <class Fn>
 void ForEachStorage(Fn fn) {
     CitizenBehavior* tm = TownMgr();
     if (tm == nullptr) return;
-    for (int i = 0; i < tm->field_0x00._size; ++i) {
-        ComponentEntity* e = tm->field_0x00._data[i].Get();
+    for (int i = 0; i < tm->storageLocations._size; ++i) {
+        ComponentEntity* e = tm->storageLocations._data[i].Get();
         if (e == nullptr) continue;
         StorageComponent* st = e->FindComponent<StorageComponent>();
         if (st != nullptr) fn(*st);
@@ -201,8 +201,8 @@ std::vector<Citizen> ListPeople() {
     std::vector<bool> housed;
     std::set<const CitizenComponent*> seen;
     // House by house (townMgr +0x20, the residences), each household in its slot order.
-    for (int h = 0; h < tm->field_0x20._size; ++h) {
-        ComponentEntity* house = tm->field_0x20._data[h].Get();
+    for (int h = 0; h < tm->residences._size; ++h) {
+        ComponentEntity* house = tm->residences._data[h].Get();
         ResidenceComponent* rc = house != nullptr ? house->FindComponent<ResidenceComponent>() : nullptr;
         if (rc == nullptr) continue;
         for (int f = 0; f < rc->residentSlots._size; ++f) {
@@ -308,7 +308,7 @@ constexpr float kArrivalAgeShare = 0.9f;
 static float ArrivalAge(const CitizenDescription* desc, float age) {
     if (!(age >= 0.0f)) age = 0.0f;   // also NaN
     if (desc == nullptr) return age;
-    const float shortest = desc->_f38 - std::fabs(desc->_f3c);
+    const float shortest = desc->maxAge - std::fabs(desc->maxAgeTolerance);
     const float cap = shortest * kArrivalAgeShare;
     if (cap > 0.0f && age > cap) {
         fprintf(stderr, "[Neighbour] an arriving townsperson aged %.2f is past this game's shortest lifespan "
@@ -337,7 +337,7 @@ int ReceiveFamily(const std::vector<Member>& members, const std::vector<std::str
     }
     if (model == nullptr) return 0;
     ComponentDescription* tmpl = model->_entity->_description;
-    Profession* prof = g->m_professionList != nullptr ? g->m_professionList->field_0x30 : nullptr;
+    Profession* prof = g->m_professionList != nullptr ? g->m_professionList->laborerProfession : nullptr;
 
     CitizenComponent* firstAdult = nullptr;
     CitizenComponent* secondAdult = nullptr;

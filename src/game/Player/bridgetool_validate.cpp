@@ -7,8 +7,8 @@
 // bridge drag, and CalcPath's own validity gate could never open. Both are pure
 // map-grid math with no engine calls, so they port directly.
 //
-//   BridgeTool_SnapEndCell   0x1400fb710 (sub_b710)
-//   BridgeTool_ValidatePath  0x1400fb2d0 (sub_b2d0)
+//   BridgeTool::SnapEndCell   0x1400fb710 (sub_b710)
+//   BridgeTool::ValidatePath  0x1400fb2d0 (sub_b2d0)
 //
 // Map-grid layout (mapGrid = gameWorld+0xf8) — identical to the layout the road port
 // documents in roadtool_calcpath.cpp:
@@ -21,7 +21,7 @@
 // scaling). The pending-cell BST nodes use left=+0x10 / right=+0x18, which is a DIFFERENT
 // node layout from the tool-mode tree's +0x20/+0x28 — two BST shapes exist in this binary.
 //
-// CreateBridgeDescription masks (self->bridgeDesc, see engine/types/BridgeTool.h):
+// CreateBridgeDescription masks (self->bridgeDesc, see Player/BridgeTool.h):
 //   +0x20 maskBody     — terrain the bridge body may span (the water)
 //   +0x24 maskApproach — terrain the bridge ends must land on (the banks)
 //   +0x2c maskRequired — at least one body cell must carry one of these bits
@@ -47,13 +47,13 @@ inline Map* MapGrid() {
 
 // 1 << (terrainType & 0x1f) — the bit each mask is tested against.
 inline uint32_t TerrainBit(const MapCell* cell) {
-    return 1u << (cell->terrainType & 0x1f);
+    return Bits(PathBitOf(cell->terrainType));
 }
 
 // The pending/queued-cell BST at Map +0xE8 (AvlNode28: key +0x00, left +0x10,
 // right +0x18). Returns true if cellIdx is present, which makes the cell unavailable.
 bool PendingContains(const Map* mapGrid, int cellIdx) {
-    const AvlNode28* node = mapGrid->field_0xE8.root;
+    const AvlNode28* node = mapGrid->pendingRoadCells.root;
     while (node != nullptr) {
         if (cellIdx < node->key) {
             node = node->left;
@@ -64,6 +64,13 @@ bool PendingContains(const Map* mapGrid, int cellIdx) {
     }
     return false;
 }
+
+// ValidatePath's phase-1 span scan (0x1400fb2d0): bank -> water -> bank.
+enum class SpanScan : int {
+    NearBank = 0,   // approach terrain before the body
+    Body     = 1,   // the body (water) cells
+    FarBank  = 2,   // approach terrain after the body
+};
 
 }  // namespace
 
@@ -116,11 +123,11 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
     const MapCell* terrainBase = mapGrid->cells.GetData();
 
     const CreateBridgeDescription* desc = bridgeDesc;
-    const uint32_t maskBody     = desc->_u20;
-    const uint32_t maskApproach = desc->_u24;
-    const uint32_t maskRequired = desc->_u2c;
-    const uint32_t maskNeighbor = desc->_u30;
-    const int      radius       = desc->_i34;
+    const uint32_t maskBody     = desc->_placeBits;
+    const uint32_t maskApproach = desc->_invalidBits;
+    const uint32_t maskRequired = desc->_requiredBits;
+    const uint32_t maskNeighbor = desc->_edgeBits;
+    const int      radius       = desc->_edgeWidth;
 
     // Normalise the span to [minRow..maxRow] x [minCol..maxCol].
     int startRow = startCell / width, startCol = startCell % width;
@@ -131,7 +138,7 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
     if (endRow < startRow) { minRow = endRow; maxRow = startRow; }
 
     // ---- Phase 1: bank -> water -> bank state machine over the span ----
-    int  state          = 0;   // 0 = near bank, 1 = body, 2 = far bank
+    SpanScan state      = SpanScan::NearBank;
     int  approachNear   = 0;
     int  bodyCount      = 0;
     int  approachFar    = 0;
@@ -151,9 +158,9 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
                         result = 0;
                     const uint32_t bit = TerrainBit(cell);
 
-                    if (state == 0) {
+                    if (state == SpanScan::NearBank) {
                         if (maskBody & bit) {
-                            state = 1;
+                            state = SpanScan::Body;
                             sawRequired = sawRequired || ((maskRequired & bit) != 0);
                             bodyCount++;
                         } else if (maskApproach & bit) {
@@ -161,9 +168,9 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
                         } else {
                             result = 0;
                         }
-                    } else if (state == 1) {
+                    } else if (state == SpanScan::Body) {
                         if (maskApproach & bit) {
-                            state = 2;
+                            state = SpanScan::FarBank;
                             approachFar++;
                         } else if (maskBody & bit) {
                             sawRequired = sawRequired || ((maskRequired & bit) != 0);
@@ -171,7 +178,7 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
                         } else {
                             result = 0;
                         }
-                    } else {  // state == 2
+                    } else {  // SpanScan::FarBank
                         if (maskApproach & bit) approachFar++;
                         else                    result = 0;
                     }
@@ -179,7 +186,7 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
                 savedBodyCount = bodyCount;
             }
         }
-        spanOk = (state == 2) && (approachNear != 0) && (bodyCount != 0) && (approachFar != 0);
+        spanOk = (state == SpanScan::FarBank) && (approachNear != 0) && (bodyCount != 0) && (approachFar != 0);
     }
     if (!spanOk)      result = 0;
     if (!sawRequired) result = 0;
@@ -236,9 +243,9 @@ uint32_t BridgeTool::ValidatePath(int startCell, int endCell, int* outLength) co
                     result = 0;
 
                 const bool free = (cell->blocker == nullptr)
-                               && ((bit & 2) == 0)
-                               && ((bit & 1) == 0)
-                               && (static_cast<int8_t>(cell->field_0x2A) == -1);
+                               && ((bit & Bits(PathBits::Fast)) == 0)
+                               && ((bit & Bits(PathBits::Faster)) == 0)
+                               && (cell->roadType == MapCell::kNoRoadBatch);
                 if (!free || PendingContains(mapGrid, idx))
                     result = 0;
                 if (Neighbour::SharedMap::PeerHoldsCell(static_cast<uint32_t>(idx)))   // EXT SEAM (NOT RETAIL, ext.neighbour M2)

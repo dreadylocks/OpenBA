@@ -8,7 +8,9 @@
 
 #include "system/parallel_for.h"   // System::ParallelFor
 #include "utility/PerlinNoise.h"   // RtUtility_PerlinNoise_Generate (const, stateless)
-#include "crt/msvc_libm.h"          // EXT SEAM (NOT RETAIL): MsvcLibm::Powf for ext.neighbour's shared map
+#include "crt/msvc_libm.h"         // MsvcLibm::Powf: the MSVC CRT powf the exe linked, bit-exact (worldgen is
+                                   // seed-deterministic; MinGW's powf differs in the last bit and differs again
+                                   // between mingw-w64 runtimes, 2026-10-26 GCC 13 -> 16 WorldHash f32 change)
 
 #include <cmath>
 #include <cstddef>
@@ -37,8 +39,7 @@ static constexpr float kGLower    = 0.85f;        // 0x140172130  grass slope lo
 static constexpr float kGBandDiv  = 0.149047f;    // 0x1401720f0  grass slope band divisor
 
 void WgCells_BaseHeightmap(float* heightmap, int dim,
-                           const RtUtility::PerlinNoise* pn1, const RtUtility::PerlinNoise* pn2,
-                           bool portableMaths) {
+                           const RtUtility::PerlinNoise* pn1, const RtUtility::PerlinNoise* pn2) {
     int edge = dim + 1;                          // (dim+1) vertices per side
     int half = dim >> 1;
     float distBias = (float)dim * kQuarter + kFalloffBias;      // dim*0.25 + 16
@@ -55,9 +56,7 @@ void WgCells_BaseHeightmap(float* heightmap, int dim,
             for (int col = 0; col < edge; ++col) {
                 int dx = col - half;
                 float dist  = sqrtf((float)(dx * dx + dz * dz));
-                // 1.1 ^ ((dim*0.25+16) - dist); the ported MSVC powf on a shared map (EXT SEAM, NOT RETAIL)
-                float curve = portableMaths ? MsvcLibm::Powf(kFalloffBase, distBias - dist)
-                                            : powf(kFalloffBase, distBias - dist);
+                float curve = MsvcLibm::Powf(kFalloffBase, distBias - dist);  // 1.1 ^ ((dim*0.25+16) - dist), the exe's CRT powf
                 float w     = kOne / (curve + kOne);
 
                 float pn1s = RtUtility_PerlinNoise_Generate(pn1, (float)col * kQuarter, (float)row * kQuarter);
@@ -179,7 +178,7 @@ void WgCells_BlendRockGrass(const float* scratch, int dim, const RtUtility::Perl
 void WgCells_BlendOcclusion(const float* scratch, int dim, uint8_t* out) {
     // [WGPAR] rows split. EXACT: each texel's AO reads only the scratch array (written
     // by the pass above, which ParallelFor joined before returning) and accumulates its
-    // OWN 21x21 sums in the unchanged dz/dx order; it writes only its own byte 2.
+    // OWN kernel sums (dz -10..9, dx -10..10) in the unchanged dz/dx order; it writes only its own byte 2.
     System::ParallelFor(0, dim, 8, [&](int rowBegin, int rowEnd) {
         for (int row = rowBegin; row < rowEnd; ++row) {
             for (int col = 0; col < dim; ++col) {

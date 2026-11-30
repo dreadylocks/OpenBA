@@ -12,8 +12,8 @@
 // delete records, where T is not final), and the retired vector arm (flags 3)
 // is `delete[]` of a `new T[n]` (destructor order proven on the ArrLog<T>
 // stand-in below where T is not final). The out-of-line member bodies live in
-// src/engine/io/, which stands on the port registry and does not link here;
-// the few this test needs to reach are stubbed below and say so.
+// src/engine/io/; the ones the unit build does not link (tests/unit/sources.cmake)
+// and this test needs to reach are stubbed below or in io_stream_abi_stubs.cpp.
 // ============================================================================
 
 #include "unit.h"
@@ -66,14 +66,14 @@ void CheckRecordedDelete() {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Host stand-ins for the encodings' factory bodies (src/engine/io/encoding.cpp
-// and encoding_visitor_text.cpp). CreateReader is each class's key function, so
-// defining the pair here is what emits the three vtables into the test binary.
-// The tests never call them: a factory allocates through the MemoryAllocator.
+// Host stand-ins for the text and visitor encodings' factory bodies
+// (src/engine/io/encoding_visitor_text.cpp). CreateReader is each class's key
+// function, so defining the pair here is what emits the two vtables into the test
+// binary. The tests never call them. BinaryEncoding's real pair
+// (src/engine/io/encoding.cpp) is linked since save_metadata_hardening_test.cpp
+// reads a record through it.
 // ---------------------------------------------------------------------------
 namespace IO {
-ReaderWriter* BinaryEncoding::CreateReader(Serializer&, int)  { return nullptr; }
-ReaderWriter* BinaryEncoding::CreateWriter(Serializer&, int)  { return nullptr; }
 ReaderWriter* TextEncoding::CreateReader(Serializer&, int)    { return nullptr; }
 ReaderWriter* TextEncoding::CreateWriter(Serializer&, int)    { return nullptr; }
 ReaderWriter* VisitorEncoding::CreateReader(Serializer&, int) { return nullptr; }
@@ -227,17 +227,17 @@ UNIT_TEST(b39_io_binarywriter_ctor_and_dtor_frame_the_record) {
     for (int i = 0x09; i < 0x10; ++i) CHECK_EQ((int)mem[i], 0xCD);   // not written
     CHECK(w->serializer == &ser);
     CHECK(w->stream == static_cast<void*>(&f));
-    CHECK_EQ(w->word20, 4);                              // after the magic
-    CHECK_EQ(w->word24, 8);                              // after the placeholder
+    CHECK_EQ(w->lengthFieldPos, 4);                              // after the magic
+    CHECK_EQ(w->recordStart, 8);                              // after the placeholder
     CHECK_EQ(w->version, 7);
     CHECK_EQ(w->GetVersion(), 7);
-    CHECK_EQ((uint32_t)Dword(f, 0), 0xaaaaaaaau);
+    CHECK_EQ((uint32_t)Dword(f, 0), IO::kRecordMagic);
     CHECK_EQ(Dword(f, 4), -1);
     CHECK_EQ(Dword(f, 8), 7);
     int32_t payload = 0x1234;
     f.Write(4, &payload);                                // one field of the record
     w->~BinaryWriter();                                  // retail flags 0: no free
-    CHECK_EQ((uint32_t)Dword(f, 16), 0xbbbbbbbbu);       // trailer
+    CHECK_EQ((uint32_t)Dword(f, 16), IO::kRecordTrailer);
     CHECK_EQ(Dword(f, 4), 8);                            // len = 16 - 8, back-patched
     CHECK_EQ(f.pos, 20);                                 // and forward again
 }
@@ -249,13 +249,14 @@ UNIT_TEST(b39_io_binarywriter_ctor_and_dtor_frame_the_record) {
 // operator delete (std::free here, matching the std::malloc block).
 UNIT_TEST(b39_io_binaryreader_consumes_the_record_both_arms) {
     FakeStream f; InitFake(f);
-    const int32_t rec[5] = { (int32_t)0xaaaaaaaau, 8, 9, 0x1234, (int32_t)0xbbbbbbbbu };
+    const int32_t rec[5] = { static_cast<int32_t>(IO::kRecordMagic), 8, 9, 0x1234,
+                             static_cast<int32_t>(IO::kRecordTrailer) };
     std::memcpy(f.buf, rec, sizeof rec);
     SerBuf sb; IO::Serializer& ser = SerOver(sb, f);
     void* p = std::malloc(0x30);
     IO::BinaryReader* r = ::new (p) IO::BinaryReader(ser, 99);
-    CHECK_EQ(r->word20, 8);
-    CHECK_EQ(r->word24, 8);
+    CHECK_EQ(r->recordLength, 8);
+    CHECK_EQ(r->recordStart, 8);
     CHECK_EQ(r->version, 9);                             // 99 overwritten by the read
     CHECK_EQ(f.reads, 3);
     f.pos = 16;                                          // past the payload
@@ -365,7 +366,7 @@ UNIT_TEST(b39_io_filestream_family_shape) {
 }
 
 // 0x1800aaa10: Stream base, `_filename` null, FileInfo handle -1, size/cursor
-// 0, baseOffset 0, both names null, winHandle -1; +0x24 (_unk04), +0x34
+// 0, baseOffset 0, both names null, winHandle -1; +0x24 (copiedUnwrittenWord), +0x34
 // (_pad14) and +0x0c never written; NO encoding. 0x1800a8200 adds the BINARY
 // encoding and nothing else.
 UNIT_TEST(b39_io_filestream_and_binaryfilestream_ctor_stores) {
@@ -385,7 +386,7 @@ UNIT_TEST(b39_io_filestream_and_binaryfilestream_ctor_stores) {
     CHECK(fs->_file._name0._data == nullptr);
     CHECK(fs->_file._name1._data == nullptr);
     for (int i = 0x0c; i < 0x10; ++i) CHECK_EQ((int)mem[i], 0xCD);
-    for (int i = 0x24; i < 0x28; ++i) CHECK_EQ((int)mem[i], 0xCD);   // FileInfo::_unk04
+    for (int i = 0x24; i < 0x28; ++i) CHECK_EQ((int)mem[i], 0xCD);   // FileInfo::copiedUnwrittenWord
     for (int i = 0x34; i < 0x38; ++i) CHECK_EQ((int)mem[i], 0xCD);   // FileInfo padding at +0x14
     fs->~FileStream();                                  // retail flags 0
 
@@ -418,7 +419,7 @@ UNIT_TEST(b39_io_filestream_family_deletingdtor_arms) {
     using TLog = ArrLog<IO::TextFileStream>;
     TLog* t = new TLog[2]{{System::String(), System::String(), 0},
                           {System::String(), System::String(), 0}};
-    CHECK_EQ(t[0]._requestedFormat, 6);
+    CHECK_EQ(t[0]._requestedFormat, IO::Text::Format::Detect);
     const void* t0 = &t[0];
     const void* t1 = &t[1];
     g_arrN = 0;
@@ -470,7 +471,7 @@ UNIT_TEST(b39_io_memorystream_shape_ctor_and_both_arms) {
 // ===========================================================================
 // IO::CompressedFileStream -- row 31. 0x1800a93b0 / slot 0 0x180024100.
 // ===========================================================================
-// ~CompressedFileStream and ~CompressedStream are host stubs (release nothing);
+// ~CompressedFileStream is a host stub (releases nothing) and ~CompressedStream is real;
 // the constructors and slot 0 are inline and REAL here.
 UNIT_TEST(b39_io_compressedfilestream_shape_ctor_and_both_arms) {
     CHECK(!std::is_abstract<IO::CompressedFileStream>::value);
@@ -533,12 +534,12 @@ UNIT_TEST(b39_io_packagefile_shape_ctor_and_both_arms) {
     std::memset(mem, 0xCD, sizeof mem);
     IO::PackageFile* pf = ::new (mem) IO::PackageFile();
     CHECK(pf->_path._data == nullptr);
-    CHECK(pf->_stringArray20._data == nullptr);
-    CHECK_EQ(pf->_stringArray30._size, 0);
+    CHECK(pf->_includeList._data == nullptr);
+    CHECK_EQ(pf->_excludeList._size, 0);
     CHECK(pf->_name._data == nullptr);
-    CHECK(pf->_string60._data == nullptr);
+    CHECK(pf->_preview._data == nullptr);
     CHECK_EQ(pf->_version, 0);
-    CHECK_EQ(pf->_priority, 0x2710);
+    CHECK_EQ(pf->_priority, IO::PackageFile::kDefaultPriority);
     CHECK_EQ(pf->_platform, 0);
     CHECK_EQ(pf->_iconData._size, 0);
     CHECK(pf->_previewData._data == nullptr);
@@ -567,7 +568,7 @@ UNIT_TEST(b39_io_packagefile_shape_ctor_and_both_arms) {
 // ===========================================================================
 // IO::CompressedMemoryStream -- row 32 (W2). ??0 0x1800a9520 / slot 0 0x1800244a0.
 // ===========================================================================
-// ~CompressedMemoryStream / ~CompressedStream are host stubs (release nothing);
+// ~CompressedMemoryStream / ~CompressedStream are the real bodies (linked);
 // the constructors and slot 0 are inline and REAL here.
 UNIT_TEST(b39_io_compressedmemorystream_shape_ctor_and_both_arms) {
     CHECK(!std::is_abstract<IO::CompressedMemoryStream>::value);

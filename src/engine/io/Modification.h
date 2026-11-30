@@ -177,12 +177,12 @@ struct Mod {
     System::String author;        // +0x08
     System::String description;   // +0x10
 
-    int32_t  i18;           // +0x18
-    int32_t  i1c;           // +0x1c
+    int32_t  version;           // +0x18
+    int32_t  userVersion;           // +0x1c
     int32_t  order;         // +0x20 — SaveList writes the loop index here
-    int32_t  i24;           // +0x24
-    int32_t  i28;           // +0x28
-    int32_t  i2c;           // +0x2c
+    int32_t  iconWidth;           // +0x24
+    int32_t  iconHeight;           // +0x28
+    int32_t  crc;           // +0x2c
 
     Collection::Array<uint32_t> ints;    // +0x30 — op= 0x180011110, ~Array 0x1800111a0 (filled from ?GetIconData@ `?$Array@I`)
     Collection::Array<uint8_t>  bytes;   // +0x40 — op= 0x180011220, ~Array 0x1800112a0
@@ -200,12 +200,12 @@ static_assert(sizeof(Mod) == 0x80,
 static_assert(offsetof(Mod, name)        == 0x00, "CopyCtor 0x180010208 MOV [RCX],RBP");
 static_assert(offsetof(Mod, author)      == 0x08, "CopyCtor 0x180010219 MOV [RCX+0x8],RBP");
 static_assert(offsetof(Mod, description) == 0x10, "CopyCtor 0x18001022d MOV [RCX+0x10],RBP");
-static_assert(offsetof(Mod, i18)     == 0x18, "CopyCtor 0x180010244");
-static_assert(offsetof(Mod, i1c)     == 0x1c, "CopyCtor 0x18001024a");
+static_assert(offsetof(Mod, version)     == 0x18, "CopyCtor 0x180010244");
+static_assert(offsetof(Mod, userVersion)     == 0x1c, "CopyCtor 0x18001024a");
 static_assert(offsetof(Mod, order)   == 0x20, "SaveList 0x1800b0654");
-static_assert(offsetof(Mod, i24)     == 0x24, "CopyCtor 0x180010256");
-static_assert(offsetof(Mod, i28)     == 0x28, "CopyCtor 0x18001025c");
-static_assert(offsetof(Mod, i2c)     == 0x2c, "CopyCtor 0x180010262");
+static_assert(offsetof(Mod, iconWidth)     == 0x24, "CopyCtor 0x180010256");
+static_assert(offsetof(Mod, iconHeight)     == 0x28, "CopyCtor 0x18001025c");
+static_assert(offsetof(Mod, crc)     == 0x2c, "CopyCtor 0x180010262");
 static_assert(offsetof(Mod, ints)    == 0x30, "CopyCtor 0x180010265 ADD RCX,0x30");
 static_assert(offsetof(Mod, bytes)   == 0x40, "CopyCtor 0x180010283 LEA RCX,[RBX+0x40]");
 static_assert(offsetof(Mod, enabled) == 0x50, "Enable 0x1800aeabe MOV [RDX+RAX+0x50],R8B");
@@ -254,7 +254,7 @@ struct ReloadEntry {
         : typeId(t), external(e), file(f) {}
 
     uint32_t             typeId;    // +0x00
-    uint32_t             _hole04;   // +0x04 — NEVER WRITTEN
+    uint32_t             _pad04;   // +0x04 — NEVER WRITTEN
     ::Object::External*  external;  // +0x08
     System::Filename     file;      // +0x10
 };
@@ -262,7 +262,7 @@ static_assert(offsetof(ReloadEntry, external) == 0x08, "0x1800af058 MOV [RBP-0x6
 static_assert(offsetof(ReloadEntry, file)     == 0x10, "0x1800af064 MOV [RBP-0x61],R13");
 static_assert(sizeof(ReloadEntry) == 0x18, "0x180028d2d stride, cap*3*8");
 static_assert(offsetof(ReloadEntry, typeId) == 0x0, "ReloadEntry::typeId");
-static_assert(offsetof(ReloadEntry, _hole04) == 0x4, "ReloadEntry::_hole04");
+static_assert(offsetof(ReloadEntry, _pad04) == 0x4, "ReloadEntry::_pad04");
 
 // (B.4 Z RT2: the RtIO::Modification POD mirror is gone; IO::Modification below
 // is the one layout.)
@@ -278,31 +278,25 @@ static_assert(offsetof(ReloadEntry, _hole04) == 0x4, "ReloadEntry::_hole04");
 //
 // *** IT HAS NO VTABLE, AND IT IS A SINGLETON. ***
 // ------------------------------------------------
-// There is no `??_7Modification@IO@@6B@`: not in the retail export table, not
-// in `standalone/rt_data_mint_tables.inc` (the only Modification row there is
-// the SINGLETON POINTER `?_singleton@Modification@IO@@2PEAV12@EA` at
-// 0x1801fc6b0), and `deleting_dtor.cpp` carries no row for it. B34_RULES §4.2's
-// own table names this as the one exception in the sweep: "Modification's dtor
-// 0x1800b0470 is a singleton destructor, not a vtable row". Every exported
+// There is no `??_7Modification@IO@@6B@` in the retail export table. B34_RULES
+// §4.2's own table names this as the one exception in the sweep: "Modification's
+// dtor 0x1800b0470 is a singleton destructor, not a vtable row". Every exported
 // member is `QEAA`/`QEBA`.
 //
-// *** THE CONSTRUCTOR AND DESTRUCTOR DO NOT CONVERT IN THIS STEP. ***
+// *** THE CONSTRUCTOR AND DESTRUCTOR ARE NOT CLASS MEMBERS. ***
 // -------------------------------------------------------------------
-// Not because of a vtable — there is none — but because neither door is in
-// PACKAGE+FS's file set: `??0Modification@IO@@QEAA@XZ` is registered by
-// `src/engine/engine/singleton_ctors.cpp:909` and `??1Modification@IO@@QEAA@XZ`
-// by `src/engine/io/iobase_vtables.cpp:579`, both of which stay with the core
-// owner. The destructor's ORDER is retail's and is reproduced, not tidied
-// (B34_BRIEFS §E.4): it clears the exported singleton — tagged
-// `UNPROMOTABLE(HARMFUL)` in `reg_mint_promoted.cpp` — then destroys
-// `_savedMods`, then `_mods`. Nothing here changes any of that.
+// `??0Modification@IO@@QEAA@XZ` is `Ctor_Modification` in
+// `src/engine/engine/singleton_ctors.cpp` and `??1Modification@IO@@QEAA@XZ` is
+// `RtIo_Modification_Dtor` in `src/engine/io/iobase_vtables.cpp`. The
+// destructor's ORDER is retail's and is reproduced, not tidied (B34_BRIEFS
+// §E.4): it clears the singleton, then destroys `_savedMods`, then `_mods`.
 //
 // *** `Mod` IS A REAL CLASS (B.4 acceptance MOD). ***
 // ---------------------------------------------------
 // `IO::Modification::Mod` is retail's nested struct — `?GetModification@` spells
 // it `UMod@12@`, `U` for struct, `12` for `Modification::IO`. It is NOT nested
-// here (it stays `RtIO::Mod`, the spelling its readers in runtime/engine,
-// runtime/save and src/game/Dialog use), but it is the real class: String /
+// here (it stays `RtIO::Mod`, the spelling its readers in src/engine/engine,
+// src/engine/save and src/game/Dialog use), but it is the real class: String /
 // Filename / Array / Set members with retail's copy ctor, operator= and
 // destructor (see its banner above). `ModSetNode` stays the erased node of
 // the width-8 AVL core; `ModArrayOf<T>` stays the header of
@@ -376,11 +370,33 @@ public:
 
     // ?_singleton@Modification@IO@@2PEAV12@EA (0x1801fc6b0) -- the class
     // static (ENDGAME B.3.9 IO, B39_RULES D7; retail's `2` = public). Defined
-    // in modification.cpp; RtIoPortInit redirects the minted row onto it, so
-    // the name door, the address door, the manifest publish and this member
-    // are the same eight bytes. Written by the ??0Modification door
-    // (engine/singleton_ctors.cpp) and ??1Modification (iobase_vtables.cpp).
+    // in modification.cpp. Written by `Ctor_Modification`
+    // (engine/singleton_ctors.cpp) and `RtIo_Modification_Dtor` (iobase_vtables.cpp).
     static Modification* _singleton;
+
+    // ---- ext.menu_entry (NOT RETAIL, docs/extensions/handins/MENUENTRY.md) -------------------
+    // Engine-side seams (DESIGN.md hook rule 5), null by default and under the faithful profile.
+    //
+    // RefreshList, loop 1, per .pkm found: _extModCached fills `out` (a fresh stack Mod whose
+    // `file` is set) with the record ReadPackfile and the path-set loop would build, and answers
+    // kModRead (nothing cached: read the file), kModFilled (filled; the settings part runs as
+    // retail's) or kModSkipped (the file is one retail discards: unreadable or another
+    // platform's). _extModStored hands the record a read built (null: the file was discarded).
+    // Loop 2: _extOverridesRestore true = every mod's `files` was rebuilt as the loop would;
+    // _extOverridesBuilt runs after the loop did run.
+    static constexpr int kModRead = 0;
+    static constexpr int kModFilled = 1;
+    static constexpr int kModSkipped = 2;
+    static int (*_extModCached)(const System::Filename& file, RtIO::Mod& out);
+    static void (*_extModStored)(const System::Filename& file, const RtIO::Mod* record);
+    static bool (*_extOverridesRestore)(Modification& mod);
+    static void (*_extOverridesBuilt)(const Modification& mod);
+    // SetupFileSystem: _extRemountSkip runs after the `_dirty` test; true = the package state a
+    // remount would build is the one mounted now, and acts 1-4 are skipped (the order stamp and
+    // `_dirty = 0` still run). _extRemountDone runs at the end of act 5 of a remount that ran,
+    // with act 3's counts (queued reloads, ForceUnloads).
+    static bool (*_extRemountSkip)(Modification& mod);
+    static void (*_extRemountDone)(Modification& mod, int32_t reloads, int32_t unloads);
 };
 
 static_assert(sizeof(Modification) == 0x28, "ctor 0x1800b04b0 zeroes +0x08..+0x27");
@@ -391,8 +407,8 @@ static_assert(offsetof(Modification, _dirty) == 0x0, "Modification::_dirty");
 static_assert(offsetof(Modification, _savingSettings) == 0x1, "Modification::_savingSettings");
 static_assert(offsetof(Modification, _pad02) == 0x2, "Modification::_pad02");
 // The guard, as an assertion so a future `virtual` fails the build rather than
-// the boot: a vptr would push every field eight bytes down under doors that are
-// registered BY ADDRESS and under a live singleton five other files read.
+// the boot: a vptr would push every field eight bytes down under a live
+// singleton five other files read.
 static_assert(!std::is_polymorphic<Modification>::value,
               "IO::Modification must never acquire a vtable: retail has none for it");
 static_assert(std::is_standard_layout<Modification>::value,
@@ -400,11 +416,9 @@ static_assert(std::is_standard_layout<Modification>::value,
 
 }  // namespace IO
 
-// ==== B3R W0-P0c: Runtime bodies reached by retail address ====
-// ENDGAME B.3R (B3R_RULES R5): each body below is registered at the retail
-// address in its trailing comment and read through the registry today. It is
-// declared here, copied from its definition (linkage, namespace, types), so the
-// reader can call it by name. Nothing calls it through this declaration yet.
+// ==== B3R W0-P0c: Runtime bodies called across files ====
+// Each body below is declared here, copied from its definition (linkage,
+// namespace, types), so callers outside its file call it by name.
 
 namespace RtIo {
 // ---- io/iobase_vtables.cpp

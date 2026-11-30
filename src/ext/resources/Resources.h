@@ -35,7 +35,8 @@ using ProviderFn = Object::External* (*)(const char* path, void* user);
 // Registers a provider for every path that starts with `prefix`
 // (e.g. "Dialog/Extensions", "Font/SharpFont"). Called from the ext boot
 // (registry_boot.cpp's Ext::InitFromSettings order) by each block. Returns
-// false when the table is full (8 entries).
+// false for a null prefix or function; the table has no size limit, and the same (prefix, fn, user) twice is
+// registered once (and returns true).
 bool Register(const char* prefix, ProviderFn fn, void* user);
 
 // True when a registered provider owns `path` (prefix match, nothing built):
@@ -45,9 +46,10 @@ bool HasProvider(const char* path);
 
 // The load-miss seam. Walks the table in registration order and returns the
 // first provider's object, or null. Called by the engine's load path (one
-// `// EXT SEAM` line) only after the disk lookup failed; never in the
-// faithful profile (the profile has no Extensions button and no sharp_ui,
-// so no extension path is ever asked for).
+// `// EXT SEAM` line) only after the disk lookup failed; never under the
+// command-line faithful profile (`/profile:faithful`, Ext::GateProfileForced:
+// no provider registers at boot) until a save carrying an `ext:` pseudo-mod
+// is opened (SaveLoadDialog::DoLoad then calls InitText).
 Object::External* Provide(const char* path);
 
 // Sets the object's own path (External::_path, what GetPath returns and what

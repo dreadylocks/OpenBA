@@ -5,7 +5,7 @@
 // `StatusIconComponent` as a real C++ class with a compiler-generated vtable
 // (B38_RULES.md D1-D4, D6), and its embedded billboard as a REAL
 // `Graphics::Geometry` subclass (B38_RULES §1.2: the unreflected exe table
-// 0x14015f0c0). The engine/types POD is a forwarder to this file.
+// 0x14015f0c0).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §6):
 //   reflected "StatusIconComponent", parent "Component", ti 0x1401c7e08
@@ -84,16 +84,19 @@ public:
     ~StatusIconComponent() override = default;                    // [0]  0x140038ac0
     void Persist(IO::Stream& stream) override;                          // [3]  0x14012bff0
     void Startup() override;                                      // [4]  0x14012bed0
-    void OnRemove() override;                                     // [7]  0x14012beb0 TREE DIVERGENCE
+    void OnRemove() override;                                     // [7]  0x14012beb0 (ClearAllFlags while in the scene)
     void Tick(const System::Time* time) override;                               // [8]  0x14012bbd0
     void Slot11() override;                                       // [11] 0x14012bf40 = ShowAfterLoad
 
-    // 0x14012c3f0 (the tree's CitizenComp_FUN_14012c3f0): set / clear icon bit
+    // 0x14012c3f0: set / clear icon bit
     // `flagIndex` in the billboard's activeMask (+0xF0); an empty mask removes the
     // geometry from the scene, a non-empty one adds it (settings permitting) and
     // repositions it through Tick; the +0x20 flag 4 follows, and a change notifies
     // the entity.
     void SetFlag(uint8_t flagIndex, char value);
+    // 0x14012c2a0 (StatusIconComponent_helper_c2a0, one caller: DestroyComponent state 3 enter 0x14011d7b0): clear every set icon bit,
+    // bit 0 first, each with the scene and entity handling of SetFlag(bit, 0).
+    void ClearAllFlags();
     // The body of [11] 0x14012bf40 (re-run the sprite setup, add the geometry to the
     // scene when bits are set and it is not there yet). Slot11 calls it.
     void ShowAfterLoad();

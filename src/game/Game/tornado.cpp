@@ -58,10 +58,7 @@
 // 2 Times) of every Tornado.rsc body unread, so the load fails and stores null.
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Graphics::ParticleInstance (and its
-// Graphics::Geometry base) are real classes. FIRST in the block on purpose —
-// "resolve.h" pulls <windows.h>, whose <wingdi.h> declares a global `Rectangle`
-// FUNCTION that hides `Volume::Rectangle`'s class name inside Volume.h's own
-// static_asserts (Geometry.h includes Volume.h).
+// Graphics::Geometry base) are real classes.
 #include "graphics/ParticleInstance.h"
 #include "Game/Tornado.h"
 #include "object/Internal.h"   // Object::detail::InternalMemAlloc / InternalMemFree
@@ -69,6 +66,7 @@
 #include "object/TypeInfo.h"
 #include "graphics/Camera.h"
 #include "math/Math.h"
+#include "crt/msvc_libm.h"     // MsvcLibm::Sinf / Cosf (the exe's sinf / cosf)
 #include "volume/Volume.h"        // RtVolume_Box_Extend
 #include "Game/exe_constants.h"   // kRdata_*
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch B
@@ -121,8 +119,8 @@ Tornado::Tornado() {
     _particleScaleSize   = 30.0f;   // 0x41f00000  clamped into [start, end]
     // Two System::Colors -- START and END tint -- all-0xFF = opaque white at both
     // ends; Update divides their bytes by 255.0 (DAT_14017222c).
-    _startColor._value = 0xFFFFFFFFu;
-    _endColor._value   = 0xFFFFFFFFu;
+    _startColor._value = System::kColorWhite;
+    _endColor._value   = System::kColorWhite;
     // Two System::Time fields seeded with g_fUVScale (= 1.0f): fade-in and fade-out.
     {
         float uv = kRdata_14017214c;   // 0x14017214c
@@ -275,9 +273,9 @@ using TornadoPool     = RtGraphics::ParticleBoundsRecord;
 
 }  // namespace
 
-// Retail's sinf/cosf are the exe's own arg-reduced libm bodies at 0x140131c90 /
-// 0x140131090, already reimplemented as the CRT calls in Component/character_trig.cpp.
-// The same precedent applies here: a sub-ULP difference moves a dust particle.
+// Retail's sinf/cosf are the exe's statically linked MSVC CRT bodies at 0x140131c90 /
+// 0x140131090, instruction-for-instruction the Runtime's Crt_sinf / Crt_cosf, which
+// MsvcLibm::Sinf / Cosf port. A last-bit libm difference moves a dust particle.
 void TornadoInstance::Update(const System::Time& time) {
 
     // Caller batch CB6: the instance's fields (ParticleInstance's +0xc0/+0xc8, the
@@ -296,7 +294,7 @@ void TornadoInstance::Update(const System::Time& time) {
     // Retail: `cmovne rbx,rsi` -- rsi is the resource only when IsDerivedFrom(Tornado)
     // holds, else 0, and every later read (`divss 0x5c(%rsi)`) would fault on it. In
     // retail that branch is unreachable because slot 2 GetTypeId reports Tornado. In
-    // standalone it is reachable if our vtable copy ever loses the slot-2 override, so
+    // standalone it is reachable if `resource` is null or fails IsDerivedFrom(Tornado::TypeId()), so
     // this is a DELIBERATE deviation: bail loudly instead of faulting on a null we
     // manufactured ourselves.
     const uint32_t tornadoTid = Tornado::TypeId();
@@ -372,8 +370,8 @@ void TornadoInstance::Update(const System::Time& time) {
     const float spin = _funnelSpinDegrees + dtSec * res->_funnelSpin;  // +0xd8, _funnelSpin
     _funnelSpinDegrees = spin;
     const float spinRad = spin * 0.01745329f;
-    const float sinG = sinf(spinRad);
-    const float cosG = cosf(spinRad);
+    const float sinG = MsvcLibm::Sinf(spinRad);
+    const float cosG = MsvcLibm::Cosf(spinRad);
 
     // 90 deg/sec is a HARDCODED constant in the retail body (0x140172204), not
     // _particleSpinSpeed -- that one (+0x58) drives the helical angle below instead.
@@ -398,7 +396,7 @@ void TornadoInstance::Update(const System::Time& time) {
 
         // Lateral swirl: a cosine wobble that grows with age, biased so young
         // particles start inside the funnel (the -0.33 is retail's).
-        const float wob   = cosf((t - 0.2f) * 3.1415927f * 2.0f);
+        const float wob   = MsvcLibm::Cosf((t - 0.2f) * 3.1415927f * 2.0f);
         const float swirl = (wob * 0.5f + 0.5f) * (t + 0.5f) - 0.33f;
         const float offX  = sinG * funnelW * swirl;
         const float offY  = cosG * funnelW * swirl;
@@ -410,8 +408,8 @@ void TornadoInstance::Update(const System::Time& time) {
         const float rad = fabsf(c * c * c) * 3.7f + 0.05f + tail * tail * 4.0f;
 
         const float a    = spinSpeed * 0.31830987f * t;   // spinSpeed / pi * t
-        const float sinA = sinf(a);
-        const float cosA = cosf(a);
+        const float sinA = MsvcLibm::Sinf(a);
+        const float cosA = MsvcLibm::Cosf(a);
 
         p->_posPrev.x = p->_pos.x;
         p->_posPrev.y = p->_pos.y;

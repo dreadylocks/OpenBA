@@ -1,36 +1,28 @@
 // src/game/Player/keystone_a_removalcalcpath.cpp
-// Faithful 1:1 ports of RemovalTool::Slot13 (CalcPath, 0x1401035e0) and its
-// previously-unregistered exe sub-callee closure.
+// Faithful 1:1 ports of RemovalTool::CalcPath (slot 13, 0x1401035e0) and its
+// exe sub-callee closure.
 //
 // RemovalTool::Slot13 walks the rectangular tile selection (param_2..param_3
 // corner cells) and, per tile, applies the active RemovalDescription's actions:
 //   - building/item removal (FUN_1400c48a0 register a fresh ComponentEntity into
 //     the world entity list when sub_48a0 says the tile is removable),
-//   - road removal (RemovalTool_helper_c700 -> road BST + queue worker),
+//   - road removal (Map::RemovePendingRoad -> road BST + queue worker),
 //   - mark-for-removal of the resident entity (sub_4770 + FUN_1400c2ea0 +
 //     FUN_140003110),
-//   - state-machine kick (sub_4670 -> StateMachine_impl_dfa0),
-//   - citizen-AI notify (sub_43-flag -> FUN_14012ead0 + CitizenAI_impl_9ad0).
-// On finishing the rect it rebuilds the road mesh once (TradeWork_impl_f370).
+//   - state-machine kick (sub_4670 -> DestroyComponent::RunStateMachine),
+//   - citizen-AI notify (sub_43-flag -> FUN_14012ead0 + WorkScheduler::PrioritizeWork).
+// On finishing the rect it rebuilds the road mesh once (WorldGeometry::RebuildRoadMesh).
 //
-// This file ports the 6 functions whose exe sub-callee closure was NOT yet
-// registered before this wave:
-//   0x14002d960  RemovalTool_helper_d960  (FindComponent-by-type, type 0x1401c7430)
-//   0x1400f8d50  RemovalTool_helper_8d50  (in-order AVL successor lookup by key)
-//   0x14011e4d0  DestroyUI_helper_e4d0    (StateMachine slot+0x10 dispatch)
-//   0x14011dfa0  StateMachine_impl_dfa0   (full StateMachine action-tick driver)
-//   0x14009c700  RemovalTool_helper_c700  (road-removal cell handler)
-//   0x1400f9ad0  CitizenAI_impl_9ad0      (citizen-AI per-entity AVL update)
-//   0x1401035e0  RemovalTool_Slot13       (the CalcPath itself)
+// This file ports these 7 functions:
+//   0x14002d960  RemovalCalc_helper_d960            (FindComponent-by-type, type 0x1401c7430)
+//   0x1400f8d50  WorkScheduler::FindWorkAtCell      (the work-id tree's Work at a cell)
+//   0x14011e4d0  DestroyComponent::PostDestroyEvent (StateMachine slot+0x10 dispatch)
+//   0x14011dfa0  DestroyComponent::RunStateMachine  (full StateMachine action-tick driver)
+//   0x14009c700  Map::RemovePendingRoad             (road-removal cell handler)
+//   0x1400f9ad0  WorkScheduler::PrioritizeWork      (re-key the work in the +0x10 tree)
+//   0x1401035e0  RemovalTool::CalcPath              (the CalcPath itself)
 //
-// Every other callee reached from these bodies is already registered elsewhere
-// (ComponentEntity_CopyCtor 0x1400c3720, FUN_1400c48a0, FUN_1400c2ea0,
-// FUN_140003110, FUN_140003ea0, FUN_140005780, FUN_14011e710, FUN_14012ead0,
-// CitizenAI_impl_8e30 0x1400f8e30, CitizenAI_impl_a6e0 0x14001a6e0,
-// CitizenAI_State_Leisure_sub_a8c0 0x14001a8c0, FUN_14009f2f0 0x14009f2f0,
-// FUN_1400a8c90, FUN_1400a6fe0, StateMachine_Tick 0x1400a9660,
-// RemovalTool_helper_8e30 etc.), is a Runtime export (engine_funcs fn ptrs), or a
-// registered dispatch slot (static MemAlloc 0x140152b60, Time::Time 0x140152b00).
+// Every other callee reached from these bodies is called by name (the list below).
 //
 // Faithful offset-by-offset to the Ghidra disassembly. int*-arith trap handled:
 // e.g. the decompile's `param_1 + 0x3a` (int*) == byte +0xe8; `param_1 + 0x20`
@@ -81,18 +73,18 @@
 
 // ============================================================
 // Exe helpers called by name (their declaring headers):
-//   0x1400c3720 ComponentEntity_CtorFromDescription, 0x1400c48a0
-//   EntityList_RegisterEntity_Impl (Entity/componententity_funcs.h);
-//   0x1400c2ea0 ActHunt_MarkEntityRemoval_c2ea0, 0x140003110
-//   ActHunt_DynArraySetCount_3110, 0x1400af370 Pf_RoadMeshRebuild_f370,
-//   0x1400f8e30 ActCt_TaskCleanup_8e30, 0x14001a8c0 Pf_AvlRebalanceA_a8c0,
-//   0x1400a8c90 Pf_FineCellDirty_a8c90, 0x1400a6fe0 Pf_EnqueueCmd2_a6fe0,
-//   0x14009f2f0 Pf_SetTileRoadFlag_9f2f0 (Action/exe_bodies.h);
-//   0x14001a6e0 WorkBST_BSTRemove_a6e0 (Work/exe_bodies.h);
-//   0x14012ead0 WorkComponent_CheckWorkSlot (Component/exe_bodies.h);
-//   0x1400a9660 StateMachine_TickReimpl (Component/controller_state_table.h);
-//   0x140003ea0 / 0x140005780 PlayerPath_FindComponent_*, 0x14011e710
-//   PlayerPath_Sub_11e710 (Player/exe_bodies.h).
+//   0x1400c3720 ComponentEntity(ComponentDescription*), 0x1400c2ea0
+//   ComponentEntity::MarkForRemoval, 0x140003ea0 / 0x140005780 FindComponent<T>
+//   (Entity/ComponentEntity.h); 0x1400c48a0 EntityList::RegisterEntity
+//   (Entity/EntityList.h); 0x140003110 removalList.SetSize; 0x1400af370
+//   WorldGeometry::RebuildRoadMesh (Game/WorldGeometry.h); 0x1400f8e30
+//   WorkScheduler::TaskCleanup (Game/WorkScheduler.h); 0x14001a8c0 AvlRebalance
+//   (Action/PathAvl.h); 0x1400a8c90 RegionGraph::MarkCellDirty (Action/PathSearch.h);
+//   0x1400a6fe0 PathfinderThread::SetCellTerrain (Game/PathfinderThread.h);
+//   0x14009f2f0 Map::SetTerrainType (Game/Map.h); 0x14001a6e0 WorkBST_BSTRemove_a6e0
+//   (Work/KeyBst.h); 0x14012ead0 WorkComponent::IsWorkPosted (Component/WorkComponent.h);
+//   0x1400a9660 StateMachine::Tick (Component/StateMachineComponent.h); 0x14011e710
+//   DestroyComponent::InRemovalState (Component/DestroyComponent.h).
 // Import slot 0x140152b60 is System::MemoryAllocator::MemAlloc; 0x140152b00 is
 // System::Time::Time(float) (RtSystem_Time_Ctor).
 // ============================================================
@@ -114,7 +106,7 @@ static void InitTypeIds() {
 }
 
 // ============================================================
-// 0x14002d960  RemovalTool_helper_d960
+// 0x14002d960  RemovalCalc_helper_d960
 // Find-description-by-type over a ComponentDescription's sub-descriptions (count
 // +0x30, array +0x28; byte offsets confirmed in disasm). Type id DAT_1401c7430
 // (CreateDragDescription). Writes the match (or 0) into *param_2 and returns param_2.
@@ -159,7 +151,7 @@ Work* WorkScheduler::FindWorkAtCell(int cell) {
             // The disasm calls InternalBasePtr_Ctor(ret, 0): a null result.
             return nullptr;
         }
-        if (node->work->field_28 == cell) {
+        if (node->work->_cell == cell) {
             return node->work.Get();
         }
         // in-order successor
@@ -195,7 +187,7 @@ void DestroyComponent::PostDestroyEvent() {
     InitTypeIds();
     StateMachineComponent* machine = _entity->FindComponent<StateMachineComponent>();
     StateMachine& sm = machine->stateMachine;   // no test (0x14011e4d0)
-    sm.current->PostEvent(&sm, sm.activeState, 1);
+    sm.current->PostEvent(&sm, sm.activeState, SmId(BuildingEvent::Remove));
 }
 
 // ============================================================
@@ -221,7 +213,7 @@ static void SM_RunPhase(StateMachine* sm, const System::Time* timeOutSlot) {
                 // Update(node, sm, idx). Without `it` the ControllerLive
                 // dispatcher read garbage and bounds-rejected every dispatch.
                 while (((it < 0) || (p->Update(sm, it) == 0)) &&
-                       ((p = p->_data08) != nullptr)) {
+                       ((p = p->_parent) != nullptr)) {
                     it = p->FindState(sm->currentInput);
                 }
                 if (-1 < sm->transitionState) {
@@ -238,26 +230,26 @@ static void SM_RunPhase(StateMachine* sm, const System::Time* timeOutSlot) {
             sm->currentInput = cur52;
             // descend to the deepest child via the +0x10 chain
             Controller* deepest = head;
-            for (Controller* c = head->_data10; c != nullptr; c = c->_data10) {
+            for (Controller* c = head->_child; c != nullptr; c = c->_child) {
                 deepest = c;
             }
             sm->current = deepest;
             int8_t st = static_cast<int8_t>(deepest->FindState(cur52));
             sm->activeState = st;
             while (st < 0) {
-                Controller* nxt = sm->current->_data08;
+                Controller* nxt = sm->current->_parent;
                 sm->current = nxt;
                 st = static_cast<int8_t>(nxt->FindState(sm->currentInput));
                 sm->activeState = st;
             }
             int it = sm->activeState;
             Controller* p = sm->current;
-            sm->pendingState = -1;      // one 0xffff word store in retail (H7)
+            sm->pendingState = StateByte(BuildingState::None);   // one 0xffff word store in retail (H7)
             sm->transitionState = -1;
             // FIX(lead 2026-07-20, bug-class #6): slot +0x18 is
             // Enter(node, sm, idx) — idx rides R8D, dropped by the decompile.
             while (((it < 0) || (p->Enter(sm, it) == 0)) &&
-                   ((p = p->_data08) != nullptr)) {
+                   ((p = p->_parent) != nullptr)) {
                 it = p->FindState(sm->currentInput);
             }
         } while (-1 < sm->pendingState);
@@ -270,7 +262,7 @@ static void SM_RunPhase(StateMachine* sm, const System::Time* timeOutSlot) {
             // FIX(lead 2026-07-20, bug-class #6): slot +0x30 is
             // Tick(node, sm, time/out, idx) — idx rides R9D, also dropped.
             while (((it < 0) || (p->Tick(sm, timeOutSlot, it) == 0)) &&
-                   ((p = p->_data08) != nullptr)) {
+                   ((p = p->_parent) != nullptr)) {
                 it = p->FindState(sm->currentInput);
             }
             first = false;
@@ -304,18 +296,18 @@ void DestroyComponent::RunStateMachine() {
     StateMachineComponent* st0 = _entity->FindComponent<StateMachineComponent>();
     int8_t cVar5 = st0->stateMachine.pendingState;
     if (cVar5 < 0) cVar5 = st0->stateMachine.currentInput;
-    if (cVar5 == 6) return;
+    if (cVar5 == StateByte(BuildingState::Collapse)) return;
 
     StateMachineComponent* st1 = _entity->FindComponent<StateMachineComponent>();
     cVar5 = st1->stateMachine.pendingState;
     if (cVar5 < 0) cVar5 = st1->stateMachine.currentInput;
     // FIX(lead-verify vs disasm 0x14011e01a JZ 0x14011e3b1): the 2nd ==6 exit calls e4d0.
-    if (cVar5 == 6) { PostDestroyEvent(); return; }
+    if (cVar5 == StateByte(BuildingState::Collapse)) { PostDestroyEvent(); return; }
 
     cVar5 = st1->stateMachine.pendingState;
     if (cVar5 < 0) cVar5 = st1->stateMachine.currentInput;
     // FIX(lead-verify vs disasm 0x14011e03c JZ 0x14011e3b1): the ==7 exit calls e4d0.
-    if (cVar5 == 7) { PostDestroyEvent(); return; }
+    if (cVar5 == StateByte(BuildingState::Rubble)) { PostDestroyEvent(); return; }
 
     // ---- main tick path ----
     StateMachineComponent* machine = _entity->FindComponent<StateMachineComponent>();
@@ -327,12 +319,10 @@ void DestroyComponent::RunStateMachine() {
     SM_RunPhase(sm, &timeOutSlot);
 
     // ---- between-phase: choose transition + kick Tick ----
-    outState = 3;  // outState seed
+    outState = SmId(BuildingState::Demolish);  // outState seed
     if (sm->activeState < 0) {
         System::Time timeBuf = {0};
         RtSystem_Time_Ctor(&timeBuf, 0.0f);
-        // The door passed the Time buffer's ADDRESS where the body takes the time
-        // VALUE (int64_t); the bits the door passed are kept.
         sm->Tick(&timeBuf, 0, 0);   // 0x1400a9660
     }
     {
@@ -351,10 +341,10 @@ void DestroyComponent::RunStateMachine() {
 
 
 // ============================================================
-// 0x14009c700  RemovalTool_helper_c700
+// 0x14009c700  Map::RemovePendingRoad
 // Road-removal cell handler. param_1 = the Map. Walks the road BST (+0xE8) by cell
-// id param_2; on a found road node, resolves the BuildRoad work (RemovalTool_helper
-// _8d50 + IsA BuildRoad), reads its remove-kind fields (+0x60,+0x64,+0x68), notifies
+// id param_2; on a found road node, resolves the BuildRoad work (WorkScheduler::
+// FindWorkAtCell 0x1400f8d50 + IsA BuildRoad), reads its remove-kind fields (+0x60,+0x64,+0x68), notifies
 // the work scheduler (0x1400f8e30) and erases the BST node (0x14001a6e0). Then
 // updates the map cell (+0x80, stride 0x30): if cell+0x2a==0xff it dirties the
 // region (0x1400a8c90) and queues a worker job (0x1400a6fe0); else applies the
@@ -362,7 +352,7 @@ void DestroyComponent::RunStateMachine() {
 // ============================================================
 uint64_t Map::RemovePendingRoad(int param_2) {
     InitTypeIds();
-    const AvlNode28* root = field_0xE8.root;
+    const AvlNode28* root = pendingRoadCells.root;
     uint32_t retLow = 2;
     int removeKind = 0xff;   // iVar9 / R12D
     uint8_t ebx = 0;         // the +0x64 byte (road branch) / the IBP's low byte
@@ -391,10 +381,10 @@ uint64_t Map::RemovePendingRoad(int param_2) {
                 if (isRoad) {
                     road = (s_tid_6860 && Object::IsDerivedFromNullSafe(work, *s_tid_6860))
                            ? static_cast<BuildRoad*>(work) : nullptr;
-                    removeKind = road->field_60;
-                    ebx = (uint8_t)road->field_64;   // ptr = *(uint*)(bp+100)
-                    res10 = road->field_68;
-                    GameUpdateLoop::_singleton->m_tutorial->TaskCleanup(work->field_20);   // 0x1400f8e30
+                    removeKind = road->_prevRoadType;
+                    ebx = (uint8_t)road->_prevRoadBlend;   // ptr = *(uint*)(bp+100)
+                    res10 = road->_prevTerrainType;
+                    GameUpdateLoop::_singleton->m_tutorial->TaskCleanup(work->_workId);   // 0x1400f8e30
                     r13 = (removeKind == 0xff) ? 1 : 0;  // bVar10 = (removeKind==0xff)
                 } else {
                     ebx = 0;   // the low byte of the still-null IBP
@@ -407,14 +397,14 @@ uint64_t Map::RemovePendingRoad(int param_2) {
             r7 = ebx;  // uVar7 = the +0x64 byte for the road branch
 
             // second BST pass: erase the matched node (0x14001a6e0)
-            AvlNode28* n2 = field_0xE8.root;
+            AvlNode28* n2 = pendingRoadCells.root;
             while (n2 != nullptr) {
                 if (param_2 < n2->key) {
                     n2 = n2->left;
                 } else if (n2->key < param_2) {
                     n2 = n2->right;
                 } else {
-                    WorkBST_BSTRemove_a6e0(&field_0xE8, n2);   // 0x14001a6e0
+                    WorkBST_BSTRemove_a6e0(&pendingRoadCells, n2);   // 0x14001a6e0
                     break;
                 }
             }
@@ -427,26 +417,26 @@ uint64_t Map::RemovePendingRoad(int param_2) {
     // ---- LAB_14009c8a0: apply to map cell ----
     MapCell* cell = &cells.GetData()[param_2];
     uint64_t result;
-    if (static_cast<int8_t>(cell->field_0x2A) == (int8_t)0xff) {
-        uint8_t bVar1 = cell->terrainType;
-        uint8_t setBit = ((1u << (bVar1 & 0x1f)) & 0x1e0u) != 0 ? 1 : 0;
-        field_0xA2 = field_0xA2 | (setBit != 0);
-        cell->terrainType = 2;
+    if (cell->roadType == MapCell::kNoRoadBatch) {
+        uint8_t bVar1 = static_cast<uint8_t>(cell->terrainType);
+        uint8_t setBit = ((1u << (bVar1 & 0x1f)) & Bits(PathBits::Zoneless)) != 0 ? 1 : 0;
+        zonesStale = zonesStale | (setBit != 0);
+        cell->terrainType = PathType::Normal;
         TerrainSidecar::NoteWrite(cell);   // [terrain sidecar] mirror
         CellStamp::NoteWrite(cell);   // [AMBMEMO] cell write clock
-        if (((1u << (bVar1 & 0x1f)) & 0x1e0u) != 0) {
+        if (((1u << (bVar1 & 0x1f)) & Bits(PathBits::Zoneless)) != 0) {
             int div = size;
             regionGraph->MarkCellDirty(param_2 % div, param_2 / div);   // 0x1400a8c90
         }
         // 0x1400a6fe0 reads the cell and the type (EDX, R8D) only; retail's R9 is not read.
-        pathfinder->SetCellTerrain(static_cast<int>(param_2), 2);   // 0x1400a6fe0
+        pathfinder->SetCellTerrain(static_cast<int>(param_2), ToUnderlying(PathType::Normal));   // 0x1400a6fe0
         result = 0;  // uVar8 & 0xff..00
     } else {
         if (found) {
             CellTrace::NoteCount(this, cell, cell->footprintCount, -r13, "RemovePendingRoad");
             cell->footprintCount = static_cast<uint8_t>(cell->footprintCount - r13);
-            cell->field_0x2A = static_cast<uint8_t>(removeKind);
-            cell->field_0x2B = r7;
+            cell->roadType = static_cast<uint8_t>(removeKind);
+            cell->roadAlpha = r7;
             SetTerrainType(param_2, retLow);   // 0x14009f2f0
             if (removeKind == 0xff) {
                 result = 0;
@@ -486,9 +476,9 @@ void WorkScheduler::PrioritizeWork(int workId) {
             Object::InternalPtr<Work>& self = piVar4->work;
             WorkSchedulerCountNode* puVar7 = nullptr;
             int iVar6 = 0;
-            if (field_0x10.count != 0) {
-                WorkSchedulerCountNode* p3 = field_0x10.root;
-                WorkSchedulerCountNode* p4 = field_0x10.root;
+            if (queueOrderTree.count != 0) {
+                WorkSchedulerCountNode* p3 = queueOrderTree.root;
+                WorkSchedulerCountNode* p4 = queueOrderTree.root;
                 while (p3 != nullptr) {
                     WorkSchedulerCountNode* p2 = p3;
                     p4 = p2;
@@ -497,22 +487,22 @@ void WorkScheduler::PrioritizeWork(int workId) {
                 iVar6 = p4->key + -1;
             }
             // erase any node already keyed by the work's +0x24
-            WorkSchedulerCountNode* pk = field_0x10.root;
+            WorkSchedulerCountNode* pk = queueOrderTree.root;
             while (pk != nullptr) {
-                int entId = self->field_24;
+                int entId = self->_queueOrder;
                 if (entId < pk->key) {
                     pk = pk->left;
                 } else if (pk->key < entId) {
                     pk = pk->right;
                 } else {
-                    WorkBST_BSTRemove_a6e0(&field_0x10, pk);   // 0x14001a6e0
+                    WorkBST_BSTRemove_a6e0(&queueOrderTree, pk);   // 0x14001a6e0
                     break;
                 }
             }
-            self->field_24 = iVar6;
-            uint32_t uVar1 = static_cast<uint32_t>(self->field_20);
+            self->_queueOrder = iVar6;
+            uint32_t uVar1 = static_cast<uint32_t>(self->_workId);
 
-            WorkSchedulerCountNode* cur = field_0x10.root;
+            WorkSchedulerCountNode* cur = queueOrderTree.root;
             if (cur == nullptr) {
                 WorkSchedulerCountNode* nodeMem = static_cast<WorkSchedulerCountNode*>(System::MemoryAllocator::MemAlloc(0x28, 8));
                 if (nodeMem != nullptr) {
@@ -523,7 +513,7 @@ void WorkScheduler::PrioritizeWork(int workId) {
                     nodeMem->workId = uVar1;
                     puVar7 = nodeMem;
                 }
-                field_0x10.root = puVar7;
+                queueOrderTree.root = puVar7;
             } else {
                 WorkSchedulerCountNode* localRes18 = cur;
                 WorkSchedulerCountNode* prev;
@@ -573,10 +563,10 @@ void WorkScheduler::PrioritizeWork(int workId) {
             balance:
                 {
                     WorkSchedulerCountNode* res18local = prev;
-                    AvlRebalance(&field_0x10.root, &res18local);   // 0x14001a8c0
+                    AvlRebalance(&queueOrderTree.root, &res18local);   // 0x14001a8c0
                 }
             }
-            field_0x10.count = field_0x10.count + 1;
+            queueOrderTree.count = queueOrderTree.count + 1;
             return;
         }
         if (piVar4 == nullptr) return;
@@ -598,7 +588,7 @@ void WorkScheduler::PrioritizeWork(int workId) {
 static void PlaceRemovalMarker(const CreateRemovalDescription* desc, int col, int row) {
     ComponentEntity* mem = static_cast<ComponentEntity*>(System::MemoryAllocator::MemAlloc(0x48, 8));
     ComponentEntity* cloned = nullptr;
-    if (mem) cloned = ::new (mem) ComponentEntity(desc->_ref38);
+    if (mem) cloned = ::new (mem) ComponentEntity(desc->_remover);
     MapComponent* comp = cloned->FindComponent<MapComponent>();
     comp->tileX0 = (int16_t)col;
     comp->tileY0 = (int16_t)row;
@@ -609,7 +599,7 @@ static void PlaceRemovalMarker(const CreateRemovalDescription* desc, int col, in
     comp->extraField = 0;
     Object::InternalPtr<ComponentEntity> local_70 = cloned;
     GameUpdateLoop::_singleton->m_entityList->RegisterEntity(&local_70,
-                                   static_cast<int>(desc->_ref38->_category));
+                                   static_cast<int>(desc->_remover->_category));
 }
 
 bool RemovalTool::CalcPath(int param_2, int param_3) {
@@ -646,21 +636,21 @@ bool RemovalTool::CalcPath(int param_2, int param_3) {
 
     // the owner's single-rectangle constraint (+0x80 flag)
     const PlayerToolManager* lVar21 = dialogPtr;
-    if (lVar21->field_0x80) {
+    if (lVar21->tutorialRestricted) {
         int iVar24 = dim;
-        int64_t uVar16b = (int64_t)lVar21->field_0x9C / iVar24;
-        if (((int)uVar4 != lVar21->field_0x98 % iVar24) ||
-            ((int)uVar26 != lVar21->field_0x98 / iVar24) ||
-            (lVar21->field_0x9C % iVar24 != (int)uVar3) ||
+        int64_t uVar16b = (int64_t)lVar21->tutorialEndCell / iVar24;
+        if (((int)uVar4 != lVar21->tutorialStartCell % iVar24) ||
+            ((int)uVar26 != lVar21->tutorialStartCell / iVar24) ||
+            (lVar21->tutorialEndCell % iVar24 != (int)uVar3) ||
             ((int)uVar16b != (int)uVar13)) {
             return false;   // AL = 0 (retail: uVar16b & ~0xff in RAX; callers test AL)
         }
     }
 
-    // RemovalTool_helper_d960 on the description's +0x38 template, if any
-    if (removalDesc->_ref38 != nullptr) {
+    // RemovalCalc_helper_d960 on the description's +0x38 template, if any
+    if (removalDesc->_remover != nullptr) {
         void* tmp58 = nullptr;
-        RemovalCalc_helper_d960(removalDesc->_ref38, &tmp58);
+        RemovalCalc_helper_d960(removalDesc->_remover, &tmp58);
         uVar22 = (int64_t)local_res18;
     }
 
@@ -702,14 +692,15 @@ bool RemovalTool::CalcPath(int param_2, int param_3) {
                     Map* piVar15 = GameUpdateLoop::_singleton->m_game;
                     // EXT SEAM (NOT RETAIL, ext.neighbour): a road on the neighbour's land is theirs:
                     // this town's Remove tool leaves it. Never true otherwise.
-                    if (removalDesc->_b40 &&
+                    if (removalDesc->_removeRoads &&
                         !Neighbour::SharedMap::PeerHoldsCell(static_cast<uint32_t>(piVar15->size * iRow + iCol))) {
                         int cid = piVar15->size * iRow + iCol;
                         const MapCell* cl = &piVar15->cells.GetData()[cid];
-                        uint32_t mask = 1u << (cl->terrainType & 0x1f);
+                        uint32_t mask = Bits(PathBitOf(cl->terrainType));
                         bool hit = false;
-                        if (((mask & 2) == 0) && ((mask & 1) == 0) && (static_cast<int8_t>(cl->field_0x2A) == (int8_t)-1)) {
-                            const AvlNode28* bn = piVar15->field_0xE8.root;
+                        if (((mask & Bits(PathBits::Fast)) == 0) && ((mask & Bits(PathBits::Faster)) == 0) &&
+                            (cl->roadType == MapCell::kNoRoadBatch)) {
+                            const AvlNode28* bn = piVar15->pendingRoadCells.root;
                             while (bn != nullptr) {
                                 if (cid < bn->key) {
                                     bn = bn->left;
@@ -733,10 +724,10 @@ bool RemovalTool::CalcPath(int param_2, int param_3) {
                     // ---- mark-for-removal of the resident entity (0x140104770) ----
                     local_e0 = local_e8;
                     if ((char)CanRemoveRoad(&local_e0) != 0) {
-                        if (local_e8->_description == removalDesc->_ref38) {
+                        if (local_e8->_description == removalDesc->_remover) {
                             local_e0 = local_e8;
                             EntityList* lst = GameUpdateLoop::_singleton->m_entityList;
-                            if ((local_e0->_entityFlags >> 10 & 1) == 0) {
+                            if ((local_e0->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
                                 local_e0->MarkForRemoval();
                                 lst->removalList.SetSize(lst->removalList._size + 1, local_e0);   // 0x140003110
                             }
@@ -744,14 +735,15 @@ bool RemovalTool::CalcPath(int param_2, int param_3) {
                             DestroyComponent* comp = local_e8->FindComponent<DestroyComponent>();
                             if (comp != nullptr) {
                                 DestroyComponent* pi = local_e8->FindComponent<DestroyComponent>();
-                                if (pi->InRemovalState()) {   // 0x14011e710 (the door read AL)
+                                if (pi->InRemovalState()) {   // 0x14011e710
                                     DestroyComponent* lr = local_e8->FindComponent<DestroyComponent>();
                                     StateMachineComponent* machine =
                                         lr->_entity->FindComponent<StateMachineComponent>();
                                     // the current node's slot 2 (+0x10): PostEvent(&machine, active, 0)
                                     ControllerComponent::Controller* head = machine->stateMachine.current;
                                     head->PostEvent(&machine->stateMachine,
-                                                    machine->stateMachine.activeState, 0);
+                                                    machine->stateMachine.activeState,
+                                                    SmId(BuildingEvent::Cancel));
                                 }
                             }
                         }
@@ -766,7 +758,7 @@ bool RemovalTool::CalcPath(int param_2, int param_3) {
 
                     // ---- citizen-AI notify (flag desc+0x43) ----
                     local_e0 = local_e8;
-                    if (removalDesc->_b43 && (local_e8 != nullptr)) {
+                    if (removalDesc->_increasePriority && (local_e8 != nullptr)) {
                         WorkComponent* comp = local_e0->FindComponent<WorkComponent>();
                         if (comp != nullptr) {
                             if (comp->IsWorkPosted()) {   // 0x14012ead0
@@ -806,7 +798,7 @@ bool RemovalTool::CalcPath(int param_2, int param_3) {
             uVar26 = (int64_t)(iVar24 + 1);
         } while ((int)uVar26 <= (int)uVar13);  // uVar26 == iVar24+1 here
 
-        // 0x1400af370 is void; the door read a uint64_t nobody uses.
+        // 0x1400af370 is void.
         if (bVar5)
             GameUpdateLoop::_singleton->m_worldGeometry->RebuildRoadMesh(puVar18);
     }

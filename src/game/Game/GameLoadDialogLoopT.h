@@ -28,8 +28,8 @@
 
 #include <cstdint>
 #include <cstddef>
-#include "engine/UpdateLoop.h"   // -Iruntime/types: Engine::DialogLoaderLoopT
-#include "system/Value.h"        // -Iruntime/types: System::Random (by value at +0x194)
+#include "engine/UpdateLoop.h"   // -Isrc/engine: Engine::DialogLoaderLoopT
+#include "system/Value.h"        // -Isrc/engine: System::Random (by value at +0x194)
 
 class GameLoadDialogLoopT final : public Engine::DialogLoaderLoopT {
 public:
@@ -46,8 +46,6 @@ public:
     void Draw(float interpolation) override;
     Object::InternalPtr<UI::DialogInstance>* CreateLoopDialog(   // [12] 0x140099070
         Object::InternalPtr<UI::DialogInstance>* ret) override;
-
-    static const void* Vtable();
 
 public:
     uint32_t       _fadeColor1;   // +0x188  ctor 0xff000000

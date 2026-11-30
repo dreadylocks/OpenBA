@@ -63,7 +63,7 @@ enum : int32_t {
     kIdMapOne,
     kIdMapContinents
 };
-constexpr int32_t kMsgClick = 0x12;
+constexpr UI::EventId kMsgClick = UI::EventId::Activated;   // 0x12
 
 // Text colours (ARGB): ordinary, dimmed details, a full room, the picked room, a good and a bad state.
 constexpr uint32_t kColourText    = 0xFFFFFFFF;
@@ -201,7 +201,7 @@ public:
         UI::DialogInstance::OnUpdate(time);
     }
 
-    void OnElementEvent(Object::InternalPtr<UI::Element>* element, int32_t msg, int32_t id, int32_t c, int32_t d,
+    void OnElementEvent(Object::InternalPtr<UI::Element>* element, UI::EventId msg, int32_t id, int32_t c, int32_t d,
                         int32_t e, void* userData) override {
         if (msg == kMsgClick) {
             if (id == kIdBack) {

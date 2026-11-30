@@ -1,5 +1,5 @@
 // tests/unit/ext_drain_split_test.cpp -- ext.drain_split (class B, HITCH_DRAINSPLIT.md):
-//   the registry row (class B, format 1, default off, locked for the game, the pseudo-mod
+//   the registry row (class B, format 1, default on, locked for the game, the pseudo-mod
 //   ext:drain_split) and the owed AssignCitizens' bookkeeping: off owes nothing; on, a drain owes
 //   one AssignCitizens that waits out the drain's frame and runs in the next frame's first tick,
 //   or at once when the path-graph branch is due; a second drain while one is owed is refused
@@ -32,7 +32,7 @@ UNIT_TEST(ext_drain_split_registry_row) {
     const Ext::Entry& e = E("drain_split");
     CHECK(e.tier == Ext::Tier::Extension);
     CHECK(e.cls == Ext::Class::B);           // the seats move a frame: the sim diverges
-    CHECK(!e.defaultOn);
+    CHECK(e.defaultOn);   // ruled 2026-11-08 for 1.0.3, DESIGN.md section 2
     CHECK(e.formatVersion == 1);
     CHECK(std::strstr(e.description, "iverges") != nullptr);
     CHECK(Ext::SettingsKey(e) == "ext.drain_split");

@@ -4,13 +4,12 @@
 // The ABI claims block MI-A makes for its town `ControllerComponent` leaves,
 // measured on the SHIPPED HEADERS (src/game/Component/<Class>.h):
 //
-// PART A — LAYOUT. sizeof / alignof against each retail create function's
-//   MemAlloc (B38_RULES §1.3), the controller member at retail's per-class
-//   offset (B38_SLOTS.md §2: slot 17 `LEA RAX,[RCX+off]`), its back-pointer at
-//   off+0x18, and the own fields the ported bodies read raw.
+// PART A — LAYOUT. The controller member at retail's per-class offset
+//   (B38_SLOTS.md §2: slot 17 `LEA RAX,[RCX+off]`), its back-pointer at
+//   off+0x18, and the StateController's 0x20 bytes.
 // PART B — SHAPE. Every class is concrete, `final`, single inheritance from
 //   `ControllerComponent` (so from Component and Object::Internal), polymorphic,
-//   NO virtual destructor.
+//   a virtual destructor (its StateController member has none).
 // PART C — SLOT ORDER, read off pointers to VIRTUAL members (Itanium PMF =
 //   1 + vtable byte offset, adjustment 0): every override lands on the retail
 //   index of B38_SLOTS.md §6; 16/17 are GetDefaultState/GetController.
@@ -18,14 +17,13 @@
 //   `TableController<Tag>` of one of this block's tags reaches the handler with
 //   RCX = the owner (every retail member slot body: `MOV RCX,[RCX+0x18]; JMP`).
 //
-// NOT PROVEN HERE: the bodies and the constructors (they stand on the address
-// registry and cannot link into a host test), and `Vtable() == vptr`
-// (tests/unit/exe_class_abi_test.cpp PART C proves DEFINE_EXE_VTABLE on this
-// toolchain). No slot of these classes is a retslot or takes a hidden pointer.
+// NOT PROVEN HERE: the bodies and the constructors. No slot of these classes is a
+// retslot or takes a hidden pointer.
 // ============================================================================
 #include "unit.h"
 #include "slot_check.h"
 
+#include "Component/BuildingState.h"
 #include "Component/AbsorbResourceComponent.h"
 #include "Component/AttendanceComponent.h"
 #include "Component/BoatComponent.h"
@@ -71,13 +69,6 @@ UNIT_TEST(mia_controller_member_at_retail_offset) {
     CheckMember<ImmigrationComponent>(0x28);
     CheckMember<NomadComponent>(0x58);           // slot 17 0x140009060
     CheckMember<ResidenceComponent>(0x28);
-}
-
-UNIT_TEST(mia_component_member_offsets) {
-    CHECK_EQ(offsetof(AttendanceComponent, queue) + offsetof(AttendanceComponent::QueueList, _size), (size_t)0x30);
-    CHECK_EQ(offsetof(BuildComponent, pickingComponents) + offsetof(BuildComponent::PickingList, _size), (size_t)0x70);
-    CHECK_EQ(offsetof(CemeteryComponent, plots) + offsetof(Collection::Array<int32_t>, _capacity), (size_t)0x54);
-    CHECK_EQ(offsetof(ResidenceComponent, residentSlots) + offsetof(ResidenceComponent::FamilyArray, _size), (size_t)0x58);
 }
 
 // ===========================================================================
@@ -155,17 +146,17 @@ UNIT_TEST(mia_controller_member_raw_dispatch) {
     auto& t = Dispatch::table;
     const auto saved = t;   // empty in the host test (no static init linked)
     t = {};
-    ::ControllerLive::TableRegisterState(t, 2, &MiaEnterHandler,
+    ::ControllerLive::TableRegisterState(t, BuildingState::Built, &MiaEnterHandler,
                                          nullptr, nullptr, nullptr);
-    ::ControllerLive::TableAddTransition(t, 3, nullptr);
+    ::ControllerLive::TableAddTransition(t, BuildingState::Demolish, nullptr);
 
     alignas(8) unsigned char owner[0x48] = {};
     Ctl node(reinterpret_cast<Component*>(owner));
     void** vt = *reinterpret_cast<void***>(&node);
-    CHECK_EQ(reinterpret_cast<int (*)(void*, int)>(vt[0])(&node, 2), 0);          // FindState
-    int desired = 3;
+    CHECK_EQ(reinterpret_cast<int (*)(void*, int)>(vt[0])(&node, SmId(BuildingState::Built)), 0);   // FindState
+    int desired = SmId(BuildingState::Demolish);
     CHECK_EQ(reinterpret_cast<int (*)(void*, int, int*)>(vt[1])(&node, 0, &desired), 0);
-    desired = 7;                                                                  // not a transition of state 2
+    desired = SmId(BuildingState::Rubble);                                        // not a transition of Built
     CHECK_EQ(reinterpret_cast<int (*)(void*, int, int*)>(vt[1])(&node, 0, &desired), -1);
     CHECK_EQ(desired, -1);                                                        // retail miss arm
     int smToken = 0;

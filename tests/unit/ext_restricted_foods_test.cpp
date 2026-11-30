@@ -2,7 +2,7 @@
 // tests/unit/ext_restricted_foods_test.cpp -- ext.restricted_foods
 // ============================================================================
 // src/ext/restricted_foods/restricted_foods.{h,cpp}, save_state.cpp without the game: the registry row
-// (class C, off by default), the list of blocked foods (template paths, case-insensitive), the save-tail
+// (class C, on by default), the list of blocked foods (template paths, case-insensitive), the save-tail
 // codec (round trip with awkward names, empty state, every kind of damaged payload, a refused payload
 // leaving the old list alone), the resolution of the list into the flat array the seams scan, `g_on`
 // following the row, and the lock-owner rule for the reset. The seams themselves and the factory walk are
@@ -76,11 +76,11 @@ UNIT_TEST(ext_restricted_foods_registry_row) {
     CHECK(e->tier == Ext::Tier::Extension);
     // per-town state: the checked list is recorded in the save
     CHECK(e->cls == Ext::Class::C);
-    CHECK(!e->defaultOn);
+    CHECK(e->defaultOn);   // ruled 2026-11-08 for 1.0.3, DESIGN.md section 2
     CHECK(e->formatVersion == 1);
     CHECK(Ext::SettingsKey(*e) == "ext.restricted_foods");
     CHECK(std::string(kId) == e->id);
-    CHECK(!ResolveText("").ext.restricted_foods);                      // absent key = the default (off)
+    CHECK(ResolveText("").ext.restricted_foods);   // ON by default (ruled 2026-11-08 for 1.0.3)
     CHECK(ResolveText("ext.restricted_foods=1\n").ext.restricted_foods);
     CHECK(!ResolveText("profile=faithful\n").ext.restricted_foods);   // the faithful profile turns it off
     CHECK(TheCodec() != nullptr);                                      // class C: it has a state codec
@@ -325,4 +325,36 @@ UNIT_TEST(ext_restricted_foods_g_on_follows_the_row_and_the_list) {
     SetRowActive(true);
     CHECK(!g_on);
     ResetState();
+}
+
+// Review F-243 / F-248. The codec compares every path with every earlier one (the duplicate check), so a
+// hostile save of N distinct paths (8 bytes each) makes the load do N^2/2 string compares: 60,000 entries
+// took 4.3 s, a few MB of tail tens of minutes. The list is capped at 4096 entries, as item_priority's:
+// a longer list than any town's materials is damage. The cap itself still decodes.
+UNIT_TEST(ext_restricted_foods_state_codec_refuses_a_list_past_the_cap) {
+    const Ext::SaveTail::StateCodec* c = TheCodec();
+    CHECK(c != nullptr);
+    if (!c) {
+        return;
+    }
+    const uint32_t kCap = 4096;
+    std::vector<std::pair<uint8_t, std::string>> entries;
+    for (uint32_t i = 0; i <= kCap; ++i) {
+        std::string path(3, '\0');
+        path[0] = static_cast<char>(0x80 + (i % 128));
+        path[1] = static_cast<char>(0x80 + ((i / 128) % 128));
+        path[2] = static_cast<char>(0x80 + ((i / (128 * 128)) % 128));
+        entries.emplace_back(static_cast<uint8_t>(1), path);
+    }
+    ResetState();
+    CHECK(SetPathBlocked(kWheat, true));
+    const std::vector<uint8_t> over = Payload(kCap + 1, entries);
+    CHECK(!c->decode(over.data(), over.size(), 1));
+    // refused: the old list stays
+    CHECK(BlockedPaths() == std::vector<std::string>{ kWheat });
+    entries.pop_back();
+    const std::vector<uint8_t> at = Payload(kCap, entries);
+    CHECK(c->decode(at.data(), at.size(), 1));
+    CHECK(BlockedPaths().size() == kCap);
+    c->reset();
 }

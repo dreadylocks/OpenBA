@@ -122,13 +122,13 @@ static inline float rfloat(System::Random* rng) {
 
 // ============================================================
 // FUN_1400245d0  @0x1400245d0  —  AppendVec3 (0xC-stride resize-and-fill).
-// Resizes the {data,count,cap} header at `hdr` to `newCount` (grow ×3 on the
+// Resizes the {data,count,cap} header at `list` to `newCount` (grow ×3 on the
 // count+1 fast path), copying any tail-overrun slots from `src` (a 12-byte
 // {float x,float y,float z} record). Callers always pass newCount = count+1 and
 // src = the element to push, so the net effect is push_back(src). The original's
 // 4-wide unrolled copy is purely a perf optimization of this element-wise fill.
 //
-// ENDGAME B.3.2 step 2: now the 3-argument `Collection::Array<WgVec3Rec>::SetSize`
+// ENDGAME B.3.2 step 2: now the 3-argument `Collection::Array<TerrainStamp>::SetSize`
 // (src is the fill). Trait-derived row, and it IS trait-equivalent: the element
 // is three floats, `assign` a 12-byte copy (byteCopy == is_trivially_copyable),
 // no destroy, and the 2-argument form's `init` is never reached by a fill call.
@@ -163,11 +163,9 @@ static void DeepAppendAoA(TerrainPathList* paths, int newCount, const void* srcV
 // elements and zeroing the new tail. cc850 calls this then overwrites the tail.
 //
 // ENDGAME B.3.2 step 2: now `Collection::Array<>::SetSize` over this site's own
-// zeroing 0x1C-byte element (the closing pass collapsed what was a hand-derived
-// `kSpec_WgPathPointZeroInit` row in worldgen_f390_coastline.cpp onto the
-// trait-derived form — the row was a whole-stride byte copy, a whole-stride zero
-// tail, no destroy and no deliberately-untouched extent, which is precisely what
-// `rtcoll::SpecFor<Bytes<0x1C,4>>()` (the old bridge element) derives).
+// zeroing row `kSpec_RgPathPointZeroInit` (below): a whole-stride byte copy, a
+// whole-stride zero tail, no destroy and no deliberately-untouched extent, which is
+// precisely what `rtcoll::SpecFor<Bytes<0x1C,4>>()` (the old bridge element) derives.
 // Compared arm for arm against rtcoll::SetSizeCore and the retail body
 // 0x140023b70 (re-decompiled 2026-09-13): every structural arm matched.
 //
@@ -239,7 +237,6 @@ static void SubdivideSeg(TerrainHeightfield* hf, WgPathPointArray* vec, int para
     float limit = fneg(param_5);           // fVar9 = -param5
 
     float candX = 0.0f, candY = 0.0f;
-    int safety = 0;
     do {
         float t = rftol(rng) * param_6 * kMidAmp;   // displacement magnitude
         candX = perp.x * t + midX;         // fVar8
@@ -261,8 +258,7 @@ static void SubdivideSeg(TerrainHeightfield* hf, WgPathPointArray* vec, int para
                  (param_5 < candX) ||
                  ((param_5 <= candX) && (param_5 < candY)) ||
                  (0.0f < facing)) retry = true;
-        if (!retry) break;
-        if (++safety > 1000000) return;    // guard (original is unbounded)
+        if (!retry) break;   // unbounded, as retail 0x1400cc510
     } while (true);
 
     int mid = (span >> 1) + param_3;
@@ -587,10 +583,8 @@ void wg_f390_paths(TerrainHeightfield* hf) {
     for (int i = 0; i < numSecondary; ++i) {
         for (int attempt = 0; attempt < 1000; ++attempt) {
             int pathCount = hf->paths._size;
-            // Defensive: secondary paths branch off an existing path. If none exists
-            // (coastline ring not placed), there is nothing to branch from — skip
-            // rather than null-deref the empty patchList in TryPlacePath's branch path.
-            if (pathCount <= 0) break;
+            // No test of the count (0x1400ccf60): the coastline stage (0x1400cd090) leaves at
+            // least one path.
             float branchSel = (float)rng->Rand((uint32_t)pathCount);
             int ok = TryPlacePath(hf, dim + 1, (float)dim, P4, P5, P6, P7, P8, branchSel);
             if (ok) break;

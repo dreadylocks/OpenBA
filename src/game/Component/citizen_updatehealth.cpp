@@ -1,11 +1,11 @@
 // src/game/Component/citizen_updatehealth.cpp
-// CitizenComponent::UpdateHealth (0x1401127d0) + the complete disease subsystem it
+// CitizenComponent::UpdateDisease (0x1401127d0) + the complete disease subsystem it
 // closes over. This was the last unported branch of the step-2.5 citizen lifecycle
 // backlog ("deep closure" defer) — the closure turns out to be BOUNDED: 7 unported
 // callees, everything below them already registered.
 //
 // Ported functions (all disasm-verified 2026-07-19):
-//   0x1401127d0 UpdateHealth        — healthy: immunity tick + catch-disease roll;
+//   0x1401127d0 UpdateDisease       — healthy: immunity tick + catch-disease roll;
 //                                     sick: duration/spread-tick timers, recover-or-die
 //   0x1401123b0 RecoverOrDie        — death roll (1/disease+0x40)/herbMult vs rand;
 //                                     survive → clear disease + immunity from desc+0x9c
@@ -14,10 +14,10 @@
 //   0x140112620 CatchDisease        — weighted pick (weight disease+0x3c) over the
 //                                     disease ExternalList (gw+0xa8), then infect
 //   0x140116b90 Infect              — guards, event-log post (type 0xb sev 3 + disease
-//                                     name), set +0x68/+0x70/+0x78, FindWorkplace
+//                                     name), set +0x68/+0x70/+0x78, FindCareBuilding
 //   0x1400893c0 AnyCitizenSick      — scan mgr(+0xa0/+0xa8) IBP array for +0x68 != 0
 //   0x1400305e0 IntArrayResize      — generic 4-byte-elem grow-array resize+fill
-//   0x140092990 Map_RadiusQuery     — quadtree walk (18dd0/18880, registered) collecting
+//   0x140092990 CharacterGrid::RadiusQuery — quadtree walk (18dd0/18880) collecting
 //                                     entity links within radius, optional type-id filter
 //
 // CitizenComponent fields touched:
@@ -33,8 +33,8 @@
 // Spatial map: +0x00 root size(float)  +0x10 entity records (stride 0x18: +0 link IBP
 //   value, +8 next index — circular)  +0x30 per-node first-index[]  +0x50 per-node count[]
 //
-// Constants (read_memory-verified): 0x1401721b8=12.0f (months/yr, registered
-// reg_component_fruit), 0x140172234=300.0f (secs/month, reg_citizen_needsupdate),
+// Constants (read_memory-verified, Game/exe_constants.h): 0x1401721b8=12.0f (months/yr),
+// 0x140172234=300.0f (secs/month),
 // 0x14017214c=1.0f, DAT_140172174=2.0f, DAT_140172280=-1.0f (inlined bit-exact).
 
 #include "ui/UserInterface.h"
@@ -70,13 +70,13 @@
 #include "Game/exe_bodies.h"
 #include "Game/exe_constants.h"
 #include "volume/Volume.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 
 namespace {
 
 
-// Exe bodies called by name: CitizenComp_FindCareBuilding 0x140111590,
-// AttendanceComponent_ReleaseLink59b0 0x1401159b0 (Entity_impl_59b0), the quadtree
+// Exe bodies called by name: CitizenComponent::FindCareBuilding 0x140111590,
+// CitizenComponent::ReleaseCareBuilding 0x1401159b0 (Entity_impl_59b0), the quadtree
 // walker CharacterGridWalker::Init 0x140018dd0 / ::Subdivide 0x140018880 (Action/PathSearch.h:
 // the 0x24-byte walker record is CharacterGridWalkerNode), EventLog::AddCitizenEvent 0x140094e00.
 // Runtime calls the original makes through exe import slots: V3 ctor3 0x140152a30,
@@ -84,9 +84,8 @@ namespace {
 // Box::Intersect 0x140151e80 (RtVolume_Box_Intersect), StringTable::GetText(String&)
 // 0x140151718.
 
-// Disease type id. The .rdata global (0x1401c5948) is env-gated / unregistered
-// in standalone — resolve the class's own record instead (D5, ENDGAME B.3.9 CG3;
-// citizen's own 0x1401c7158 now reads CitizenComponent::TypeId() directly).
+// Disease type id (.rdata cell 0x1401c5948): Disease::TypeId() (D5, ENDGAME B.3.9 CG3;
+// citizen's own 0x1401c7158 reads CitizenComponent::TypeId() directly).
 static uint32_t s_tidDisease = 0;
 
 static bool s_init = false;
@@ -122,14 +121,13 @@ static inline int64_t TimeFromSeconds(float secs) {
 // [Plague] soak instrumentation (DIAG ONLY — no behaviour change)
 // ============================================================
 // Every line reports an OUTCOME, printed from inside the guard it describes, with
-// both arms covered. Default ON; kill with BANISHED_PLAGUE_TRACE=0. The only
-// high-frequency site (the per-citizen catch roll) is a periodic census, not a
-// per-call line; every other event is inherently rare.
+// both arms covered. Default OFF; BANISHED_PLAGUE_TRACE=1 turns it on (the census and
+// the CARE lines run on every citizen update, so they never ship on by default).
 static bool PlagueTraceOn() {
     static int en = -1;
     if (en < 0) {
         const char* e = Opt().plagueTrace;
-        en = (e && (e[0] == '0' || std::strcmp(e, "false") == 0)) ? 0 : 1;
+        en = (e && e[0] != '\0' && e[0] != '0' && std::strcmp(e, "false") != 0) ? 1 : 0;
     }
     return en == 1;
 }
@@ -160,101 +158,8 @@ static void PlagueCensusTick() {
 }
 
 // One-shot tuning report: the numbers the cure arm depends on. Valid on the first
-// UpdateHealth call — the CitizenDescription is fully populated by then.
+// UpdateDisease call — the CitizenDescription is fully populated by then.
 static bool s_bootReported = false;
-
-// Hospital census. RE-ARMS until it has proof the registry is populated, because an
-// assertion of absence is only valid once the list is known to be non-empty.
-//
-// ⚠ WHAT THIS LIST ACTUALLY IS (root-caused 2026-08-22 after a smoke run reported
-// "buildings=0" on a town that plainly had buildings):
-// FindCareBuilding -> sub_1930 (0x140111930) walks townMgr+0x60 / count +0x68, and that
-// is the TOWN ATTENDANCE REGISTRY, not a building list. It is appended by
-// AttendanceComponent state-2 enter (retail 0x140043c90 — the OPEN transition), so a
-// building appears in it only once it HAS an AttendanceComponent AND that component has
-// opened. The real building/house registry is a different array, townMgr+0x20 / +0x28
-// (the one Game::StartRandomFire and the employment scan use).
-// The earlier label "buildings=" was therefore wrong, and wrong in the worst direction:
-// it made an empty attendance registry read as an empty town. Both counts are now
-// printed so the two cases can never be confused again.
-static bool s_censusDone = false;
-static int32_t s_censusTries = 0;
-
-static void PlagueHospitalCensus(GameUpdateLoop* gw, Profession* healerProf) {
-    if (s_censusDone) return;
-    ++s_censusTries;
-
-    CitizenBehavior* mgr = gw ? gw->m_citizenList : nullptr;
-    if (!mgr) {
-        if (s_censusTries == 1) {
-            fprintf(stderr, "[Plague] BOOT: town manager (gw+0xf0) NULL — census re-arming\n");
-            fflush(stderr);
-        }
-        return;
-    }
-
-    int attendance = mgr->attendanceComponents._size;   // townMgr+0x60/+0x68 — what sub_1930 walks
-    int buildings  = mgr->field_0x20._size;                 // townMgr+0x20/+0x28 — the real building list
-    int citizens   = mgr->citizens._size;               // townMgr+0xa8
-
-    if (attendance <= 0) {
-        // NOT an assertion of absence. Say plainly that we cannot answer yet.
-        if (s_censusTries == 1 || (s_censusTries % 5000) == 0) {
-            fprintf(stderr,
-                    "[Plague] BOOT: hospital census DEFERRED — attendance registry "
-                    "(townMgr+0x60/+0x68) is EMPTY, so there is nothing to search yet. "
-                    "buildings(townMgr+0x28)=%d citizens(+0xa8)=%d try=%d. A building "
-                    "joins that registry only when its AttendanceComponent reaches state 2 "
-                    "(the OPEN transition), which is after StartTown. Re-arming.\n",
-                    buildings, citizens, s_censusTries);
-            fflush(stderr);
-        }
-        if (s_censusTries >= 200000) {
-            s_censusDone = true;
-            fprintf(stderr,
-                    "[Plague] BOOT: hospital census GAVE UP after %d tries — the attendance "
-                    "registry never became non-empty. buildings(townMgr+0x28)=%d. If the town "
-                    "has buildings, nothing is completing the AttendanceComponent OPEN "
-                    "transition, and FindCareBuilding / FindStorage / TryEnrolInSchool are ALL "
-                    "blind for the same reason. That is the thing to chase, not the hospital.\n",
-                    s_censusTries, buildings);
-            fflush(stderr);
-        }
-        return;
-    }
-
-    // Registry is populated — an answer here is now meaningful.
-    s_censusDone = true;
-    uint32_t tidWpc = WorkPlaceComponent::TypeId();
-    Object::InternalPtr<AttendanceComponent>* arr = mgr->attendanceComponents._data;
-    int withWpc = 0, matches = 0;
-    for (int i = 0; i < attendance && arr && tidWpc; i++) {
-        AttendanceComponent* comp = arr[i].Get();
-        if (!comp) continue;
-        ComponentEntity* entity = comp->_entity.Get();
-        if (!entity) continue;
-        int n = entity->_components._size;
-        Object::InternalPtr<Component>* comps = entity->_components._data;
-        for (int j = 0; j < n && comps; j++) {
-            Component* c = comps[j].Get();
-            if (!c) continue;
-            if (c->Type() != tidWpc) continue;
-            ++withWpc;
-            if (static_cast<WorkPlaceComponent*>(c)->profession == healerProf && healerProf != nullptr) ++matches;
-            break;
-        }
-    }
-    fprintf(stderr,
-            "[Plague] BOOT: hospital census — attendanceRegistry(townMgr+0x68)=%d "
-            "withWorkPlaceComponent=%d matchingHealerProfession=%d "
-            "buildings(townMgr+0x28)=%d tidWorkPlaceComponent=%u settledAfter=%d tries%s\n",
-            attendance, withWpc, matches, buildings, tidWpc, s_censusTries,
-            (matches == 0) ? "  <== NO HOSPITAL IN THE ATTENDANCE REGISTRY: FindCareBuilding"
-                             " can never link, so the cure arm is unreachable. Check that the"
-                             " hospital template carries an AttendanceDescription and that its"
-                             " AttendanceComponent has OPENED." : "");
-    fflush(stderr);
-}
 
 static void PlagueBootReport(CitizenComponent* citizen) {
     if (!PlagueTraceOn()) return;
@@ -277,7 +182,7 @@ static void PlagueBootReport(CitizenComponent* citizen) {
 
     if (!s_bootReported) {
         s_bootReported = true;
-        float careMult = desc->_f128;
+        float careMult = desc->doctorChanceOfDeathScalar;
         fprintf(stderr,
                 "[Plague] BOOT: careMult(desc+0x128)=%.4f%s healerProf(desc+0x30)=%p "
                 "maxHealth(+0x70)=%.3f durBase(+0x94)=%.3f durSpread(+0x98)=%.3f "
@@ -285,13 +190,12 @@ static void PlagueBootReport(CitizenComponent* citizen) {
                 careMult,
                 (careMult == 0.0f) ? "  <== ZERO: (1/recipMortality)/0 is INFINITE, every"
                                      " treated citizen dies instantly" : "",
-                healerProf, desc->maxHealth, desc->_f94,
-                desc->_f98, desc->_f9c,
+                healerProf, desc->maxHealth, desc->diseasePeriod,
+                desc->diseasePeriodTol, desc->immunityLength,
                 diseaseList, s_tidDisease);
         fflush(stderr);
     }
 
-    PlagueHospitalCensus(gw, healerProf);
 }
 
 } // namespace
@@ -348,7 +252,7 @@ extern "C" void CitizenComp_IntArrayResize(RawArray<float>* arr, int newCount, c
 // Collects entity-link IBP values within `radius` of `pos` into the 8-byte-element
 // grow-array outArr {data,count,cap}. typeId != 0 additionally requires the entity to
 // own a component whose GetTypeId() == typeId (found component only FILTERS — the
-// pushed value is always the entity link). Drives the registered quadtree walker
+// pushed value is always the entity link). Drives the quadtree walker
 // 0x140018dd0/0x140018880; walker record = {pos.xyz @+0, ext.xyz @+0xc, nodeId @+0x18},
 // stride 0x24, base walker+0x24, top index at walker+0x8. Node box =
 // [pos - (2ex,2ey,ez) + (0,0,-1), pos + (2ex,2ey,ez) + (0,0,+1)]  (the (0,0,∓1) z pads
@@ -448,7 +352,7 @@ void* CharacterGrid::RadiusQuery(void** out, float* pos, float* radius,
 // ============================================================
 // 0x140116b90 — infect a citizen with `disease`
 // ============================================================
-// Skips if already sick, still immune (+0x70 > 0), or (profession field4D set AND
+// Skips if already sick, still immune (+0x70 > 0), or (profession immuneToDisease set AND
 // employed +0x248 != 0). Posts the type-0xb (sev 3) event UNLESS an epidemic is already
 // active (AnyCitizenSick) — the text formats {0}=season {1}=year {2}=disease name from
 // the disease's own StringTable (+0x20) keyed by its name String (+0x28). Then:
@@ -470,14 +374,14 @@ void CitizenComponent::Infect(Disease* disease) {
             fprintf(stderr, "[Plague] INFECT skip=alreadySick citizen=%p\n", self), fflush(stderr);
         return;
     }
-    if (field_0x70._ticks > 0) {
+    if (diseaseTimer._ticks > 0) {
         if (PlagueTraceOn())
             fprintf(stderr, "[Plague] INFECT skip=immune citizen=%p immunityTicks=%lld\n",
-                    self, (long long)field_0x70._ticks), fflush(stderr);
+                    self, (long long)diseaseTimer._ticks), fflush(stderr);
         return;
     }
     Profession* p1f0 = profession;
-    if (p1f0 && p1f0->field4D && workplace != nullptr) {
+    if (p1f0 && p1f0->immuneToDisease && workplace != nullptr) {
         if (PlagueTraceOn())
             fprintf(stderr, "[Plague] INFECT skip=exemptProfessionAndHoused citizen=%p\n",
                     self), fflush(stderr);
@@ -487,7 +391,7 @@ void CitizenComponent::Infect(Disease* disease) {
     System::Random* rng = gw->m_random;
 
     if (!CitizenComp_AnyCitizenSick(gw->m_citizenList)) {
-        // Post "outbreak of {disease}" via the registered AddCitizenEvent
+        // Post "outbreak of {disease}" via EventLog::AddCitizenEvent
         // (0x140094e00): identical entry to the original inline block — color
         // 0xffff6060 (sev 3), type 0xb, icon 1, popup -1, tile -1 (null entity) —
         // including the drop-to-1x-speed tail on the settings +0x17 byte.
@@ -511,10 +415,10 @@ void CitizenComponent::Infect(Disease* disease) {
     this->disease = disease;
     CitizenDescription* desc = description;
     float tol = rng->RandFloatTol();   // ?RandFloatTol@Random@System@@ 0x1800c8000
-    field_0x70._ticks = TimeFromSeconds(
-        (tol * desc->_f98 + desc->_f94) * SecsPerMonth());
-    field_0x78._ticks = TimeFromSeconds(
-        disease->_field30 * SecsPerMonth());
+    diseaseTimer._ticks = TimeFromSeconds(
+        (tol * desc->diseasePeriodTol + desc->diseasePeriod) * SecsPerMonth());
+    diseaseSpreadTimer._ticks = TimeFromSeconds(
+        disease->_spreadIntervalMonths * SecsPerMonth());
     FindCareBuilding();   // 0x140111590
 
     // Both arms: whether the care link actually got made. +0x228 == 0 here means
@@ -525,8 +429,8 @@ void CitizenComponent::Infect(Disease* disease) {
         fprintf(stderr,
                 "[Plague] INFECT ok citizen=%p disease=%p durationTicks=%lld "
                 "spreadTicks=%lld care(+0x228)=%s finderResolved=%d\n",
-                self, (void*)disease, (long long)field_0x70._ticks,
-                (long long)field_0x78._ticks,
+                self, (void*)disease, (long long)diseaseTimer._ticks,
+                (long long)diseaseSpreadTimer._ticks,
                 (careBuilding != nullptr) ? "LINKED" : "NOT-LINKED",
                 1);   // the finder is a direct call: always resolved
         fflush(stderr);
@@ -561,7 +465,7 @@ void CitizenComponent::CatchDisease() {
     System::Random* rng = gw->m_random;
     ::Object::ExternalList* list = gw->m_diseaseList;
     if (!list) {
-        // One-shot: structural, true for every citizen every tick while the flag is off.
+        // One-shot: structural, true for every citizen every tick while the list is missing.
         static bool once = false;
         if (PlagueTraceOn() && !once && (once = true))
             fprintf(stderr, "[Plague] CATCH bail=noDiseaseList (gw+0xa8 NULL — set "
@@ -575,7 +479,7 @@ void CitizenComponent::CatchDisease() {
     for (int i = 0; i < count; i++) {
         ::Object::External* entry = list->_resources[i];
         Disease* d = Object::IsDerivedFromNullSafe(entry, s_tidDisease) ? static_cast<Disease*>(entry) : nullptr;
-        total += d->_field3C;   // faithful: NULL deref if not Disease
+        total += d->_catchWeight;   // faithful: NULL deref if not Disease
         CitizenComp_IntArrayResize(&cum, cum.size + 1, &total);
     }
 
@@ -623,7 +527,7 @@ void CitizenComponent::SpreadDisease() {
     if (!disease) return;
 
     float contagionRoll = gw->m_random->RandFloat();
-    float contagion = disease->_field34;
+    float contagion = disease->_contagion;
     if (contagionRoll > contagion) {
         if (PlagueTraceOn())
             fprintf(stderr, "[Plague] SPREAD citizen=%p roll=FAILED (%.4f > contagion %.4f)\n",
@@ -631,7 +535,7 @@ void CitizenComponent::SpreadDisease() {
         return;
     }
 
-    float radius = disease->_field38;
+    float radius = disease->_spreadRadius;
     uint32_t typeId = CitizenComponent::TypeId();   // cell 0x1401c7158 (D5)
     if (typeId == 0) return;
 
@@ -686,31 +590,31 @@ char CitizenComponent::RecoverOrDie() {
 
     float r = gw->m_random->RandFloat();
     CitizenDescription* desc = description;
-    float mult = (careBuilding != nullptr) ? desc->_f128 : 1.0f;
+    float mult = (careBuilding != nullptr) ? desc->doctorChanceOfDeathScalar : 1.0f;
     Disease* disease = this->disease;
-    float deathChance = (1.0f / disease->_field40) / mult;
+    float deathChance = (1.0f / disease->_deathOdds) / mult;
 
     bool treated = (careBuilding != nullptr);
     if (deathChance >= r) {                     // COMISS deathChance,r; !JC
         if (PlagueTraceOn()) {
             fprintf(stderr, "[Plague] RESOLVE citizen=%p outcome=DIED deathChance=%.5f "
                     "roll=%.5f recipMortality(+0x40)=%.3f careMult=%.4f care(+0x228)=%s\n",
-                    self, deathChance, r, disease->_field40, mult,
+                    self, deathChance, r, disease->_deathOdds, mult,
                     treated ? "LINKED" : "NOT-LINKED");
             fflush(stderr);
         }
         ReleaseCareBuilding();   // 0x1401159b0
         return 0;                               // dead
     }
-    field_0x78._ticks = 0;
-    field_0x70._ticks = TimeFromSeconds(desc->_f9c * SecsPerMonth());
+    diseaseSpreadTimer._ticks = 0;
+    diseaseTimer._ticks = TimeFromSeconds(desc->immunityLength * SecsPerMonth());
     this->disease = nullptr;
     if (PlagueTraceOn()) {
         fprintf(stderr, "[Plague] RESOLVE citizen=%p outcome=RECOVERED deathChance=%.5f "
                 "roll=%.5f recipMortality(+0x40)=%.3f careMult=%.4f care(+0x228)=%s "
                 "immunityTicks=%lld\n",
-                self, deathChance, r, disease->_field40, mult,
-                treated ? "LINKED" : "NOT-LINKED", (long long)field_0x70._ticks);
+                self, deathChance, r, disease->_deathOdds, mult,
+                treated ? "LINKED" : "NOT-LINKED", (long long)diseaseTimer._ticks);
         fflush(stderr);
     }
     ReleaseCareBuilding();   // 0x1401159b0
@@ -737,8 +641,8 @@ char CitizenComponent::UpdateDisease(const System::Time* dtTime) {
     PlagueBootReport(this);
 
     if (disease == nullptr) {
-        field_0x70._ticks -= *dt;
-        if (field_0x70._ticks < 0) field_0x70._ticks = 0;
+        diseaseTimer._ticks -= *dt;
+        if (diseaseTimer._ticks < 0) diseaseTimer._ticks = 0;
 
         CitizenDescription* desc = description;
         // The town health scale is CitizenBehavior +0x1a8.
@@ -746,21 +650,21 @@ char CitizenComponent::UpdateDisease(const System::Time* dtTime) {
         System::Random* rng = gw->m_random;
 
         float t = 1.0f - health / desc->maxHealth;
-        float a = (desc->_f84 - desc->_f7c) * t + desc->_f7c;
-        float b = (desc->_f88 - desc->_f80) * t + desc->_f80;
-        float m = mgr->field_0x1A8;
-        float A = (desc->_f8c - a) * m + a;
-        float B = (desc->_f90 - b) * m + b;
+        float a = (desc->diseaseChanceUnhealthyYears - desc->diseaseChanceHealthyYears) * t + desc->diseaseChanceHealthyYears;
+        float b = (desc->diseaseChanceUnhealthyPopulation - desc->diseaseChanceHealthyPopulation) * t + desc->diseaseChanceHealthyPopulation;
+        float m = mgr->diseaseRisk;
+        float A = (desc->diseaseChanceNomadTradeYears - a) * m + a;
+        float B = (desc->diseaseChanceNomadTradePopulation - b) * m + b;
 
         ++s_rollCalls;
         if (!(B > 0.0f)) {                       // COMISS 0,B; !JC (B <= 0 or NaN)
             ++s_rollSkippedNoWindow;
-            field_0x60._ticks = 0;
+            diseaseRollTimer._ticks = 0;
             PlagueCensusTick();
             return 1;
         }
-        float elapsed = field_0x60.AsSeconds();
-        field_0x60._ticks = 0;
+        float elapsed = diseaseRollTimer.AsSeconds();
+        diseaseRollTimer._ticks = 0;
         float denom = A * MonthsPerYear() * SecsPerMonth() * B;
         float ratio = elapsed / denom;
         float r = rng->RandFloat();
@@ -801,12 +705,12 @@ char CitizenComponent::UpdateDisease(const System::Time* dtTime) {
     }
 
     // sick
-    field_0x70._ticks -= *dt;
-    field_0x78._ticks -= *dt;
-    if (field_0x78._ticks <= 0) {
+    diseaseTimer._ticks -= *dt;
+    diseaseSpreadTimer._ticks -= *dt;
+    if (diseaseSpreadTimer._ticks <= 0) {
         SpreadDisease();
-        field_0x78._ticks = TimeFromSeconds(this->disease->_field30 * SecsPerMonth());
+        diseaseSpreadTimer._ticks = TimeFromSeconds(this->disease->_spreadIntervalMonths * SecsPerMonth());
     }
-    if (field_0x70._ticks > 0) return 1;
+    if (diseaseTimer._ticks > 0) return 1;
     return RecoverOrDie();      // original tail-jumps here
 }

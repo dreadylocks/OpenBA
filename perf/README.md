@@ -7,6 +7,9 @@ optimisation work a number to move.
 
 ## Run it
 
+(The release exe is profile-guided: `perf/pgo/README.md`, `perf/pgo/train.sh`. The perf flavour measured
+here stays plain so the baselines compare like with like.)
+
 ```bash
 tools/build.sh stress                                    # perf build, 800 citizens @10x, ~2.5 min
 STRESS_ARGS="--label wip --speed 5 --citizens 600" tools/build.sh stress
@@ -60,6 +63,45 @@ normal Easy founding town, on a **medium (384) map**, seed 31337 (12345's town a
   Citizens still fetch it and carry it home. Each CSV row is followed by a `[Stress::food]`
   line: storage / house / other food, the units topped up, and each food store's
   food/used/capacity.
+- **The default run** (ruled 2026-11-19): `--mode player`, houses on, full staff, async paths. `player`
+  is the registry's default rows, what ships; `--mode faithful` is every fix and extension off, the
+  port's own code. The two have different bottlenecks: faithful is sim-bound, and with the default rows
+  the hand-off between the main and the render thread sets the pace. The CSV carries `cam_dist`,
+  `view_w`, `view_h` and the report says when two runs' views differ (a different scene is drawn and
+  culled). Baselines cut before that date ran faithful, without houses, at default staff.
+- **`--mode repeatable`**: the player's rows plus `fix.stable_order` and inline paths. Two runs then
+  build the same town: 10 of 10 runs, and two A B B A blocks of 9,000 frames (speed 50 uncapped; four
+  cores at speed 120 with a 60 fps cap), held one `sim_hash` in every row, and two runs of one exe agreed
+  within 0.5% in fps (2026-11-19; `docs/extensions/handins/STABLEORDER.md` §6). Use it for a same-town
+  A/B of two exes. Before that date the default rows built one of two towns, about one run in four the
+  rarer: the weather's first temperature noise was seeded from the wall clock (retail), and a start at or
+  below 34 F skips a world-Random draw. `fix.stable_order` now seeds that noise from the map seed. An
+  earlier note here blamed the camera; that was wrong.
+- **Houses** (`BANISHED_STRESS_HOUSES=1`, on by default, `--no-houses` turns it off): the town never builds, so the children who grow up stay with a parent and each
+  of them runs `CitizenComponent::FindHome` (every citizen, then every residence) on every idle
+  update; that cost grows with the square of the population. With `--houses` a **housing pass**
+  (`HousePass` in `src/diag/stress_harness.cpp`) runs every 300 world frames from frame 600: it
+  counts the households FindHome would move, by `CitizenComponent::Update`'s own gate (an adult
+  out of school with no home, or housed with a parent; a household in a hostel, which the
+  shared-home re-search moves to a free single house), subtracts the empty single-household
+  slots, and places that many COMPLETED houses (at most 32 a pass) through the founding stress
+  town's own siting (`StressTown::Siting`, `src/game/Game/starttown_stress.h`): wood / stone
+  alternating, the instant-build bracket, 1-tile lanes around the founding houses' anchor, the
+  learned door cells and the pocket flood, plus a live-world test (no tree, rock, crop or walker
+  on a footprint cell). The citizens move in by themselves. Each CSV row is followed by a
+  `[Stress::house]` line, with or without the pass: the households waiting (no home / with a
+  parent / shared), free slots, houses placed in the window and in total, footprints rejected
+  by reason, and the pass's own ms. The CSV header says `# houses on|off`, and
+  `stress_report.py`'s WORKLOAD block flags two compared runs that differ in it.
+  Measured 2026-11-18 (seed 31337, 9000 frames at 50x): without the pass the waiting households
+  grow from 36 to 220 (all grown children with a parent); with it they stay at 1 to 12, and 117 houses
+  were placed. From about frame 8400 the free, tree-free, reachable ground runs out (`noSite` in the
+  line), so a longer run falls behind again. The pass runs after the Update timer (not in
+  `update_ms`) but inside the frame: 35-120 ms per CSV window, at most about 60 ms in one frame.
+- **Full staff** (`BANISHED_STRESS_FULL_STAFF=1`, on by default, `--no-full-staff` turns it off): the staffing
+  pass raises every workplace to its template's `_maxWorkerCount` (the panel spinner's
+  `SetMaxWorkers`, 0x14012fb00) and seats that many instead of `_defaultWorkers`, so new adults
+  are employed instead of joining the idle labourers.
 
 Every building is COMPLETED (instant-build bracket), sited 1 tile apart on workable
 ground around the founding cluster. Placement is deterministic per seed. Siting rules
@@ -192,6 +234,55 @@ CitizenAI/Citizen/Character Updates dominate it; memory flat.
 Keep old baselines as `perf/baselines/<date>_<commit>.csv` when you replace `current.csv`
 so a regression can be bisected by re-diffing.
 
+## Repeatable town (2026-11-18): two runs of one seed are two towns
+
+**Two stress runs of the same exe with the same seed do not simulate the same town**, and the
+sim cost follows the town. A difference between two runs is therefore mostly *workload*, not
+measurement noise: the six runs of 2026-11-18 (`perf/results/20261118_*_td_*`) all held 803
+citizens at frame 600 and 723 to 1000 at frame 3000. The run that fell to 723 (`ibs_off`) is the
+path worker falling behind: queue 67k deep, a 1.4 s median wait, worker 99.8% busy at frame 1200,
+then starvation. A one-run "18%" between two exes of the same code is that drift.
+
+Where it comes from (measured with the sim digest below; the world before the first sim tick is
+byte-identical run to run: all 803 citizens and the world Random):
+
+1. **The entity update order follows heap addresses.** `EntityList::updateTree` (+0x68) is a
+   `Set<ComponentEntity*>` ordered by pointer, as retail's is (`src/game/Entity/EntityList.h`), so
+   the order in which entities tick, and so which citizen receives which draw of the world Random,
+   follows where the allocator put each entity. The address order of the entity ids differed in
+   every pair of runs measured (the `[Stress::hash] frame=0 ... order=` line). After the first
+   Update (50 ticks at speed 50) 4 to 12 of the 803 citizens stand somewhere else while the world
+   Random's state is still identical: the same draws went to different citizens. **Retail behaves
+   the same** (same tree, its allocator's addresses vary too); the harness cannot change it.
+2. **Retail's path worker.** A mover polls the result's ready byte every tick (`MoveTo::Execute`,
+   0x1400c8570), so the tick a path lands on is the worker thread's race against the sim. At
+   speed 50 one Update is 50 ticks in a few ms. Also retail behaviour. `--inline-paths`
+   (`BANISHED_STRESS_PATH_INLINE=1`) removes this one: the harness drains the worker and sets the
+   pathfinder's own `runInline` byte (+0x5c, which retail never sets), so every request is searched
+   on the main thread when it is made. The searches then cost main-thread time, and the worker's
+   meltdown regime (the 723 run) cannot happen. On its own it does not repeat the town (source 1).
+
+What a reader does about it:
+
+- `stress_report.py --baseline` prints a **WORKLOAD** block: each row's population and entities
+  in both runs and whether the sim digest agrees. When the population differs by more than 2% at
+  some row, the timing deltas are labelled `(workload: different towns)` and no REGRESSION or PLAN
+  verdict is given. A CSV older than the `sim_hash` column says UNKNOWN.
+- Compare the rows before the towns drift apart: `--rows-to FRAME` (the first window agrees to
+  2-3%), or several runs a side, or the per-1000-citizen line (a first-order correction only).
+- The `sim_hash` / `sim_hash_rng` columns are the digest at each row: the world Random's whole
+  state, the entity count, the path requests made so far, and every citizen's vitals, action-stack
+  depth and position. `--hash N` (`BANISHED_STRESS_HASH=N`) prints `[Stress::hash]` lines every N
+  world frames to `standalone_error.log`, plus the one-shot `frame=0 ... order=` line. Two runs'
+  lines diffed frame by frame give the first frame they differ and which part split first.
+
+What would make the town repeat (game or engine changes, NOT made here): order the update tree
+(and the post-update tree) by the entity's stable id, the way `fix.alloc_tiebreak` orders the
+employment allocator's trees (a `fix.*` row; it changes the tick order, so the town and saves play
+out differently from retail's); or a deterministic allocator (one reserved range at a fixed base,
+no allocation or free on another thread during the sim). Either one together with `--inline-paths`
+should give one town per seed; the digest proves or disproves it on the first run pair.
+
 ## Retail as the target
 
 Retail cannot be driven by these env vars, but the same world can be put in front of it:
@@ -272,13 +363,29 @@ path-graph rebuild is every 1800 frames at 10x, every 360 at 50x; a frame-counte
 at the same frame at every speed). The first 12 periods of each class are blind (the median
 needs them). Baseline rows: `perf/results/20261018_01*_hitch_s{50,20,10}*` (kept only on the machine that recorded them; results are not committed).
 
+**The tail of every frame (HITCH_TAIL, 2026-11-14).** Two columns end each hitch row: `fence_ms` (the
+main thread inside ext.render_pipe's THE FENCE, `kExtBeforeSteps`) and `pipe_tail_ms` (the Frame tail
+from the period's Draw entry on: the main half, which is `draw_ms`, then the hand-off wait and the
+publish). With `BANISHED_STRESS_HITCH_MS=0.01` every period above its class median is a row, so the
+slowest 5% and 1% of ALL periods are in the file; `hitch_report.py` then prints a **TAIL** section
+(the period count comes from the `[Stress::hitch] frames=` lines of `standalone_error.log`): the tail
+classified as `step` (one fixed step), `catch-up` (two or more), `draw-only` and `harness`, with the
+mean split (update, draw, fence, hand-off wait, harness, rest) and the update's excess over its
+median. Measured at 50x zoom 300 with the user's settings (Vulkan, render_pipe on), 3155a32f0: the
+p95 tail is 98.5% plain step frames (update 9.9 ms, +1.4 over median; draw 2.8; hand-off 1.35;
+fence 0.2), the p99 95%. There were no catch-up frames, and every draw-only frame was under 5.8 ms.
+The median step frame is 11.1 ms, so every step frame (one in three) is over one 140 fps frame
+while a step at 50x costs about 8 ms. Under load (a BANISHED_SAMPLE=2000 run on a busy machine,
+update p50 12 ms) the step period passes 16.7 ms and the tail turns into retail's catch-up: 71% of
+p95 and 95% of p99 were two-step frames.
+
 ## Optimisation log (2026-09-04, 800x10, sim ms / iteration)
 
 | step | ms/iter | note |
 |---|---|---|
 | baseline after the population + heap fixes | 0.39 | `perf/baselines/2026-09-04_pre-perf-wave.csv` |
 | skip `InternalBasePtr::CheckPtr` (Runtime body is `RET 0`; `g_checkPtrIsNop`, kill-switch `BANISHED_CHECKPTR_NOP=0`) | 0.39 | no measurable change |
-| paired double-polynomial sin/cos in the character move tick (`character_trig.cpp`, `BANISHED_FAST_TRIG=0` restores libm) | 0.36 | MinGW sinf/cosf go through x87 long double: 16.7% of the phase |
+| paired double-polynomial sin/cos in the character move tick (`character_trig.cpp`; replaced 2026-10-30 by the ported CRT `MsvcLibm::Sinf/Cosf`, which retail matches bit for bit) | 0.36 | MinGW sinf/cosf go through x87 long double: 16.7% of the phase |
 | no `nearbyint`/`floorf` libcalls in per-tick code | 0.31 | nearbyint alone was 12% of the phase |
 | particle un-stamp seen-set: hash table + once-per-frame per component (the 64-entry array also silently CAPPED at 64 emits) | 0.30 | |
 | **register dispatch slot 0x140151f30 -> Runtime `MeshInstance::_rootOnlyUpdates`** | **0.25** | retail sets it on every intermediate speed iteration; the move tick then skips terrain + picking and MeshInstance::Update goes root-only. Unregistered, so 10x did 10 full updates |
@@ -507,6 +614,14 @@ fast search runs on every request's inputs right after it, on the worker; the pa
 `pf_search_us` columns then include BOTH searches, so a level-3 run is for the shadow columns only;
 compare timing between separate faithful and `ext.fast_paths` runs. Set
 `BANISHED_STRESS_COMPPROF=3` in the environment of the run.
+
+### Resource-pin provocation (`BANISHED_STRESS_COMPPROF=5`)
+
+Level 5 = level 4 (every verify shadow) plus the ext.render_pipe resource-pin race provoked
+(docs/android/P13_OVERLAP.md section 2.8). It CHANGES the town: up to eight fields and orchards are
+outlined and repainted at the start of every step, and one of them is deselected every 300 frames, so it is never a
+timing or a sim-identity run. Read the `[Stress::pin]` line: `waits` > 0 means frees landed while a
+packet still drew the mesh, and `timeouts` must stay 0.
 
 ## Native macOS Metal measurement
 

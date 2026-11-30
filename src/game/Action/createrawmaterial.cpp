@@ -8,11 +8,11 @@
 //
 // Fields from Serialize:
 //   +0x20: description entity (ExternalPtr/type ref, serialized via FUN_140002340)
-//   +0x28: InternalBasePtr (source building)
+//   +0x28: InternalBasePtr (the working citizen)
 //   +0x30: InternalBasePtr (optional secondary entity)
 //   +0x38: InternalBasePtr (optional tertiary entity)
-//   +0x40: int (total quantity)
-//   +0x44: int (material type index)
+//   +0x40: int (carrier volume capacity)
+//   +0x44: int (map cell index)
 //   +0x48: uint (placement flags)
 //   +0x4c: float (yield multiplier)
 //   +0x50: bool (natural resource flag)
@@ -23,8 +23,8 @@
 #include "CreateRawMaterial.h"
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"            // Pf_FindPlacementCell_bd40, ActRm_* helpers
-#include "Game/exe_bodies.h"              // Reimpl_ExternalPtr_Serialize_StringTable
+#include "Action/exe_bodies.h"
+#include "Game/exe_bodies.h"
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
 #include "Entity/EntityList.h"
@@ -32,6 +32,7 @@
 #include "Game/Map.h"
 #include "system/MemoryAllocator.h"       // System::MemoryAllocator::MemAlloc
 #include "io/Serializer.h"   // ENDGAME B.3.4 caller batch C
+#include "Action/saved_bounds.h"
 #include "Component/AutoPickupComponent.h"
 #include "Component/CitizenDescription.h"
 #include "Component/ComponentDescription.h"
@@ -48,20 +49,21 @@
 #include "Component/RawMaterialDescription.h"
 #include "Component/RawMaterialComponent.h"
 #include "Component/WorkPlaceDescription.h"
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
 
 // ============================================================
 // Helpers, called by name (B3R)
-//   0x140002340 Reimpl_ExternalPtr_Serialize_StringTable -- serialize StringHash/type ref
-//   0x1400c3720 ComponentEntity_CtorFromDescription      -- clone entity from description
-//   0x14009bd40 Pf_FindPlacementCell_bd40 -- find placement cell
+//   0x140002340 ::Object::SerializeExternal -- serialize StringHash/type ref
+//   0x1400c3720 ComponentEntity(ComponentDescription*) -- clone entity from description
+//   0x14009bd40 Map::FindPlacementCell -- find placement cell
 //               (mapGrid*, cellIndex, naturalResourceFlag, outEntityPtr*, placementFlags)
-//   0x140129760 ActRm_PositionEntity_9760 -- position entity at cell with rotation
-//   0x140088ef0 ActRm_RegisterRawMaterial_88ef0 -- register raw material with resource tracker
-//               (entityList, sourceIBP, placeNearFlag, descEntity, quantity)
-//   0x1400c48a0 EntityList_RegisterEntity_Impl -- register entity with entity list
-//   0x140022520 WorkAcc_FindComponent_22520 -- get child entities from source building
+//   0x140129760 Component::PositionRawMaterial -- position entity at cell with rotation
+//   0x140088ef0 CitizenBehavior::CountProducedMaterial -- register raw material with resource tracker
+//               (town, sourceIBP, placeNearFlag, descEntity, quantity)
+//   0x1400c48a0 EntityList::RegisterEntity -- register entity with entity list
+//   0x140022520 ComponentEntity::FindComponent<AutoPickupComponent>
 //               (member ABI: RCX=entity, RDX=retbuf)
-//   0x140003050 WorkBase_FindComponent_3050 -- find component on entity (ResourceDescription?)
+//   0x140003050 ComponentEntity::FindComponent<WorkComponent>
 // ============================================================
 
 /// Constant: rotation scale factor (90.0f) at 0x140172204
@@ -104,8 +106,8 @@ void CreateRawMaterial::Persist(IO::Stream& stream) {
 
     // The working citizen (+0x28)
     sourceBuilding.InternalBasePtr::Serialize(ser);
-    if (sourceBuilding.Get() != nullptr) {
-        if (!::Object::IsDerivedFromNullSafe(sourceBuilding.Get(), CitizenComponent::TypeId())) {
+    if (!sourceBuilding.IsNull()) {
+        if (!::Object::IsDerivedFromNullSafe(sourceBuilding, CitizenComponent::TypeId())) {
             sourceBuilding = nullptr;
         }
     }
@@ -120,8 +122,8 @@ void CreateRawMaterial::Persist(IO::Stream& stream) {
     int version = ser.GetVersion();
     if (version > 0) {
         secondaryEntity.InternalBasePtr::Serialize(ser);
-        if (secondaryEntity.Get() != nullptr) {
-            if (!::Object::IsDerivedFromNullSafe(secondaryEntity.Get(), ComponentEntity::TypeId())) {
+        if (!secondaryEntity.IsNull()) {
+            if (!::Object::IsDerivedFromNullSafe(secondaryEntity, ComponentEntity::TypeId())) {
                 secondaryEntity = nullptr;
             }
         }
@@ -139,8 +141,8 @@ void CreateRawMaterial::Persist(IO::Stream& stream) {
     version = ser.GetVersion();
     if (version > 2) {
         tertiaryEntity.InternalBasePtr::Serialize(ser);
-        if (tertiaryEntity.Get() != nullptr) {
-            if (!::Object::IsDerivedFromNullSafe(tertiaryEntity.Get(), ComponentEntity::TypeId())) {
+        if (!tertiaryEntity.IsNull()) {
+            if (!::Object::IsDerivedFromNullSafe(tertiaryEntity, ComponentEntity::TypeId())) {
                 tertiaryEntity = nullptr;
             }
         }
@@ -204,6 +206,15 @@ int  CreateRawMaterial::AbstractImpl(ActionStack* actionStack) {
     // Persist restores +0x40. A zero cap would loop in retail as here: that is the finding.
     int maxPerEntity = carrierVolume / unitVolume;
 
+    // NOT RETAIL (review F-106): materialCellIdx comes from the save (Persist +0x44) and the
+    // loop below reads Map::cells at it and drops the pile there; retail has no bound. An
+    // index off the map fails the action (2) before the first read.
+    if (!ActionBounds::IsMapCell(materialCellIdx, gameWorld->m_game->cells.GetSize())) {
+        return 2;
+    }
+
+    const bool mapOverlays = Ext::MapOverlays::g_on;   // ext.map_overlays: tested once, above the loop
+
     // Spawn loop: create entities for all items
     while (totalItems > 0) {
         int batchSize = totalItems;
@@ -225,7 +236,8 @@ int  CreateRawMaterial::AbstractImpl(ActionStack* actionStack) {
         if (naturalResFlag) {
             // Natural resource placement: use helper
             ComponentEntity* thirdEntity = tertiaryEntity.Get();
-            cellIndex = gameWorld->m_game->FindPlacementCell(matIdx, '\x01', &thirdEntity, placementFlags);   // 0x14009bd40
+            cellIndex = gameWorld->m_game->FindPlacementCell(matIdx, '\x01', &thirdEntity,
+                                                             static_cast<PathBits>(placementFlags));   // 0x14009bd40
         } else {
             cellIndex = matIdx;
         }
@@ -276,6 +288,10 @@ int  CreateRawMaterial::AbstractImpl(ActionStack* actionStack) {
             gameWorld->m_citizenList->CountProducedMaterial(   // 0x140088ef0
                 &sourceIBP,
                 placeNearFlag, descEntity, batchSize);
+            if (mapOverlays) {
+                // ext.map_overlays: produced by work, at the workplace (the pile when there is none)
+                Ext::MapOverlays::OnProducedAt(descEntity, sourceIBP != nullptr ? sourceIBP : entityIBP, batchSize);
+            }
 
             // Register entity with entity list
             Object::InternalPtr<ComponentEntity> entityRef = entityIBP;

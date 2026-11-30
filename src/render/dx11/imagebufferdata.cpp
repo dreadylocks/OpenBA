@@ -27,16 +27,14 @@
 // It is called from ImageBufferData slots 1, 2 and 3, and the matching *remove*
 // lives inside ~ImageBufferData (0x180002430) — i.e. three of the four call
 // sites are in this file. So it is implemented here to keep these slots
-// self-contained. **Lane L6 owns DeviceData and will need exactly this helper**
-// (DeviceData slot 0 frees the array at teardown); when L6 lands, hoist
-// TrackImageBuffer into the DeviceData translation unit and have this file call
-// it instead. Until then there is one copy and it is here.
+// self-contained; DeviceData slot 0 (~DeviceData, devicedata.cpp) only frees the
+// array at teardown. There is one copy and it is here.
 //
 // Note that the *remove* in ~ImageBufferData is a **stable shift-erase**, not a
-// swap-remove — src/render/dx11/README.md and decomp/videodx11.md both say "swap-remove",
-// which is wrong. 0x1800024c8-0x1800024ee shifts every later element down by one
-// (`MOV RCX,[R8+8]; MOV [R8],RCX`) and only then decrements the count. Corrected
-// here; the two docs still carry the old wording.
+// swap-remove — src/render/dx11/README.md says "swap-removed", which is wrong
+// (decomp/videodx11.md has it right). 0x1800024c8-0x1800024ee shifts every
+// later element down by one (`MOV RCX,[R8+8]; MOV [R8],RCX`) and only then
+// decrements the count.
 //
 // Membership differs between the two sites and that asymmetry is real:
 //   ~ImageBufferData (remove):  IsGenerated() || (flags & 0x70) || IsRendered()
@@ -137,10 +135,10 @@
 //   * the meaning of the 16-byte level descriptors slot 3 receives (only the
 //     leading pointer is read).
 //
-// See ../README.md for the seam, and ../types/VideoDX11Data.h for the layout.
+// See README.md for the seam, and VideoDX11Data.h for the layout.
 //
 // B5 RES (the dx11 seam): `VideoDX11::ImageBufferData` is a real C++ subclass
-// of `Video::ImageBufferData` (../types/VideoDX11Data.h); the seven slots are
+// of `Video::ImageBufferData` (VideoDX11Data.h); the seven slots are
 // members declared `override` and the compiler builds the vtable. The field map
 // above is read through the NAMED members of the real `Video::ImageBuffer`
 // (`_owner`, typed) — the `IbI32` / `IbU32` / `IbSet` raw-offset accessors are
@@ -163,6 +161,7 @@
 #include "bc4/bc4.h"                         // NOT RETAIL: ext.compress_ao (the BC4 block-row pitch)
 #include "share_gpu_data/share_create.h"     // NOT RETAIL: ext.share_gpu_data
 #include "create_on_demand/lazy_create.h"    // NOT RETAIL: ext.create_on_demand
+#include "texture_quality/texture_quality.h" // NOT RETAIL: ext.texture_quality
 
 // The real `Video::ImageBufferData` abstract base. B5 RES: `VideoDX11::
 // ImageBufferData` derives from it in C++, so the compiler chains its destructor
@@ -217,8 +216,8 @@ const int kFormatBytes[8]  = {    8,   16,   16,    1,    1,    4,    4,    4 };
 // 0x180002300 — DeviceData::TrackImageBuffer(Video::ImageBuffer*)
 //
 // Add-if-absent into DeviceData+0x60 {data, count, capacity}, stride 8, x3
-// growth. NOTE FOR LANE L6: this belongs to DeviceData; hoist it when
-// DeviceData lands (see the header comment).
+// growth. Retail's is a DeviceData method; here it is a file-local helper
+// (see the header comment).
 // ============================================================
 void TrackImageBuffer(DeviceData* dd, ::Video::ImageBuffer* imageBuffer) {
     // B5 DEV-A: DeviceData::trackedImages is typed `Video::ImageBuffer**` now
@@ -334,7 +333,9 @@ void ImageBufferData::ReleaseInterfaces() {
 // ============================================================
 // NOT RETAIL (shape only): the descriptor half of 0x180002720 is a free function so that
 // ext.async_gpu_create can build it on the loader and hand it to a worker; the body is unchanged.
-static D3D11_SAMPLER_DESC SamplerDescFor(const ::Video::ImageBuffer* ib) {
+// `droppedLevels` (NOT RETAIL, ext.texture_quality, docs/extensions/handins/TEXQUALITY.md): the top
+// levels the texture was created without; MaxLOD counts the levels it has. 0 = retail's descriptor.
+static D3D11_SAMPLER_DESC SamplerDescFor(const ::Video::ImageBuffer* ib, int droppedLevels = 0) {
     // Both tables are stack locals in the original and are *patched* before
     // being indexed, which is why they are locals here too.
     int addressTable[2] = { D3D11_TEXTURE_ADDRESS_WRAP,       // 1
@@ -346,7 +347,7 @@ static D3D11_SAMPLER_DESC SamplerDescFor(const ::Video::ImageBuffer* ib) {
     // Configuration+0x28 (B.3.9 VID: the class static; B5 RES: the named member).
     int aniso = ::Video::Configuration::_singleton->textureFilter;
     const uint32_t flags = ib->_flags;
-    const bool comparison = ((flags >> 6) & 1) != 0;
+    const bool comparison = (flags & ::Video::ImageBuffer::kShadowMap) != 0;
 
     if (comparison) {
         // Shadow sampler: the LINEAR entry becomes the comparison filter and
@@ -368,11 +369,15 @@ static D3D11_SAMPLER_DESC SamplerDescFor(const ::Video::ImageBuffer* ib) {
     const int maxAniso = device->maxAnisotropy;   // Device+0x98
     if (aniso > maxAniso) aniso = maxAniso;
 
+    // NOT RETAIL (UB, out-of-bounds index): the four serialized fields index the stack tables
+    // through ImageBuffer's clamps; retail indexes them raw (a mod .rsc with _filter 3 read past
+    // filterTable). Valid values 0..1 / 0..2 index themselves.
+    using IB = ::Video::ImageBuffer;
     D3D11_SAMPLER_DESC desc;
-    desc.Filter         = static_cast<D3D11_FILTER>(filterTable[ib->_filter]);                       // +0x44
-    desc.AddressU       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[ib->_addressU]);      // +0x38
-    desc.AddressV       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[ib->_addressV]);      // +0x3c
-    desc.AddressW       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[ib->_addressW]);      // +0x40
+    desc.Filter         = static_cast<D3D11_FILTER>(filterTable[IB::FilterTableIndex(ib->_filter)]);                    // +0x44
+    desc.AddressU       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[IB::AddressTableIndex(ib->_addressU)]);  // +0x38
+    desc.AddressV       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[IB::AddressTableIndex(ib->_addressV)]);  // +0x3c
+    desc.AddressW       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[IB::AddressTableIndex(ib->_addressW)]);  // +0x40
     desc.MipLODBias     = 0.0f;
     desc.MaxAnisotropy  = static_cast<UINT>(aniso);
     // D3D11_COMPARISON_NEVER (1) normally, D3D11_COMPARISON_LESS (2) for shadow.
@@ -383,13 +388,13 @@ static D3D11_SAMPLER_DESC SamplerDescFor(const ::Video::ImageBuffer* ib) {
     desc.BorderColor[3] = 0.0f;
     desc.MinLOD         = 0.0f;
     // 0x180018c50 = 1.0f (verified: bytes 00 00 80 3f).
-    desc.MaxLOD         = (flags & 1) ? (static_cast<float>(ib->GetLevelCount()) - 1.0f) : 0.0f;
+    desc.MaxLOD         = (flags & 1) ? (static_cast<float>(ib->GetLevelCount() - droppedLevels) - 1.0f) : 0.0f;
 
     return desc;
 }
 
-void ImageBufferData::CreateSamplerState() {
-    const D3D11_SAMPLER_DESC desc = SamplerDescFor(_owner);
+void ImageBufferData::CreateSamplerState(int droppedLevels) {
+    const D3D11_SAMPLER_DESC desc = SamplerDescFor(_owner, droppedLevels);
     Dx11Device()->CreateSamplerState(&desc, &sampler);
 }
 
@@ -411,7 +416,10 @@ ImageBufferData::~ImageBufferData() {
     ::Video::ImageBuffer* const ib = _owner;
 
     // Untrack. Note bits 4|5|6 = 0x70 here, unlike slot 3 which only tests bit 6.
-    if (ib->IsGenerated() || (ib->_flags & 0x70) != 0 || ib->IsRendered())
+    constexpr uint32_t kTrackedFlags = ::Video::ImageBuffer::kAliasedColor |
+                                       ::Video::ImageBuffer::kAliasedDepth |
+                                       ::Video::ImageBuffer::kShadowMap;
+    if (ib->IsGenerated() || (ib->_flags & kTrackedFlags) != 0 || ib->IsRendered())
         UntrackImageBuffer(Dx11DeviceData(), ib);
 
     ReleaseInterfaces();
@@ -443,7 +451,7 @@ void ImageBufferData::AttachColorBuffer() {
     ib->_addressV  = 1;      // +0x3c addressV = CLAMP
     ib->_addressU  = 1;      // +0x38 addressU = CLAMP
     ib->_filter    = 0;      // +0x44 filter   = POINT
-    ib->_flags     = 0x10;   // +0x34 flags: bit4 -> tracked for device reset
+    ib->_flags     = ::Video::ImageBuffer::kAliasedColor;   // +0x34 flags: bit4 -> tracked for device reset
 
     ID3D11Device* const dev = Dx11Device();
     // DeviceData::colorBuffer is the `ID3D11Texture2D*` at +0x38.
@@ -475,7 +483,7 @@ void ImageBufferData::AttachDepthBuffer() {
     ib->_addressV  = 1;
     ib->_addressU  = 1;
     ib->_filter    = 0;
-    ib->_flags     = 0x20;   // flags: bit5 -> tracked for device reset
+    ib->_flags     = ::Video::ImageBuffer::kAliasedDepth;   // flags: bit5 -> tracked for device reset
 
     ID3D11Device* const dev = Dx11Device();
     // DeviceData::depthBuffer is the `ID3D11Texture2D*` at +0x30.
@@ -517,21 +525,22 @@ void ImageBufferData::AttachDepthBuffer() {
 // `encodeBc4` (NOT RETAIL, ext.compress_ao): the R8 levels are copied as they are and the job turns
 // them into BC4 (the cache lookup or the encode) on its worker before the create, so neither runs on
 // the loader.
+// `drop` (NOT RETAIL, ext.texture_quality): the levels Create left out; subresource i is level i + drop.
 static void CreateTextureDeferred(ImageBufferData* self,
                                   const Collection::Array<Collection::Array<uint8_t> >* levels,
                                   const D3D11_TEXTURE2D_DESC& desc, SubresArray* subres,
-                                  bool encodeBc4) {
+                                  bool encodeBc4, int drop) {
     ::Video::ImageBuffer* const ib = self->_owner;
 
     uint64_t total = 0;
-    for (int i = 0; i < levels->GetSize(); ++i)
+    for (int i = drop; i < levels->GetSize(); ++i)
         total += static_cast<uint64_t>(levels->GetData()[i].GetSize());
 
     uint8_t* const bytes = new uint8_t[total > 0 ? total : 1];
     D3D11_SUBRESOURCE_DATA* copy = new D3D11_SUBRESOURCE_DATA[subres->count > 0 ? subres->count : 1];
     uint64_t at = 0;
     for (int i = 0; i < subres->count; ++i) {
-        const Collection::Array<uint8_t>& level = levels->GetData()[i];
+        const Collection::Array<uint8_t>& level = levels->GetData()[i + drop];
         const uint64_t n = static_cast<uint64_t>(level.GetSize());
         if (n != 0) std::memcpy(bytes + at, subres->data[i].pSysMem, n);
         copy[i]         = subres->data[i];
@@ -556,7 +565,7 @@ static void CreateTextureDeferred(ImageBufferData* self,
     }
 
     AsyncCreate::EnqueueTexture(self, Dx11Device(), desc, copy, subres->count, bytes, total, srvDescPtr,
-                                SamplerDescFor(ib), encodeBc4 ? static_cast<uint32_t>(ib->_format) : 0,
+                                SamplerDescFor(ib, drop), encodeBc4 ? static_cast<uint32_t>(ib->_format) : 0,
                                 &self->texture, &self->shaderResourceView,
                                 &self->sampler);
 }
@@ -575,10 +584,17 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
     DeviceData* const dd = Dx11DeviceData();
 
     // Add to the reset registry. Only bit 6 here (the dtor also honours 4 and 5).
-    if (ib->IsGenerated() || ib->IsRendered() || ((ib->_flags >> 6) & 1) != 0)
+    if (ib->IsGenerated() || ib->IsRendered() || (ib->_flags & ::Video::ImageBuffer::kShadowMap) != 0)
         TrackImageBuffer(dd, ib);
 
     ReleaseInterfaces();
+
+    // NOT RETAIL (UB, out-of-bounds index): every create below indexes the 8-entry
+    // kFormatToDxgi / kFormatBytes with `_format`, which a .rsc carries unchecked; retail has no
+    // check and reads past the tables. Out of range fails here as a failed CreateTexture2D would
+    // (no texture, no view), as the Metal backend's create does. Formats 0..7 are unchanged.
+    if (!::Video::ImageBuffer::FormatInRange(ib->_format))
+        return false;
 
     // --- D3D11_TEXTURE2D_DESC ---------------------------------------------
     const uint32_t kind = static_cast<uint32_t>(ib->_kind);   // +0x2c, read unsigned
@@ -589,11 +605,19 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
     if ((kind & 0xfffffffau) == 0 && kind != 1) bindFlags = D3D11_BIND_RENDER_TARGET;  // 0x20
     if (kind == 1)                              bindFlags |= D3D11_BIND_DEPTH_STENCIL; // 0x40
 
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/TEXQUALITY.md): ext.texture_quality -- a qualifying
+    // texture seeded from a resource file is made without its `drop` largest levels (the engine's level
+    // reader skipped their bytes, or the array still holds them and they are left out here): the
+    // descriptor at the first kept level's size, the subresources from it (after the faithful loop
+    // below), the sampler's MaxLOD lowered by the same count. 0 for every other image and while the
+    // row is off: retail's create.
+    const int drop = (levels != nullptr && kind == 2) ? TextureQuality::DropFor(*ib, levels->GetSize()) : 0;
+
     D3D11_TEXTURE2D_DESC desc;
-    desc.Width  = static_cast<UINT>(width);
-    desc.Height = static_cast<UINT>(height);
+    desc.Width  = static_cast<UINT>(width >> drop);
+    desc.Height = static_cast<UINT>(height >> drop);
     // flags bit0 set (mipmapped) -> 0 = "generate the full chain".
-    desc.MipLevels = static_cast<UINT>((~static_cast<uint8_t>(ib->_flags)) & 1);
+    desc.MipLevels = static_cast<UINT>((~static_cast<uint8_t>(ib->_flags)) & ::Video::ImageBuffer::kMipmaps);
     desc.ArraySize = (ib->_dimension == 0) ? 1 : 6;   // 6 = cube faces
     desc.Format = static_cast<DXGI_FORMAT>(kFormatToDxgi[ib->_format]);
     desc.SampleDesc.Count   = 1;   // textures are never multisampled here
@@ -634,6 +658,11 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
                 levelIndex = 0;
             }
         }
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/TEXQUALITY.md): ext.texture_quality -- the
+        // dropped levels' entries go; the rest keep the pitches the loop gave them, which are the
+        // smaller texture's own (DropFor requires both sides a multiple of 4 << drop). 2D only: the
+        // restart above never fires before the last level.
+        subres.count = TextureQuality::DropLeading(subres.data, subres.count, drop);
     }
 
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/COMPRESSAO.md): ext.compress_ao -- a 2D R8
@@ -644,8 +673,12 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
     std::vector<uint8_t> bc4;
     std::vector<size_t> bc4Offsets;
     bool asBc4 = false;
+    // ext.texture_quality: the shape of the texture made (the first kept level's size). A dropped
+    // texture's levels are a new chain for the cache (its key hashes the levels it is given).
+    const int topWidth  = width >> drop;
+    const int topHeight = height >> drop;
     const bool bc4Candidate = CompressAo::Requested() && levels != nullptr && kind == 2 && ib->_format == 4 &&
-                              ib->_dimension == 0 && (width & 3) == 0 && (height & 3) == 0 &&
+                              ib->_dimension == 0 && (topWidth & 3) == 0 && (topHeight & 3) == 0 &&
                               levels->GetSize() == ib->GetLevelCount();
     const bool deferred = AsyncCreate::Deferring() && levels != nullptr && kind == 2;
 
@@ -670,22 +703,24 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
         CreateOnDemand::DeferTexture(this, ib, desc, pitches.data(), subres.count, srvDescPtr,
                                      bc4Candidate ? static_cast<uint32_t>(ib->_format) : 0, &texture,
                                      &shaderResourceView);
-        CreateSamplerState();
+        CreateSamplerState(drop);
         System::MemoryAllocator::MemFree(subres.data);
         return true;
     }
 
     if (bc4Candidate && !deferred) {
-        std::vector<::CompressAo::Level> in(static_cast<size_t>(levels->GetSize()));
-        for (int i = 0; i < levels->GetSize(); ++i) {
-            in[i].data = levels->GetData()[i].GetData();
-            in[i].size = static_cast<int64_t>(levels->GetData()[i].GetSize());
+        // ext.texture_quality: the kept levels only (level i + drop of the file is subresource i).
+        const int kept = levels->GetSize() - drop;
+        std::vector<::CompressAo::Level> in(static_cast<size_t>(kept));
+        for (int i = 0; i < kept; ++i) {
+            in[i].data = levels->GetData()[i + drop].GetData();
+            in[i].size = static_cast<int64_t>(levels->GetData()[i + drop].GetSize());
         }
-        asBc4 = ::CompressAo::Encode(in.data(), levels->GetSize(), width, height, ib->_format, &bc4, &bc4Offsets);
+        asBc4 = ::CompressAo::Encode(in.data(), kept, topWidth, topHeight, ib->_format, &bc4, &bc4Offsets);
         if (asBc4) {
             desc.Format = DXGI_FORMAT_BC4_UNORM;
             for (int i = 0; i < subres.count; ++i) {
-                const int levelWidth = (width >> i) > 0 ? (width >> i) : 1;
+                const int levelWidth = (topWidth >> i) > 0 ? (topWidth >> i) : 1;
                 subres.data[i].pSysMem     = bc4.data() + bc4Offsets[i];
                 subres.data[i].SysMemPitch = static_cast<UINT>(Bc4::BlockRowPitch(levelWidth));
             }
@@ -696,7 +731,7 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
     // bracket a plain texture seeded from a resource file (usage 2: no render target, no depth, not
     // dynamic, so no RTV / DSV) is created on a worker, from a copy of its level bytes.
     if (deferred) {
-        CreateTextureDeferred(this, levels, desc, &subres, bc4Candidate);
+        CreateTextureDeferred(this, levels, desc, &subres, bc4Candidate, drop);
         return true;
     }
 
@@ -707,7 +742,7 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
         std::vector<uint64_t> sizes(static_cast<size_t>(subres.count));
         for (int i = 0; i < subres.count; ++i)
             sizes[static_cast<size_t>(i)] = asBc4 ? bc4Offsets[i + 1] - bc4Offsets[i]
-                                                  : static_cast<uint64_t>(levels->GetData()[i].GetSize());
+                                                  : static_cast<uint64_t>(levels->GetData()[i + drop].GetSize());
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
         const D3D11_SHADER_RESOURCE_VIEW_DESC* srvDescPtr = nullptr;
         if (ib->_dimension == 1) {   // slot 3's cube arm (a usage-2 texture is never a depth buffer)
@@ -720,7 +755,7 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
         const HRESULT shared = ShareGpuData::CreateTexture(Dx11Device(), desc, subres.data, subres.count,
                                                            sizes.data(), srvDescPtr, &texture,
                                                            &shaderResourceView);
-        CreateSamplerState();
+        CreateSamplerState(drop);
         System::MemoryAllocator::MemFree(subres.data);
         return shared == 0;
     }
@@ -773,7 +808,7 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
     // Reached from every path, including a failed CreateTexture2D: the sampler
     // is created regardless, and the scratch array is always freed (the
     // original calls MemFree even when the pointer is null).
-    CreateSamplerState();
+    CreateSamplerState(drop);
     System::MemoryAllocator::MemFree(subres.data);
     return hr == 0;
 }
@@ -796,13 +831,17 @@ bool ImageBufferData::Create(const Collection::Array<Collection::Array<uint8_t> 
 // round trip has nothing of ours to rebuild). The context holds its own
 // reference once bound, so ours is released at once. Null on failure: the
 // caller then binds the creation-time sampler.
-static ID3D11SamplerState* AcquirePointSampler(const ::Video::ImageBuffer* ib) {
+// ext.texture_quality (docs/extensions/handins/TEXQUALITY.md): the LOD range is the creation-time
+// sampler's when there is one, so a texture made without its top levels keeps its lowered MaxLOD.
+static ID3D11SamplerState* AcquirePointSampler(const ::Video::ImageBuffer* ib, ID3D11SamplerState* made) {
     const int addressTable[2] = { D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE_ADDRESS_CLAMP };
     D3D11_SAMPLER_DESC desc;
     desc.Filter         = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    desc.AddressU       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[ib->_addressU]);
-    desc.AddressV       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[ib->_addressV]);
-    desc.AddressW       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[ib->_addressW]);
+    // Through the same clamps as SamplerDescFor (an out-of-range field indexed past the table).
+    using IB = ::Video::ImageBuffer;
+    desc.AddressU       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[IB::AddressTableIndex(ib->_addressU)]);
+    desc.AddressV       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[IB::AddressTableIndex(ib->_addressV)]);
+    desc.AddressW       = static_cast<D3D11_TEXTURE_ADDRESS_MODE>(addressTable[IB::AddressTableIndex(ib->_addressW)]);
     desc.MipLODBias     = 0.0f;
     desc.MaxAnisotropy  = 0;
     desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
@@ -811,7 +850,14 @@ static ID3D11SamplerState* AcquirePointSampler(const ::Video::ImageBuffer* ib) {
     desc.BorderColor[2] = 0.0f;
     desc.BorderColor[3] = 0.0f;
     desc.MinLOD         = 0.0f;
-    desc.MaxLOD         = (ib->_flags & 1) ? (static_cast<float>(ib->GetLevelCount()) - 1.0f) : 0.0f;
+    desc.MaxLOD         = (ib->_flags & ::Video::ImageBuffer::kMipmaps)
+                              ? (static_cast<float>(ib->GetLevelCount()) - 1.0f)
+                              : 0.0f;
+    if (made != nullptr) {
+        D3D11_SAMPLER_DESC creation;
+        made->GetDesc(&creation);
+        desc.MaxLOD = creation.MaxLOD;
+    }
     ID3D11SamplerState* state = nullptr;
     if (Dx11Device()->CreateSamplerState(&desc, &state) < 0) return nullptr;
     return state;
@@ -822,7 +868,7 @@ void ImageBufferData::Bind(void* context, unsigned slot) {
     // NOT RETAIL (ext.create_on_demand): the first bind of a deferred texture makes it; a made one
     // pays the null test. The scope stamps the use and keeps an eviction away until the bind is done.
     CreateOnDemand::UseScope use(this);
-    if (shaderResourceView == nullptr) CreateOnDemand::Ensure(this);
+    if (::CreateOnDemand::LoadPublished(shaderResourceView) == nullptr) CreateOnDemand::Ensure(this);
     (void)context;   // never read by the original either
 
     ID3D11DeviceContext* const ctx = Dx11Context();
@@ -831,8 +877,9 @@ void ImageBufferData::Bind(void* context, unsigned slot) {
     // takes retail's two lines below untouched. Set only inside a UI pass drawn
     // at an integer ratio >= 2 (Ext::SharpUI::Draw); a comparison (shadow) image
     // keeps its own sampler regardless.
-    if (::Video::ImageBufferData::_extPointSampling && ((_owner->_flags >> 6) & 1) == 0) {
-        if (ID3D11SamplerState* point = AcquirePointSampler(_owner)) {
+    if (::Video::ImageBufferData::_extPointSampling &&
+        (_owner->_flags & ::Video::ImageBuffer::kShadowMap) == 0) {
+        if (ID3D11SamplerState* point = AcquirePointSampler(_owner, sampler)) {
             ctx->PSSetSamplers(slot, 1, &point);
             point->Release();
             ctx->PSSetShaderResources(slot, 1, &shaderResourceView);
@@ -853,7 +900,8 @@ void ImageBufferData::Bind(void* context, unsigned slot) {
 bool ImageBufferData::Update(void* data, int width, int height) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create): a queued create lands first
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
-    if (texture == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(texture) == nullptr) CreateOnDemand::Ensure(this);
     // NOT RETAIL: the Present lock (dx11_backend_access.h). Callers hold the
     // device lock and may be off the presenting thread (the loader's image
     // uploads, the save-info thumbnails).
@@ -886,7 +934,8 @@ bool ImageBufferData::Update(void* data, int width, int height) {
 bool ImageBufferData::Read(void* dst, int width, int height) {
     AsyncCreate::Await(this);   // NOT RETAIL (ext.async_gpu_create): a queued create lands first
     CreateOnDemand::UseScope use(this);   // NOT RETAIL (ext.create_on_demand): stamp, no eviction meanwhile
-    if (texture == nullptr) CreateOnDemand::Ensure(this);   // NOT RETAIL (ext.create_on_demand)
+    // NOT RETAIL (ext.create_on_demand): an acquire load, a worker may publish the handle meanwhile
+    if (::CreateOnDemand::LoadPublished(texture) == nullptr) CreateOnDemand::Ensure(this);
     D3D11_TEXTURE2D_DESC desc;
     desc.Width              = static_cast<UINT>(width);
     desc.Height             = static_cast<UINT>(height);

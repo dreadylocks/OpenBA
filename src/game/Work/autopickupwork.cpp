@@ -14,7 +14,7 @@
 
 #include "Work/AutoPickupWork.h"
 #include "Object/factory_registration.h"   // Object::GetTypeIdByName
-#include "Object/exe_type.h"               // DEFINE_EXE_VTABLE
+#include "Object/exe_type.h"               // DEFINE_EXE_TYPE
 #include "object/Internal.h"               // Object::detail::InternalMemFree
 #include "system/MemoryAllocator.h"
 #include "Work/exe_bodies.h"
@@ -40,12 +40,12 @@ void AutoPickupWork::Persist(IO::Stream& stream) {
 // FUN_140022520 (FindComponent<AutoPickupComponent>), then free its item list (+0x30)
 // and zero the list pair (+0x30/+0x38). Retail's two CheckPtr calls are bare RETs.
 int AutoPickupWork::Cleanup() {
-    AutoPickupComponent* component = field_10->FindComponent<AutoPickupComponent>();
-    System::MemoryAllocator::MemFree(component->field30._data);
+    AutoPickupComponent* component = _entity->FindComponent<AutoPickupComponent>();
+    System::MemoryAllocator::MemFree(component->pileWorkIds._data);
 
-    component->field30._data = nullptr;
-    component->field30._size = 0;      // H7: retail zeroes +0x38 with one qword store
-    component->field30._capacity = 0;
+    component->pileWorkIds._data = nullptr;
+    component->pileWorkIds._size = 0;      // H7: retail zeroes +0x38 with one qword store
+    component->pileWorkIds._capacity = 0;
     return 0;
 }
 

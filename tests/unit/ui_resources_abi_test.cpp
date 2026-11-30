@@ -6,7 +6,7 @@
 //   UI::SpriteSheet   0x58   UI::SpriteCapture 0x58  UI::Font         0x90
 //   (UI::Dialog, the seventh 9-slot External in B36_SLOTS, is block B's)
 //
-// All abstract, all 9 slots, all directly on Object::External, `Construct`
+// All concrete, all 9 slots, all directly on Object::External, `Construct`
 // introduced at slot 8 (RULE B6-1.1), and ONLY `Font` and `SpriteSheet`
 // override slot 4 `Compile` (RULE B6-1.5) — the other four carry
 // `?Compile@External@Object@@` (0x1800066e0) unchanged.
@@ -19,12 +19,9 @@
 //            ran. Nine distinct entries, `Construct` at +0x40.
 //   PART C — SLOT 4: shared with a bare External leaf on four classes,
 //            overridden (a different pointer that answers retail's 1) on two.
-//   PART D — THE QUALIFIED CALL: a door that delegates with
-//            `reinterpret_cast<UI::C*>(self)->UI::C::M()` does not re-enter
-//            itself through a minted table whose slot points back at the door.
 //
-// The real member bodies live in src/engine/ui/*.cpp and stand on the port
-// registry, so they are not linked here: the out-of-line members are defined as
+// The real member bodies live in src/engine/ui/*.cpp and are not linked
+// here: the out-of-line members are defined as
 // MARKERS at the bottom of this file (one definition per binary — none of those
 // .cpp files is in UNIT_TREE_SRCS), which also makes GCC emit the vtables here.
 // ============================================================================
@@ -163,7 +160,7 @@ void CheckCompileInherited(void* raw) {
 // ---------------------------------------------------------------------------
 UNIT_TEST(ui_characterset_layout) {
     CHECK_EQ((int)alignof(UI::CharacterSet), 8);
-    CHECK_EQ((int)offsetof(UI::CharacterSet, _string20), (int)sizeof(Object::External));
+    CHECK_EQ((int)offsetof(UI::CharacterSet, _characters), (int)sizeof(Object::External));
     CHECK((std::is_base_of<Object::External, UI::CharacterSet>::value));
     CHECK(!std::is_abstract<UI::CharacterSet>::value);      // B.3.9 UI-D: concrete
     CHECK(std::is_destructible<UI::CharacterSet>::value);   // B3X W1: public virtual dtor
@@ -313,7 +310,7 @@ struct FontProbe final : UI::Font {
 
 UNIT_TEST(ui_font_layout) {
     CHECK_EQ((int)alignof(UI::Font), 8);
-    CHECK_EQ((int)offsetof(UI::Font, _string20), (int)sizeof(Object::External));
+    CHECK_EQ((int)offsetof(UI::Font, _fontName), (int)sizeof(Object::External));
     CHECK_EQ((int)sizeof(UI::Font::Kerning), 0x10);
     CHECK((std::is_base_of<Object::External, UI::Font>::value));
     CHECK(!std::is_abstract<UI::Font>::value);       // B.3.9 UI-D: concrete

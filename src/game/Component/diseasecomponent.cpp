@@ -35,7 +35,7 @@
 //   0x1400537f0  ParticleStopFade— fade the infestation VFX out (sign-flipped rate)
 //
 // ⚠ Ghidra's symbol names for this class are shifted by one vtable slot. Slots were
-// identified by READING THE VTABLE BYTES at 0x140159290 (see engine/types/DiseaseComponent.h):
+// identified by READING THE VTABLE BYTES at 0x140159290 (see src/game/Component/DiseaseComponent.h):
 //   Ghidra "_Shutdown"(0x140048ca0) is slot 3 Serialize; "_Serialize"(0x140048c50) is
 //   slot 4 Startup; "_Draw"(0x140048c00) is slot 6 OnAdded; "_OnCreate"(0x140048bb0)
 //   is slot 7 OnRemoved. The call targets in OnAdded/OnRemoved were confirmed by
@@ -71,10 +71,7 @@
 // Once infested it is very visible: duration 8 months (pasture 12), a kill every
 // 0.03 months and a spread attempt every 0.125.
 //
-// Opt-in.  BANISHED_LIVE_CROPDISEASE=1 graduates vtable slots 3/4/6/7/9 to the
-// real bodies. Unproven feature => NOT in the default-on table. With the gate off the
-// component stays byte-for-byte the inert component it was before this wave.
-// Trace: BANISHED_CROPDISEASE_TRACE (defaults ON when the feature is live, =0 mutes).
+// Trace: BANISHED_CROPDISEASE_TRACE (off when unset; a non-empty value not starting with '0' turns it on).
 
 #include "Component/diseasecomponent_funcs.h"
 #include "options.h"
@@ -106,6 +103,7 @@
 #include "Entity/ComponentEntity.h"   // ComponentEntity::FindComponent<T>
 #include "Component/MapComponent.h"
 #include "Game/Map.h"
+#include "Component/BuildingState.h"   // BuildingState (the Infect state gate)
 #include "Work/GridTile.h"   // GridTile, RawArray (0x14009fc00)
 #include "Entity/CitizenBehavior.h"
 #include "Component/DiseaseComponent.h"
@@ -131,26 +129,27 @@ namespace {
 
 // ============================================================
 // Leaves, called directly — every one is ported elsewhere:
-//   0x140004fe0 PastureComponent finder   WorkLeaf_FindComp_4fe0
-//   0x140004680 MapComponent finder       FloorComponent_FindResData
-//   0x140005200 ParticleComponent finder  NaturalResourceComponent_FindComponentByType
-//   0x1400052c0 NaturalResource finder    WorkBase_FindComponent_52c0
-//   0x140005500 AnimalComponent finder    ActHunt_FindComponent_5500
-//   0x140003ea0 StateMachine finder       PlayerPath_FindComponent_3ea0
-//   0x140005160 description finder        DragTool_FindDescription_5160
-//   0x14009fc00 GetTilesInArea            WorkLeaf_GetTilesInArea_9fc00
-//   0x1400c2ea0 MarkRemoval               ActHunt_MarkEntityRemoval_c2ea0
-//   0x140003110 ResizeFill                ActHunt_DynArraySetCount_3110
+//   0x140004fe0 PastureComponent finder   FindComponent<PastureComponent>
+//   0x140004680 MapComponent finder       FindComponent<MapComponent>
+//   0x140005200 ParticleComponent finder  FindComponent<ParticleComponent>
+//   0x1400052c0 NaturalResource finder    FindComponent<NaturalResourceComponent>
+//   0x140005500 AnimalComponent finder    FindComponent<AnimalComponent>
+//   0x140003ea0 StateMachine finder       FindComponent<StateMachineComponent>
+//   0x140005160 description finder        FindDescription<ToolbarDescription>
+//   0x14009fc00 GetTilesInArea            Map::GetTilesInArea
+//   0x1400c2ea0 MarkRemoval               ComponentEntity::MarkForRemoval
+//   0x140003110 ResizeFill                Array<T>::SetSize / SetSizeFill
 //   0x140002cc0 EraseByValue              Array<T>::Remove
-//   0x140002340 ExternalPtr serialize     Reimpl_ExternalPtr_Serialize_StringTable
-//   0x140126440 SetAnimIndex              ActCNR_SetAnimIndex_126440
-//   0x140005380 / 0x140005440 CropField / Orchard finders WorkAcc_FindComponent_5380/_5440
+//   0x140002340 ExternalPtr serialize     Object::SerializeExternal<ComponentDescription>
+//   0x140126440 SetAnimIndex              NaturalResourceComponent::SetAnimation
+//   0x140005380 CropField finder          FindComponent<CropFieldComponent>
+//   0x140005440 Orchard finder            FindComponent<OrchardComponent>
 // ============================================================
 
 // Event-log leaves exported from src/game/Game/eventlog.cpp.
 
 // Particle VFX (src/game/Component/particlecomponent.cpp, 0x140053660):
-// ParticleComponent_StartEmitterFade, declared in particlecomponent_funcs.h.
+// ParticleComponent::StartEmitterFade, declared in ParticleComponent.h.
 
 static int  s_trace = -1;
 
@@ -204,7 +203,7 @@ static const int kRollBudget = 400;
 // raster and cell+0x08 the entity raster — a different thing entirely).
 // Outer loop walks x across `w`, inner loop steps whole rows down `h`.
 // Its receiver is the Map (GameUpdateLoop +0xf8): Map::HasIdentityInRect. The compared
-// cell field is MapCell::field_0x10 (the ExternalPtr identity, Map.h).
+// cell field is MapCell::lastGrownDescription (the ExternalPtr identity, Map.h).
 bool Map::HasIdentityInRect(int x, int y, int w, int h,
                             const ComponentDescription* wantIdentity) const {
     const int32_t width = size;
@@ -212,7 +211,7 @@ bool Map::HasIdentityInRect(int x, int y, int w, int h,
     for (int64_t dx = 0; dx < w; ++dx) {
         const MapCell* cell = &cells.GetData()[((int64_t)width * y) + dx + x];
         for (int64_t dy = 0; dy < h; ++dy) {
-            if (cell->field_0x10 == wantIdentity) return true;
+            if (cell->lastGrownDescription == wantIdentity) return true;
             cell += width;
         }
     }
@@ -289,7 +288,7 @@ extern "C" ComponentDescription** DiseaseComp_GrownIdentity(ComponentDescription
 // ============================================================
 // 0x1400537f0 — ParticleComponent: fade the emitters OUT
 // ============================================================
-// Sibling of ParticleComponent_StartEmitterFade (0x140053660). Writes the same
+// Sibling of ParticleComponent::StartEmitterFade (0x140053660). Writes the same
 // per-emitter fade-rate field (geoArray + i*0x18 + 0x10) but XORs the float's BIT
 // PATTERN with 0x80000000 (the .rdata sign mask at 0x1401722c0) to negate it —
 // a *bit* operation, not a numeric cast, whatever the decompiler's `(uint)` says.
@@ -326,7 +325,7 @@ bool DiseaseComponent::CheckCure() {
         PastureComponent* pasture = _entity->FindComponent<PastureComponent>();   // 0x140004fe0
         // Faithful: retail derefs unguarded — isPasture==1 means the finder
         // already located a PastureComponent at Startup. The herd count is
-        // PastureComponent::animalCount.
+        // the size of PastureComponent::animals (+0x38).
         if (pasture->animals._size != 0) return false;
         return true;
     }
@@ -395,11 +394,12 @@ void DiseaseComponent::Infect() {
 
     StateMachineComponent* smc =
         _entity->FindComponent<StateMachineComponent>();   // 0x140003ea0
-    // State gate: the field must be past stage 1. The pending state (+0x52) is the
+    // State gate: the field must be past stage 1 (GatherMaterials, i.e. built: any id
+    // above it; None and ClearSite fail too). The pending state (+0x52) is the
     // override, used unless negative, in which case the current input (+0x50) is read.
     int8_t stage = smc->stateMachine.pendingState;
     if (stage < 0) stage = smc->stateMachine.currentInput;
-    if (stage <= 1) {
+    if (stage <= StateByte(BuildingState::GatherMaterials)) {
         if (CDTrace()) {
             printf("[CropDisease] INFECT-SKIPPED self=%p reason=stage=%d (<=1)\n",
                    (void*)this, (int)stage);
@@ -469,7 +469,7 @@ void DiseaseComponent::Infect() {
     // the settings BLOCK (this read indexed the cell pointer, 0xb8 bytes past it).
     if (g_gameSettings != nullptr && g_gameSettings->autoSlow != 0 && gw) {
         PlayerToolManager* speedObj = gw->m_toolManager;   // +0x120
-        if (speedObj) speedObj->field_0x34 = 1;            // 0x14004854f MOV dword [RCX+0x34],1
+        if (speedObj) speedObj->gameSpeed = 1;            // 0x14004854f MOV dword [RCX+0x34],1
     }
 
     // ---- Start every emitter on the entity's ParticleComponent (the swarm VFX).
@@ -564,7 +564,7 @@ void DiseaseComponent::KillOneAnimal() {
     EntityList* entityMgr = gw ? gw->m_entityList : nullptr;
 
     PastureComponent* pasture = _entity->FindComponent<PastureComponent>();   // 0x140004fe0
-    // The herd (+0x30 animals, +0x38 animalCount).
+    // The herd (+0x30 animals, its count at +0x38).
     if (pasture->animals._size == 0) return;
 
     int attempts = 0;
@@ -580,7 +580,7 @@ void DiseaseComponent::KillOneAnimal() {
         if (((animal->_flags >> 0x14) & 1) == 0) {
             ComponentEntity* victim = member->_entity.Get();
             if (victim == nullptr) break;
-            if (((victim->_entityFlags >> 10) & 1) != 0) break;
+            if ((victim->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) != 0) break;
             victim->MarkForRemoval();
             if (entityMgr) {
                 entityMgr->removalList.SetSize(entityMgr->removalList._size + 1, victim);   // 0x140003110
@@ -602,8 +602,8 @@ void DiseaseComponent::KillOneAnimal() {
 // 0x140048610 — InfectionTick (healthy path)
 // ============================================================
 void DiseaseComponent::InfectionTick(const System::Time* deltaTime) {
+    // As retail: the world (+0xD0, +0x128, +0xD8, +0xF8) and its year clock are read untested.
     GameUpdateLoop* gw = GameWorld();
-    if (!gw) return;
 
     // The noCropDisease debug flag (GameWorld+0xD0 bit 5) — retail's own kill switch.
     if (((gw->m_gameFlags >> 5) & 1) != 0) return;
@@ -613,7 +613,7 @@ void DiseaseComponent::InfectionTick(const System::Time* deltaTime) {
 
     // GameUpdateLoop::m_dayCounter (+0x128): the year clock's time into the year (+0x08).
     const Calendar* clock = gw->m_dayCounter;
-    float secs = clock ? clock->yearTime.AsSeconds() : 0.0f;
+    float secs = clock->yearTime.AsSeconds();
     int month = (int)((secs / SecsPerYear()) * MonthsPerYear());
     if (month > 0xB) month = 0;
 

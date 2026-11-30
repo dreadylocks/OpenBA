@@ -17,8 +17,7 @@
 //
 // CORRECTION (batch 7, 2026-09-12): this file used to claim all three had "no
 // mangled export in either the retail or the profile DLL" and registered none
-// of them. That was WRONG in the `reference_aeaa_is_private_not_unexported.md`
-// direction: checked with pefile against the retail export directory (not
+// of them. That was WRONG: checked with pefile against the retail export directory (not
 // assumed), all three ARE exported --
 //   0x1800e0fc0  ord 4528  ?UpdateState@Device@Input@@AEAAXPEAUState@12@0HAEBVTime@System@@@Z
 //   0x1800e1c60  ord 3381  ?PlatformGetKeyboardState@Device@Input@@AEAA_NPEAUState@12@@Z
@@ -26,8 +25,8 @@
 // `AEAA` is PRIVATE, not unexported. So a by-name `ResolveExport` of any of the
 // three used to fall through to the DLL silently -- exactly the
 // half-registered-port trap other files in this directory warn about. All
-// three are now registered by NAME and by ADDRESS below, in
-// `RtInputDeviceUpdateRegister`.
+// three are `Input::Device` members, defined below and called by name from
+// `Device::Update`.
 //
 // This is the whole of the row WAVE9.md called the hardest single item in the
 // wave, which two earlier lanes sized and declined. Both of their measurements
@@ -60,12 +59,8 @@
 // of ours — IS a DirectInput device as far as these functions can tell, and it
 // beats a detour in the one way that matters here: a scripted GetDeviceState
 // hands BOTH sides the same bytes, so the drain stops existing rather than
-// being recorded around (reference_synthetic_subject_beats_a_fake.md).
+// being recorded around.
 //
-// That probe is input_device_update_probe.cpp (RT_INPUTUPD_PROBE=1).
-// The LIVE registration below carries the diff oracle + the diff oracle and NOT a
-// replay, for the drain reason above — said here rather than left to be
-// inferred from an absent macro.
 //
 // ---------------------------------------------------------------------------
 // THE DOOR CLOSURE, COUNTED BEFORE A LINE WAS WRITTEN
@@ -82,8 +77,7 @@
 //                                 ScreenToClient, GetAsyncKeyState,
 //                                 GetSystemMetrics, [vtbl+0x48], [vtbl+0x38]
 //
-// Runtime DATA read by these bodies — all three MINTED since lane C2, so none
-// is a new cutover obligation:
+// Runtime DATA read by these bodies — all three are class statics:
 //   0x1801FC678  ?_singleton@Application@1@0PEAV11@EA        (+0x00 is the HWND)
 //   0x1801FE768  ?_singleton@Configuration@Input@@0PEAV12@EA (+0x09 is legacy)
 //   0x1801FE728  ?_secondsPerTick@Timer@System@@0NA
@@ -109,7 +103,7 @@
 // a near call inside the DLL cannot be intercepted by a registration.
 //
 // So this port's live `calls=` is 0 and will stay 0 until `MainLoop::Run` is
-// ported. That is `reference_uncalled_port_is_not_verified.md` sitting
+// ported. That is the rule that a port with zero calls is unverified, sitting
 // directly on the deliverable, and it is why the probe below is not a
 // nice-to-have: **it is the ONLY verification this function can have**, and
 // it must be driven from something that actually executes rather than from
@@ -123,16 +117,14 @@
 // budget before the oracle dies.
 //
 // ---------------------------------------------------------------------------
-// ONE CUTOVER GAP THIS PORT DOES NOT CLOSE, AND MUST NOT BE READ AS CLOSING
+// THE TWO DEVICE POINTERS
 // ---------------------------------------------------------------------------
-// The two COM pointers at +0x11E0 / +0x11E8 are created by
-// Input::Device::PlatformConstruct (0x1800E1820) and ??0Device@Input@@,
-// **neither of which is ported**. Today the DLL's ctor fills them. With the DLL
-// absent they hold whatever the minted storage holds, and the non-legacy path
-// in both pollers dereferences them UNGUARDED — faithfully, because retail
-// does. Do NOT add a null check here (CLAUDE.md): the upstream fact to fix is
-// that our Input::Device was never constructed, and a guard would skip the poll
-// rather than restore it. Carried in WAVE9_LANE_ENGIO.md's HONEST LIMITS.
+// The two COM pointers at +0x11E0 / +0x11E8 are nulled by the ctor
+// (`Ctor_InputDevice`, singleton_ctors.cpp) and filled by PlatformStartup through
+// Platform::Input::CreateDevices (input_platform_startup.cpp); the SDL backend
+// (src/platform/sdl/input_sdl.cpp) leaves them null and its reads ignore them.
+// The pollers pass them on UNGUARDED, as retail does: do NOT add a null check
+// here (CLAUDE.md).
 //
 // ---------------------------------------------------------------------------
 // CONSTANTS — LIFTED AS RAW BITS (PLAN rule 8), never retyped as decimals
@@ -142,9 +134,8 @@
 //                at the low half: this is (double)0.3f, NOT 0.3. Writing 0.3
 //                here compiles to 0x3FD3333333333333 and is a DIFFERENT
 //                constant — a silently different repeat cadence, and exactly
-//                the defect
-//                reference_crt_coefficients_must_be_lifted_not_retyped.md is
-//                about.
+//                the defect that copying constants as raw bits, never as
+//                retyped decimals, exists to prevent.
 //   0x1801616B8  double 0x3FD0000000000000   == 0.25, the value holdTicks is
 //                RESET to after a repeat fires. NOT zero — so the second and
 //                later repeats need only 0.05s more. That is retail's cadence
@@ -153,9 +144,8 @@
 
 // Phase D.4 SDL I1: no <windows.h> / <dinput.h>. The DirectInput reads, the re-acquire
 // and the legacy path's user32 calls are Platform::Input primitives
-// (src/platform/common/platform_input.h; Win32 bodies in
-// src/platform/win/input_dinput_win.cpp until SDL-C; SDL3 bodies in
-// src/platform/sdl/input_sdl.cpp since I2-I4), with the arguments retail passed.
+// (src/platform/common/platform_input.h; SDL3 bodies in
+// src/platform/sdl/input_sdl.cpp), with the arguments retail passed.
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -166,15 +156,13 @@
 #include "system/Timer.h"   // ENDGAME B.3.9 SS1: Timer::_secondsPerTick
 #include "input/input_key_tables.h"
 #include "platform_input.h"
+#include "system/EnumFlags.h"   // ToUnderlying (the MouseInput slots)
 
 namespace {
 
 using State = Input::Device::State;
 
-// ---- the three minted DATA slots -------------------------------------------
-// RT_DATA_SLOT is the never-cache-a-null form (rt_port.h). Lane E3 measured 22
-// sites in the tree using the FROZEN form, where the first caller fixes a null
-// for the whole process; these three use the correct one deliberately.
+// ---- Timer::_secondsPerTick, the class static ------------------------------
 inline const double* TimerSecondsPerTick() {
     // ENDGAME B.3.9 SS1 (B39_RULES D7): the class static now, no lazy cache.
     return &::System::Timer::_secondsPerTick;
@@ -208,8 +196,8 @@ static_assert(sizeof(kIndexToVirtualKey) == Input::Device::kKeyboardInputCount,
 //     AND AX,0x8000 / NEG AX / SBB AX,AX / AND AX,0x7FFF
 // which is a branchless (down ? 0x7FFF : 0). 0x7FFF and not 0x8000: it is the
 // POSITIVE full scale of the int16 axis range, which is what makes normalized
-// come out as exactly 1.0f from UpdateState's divide by 32767.
-constexpr int16_t kFullScale = 0x7FFF;
+// come out as exactly 1.0f from UpdateState's divide by 32767: Device::kFullScale
+// (input/Device.h).
 
 // The two IDirectInputDevice8 methods retail calls, by BYTE OFFSET into the
 // vtable, as the disassembly spells them: +0x38 Acquire (COM index 7), +0x48
@@ -224,9 +212,8 @@ constexpr uint32_t kDiErrInputLost = static_cast<uint32_t>(Platform::Input::kInp
 // Device::UpdateState — retail 0x1800E0FC0. 234 instructions, ZERO calls.
 //
 // `this` (RCX) is passed and NEVER READ. Retail loads it and does nothing with
-// it. The parameter is kept so the signature matches all four call sites and
-// the address registration; this comment is why it is unused rather than a
-// transcription slip.
+// it; the member keeps retail's signature, and this comment is why `this` is
+// unused rather than a transcription slip.
 //
 // Retail unrolls the loop 4x with a scalar tail. The unrolled body and the tail
 // were read SEPARATELY and agree instruction for instruction on every offset,
@@ -245,15 +232,14 @@ constexpr uint32_t kDiErrInputLost = static_cast<uint32_t>(Platform::Input::kInp
 //   1800e121e  UCOMISS XMM0,XMM4 ; JP ; JNZ  ; the f == 0 test
 //
 // TWO THINGS THE OBVIOUS TRANSCRIPTION GETS WRONG, both read off the flags
-// rather than off Ghidra's C (reference_ghidra_c_output_vs_disassembly.md):
+// rather than off Ghidra's C:
 //
 //  * raw is loaded with MOVSX (signed) for the DIVIDE, but the two zero tests
 //    are 16-bit CMP .,SI / TEST DX,DX — equality with zero, where signedness
 //    cannot matter. Carrying the MOVSX into the tests, or the zero-extension
 //    into the divide, yields a body that is wrong ONLY for negative axis
 //    values. No keyboard and no mouse button can produce one, so such a defect
-//    would pass every test that did not deliberately feed a negative axis. The
-//    probe feeds them.
+//    would pass every test that did not deliberately feed a negative axis.
 //
 //  * The f == 0 branch is JP (unordered) and THEN JNZ, and BOTH jump to the
 //    HOLD path. So a NaN takes the hold path, not the reset path. C++'s
@@ -310,19 +296,7 @@ void Device::UpdateState(State* dst, State* src, int32_t count, const System::Ti
         }
     }
 
-    // DID-WORK = this call produced at least one press/release EDGE. calls= here
-    // is two per frame by construction and each call sweeps 105 or 13 elements,
-    // so the site would read as enormous coverage while almost every element
-    // takes the all-zero path — the trap lane M's DID-WORK counter exists to
-    // close, one level up from calls=0-reads-as-clean. A run whose work column
-    // is 0 has seen no edge at all and has verified only the quiescent case,
-    // whatever calls= says.
-
-    // No replay. dst IS the live Device state and this is a read-modify-write of
-    // it (pressed/released depend on the PREVIOUS value), so running theirs
-    // afterwards compares the second application of an update that is only
-    // accidentally idempotent. The byte comparison lives in the probe, on a
-    // synthetic Device. See the banner.
+    // `edges` counts this call's press/release edges; nothing reads it.
     (void)edges;
 }
 
@@ -371,7 +345,7 @@ bool Device::PlatformGetKeyboardState(State* out) {
         if (Platform::Input::IsForeground(hwnd)) {
             for (int i = 0; i < kKeyboardInputCount; ++i) {
                 const int16_t s = Platform::Input::AsyncKeyState(kIndexToVirtualKey[i]);
-                out[i].value = (s & 0x8000) ? kFullScale : 0;
+                out[i].value = (s & Platform::Input::kAsyncKeyDown) ? kFullScale : 0;
             }
         } else {
             for (int i = 0; i < kKeyboardInputCount; ++i) out[i].value = 0;
@@ -398,7 +372,7 @@ bool Device::PlatformGetKeyboardState(State* out) {
     }
 
     for (int i = 0; i < 256; ++i)
-        out[kScanCodeToIndex[i]].value = (keys[i] & 0x80) ? kFullScale : 0;
+        out[kScanCodeToIndex[i]].value = (keys[i] & Platform::Input::kDiKeyDown) ? kFullScale : 0;
 
     return true;
 }
@@ -446,9 +420,9 @@ bool Device::PlatformGetMouseState(State* out) {
 
     auto swapIfLeftHanded = [&]() {
         if (Platform::Input::ButtonsSwapped()) {                  // GetSystemMetrics(SM_SWAPBUTTON)
-            const int16_t b0 = out[4].value;
-            out[4].value = out[5].value;
-            out[5].value = b0;
+            const int16_t b0 = out[ToUnderlying(MouseInput::Left)].value;
+            out[ToUnderlying(MouseInput::Left)].value = out[ToUnderlying(MouseInput::Right)].value;
+            out[ToUnderlying(MouseInput::Right)].value = b0;
         }
     };
 
@@ -470,25 +444,29 @@ bool Device::PlatformGetMouseState(State* out) {
         int32_t* lastY = &_lastCursorY;
 
         // 16-bit wrapping subtracts, in retail's operand order (see the banner).
-        out[2].value = static_cast<int16_t>(static_cast<uint16_t>(x) -
-                                            static_cast<uint16_t>(*lastX));
-        out[3].value = static_cast<int16_t>(static_cast<uint16_t>(*lastY) -
-                                            static_cast<uint16_t>(y));
+        out[ToUnderlying(MouseInput::DeltaX)].value =
+            static_cast<int16_t>(static_cast<uint16_t>(x) - static_cast<uint16_t>(*lastX));
+        out[ToUnderlying(MouseInput::DeltaY)].value =
+            static_cast<int16_t>(static_cast<uint16_t>(*lastY) - static_cast<uint16_t>(y));
         *lastX = x;
         *lastY = y;
-        out[0].value = static_cast<int16_t>(x);
-        out[1].value = static_cast<int16_t>(y);
+        out[ToUnderlying(MouseInput::X)].value = static_cast<int16_t>(x);
+        out[ToUnderlying(MouseInput::Y)].value = static_cast<int16_t>(y);
 
-        out[4].value = (Platform::Input::AsyncMouseButtonState(0x01) & 0x8000) ? kFullScale : 0;  // VK_LBUTTON
-        out[5].value = (Platform::Input::AsyncMouseButtonState(0x02) & 0x8000) ? kFullScale : 0;  // VK_RBUTTON
-        out[6].value = (Platform::Input::AsyncMouseButtonState(0x04) & 0x8000) ? kFullScale : 0;  // VK_MBUTTON
+        using Platform::Input::AsyncMouseButtonState;
+        using Platform::Input::kAsyncKeyDown;
+        out[ToUnderlying(MouseInput::Left)].value =
+            (AsyncMouseButtonState(Platform::Input::kVkLButton) & kAsyncKeyDown) ? kFullScale : 0;
+        out[ToUnderlying(MouseInput::Right)].value =
+            (AsyncMouseButtonState(Platform::Input::kVkRButton) & kAsyncKeyDown) ? kFullScale : 0;
+        out[ToUnderlying(MouseInput::Middle)].value =
+            (AsyncMouseButtonState(Platform::Input::kVkMButton) & kAsyncKeyDown) ? kFullScale : 0;
         swapIfLeftHanded();
 
         int32_t* wheel = &_wheelAccum;
         const int32_t w = *wheel;
-        out[12].value = (w == 0) ? static_cast<int16_t>(0)
-                                 : (w > 0 ? kFullScale
-                                          : static_cast<int16_t>(0x8001));
+        out[ToUnderlying(MouseInput::Wheel)].value =
+            (w == 0) ? static_cast<int16_t>(0) : (w > 0 ? kFullScale : kNegativeFullScale);
         *wheel = 0;
 
         return true;
@@ -512,16 +490,17 @@ bool Device::PlatformGetMouseState(State* out) {
         return true;
     }
 
-    for (int b = 0; b < 8; ++b)
-        out[4 + b].value = (st.buttons[b] & 0x80) ? kFullScale : 0;
+    for (int b = 0; b < 8; ++b) {
+        out[ToUnderlying(MouseInput::Left) + b].value =
+            (st.buttons[b] & Platform::Input::kDiKeyDown) ? kFullScale : 0;
+    }
     swapIfLeftHanded();
 
-    out[12].value = (st.z == 0) ? static_cast<int16_t>(0)
-                                : (st.z > 0 ? kFullScale
-                                            : static_cast<int16_t>(0x8001));
+    out[ToUnderlying(MouseInput::Wheel)].value =
+        (st.z == 0) ? static_cast<int16_t>(0) : (st.z > 0 ? kFullScale : kNegativeFullScale);
 
-    out[2].value = static_cast<int16_t>(st.x);
-    out[3].value = static_cast<int16_t>(-static_cast<int16_t>(st.y));
+    out[ToUnderlying(MouseInput::DeltaX)].value = static_cast<int16_t>(st.x);
+    out[ToUnderlying(MouseInput::DeltaY)].value = static_cast<int16_t>(-static_cast<int16_t>(st.y));
 
     // The absolute position still comes from the CURSOR even on the DirectInput
     // path — a DI mouse reports deltas only. Retail re-reads
@@ -530,8 +509,8 @@ bool Device::PlatformGetMouseState(State* out) {
     Platform::Point pt;
     Platform::Input::GetCursorPos(&pt);
     Platform::Input::ScreenToClient(::Application::Application::_singleton->_windowHandle, &pt);
-    out[0].value = static_cast<int16_t>(pt.x);
-    out[1].value = static_cast<int16_t>(pt.y);
+    out[ToUnderlying(MouseInput::X)].value = static_cast<int16_t>(pt.x);
+    out[ToUnderlying(MouseInput::Y)].value = static_cast<int16_t>(pt.y);
 
     return true;
 }
@@ -554,9 +533,7 @@ namespace {
 // memset(buf, 0, count * 24) produces byte-identical downstream behaviour and
 // is STILL not what retail does. Same argument engine.cpp's MainLoop ctor gives
 // for its own partial zero at +0x18: a difference no oracle in this project can
-// see is exactly the kind that has to be preserved by transcription
-// (reference_oracle_must_not_compare_unwritten_bytes.md,
-// reference_never_written_needs_by_whom.md).
+// see is exactly the kind that has to be preserved by transcription.
 void ZeroScratch(State* buf, int32_t count) {
     for (int32_t i = 0; i < count; ++i) {
         // B.4 (R-ENG): the two qwords by field -- +0x00..+0x07 is
@@ -603,15 +580,13 @@ namespace Input {
 
 void Device::Update(const System::Time& time) {
 
-    // NOTE FOR ANYONE LOOKING FOR THE PROBE HOOK: it is NOT here, and the first
-    // version of this lane put it here and measured nothing. See the
-    // ZERO CALLERS section of the banner. The probe is scheduled from
-    // Input::KeyMap::GetValue instead (input.cpp), which really does run.
-
     // Phase D.4 SDL I2: not retail. SDL's keyboard / mouse state is as fresh as its last
     // event pump, and the frame pumps AFTER this poll; DirectInput / GetAsyncKeyState
     // were live here. Pumping first keeps every key on the tick retail saw it
     // (src/platform/sdl/input_sdl.cpp). The events are still dispatched at the pump.
+    // Issue #100, also not retail: whether a text box holds the keyboard (the latch
+    // UI::EditElement raises with focus), so a platform with a screen keyboard can show it.
+    Platform::Input::SetTextEntryActive(::Input::Configuration::_singleton->_keyMap->_suspendCount > 0);
     Platform::Input::Poll();
 
     State keyboardScratch[kKeyboardInputCount];
@@ -629,12 +604,15 @@ void Device::Update(const System::Time& time) {
     }
 
     // Both pollers return true unconditionally today, so both ifs are always
-    // taken. This RECORDS that rather than assuming it: if the work column ever
-    // reads below the call count, one of them started returning false and the
-    // corresponding dispatch stopped running — which would be invisible
-    // otherwise, because the resulting state is "last frame's, unchanged".
+    // taken.
 
     PlatformUpdate();   // retail: JMP 0x1800E2130
+
+    // EXT SEAM (NOT RETAIL, docs/android/P11_TOUCH_POINTER.md): ext.touch_pointer writes the
+    // finger's pointer states and one-step action edges after the poll. Null: retail's path.
+    if (_extAfterUpdate != nullptr) _extAfterUpdate(*this);
 }
+
+void (*Device::_extAfterUpdate)(Device& device) = nullptr;
 
 }  // namespace Input

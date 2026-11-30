@@ -52,8 +52,8 @@
 //   1800b5fbe  CALL 0x1800298f0                  ; Array<Entry>::SetSize(a,n,fill)
 //
 // `_size + 1`, as §87 predicted — and R13 is `this + 0xb0` (set at 0x1800b5b86),
-// which independently re-confirms the `entries` / `entryCount` pair at +0xB0 /
-// +0xB8 that FileSystem.h carries.
+// which independently re-confirms the `_entries` data / size pair at +0xB0 /
+// +0xB8 that PackageFile.h carries.
 //
 // ---------------------------------------------------------------------------
 // §92. FOUR CORRECTIONS TO THE RECORDED DECODE. Three change what gets written.
@@ -62,7 +62,7 @@
 // (a) **The +0xAC read is ONE BYTE, not four.** §75's table lists eight fields
 //     as "4 each" and +0xac is in that list. At 0x1800b4b4b the count register
 //     is `MOV ESI,0x1`, not `MOV ESI,0x4`; every other field in the run is 4.
-//     +0xAC is `overridable`, a `uint8_t` in FileSystem.h — so retail reads a
+//     +0xAC is `_overridable`, a one-byte `bool` in PackageFile.h — so retail reads a
 //     one-byte bool, and a 4-byte read there would have consumed three bytes of
 //     the next field (`crc`, +0xA8) and desynced everything after it. This is
 //     the transcription's single most consequential correction.
@@ -111,9 +111,31 @@
 // what retail has, rather than as two independent arrays — which would silently
 // change what happens on any packfile that hits the cap.
 //
-// Neither read is bounds-checked against the frame (`Read(len, buf860)` with
-// `len` straight off disk). Reproduced, not "fixed": CLAUDE.md's rule, and a
-// clamp here would change which packfiles this function accepts.
+// Neither read is bounds-checked against the frame in retail (`Read(len, buf860)`
+// with `len` straight off disk). NOT RETAIL since review 2026-11-03: a length
+// that does not fit its buffer is a stack overflow (UB), and the package is
+// rejected instead (see "the hardening" below). Every valid package fits.
+//
+// ---------------------------------------------------------------------------
+// THE HARDENING (review 2026-11-03; NOT RETAIL, no fix.* row)
+// ---------------------------------------------------------------------------
+// Retail trusts every length in the index. These checks reject what a valid
+// package never contains, at the parse, and change nothing a valid package reads:
+//  * a negative blob length, or a blob the file does not hold (F-033);
+//  * a raw string or name longer than the frame less its terminator, a UTF-16
+//    one longer than buf860 less the frame's last byte, kept zero as the
+//    terminator a full decode does not write (F-019, F-020, F-021);
+//  * an icon or preview larger than the bytes the index has left (F-055,
+//    F-056, F-076);
+//  * a file count the index cannot hold at 12 bytes an entry (F-077).
+// Two broken fields shipped mods carry are NOT rejected: a negative preview
+// count reads as no preview (retail's reading), and a negative icon width or
+// height loads the mod with a 48x48 "?" icon (SetPlaceholderIcon).
+// A rejected package returns false with its file closed and no entry kept: the
+// state of a package whose file never opened, which both callers handle.
+// Three UB fixes keep retail's reads otherwise: the frame starts zeroed (F-054),
+// a raw read is terminated (F-018), and the UTF-16 decode stops at the end of
+// buf860 instead of walking off the frame (F-017).
 //
 // ---------------------------------------------------------------------------
 // §94. THE CODEC PAIR IS TRANSCRIBED FROM THE JUMP-TABLE BODIES
@@ -146,40 +168,18 @@
 //     arms omitted.
 //
 // ---------------------------------------------------------------------------
-// §95. THE ORACLE, AND THE ONE EXCLUSION §76 REQUIRES
+// §95. WHICH STRINGS ARE DETERMINISTIC
 // ---------------------------------------------------------------------------
-// `ReadPackfile` is not pure, but it is REPLAYABLE: everything it produces
-// lands in `*this`, and `this` can be a second, freshly-constructed scratch
-// object. So the oracle runs our body on the real object, then constructs a
-// scratch `PackageFile` with our own (byte-proven, §5) constructor and runs the
-// SHIPPED body on it with the same filename, then compares field by field.
-//
-// EXCLUSIONS, each with the instruction that justifies it:
-//
-//  * `_fileInfo.winHandle` (+0xD8) — two independent `CreateFileW` calls return
-//    two different HANDLEs. Compared as "both valid or both -1", not by value.
-//  * `_fileInfo._unk04` (+0xC4) — `?OpenFile@` never writes it
-//    (filesystem_openfile.cpp §4); comparing memory neither side wrote is
-//    reference_oracle_must_not_compare_unwritten_bytes.md.
-//  * `_fileInfo._name0/_name1` — different String objects; compared by TEXT.
-//  * **AND THE ONE THAT MATTERS: a string whose real data does not terminate
-//    inside the bytes actually read.** §76: retail decodes `2 * len` bytes out
-//    of a buffer it filled with `len`, so the tail comes from whatever was on
-//    the stack. Ours and theirs decode from DIFFERENT stack frames with
-//    DIFFERENT stale contents, and the resulting `strlen` — and therefore the
-//    whole String, not just its tail — is legitimately allowed to differ.
-//
-//    This file does NOT hand-wave that as "compare up to the terminator". It
-//    DECIDES it, per string, from data both sides read identically: a string is
-//    DETERMINISTIC iff a terminator appears within the region actually read
-//    (a zero 16-bit unit fully inside `[0, len)` on the UTF-16 arm, a zero byte
-//    inside `[0, len)` on the raw arm). Deterministic strings are compared
-//    strictly. Non-deterministic ones are counted and reported by name in the
-//    census line, and excluded from the verdict. A run in which that count is
-//    zero has NO exclusion in force at all, and says so.
+// §76: retail decodes `2 * len` bytes out of a buffer it filled with `len`, so
+// the tail of a string whose real data does not terminate inside the bytes
+// actually read comes from whatever was on the stack. A string is
+// DETERMINISTIC iff a terminator appears within the region actually read
+// (a zero 16-bit unit fully inside `[0, len)` on the UTF-16 arm, a zero byte
+// inside `[0, len)` on the raw arm). ReadStringUtf16 and ReadStringRaw return
+// that answer; ReadPackfile does not use it.
 //
 // ---------------------------------------------------------------------------
-// §96. COVERAGE — READ THE CENSUS LINE, NOT THE `divergences=0`
+// §96. COVERAGE
 // ---------------------------------------------------------------------------
 // Two conditionals gate large amounts of code and a corpus of shipped `.pkg`
 // files probably cannot cover both sides of either (§72, §81):
@@ -189,11 +189,7 @@
 //     separate string implementations, TWICE (metadata and per-entry names),
 //     and in the entry loop the arms are in the OPPOSITE order.
 //
-// So this file counts, INSIDE ITS OWN BODY, how many times each arm was taken,
-// and prints them. A branch with `0` is UNTESTED and the report must say so; a
-// green run over one arm is not coverage of the other. Counting branches taken
-// inside the function rather than proxies observed outside it is the correction
-// §65 earned twice.
+// A green run over one arm is not coverage of the other.
 // ============================================================================
 
 #include <cstdint>
@@ -211,12 +207,9 @@
 #include "system/string_internal.h"
 #include "system/MemoryAllocator.h"
 #include "collection/Collection.h"
+#include "system/Configuration.h"   // System::kGameVersion (the uncompressed default)
+#include "system/Value.h"           // System::kColorWhite (the placeholder icon ink)
 
-// ---- the ported callees, called DIRECTLY --------------------------------
-// Every one of these is this lane's own port from an earlier rung. They are
-// called by name, not through a resolver door: a door here would only be a way
-// to reach the shipped body by accident
-// (reference_bypassed_port_needs_a_source_checker.md).
 namespace RtIO {
 }  // namespace RtIO
 
@@ -232,6 +225,13 @@ namespace {
 // 0x800 into it. Sized and positioned exactly as retail's frame.
 constexpr size_t kFrameBufBytes = 0x1840;
 constexpr size_t kOutCap        = 0x800;    // = 0x860 - 0x60
+// NOT RETAIL (review 2026-11-03): the longest length each buffer takes. Both keep
+// the frame's last byte for a terminator. The raw arm writes it; the UTF-16 arm
+// leaves it zero, because a read that fills buf860 to the frame's end and a
+// decode that fills buf60 (no terminator then) would be strlen'd past the frame.
+constexpr int32_t kRawMaxLen    = static_cast<int32_t>(kFrameBufBytes) - 1;            // 0x183f
+constexpr int64_t kBuf860Bytes  = static_cast<int64_t>(kFrameBufBytes - kOutCap);      // 0x1040
+constexpr int32_t kUtf16MaxLen  = static_cast<int32_t>(kBuf860Bytes) - 1;              // 0x103f
 
 // `?_singleton@FileSystem@IO@@0PEAV12@EA`  (0x1801fc6a8) — the global retail
 // loads into RSI at 0x1800b46e8 and RELOADS at 0x1800b478b.
@@ -320,8 +320,7 @@ void BuildStringFrom(const uint8_t* buf, System::String& tmp) {
 // entry-loop use was the inlined Filename copy ctor of the entry's name.)
 
 // ---- §95's determinism test ------------------------------------------------
-// "Did a terminator appear inside the bytes actually read?" — decided from data
-// both sides read identically, so the answer itself cannot diverge.
+// "Did a terminator appear inside the bytes actually read?"
 bool Utf16TerminatorInRead(const uint8_t* buf, int32_t len) {
     for (int32_t i = 0; i + 1 < len; i += 2)
         if (buf[i] == 0 && buf[i + 1] == 0) return true;
@@ -339,18 +338,33 @@ bool RawTerminatorInRead(const uint8_t* buf, int32_t len) {
 // Returns whether the result is deterministic (§95).
 // `cs->IO::CompressedStream::Read` is retail's direct CALL 0x1800aa780 (a
 // qualified, non-virtual call, as the door that stood here was).
+// `malformed` is set, and nothing read, for a length buf860 cannot hold.
 bool ReadStringUtf16(IO::CompressedStream* cs, uint8_t* buf60, uint8_t* buf860,
-                     System::String& tmp) {
+                     System::String& tmp, bool& malformed) {
     int32_t len = 0;                                       // 1800b4e22
     cs->IO::CompressedStream::Read(4, &len);               // 1800b4e2e group
+    // NOT RETAIL (review 2026-11-03, F-019): retail reads `len` bytes into buf860,
+    // which has 0x1040 before the frame ends; a longer length overflows the stack
+    // (UB), and 0x1040 itself leaves no terminator for strlen inside the frame
+    // (an out-of-frame read, UB). Rejected at the parse; retail has no check.
+    if (len > kUtf16MaxLen) {
+        malformed = true;
+        return false;
+    }
     if (len > 0)                                           // 1800b4eba  TEST/JLE
         cs->IO::CompressedStream::Read(len, buf860);       // 1800b4eb3 group
 
     const bool deterministic = (len <= 0) || Utf16TerminatorInRead(buf860, len);
 
     // `LEA EAX,[R15+R15*1] ; CDQE` — TWICE what was read. §76.
+    // NOT RETAIL (review 2026-11-03, F-017): retail's 2 * len walks past the frame
+    // for len > 0x820 (an out-of-bounds stack read, UB). The walk stops at buf860's
+    // end; below that it is retail's, stale bytes and all.
+    int64_t walk = 2 * static_cast<int64_t>(len);
+    if (walk > kBuf860Bytes)
+        walk = kBuf860Bytes;
     const uint8_t* src       = buf860;                     // 1800b4f2a  RDI
-    const uint8_t* const end = buf860 + 2 * static_cast<int64_t>(len);  // 1800b4f23/f33
+    const uint8_t* const end = buf860 + walk;              // 1800b4f23/f33
     uint8_t*       dst       = buf60;                      // 1800b4f3d  R14
     int32_t        total     = 0;                          // 1800b4f27  ESI
 
@@ -378,15 +392,82 @@ bool ReadStringUtf16(IO::CompressedStream* cs, uint8_t* buf60, uint8_t* buf860,
 // ---- PATH B's string group (0x1800b559f and its two clones) ----------------
 // Read a length, read that many bytes STRAIGHT into the output buffer. No
 // transcode, and — note — no terminator is written either.
-bool ReadStringRaw(IO::CompressedStream* cs, uint8_t* buf60, System::String& tmp) {
+// `malformed` is set, and nothing read, for a length the frame cannot hold.
+bool ReadStringRaw(IO::CompressedStream* cs, uint8_t* buf60, System::String& tmp,
+                   bool& malformed) {
     int32_t len = 0;                                       // 1800b55a2
     cs->IO::CompressedStream::Read(4, &len);               // 1800b55ae group
+    // NOT RETAIL (review 2026-11-03, F-020): retail reads `len` bytes into the
+    // 0x1840-byte frame; a longer length overflows the stack (UB). Rejected at the
+    // parse (one byte is kept for the terminator below); retail has no check.
+    if (len > kRawMaxLen) {
+        malformed = true;
+        return false;
+    }
     if (len > 0)                                           // 1800b5633  TEST/JLE
         cs->IO::CompressedStream::Read(len, buf60);        // 1800b562f group
 
     const bool deterministic = (len > 0) && RawTerminatorInRead(buf60, len);
+    // NOT RETAIL (review 2026-11-03, F-018): retail writes no terminator, so a
+    // string with no NUL in its bytes is strlen'd into stale stack and past the
+    // frame (UB). A valid string carries its NUL, so this byte changes nothing.
+    if (len > 0)
+        buf60[len] = 0;
     BuildStringFrom(buf60, tmp);
     return deterministic;
+}
+
+// NOT RETAIL (review 2026-11-03): the decompressed bytes the index has left after
+// the read position: the block directory's length (CompressedStream::GetSize's
+// directory term, every block 32 KB but the last) less `_position`. Valid
+// packages never ask for more than this.
+int64_t IndexBytesLeft(const IO::CompressedStream* cs) {
+    if (cs->_headerSize <= 0)
+        return 0;
+    const int64_t total = (static_cast<int64_t>(cs->_headerSize) << 15) - RtIo::kCompressedStreamWindowSize +
+                          cs->_headerData[cs->_headerSize - 1].uncompressedSize;
+    return total - cs->_position;
+}
+
+// NOT RETAIL (review 2026-11-03): the icon of a package whose icon size is
+// broken: 48x48 (the Mods page's thumbnail size), a white "?" on grey. Both
+// colours read the same in any channel order.
+constexpr int32_t kPlaceholderIconSize = 48;
+constexpr int32_t kPlaceholderScale    = 3;
+constexpr uint32_t kPlaceholderInk     = System::kColorWhite;
+constexpr uint32_t kPlaceholderPaper   = 0xff404040u;
+constexpr const char* kPlaceholderGlyph[] = {
+    "..####..",
+    ".##..##.",
+    "##....##",
+    "......##",
+    ".....##.",
+    "....##..",
+    "...##...",
+    "...##...",
+    "...##...",
+    "........",
+    "...##...",
+    "...##...",
+};
+constexpr int32_t kPlaceholderGlyphRows = 12;
+constexpr int32_t kPlaceholderGlyphCols = 8;
+
+void SetPlaceholderIcon(IO::PackageFile& pkg) {
+    pkg._iconWidth = kPlaceholderIconSize;
+    pkg._iconHeight = kPlaceholderIconSize;
+    rtcoll::RtColl_ArraySetSize_180029510(&pkg._iconData, kPlaceholderIconSize * kPlaceholderIconSize);
+    const int32_t left = (kPlaceholderIconSize - kPlaceholderGlyphCols * kPlaceholderScale) / 2;
+    const int32_t top = (kPlaceholderIconSize - kPlaceholderGlyphRows * kPlaceholderScale) / 2;
+    for (int32_t y = 0; y < kPlaceholderIconSize; ++y) {
+        for (int32_t x = 0; x < kPlaceholderIconSize; ++x) {
+            const int32_t gx = (x - left) / kPlaceholderScale;
+            const int32_t gy = (y - top) / kPlaceholderScale;
+            const bool inGlyph = x >= left && y >= top && gx < kPlaceholderGlyphCols && gy < kPlaceholderGlyphRows;
+            const bool ink = inGlyph && kPlaceholderGlyph[gy][gx] == '#';
+            pkg._iconData._data[y * kPlaceholderIconSize + x] = ink ? kPlaceholderInk : kPlaceholderPaper;
+        }
+    }
 }
 
 
@@ -442,29 +523,40 @@ bool PackageFile::ReadPackfile(const System::Filename& name) {
     fs = IO::FileSystem::_singleton;                           // 1800b478b
     fs->_platformExistsGate = savedGate;                       // 1800b4792
 
-    if (fi->handle == -1) {                                    // 1800b4795  CMP [RDI],-1
+    if (fi->handle == RtIO::FileInfo::kHandleNone) {           // 1800b4795  CMP [RDI],-1
         return false;                                          // 1800b479a  XOR AL,AL
     }
 
     // ---- the header word, its sign bit, and the seek (§69) -----------------
     int32_t hdr = 0;
     fs->ReadFile(*fi, 4, &hdr);                                // 1800b47b1
-    const int32_t compressed = (hdr & static_cast<int32_t>(0x80000000)) ? 1 : 0;
+    const int32_t compressed = (hdr & static_cast<int32_t>(IO::PackageFile::kHeaderCompressedBit)) ? 1 : 0;
                                                                // 1800b47b9  BT/CMOVC
-    hdr &= 0x7fffffff;                                         // 1800b47ca  BTR
+    hdr &= static_cast<int32_t>(IO::PackageFile::kHeaderOffsetMask);   // 1800b47ca  BTR
     fi->cursor = hdr;                                          // 1800b47d1  the seek
     // Only when the handle is -1 or -2, i.e. a LOOSE file, is there an OS
     // handle to mirror it into. `CMP dword [RDI],-3 ; JBE` is UNSIGNED.
-    if (static_cast<uint32_t>(fi->handle) > 0xFFFFFFFDu) {     // 1800b47d4
+    if (!RtIO::FileInfo::IsPackedHandle(fi->handle)) {         // 1800b47d4
         Platform::FileSeek32(fi->winHandle, hdr);              // 1800b47e3 SetFilePointer
     }
 
     // ---- the compressed blob -----------------------------------------------
     int32_t blobLen = 0;
     fs->ReadFile(*fi, 4, &blobLen);                            // 1800b47f9
+    // NOT RETAIL (review 2026-11-03, F-033): retail sign-extends a negative length
+    // into a 16 EB MemAlloc. Rejected at the parse, as is a blob the file does not
+    // hold (retail then parses an uninitialised heap block).
+    if (blobLen < 0) {
+        fs->CloseFile(*fi);
+        return false;
+    }
     void* const blob = ::System::MemoryAllocator::MemAlloc(
         static_cast<uint64_t>(static_cast<int64_t>(blobLen)), 4);   // 1800b47fe MOVSXD
-    fs->ReadFile(*fi, blobLen, blob);                          // 1800b4820
+    if (!fs->ReadFile(*fi, blobLen, blob)) {                   // 1800b4820
+        ::System::MemoryAllocator::MemFree(blob);
+        fs->CloseFile(*fi);
+        return false;
+    }
 
     // ---- ONE CompressedMemoryStream, built in halves (§48) -----------------
     // Not two objects: the CompressedStream base ctor, then the class's own
@@ -484,9 +576,16 @@ bool PackageFile::ReadPackfile(const System::Filename& name) {
     IO::CompressedStream* const cs = &cms;
 
     // The frame's one buffer region, §93.
-    uint8_t  frameBuf[kFrameBufBytes];
+    // NOT RETAIL (review 2026-11-03, F-054): retail's frame is never initialised,
+    // and a length <= 0 or a short read leaves bytes that are then strlen'd and
+    // decoded (an indeterminate read). Zeroed here; a written byte reads the same.
+    uint8_t  frameBuf[kFrameBufBytes] = {};
     uint8_t* const buf60  = frameBuf;                          // [RBP+0x60]
     uint8_t* const buf860 = frameBuf + kOutCap;                // [RBP+0x860]
+
+    // NOT RETAIL (review 2026-11-03): set by the hardening; the package is then
+    // rejected at the teardown below.
+    bool malformed = false;
 
     int32_t fileCount = 0;
     cs->IO::CompressedStream::Read(4, &fileCount);             // 1800b4869 group
@@ -510,16 +609,42 @@ bool PackageFile::ReadPackfile(const System::Filename& name) {
         // reads `array._size * 4` bytes — the array's OWN size, not the product
         // it just passed. Identical unless SetSize clamped; transcribed as
         // spelled.
+        // NOT RETAIL (review 2026-11-03, F-055 / F-056 / F-076): retail multiplies
+        // the two int32s (it overflows: UB) and sizes the array from the file with
+        // no cap. More pixels than the index has bytes left is rejected at the
+        // parse; a valid icon is inside the index. The product is taken in int64,
+        // and a negative one sizes the array 0, as SetSize clamps it (F-012).
+        const int64_t iconPixels = static_cast<int64_t>(_iconHeight) * _iconWidth;
+        if (iconPixels > INT32_MAX / 4 || iconPixels > IndexBytesLeft(cs) / 4) {
+            malformed = true;
+            goto teardown;
+        }
         // Array<uint32>::SetSize, handed the {data, size, capacity} header.
         rtcoll::RtColl_ArraySetSize_180029510(&_iconData,
-                     _iconHeight * _iconWidth);      // 1800b4d27/d37
+                     iconPixels < 0 ? 0 : static_cast<int32_t>(iconPixels));   // 1800b4d27/d37
         cs->IO::CompressedStream::Read(
             _iconData._size * 4, _iconData._data);             // 1800b4d56  REAL CALL
+        // NOT RETAIL (review 2026-11-03): a negative width or height is a broken
+        // icon, not a broken package. The read above keeps retail's stream position
+        // and the mod loads with the "?" icon (ModDialog::Update copies 48x48 pixels
+        // whatever the size says).
+        if (_iconWidth < 0 || _iconHeight < 0)
+            SetPlaceholderIcon(*this);
 
         if (formatVersion >= 2) {                              // 1800b4d62  CMP 2 / JL
             int32_t* const n90 =
                 &_previewByteCount;   /* +0x90 -- see PackageFile.h */
             cs->IO::CompressedStream::Read(4, n90);            // 1800b4d6c  +0x90
+            // NOT RETAIL (review 2026-11-03, F-076): retail sizes the preview from
+            // the file with no cap. More bytes than the index has left is rejected
+            // at the parse. A NEGATIVE count is not: shipped mods carry one (North7.pkm
+            // stores 0xE1E1E1E1, its packer's uninitialised fill), and retail reads
+            // them as packages with no preview (SetSize clamps it to 0 here, F-012;
+            // a Read of a negative count reads nothing). Rejecting it hid the mod.
+            if (*n90 > IndexBytesLeft(cs)) {
+                malformed = true;
+                goto teardown;
+            }
             rtcoll::RtColl_ArraySetSize_180029630(&_previewData, *n90);   // 1800b4dea/df1
             // NOTE the bound: retail reads `*n90` bytes, not the ARRAY's size.
             cs->IO::CompressedStream::Read(*n90, _previewData._data);  // 1800b4e09
@@ -532,56 +657,77 @@ bool PackageFile::ReadPackfile(const System::Filename& name) {
             // ---- PATH A (§81): UTF-16 metadata, with the §76 over-read -----
             {
                 System::String tmp;
-                ReadStringUtf16(cs, buf60, buf860, tmp);   // 1800b4e1f  group 1
+                ReadStringUtf16(cs, buf60, buf860, tmp, malformed);   // 1800b4e1f  group 1
                 _name = tmp;                               // 1800b5044  +0x40
             }                                              // ~tmp 1800b507b
+            if (malformed)                                 // NOT RETAIL (review 2026-11-03)
+                goto teardown;
             {
                 System::String tmp;
-                ReadStringUtf16(cs, buf60, buf860, tmp);   // 1800b530d  group 2
+                ReadStringUtf16(cs, buf60, buf860, tmp, malformed);   // 1800b530d  group 2
                 _author = tmp;                             // 1800b52b4  +0x48
             }
+            if (malformed)                                 // NOT RETAIL (review 2026-11-03)
+                goto teardown;
             {
                 System::String tmp;
-                ReadStringUtf16(cs, buf60, buf860, tmp);   // group 3
+                ReadStringUtf16(cs, buf60, buf860, tmp, malformed);   // group 3
                 _description = tmp;                        // 1800b5536  +0x50
             }
+            if (malformed)                                 // NOT RETAIL (review 2026-11-03)
+                goto teardown;
             // 1800b558e / 559a  JMP 0x1800b5b6c  (reloads formatVersion; §92(c))
         } else {
             // ---- PATH B (§81): the bytes are already UTF-8 -----------------
             {
                 System::String tmp;
-                ReadStringRaw(cs, buf60, tmp);             // 1800b559f  group 4
+                ReadStringRaw(cs, buf60, tmp, malformed);  // 1800b559f  group 4
                 _name = tmp;                               // 1800b5726  +0x40
             }
+            if (malformed)                                 // NOT RETAIL (review 2026-11-03)
+                goto teardown;
             {
                 System::String tmp;
-                ReadStringRaw(cs, buf60, tmp);             // 1800b5783  group 5
+                ReadStringRaw(cs, buf60, tmp, malformed);  // 1800b5783  group 5
                 _author = tmp;                             // 1800b58f6  +0x48
             }
+            if (malformed)                                 // NOT RETAIL (review 2026-11-03)
+                goto teardown;
             {
                 System::String tmp;
-                ReadStringRaw(cs, buf60, tmp);             // 1800b5953  group 6
+                ReadStringRaw(cs, buf60, tmp, malformed);  // 1800b5953  group 6
                 _description = tmp;                        // 1800b5ac6  +0x50
             }
+            if (malformed)                                 // NOT RETAIL (review 2026-11-03)
+                goto teardown;
             // 1800b5b1a / 5b23  JMP 0x1800b5b73
         }
     } else {
         // ---- the uncompressed default, 0x1800b5b25. §92(b): SEVEN stores. --
-        _version = 0x010007ff;                            // 1800b5b25  dword
+        _version = System::kGameVersion;                  // 1800b5b25  dword
         // `MOV qword ptr [R13+0x70],0x2710` — one store, two fields.
-        _priority = 0x2710;                               // 1800b5b2d
+        _priority = kDefaultPriority;                     // 1800b5b2d
         _platform = 0;
         _crc  = 0;                                 // 1800b5b35
         _overridable = true;                              // 1800b5b3c
         _iconWidth  = 1;                                  // 1800b5b49
         _iconHeight = 1;                                  // 1800b5b4d
         rtcoll::RtColl_ArraySetSize_180029510(&_iconData, 1);  // 1800b5b5a
-        _iconData._data[0] = 0xff000000u;                           // 1800b5b66
+        _iconData._data[0] = kPlaceholderIconPixel;                 // 1800b5b66
         // falls into 0x1800b5b6c, which reloads formatVersion — still 0 here.
     }
 
     // ---- the entry directory (0x1800b5b73) ---------------------------------
     if (fileCount > 0) {                                       // 1800b5b73  TEST/JLE
+
+        // NOT RETAIL (review 2026-11-03, F-077): retail loops `fileCount` times
+        // whatever the index holds (2^31 iterations, one entry each, past the end
+        // of the stream). Every entry takes at least 12 bytes (name length,
+        // offset, size); a count the index cannot hold is rejected at the parse.
+        if (static_cast<int64_t>(fileCount) * 12 > IndexBytesLeft(cs)) {
+            malformed = true;
+            goto teardown;
+        }
 
         for (int32_t i = fileCount; i != 0; --i) {             // 1800b5b99 / 601a
 
@@ -592,15 +738,35 @@ bool PackageFile::ReadPackfile(const System::Filename& name) {
             // OPPOSITE ORDER — raw first at 0x1800b5c1f, jumping over the
             // UTF-16 arm at 0x1800b5c9d. §86.
             if (formatVersion > 2) {                           // 1800b5c19  CMP 2 / JLE
+                // NOT RETAIL (review 2026-11-03, F-021): as ReadStringRaw, a name
+                // longer than the frame overflows the stack (UB); rejected.
+                if (nameLen > kRawMaxLen) {
+                    malformed = true;
+                    goto teardown;
+                }
                 if (nameLen > 0)                               // 1800b5c29
                     cs->IO::CompressedStream::Read(nameLen, buf60);  // 1800b5c25
                 // 1800b5c98  JMP 0x1800b5de3 — NO terminator is written here.
+                // NOT RETAIL (review 2026-11-03, F-018): one is, as in ReadStringRaw.
+                if (nameLen > 0)
+                    buf60[nameLen] = 0;
             } else {
+                // NOT RETAIL (review 2026-11-03, F-019 / F-021): as ReadStringUtf16,
+                // a name longer than buf860 overflows the stack, and one that fills
+                // it leaves no terminator inside the frame (UB); rejected.
+                if (nameLen > kUtf16MaxLen) {
+                    malformed = true;
+                    goto teardown;
+                }
                 if (nameLen > 0)                               // 1800b5cae
                     cs->IO::CompressedStream::Read(nameLen, buf860); // 1800b5ca7
+                // NOT RETAIL (review 2026-11-03, F-017): the 2 * nameLen walk stops
+                // at buf860's end, as in ReadStringUtf16.
+                int64_t walk = 2 * static_cast<int64_t>(nameLen);
+                if (walk > kBuf860Bytes)
+                    walk = kBuf860Bytes;
                 const uint8_t* src       = buf860;             // 1800b5d22
-                const uint8_t* const end =
-                    buf860 + 2 * static_cast<int64_t>(nameLen);// 1800b5d1c/d32
+                const uint8_t* const end = buf860 + walk;      // 1800b5d1c/d32
                 uint8_t*       dst       = buf60;              // 1800b5d35
                 int32_t        total     = 0;                  // 1800b5d20
                 while (src < end) {                            // 1800b5d40/db8
@@ -652,16 +818,26 @@ bool PackageFile::ReadPackfile(const System::Filename& name) {
     }
 
     // ---- teardown (0x1800b6023) --------------------------------------------
+teardown:
     // §70 proves this Commit is unreachable on the read path: `?Open@` sets
     // direction = 0 and only direction == 1 gets here. The GUARD is
-    // transcribed and the arm is COUNTED, so "provably dead" is measured on
-    // every run rather than asserted once.
+    // transcribed.
     if (cs->_headerSize > 0 && cs->_direction == 1) {          // 1800b6023/29
         cs->Commit();                                          // 1800b6035
     }
     cms._memoryStream.Close();                                 // 1800b603a  slot 7, the member's vtable
     ::System::MemoryAllocator::MemFree(blob);                  // 1800b6045
     // ~cms at the return: 1800b604f  ~CompressedMemoryStream
+
+    // NOT RETAIL (review 2026-11-03): a package the hardening rejected keeps no
+    // entry and has its file closed, the state of a package whose file never
+    // opened: ModificationList skips it (no CloseFile on that path) and
+    // LoadPackages indexes nothing from it.
+    if (malformed) {
+        _entries.Clear();
+        fs->CloseFile(*fi);
+        return false;
+    }
     const bool ours = true;                                    // 1800b6059  MOV AL,1
 
     return ours;

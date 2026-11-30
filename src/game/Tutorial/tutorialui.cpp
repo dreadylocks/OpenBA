@@ -31,10 +31,10 @@
 // create 0x140029400: DialogController() (the base's real ctor), the stamp
 // (the compiler's), then +0x30..+0x58 zeroed.
 TutorialUI::TutorialUI()
-    : data30(0), preText(nullptr), postText(nullptr), imageTable(nullptr),
+    : unusedElement(0), preText(nullptr), postText(nullptr), imageTable(nullptr),
       nextButton(nullptr), quitButton(nullptr) {}
 
-// Helper: FindElemByName with IsDerivedFrom check, stores InternalBasePtr
+// Helper: FindElement by name, null check only, stores the raw Element pointer
 static void FindAndStore(UI::Element* container, const char* name, UI::Element** field) {
     System::String nameBuf(name);
 
@@ -63,13 +63,13 @@ void TutorialUI::OnCreated() {
     System::String closeName("buttonClose");
     UI::Element* closeElem = _dialog->FindElement(closeName).Get();
     // SetFlagsOnOff(elem, hideFlags=1, showFlags=0) — hide element
-    closeElem->SetFlagsOnOff(1, 0);
+    closeElem->SetFlagsOnOff(UI::kElementFlagHidden, 0);
 }
 
 void TutorialUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/,
-                                int32_t a, int32_t b, int32_t /*c*/,
+                                UI::EventId a, int32_t b, int32_t /*c*/,
                                 int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (a == 0x12 && b == 0x579) QuitTutorial();
+    if (a == UI::EventId::Activated && b == 0x579) QuitTutorial();
 }
 
 void TutorialUI::QuitTutorial() {
@@ -119,11 +119,11 @@ void TutorialUI::QuitTutorial() {
     }
 
     // --- Step 4: Set cursor, fullscreen fade to black, and queue next loop ---
-    // FUN_140097fb0: SetCursor(null), SetFullscreenFade(black), store next loop at eng+0xC8.
+    // FUN_140097fb0: SetCursor(hourglass), SetFullscreenFade(black), store next loop at eng+0xC8.
     {
         UI::UserInterface* ui = eng->m_userInterface;
         ui->SetCursor(g_gameContainer->cursorHourglass);
-        ui->SetFullscreenFade(true, 0xFF000000, false);
+        ui->SetFullscreenFade(true, System::kColorBlack, false);
         eng->m_nextLoop = pOuterLoop;
     }
 }
@@ -131,12 +131,12 @@ void TutorialUI::QuitTutorial() {
 void TutorialUI::OnUpdateLayout() {
     // nextButton (+0x50): check flags at element +0x34
     UI::Element* nextBtn = nextButton;
-    bool nextHidden = (nextBtn->_flags & 0x1800000) != 0;
+    bool nextHidden = (nextBtn->_flags & UI::kElementFlagAnyDisabled) != 0;
     nextBtn->SetFlagsOnOff(nextHidden ? 1 : 0, nextHidden ? 0 : 1);
 
     // quitButton (+0x58): same check
     UI::Element* quitBtn = quitButton;
-    bool quitHidden = (quitBtn->_flags & 0x1800000) != 0;
+    bool quitHidden = (quitBtn->_flags & UI::kElementFlagAnyDisabled) != 0;
     quitBtn->SetFlagsOnOff(quitHidden ? 1 : 0, quitHidden ? 0 : 1);
 }
 

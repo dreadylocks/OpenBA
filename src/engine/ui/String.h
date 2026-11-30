@@ -11,9 +11,8 @@
 // (one raw pointer, no refcount) and an int32 text index, plus 4 bytes nobody
 // writes. Byte-for-byte the shape of `UI::Sprite`. NOT refcounted: SetToolTip
 // copies exactly two qwords (Element.h banner). Held BY VALUE by
-// `Element::_toolTip` (+0x48), TextElement, DocumentTextElement; the exe
-// constructs it into caller storage through the ctor doors 63 times, and those
-// doors (src/engine/ui/sprite.cpp) delegate here by placement-new.
+// `Element::_toolTip` (+0x48), TextElement, DocumentTextElement; its two
+// table constructors are defined in src/engine/ui/sprite.cpp.
 //
 // Retail exports (B36_SLOTS.md section 6, all eight declared below):
 //   ??0String@UI@@QEAA@XZ                                       0x18011da40
@@ -29,7 +28,9 @@
 // operator System::String reads `table` UNGUARDED and forwards to
 // StringTable::GetText(int), whose own guard order (index < 0 returns empty
 // WITHOUT touching `this`) is what makes a never-assigned `{null, -1}` harmless
-// (sprite.cpp, the WAVE 10 LANE UIORACLE note). No guard is added here.
+// (sprite.cpp, the WAVE 10 LANE UIORACLE note). No guard is added here. The port
+// calls the body as the static StringTable::GetTextOf(table, index), so a null
+// table is not a member call on null (review F-009, undefined behaviour in C++).
 // ============================================================================
 
 #include <cstdint>

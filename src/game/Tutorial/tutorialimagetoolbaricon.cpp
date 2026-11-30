@@ -41,16 +41,16 @@
 #include "ui/ElementDescription.h"   // B8 RT2: ::Object::SerializeExternal<UI::ElementDescription> (the downcast needs it complete)
 
 // ============================================================
-// Exe helpers, resolved PER CALL (ENDGAME B.3.8, B6-5). The External ctor
+// Exe helpers, called by name (ENDGAME B.3.8, B6-5). The External ctor
 // dispatch slot and the two vtable addresses this file cached lazily are
 // gone: the compiler runs External() and stamps both tables.
 // ============================================================
 
 // TutorialImage_sub_7ad0 -- ExternalPtr serialize helper (exe 0x140027ad0)
-// called by name: TutBase_SerializeImageRef (Tutorial/exe_bodies.h)
+// called by name: ::Object::SerializeExternal<UI::ElementDescription> (object/External.h)
 
 // FUN_140027de0 -- resolves toolbar from String at +0x30
-// called by name: TutBase_ResolveToolbarRef (Tutorial/exe_bodies.h)
+// called by name: NamedExternalRef::ResolveToolbar (Object/NamedExternalRef.h)
 
 // ============================================================
 // Construction / destruction (ENDGAME B.3.8 block GOAL)
@@ -158,7 +158,7 @@ Object::InternalPtr<UI::Element>* TutorialImageToolbarIcon::CreateElement(Object
     const System::String* spriteName = nullptr;
 
     if (toolbar) {
-        const ComponentDescription* componentList = toolbar->_field58;
+        const ComponentDescription* componentList = toolbar->componentDescription;
 
         if (componentList == nullptr) {
             // No template — use toolbar's direct sprite data
@@ -166,13 +166,13 @@ Object::InternalPtr<UI::Element>* TutorialImageToolbarIcon::CreateElement(Object
             _toolbarRef.ResolveToolbar();
 
             toolbar = ResolvedToolbar(_toolbarRef); // re-read after resolve
-            spriteSheet = toolbar->_field28;
-            spriteName = &toolbar->_field38;
+            spriteSheet = toolbar->spriteSheet;
+            spriteName = &toolbar->spriteName;
         } else {
             // Has a template — walk it for its ToolbarDescription
             _toolbarRef.ResolveToolbar();
 
-            componentList = toolbar->_field58;
+            componentList = toolbar->componentDescription;
             int count = componentList->_subDescCount;
             Description** arrayData = componentList->_subDescs;
 
@@ -198,8 +198,8 @@ Object::InternalPtr<UI::Element>* TutorialImageToolbarIcon::CreateElement(Object
                 spriteName = &matchedComp->_name;
             } else {
                 // Fallback: use toolbar's direct data (matchedComp stays null)
-                spriteSheet = toolbar->_field28;
-                spriteName = &toolbar->_field38;
+                spriteSheet = toolbar->spriteSheet;
+                spriteName = &toolbar->spriteName;
             }
         }
     }

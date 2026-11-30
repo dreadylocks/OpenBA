@@ -13,9 +13,7 @@
 //
 //   sizeof 0x90   `MOV EDX,0x90` at 0x18003214f — the eh_vector_destructor
 //                 stride in the deleting destructor 0x180032130. Corroborated
-//                 by the already-ported factory row (`"Font", 0x90ull, 8` in
-//                 src/engine/ui/factory_ui1_tables.inc) whose last store is
-//                 +0x88, and by the constructor 0x180031ce0, which zeroes
+//                 by the constructor 0x180031ce0, which zeroes
 //                 +0x08 .. +0x88 and nothing past it.
 //
 //   +0x30 _charToGlyph   `MOV RAX,[RBP+0x30]` then `[RAX + cp*4]` at
@@ -36,8 +34,8 @@
 //                        reserves exactly it before deciding to elide
 //                        (0x180116d6e).
 //   +0x5c _spaceWidth    the same loop over the literal " " (0x1801567e0),
-//                        stored at 0x180117b28. No body in this class READS
-//                        it; the name comes from what is measured.
+//                        stored at 0x180117b28. GetSpaceWidth (0x180031e00)
+//                        reads it; the name comes from what is measured.
 //   +0x60 _spriteSheet   serialized by 0x180004590, which our tree already
 //                        names `ExternalPtr<UI::SpriteSheet>::Serialize`
 //                        (src/engine/object/external_ptr_serialize.cpp). The
@@ -47,13 +45,12 @@
 //                        `ExternalPtr<Graphics::MaterialInstance>::Serialize`,
 //                        same file.
 //
-// FIELDS DELIBERATELY LEFT UNNAMED. +0x20, +0x78, +0x80 and +0x88 are four
+// THE OTHER FIELDS. +0x20, +0x78, +0x80 and +0x88 are four
 // `System::String`s (the destructor 0x1801175a0 releases all four through the
 // refcount-at-data[-4] sequence, and Serialize hands all four to
 // `String::Serialize` 0x1800c9930). Serialize fixes their ORDER but says
-// nothing about their meaning, and one class is not enough to name a field.
-// +0x28 is whatever 0x180076e90 serializes and +0x54/+0x70/+0x74 are three
-// plain int32s; same rule.
+// nothing about their meaning. +0x28 is whatever 0x180076e90 serializes and
+// +0x54/+0x70/+0x74 are three plain int32s; their names are on the fields below.
 //
 // PORTABILITY: no <windows.h>, per PLAN.md §4.1 decision 1.
 // ============================================================================
@@ -192,6 +189,10 @@ class CharacterSet;
 
 class Font : public Object::External {
 public:
+    // _charToGlyph entry of a codepoint the font has no glyph for
+    // (GetSpriteIndex 0x180031da0 maps it to -1).
+    static constexpr int32_t kNoGlyph = 0xffff;
+
     // Retail's nested names (`Kerning@Font@UI`, `Layout@Font@UI`,
     // `Justify@Font@UI` in the exported manglings).
     using Kerning = RtUI::FontGlyph;
@@ -206,13 +207,13 @@ public:
     // The four Strings' null stores (180031d2a, 180031d55 / 59 / 60) are the
     // members' own constructors, run in declaration order before this body.
     Font() : Object::External() {
-        _field28       = nullptr;                        // 180031d2e
+        _characterSet       = nullptr;                        // 180031d2e
         _lineHeight    = 0;                              // 180031d42 (qword: +0x50/+0x54)
         _baseLine      = 0;
         _ellipsisWidth = 0;                              // 180031d46 DWORD
         _material      = nullptr;                        // 180031d4d
-        _field70       = 0;                              // 180031d51 (qword: +0x70/+0x74)
-        _field74       = 0;
+        _sheetWidth       = 0;                              // 180031d51 (qword: +0x70/+0x74)
+        _sheetHeight       = 0;
     }
 
     // [0] 0x180032130 — MSVC's VECTOR deleting destructor, both arms exactly as
@@ -255,7 +256,7 @@ public:
     int32_t GetSpriteIndex(int32_t codepoint) const {      // 0x180031da0
         if (codepoint < 0 || codepoint >= _charToGlyph._size) return -1;
         const int32_t g = _charToGlyph._data[codepoint];
-        return (g == 0xffff) ? -1 : g;
+        return (g == kNoGlyph) ? -1 : g;
     }
     // 0x180031d90 — RETSLOT in retail; a plain by-value return here.
     Object::ExternalPtr<SpriteSheet> GetSpriteSheet() const { return _spriteSheet; }
@@ -263,7 +264,7 @@ public:
     // ---- exported, NOT PORTED, no caller: declared, deliberately undefined --
     Font(const Font& src);                              // 0x180031e10
     Font& operator=(const Font& src);                   // 0x180031f60
-    // 0x1800319b0 — the minted record's type id (font.cpp).
+    // 0x1800319b0 — the record's type id (DEFINE_TYPE in font.cpp).
     // Placement is spelt `::new (p) Font()` (B9-5): these stay undefined.
     static void* operator new(std::size_t bytes);              // 0x1800319d0
     static void* operator new(std::size_t bytes, void* place); // 0x180031a40
@@ -271,9 +272,9 @@ public:
     // Retail's factory pair (B39_RULES D2), defined and registered in font.cpp.
 
 public:
-    // ---- the 0x70 bytes Font adds (public: the doors and AddFont read them) --
-    System::String                     _string20;      // +0x20  ctor 180031d2a, dtor 180117664
-    CharacterSet*                      _field28;       // +0x28  ExternalPtr<CharacterSet>, serialized by 0x180076e90 (B4 H4: typed)
+    // ---- the 0x70 bytes Font adds (public: AddFont and the UI elements read them)
+    System::String                     _fontName;      // +0x20  ctor 180031d2a, dtor 180117664
+    CharacterSet*                      _characterSet;       // +0x28  ExternalPtr<CharacterSet>, serialized by 0x180076e90 (B4 H4: typed)
     Collection::Array<int32_t>         _charToGlyph;   // +0x30  codepoint -> glyph index
     Collection::Array<Kerning>         _glyphs;        // +0x40  GetKern
     int32_t                            _lineHeight;    // +0x50  GetHeight
@@ -282,17 +283,17 @@ public:
     int32_t                            _spaceWidth;    // +0x5c  GetSpaceWidth
     Object::ExternalPtr<SpriteSheet>   _spriteSheet;   // +0x60  GetSpriteSheet
     Graphics::MaterialInstance*        _material;      // +0x68  ExternalPtr<MaterialInstance> (B4 H4: typed)
-    int32_t                            _field70;       // +0x70
-    int32_t                            _field74;       // +0x74
-    System::String                     _string78;      // +0x78  ctor 180031d55, dtor 18011762a
-    System::String                     _string80;      // +0x80  ctor 180031d59, dtor 1801175f8
-    System::String                     _string88;      // +0x88  ctor 180031d60, dtor 1801175c5
+    int32_t                            _sheetWidth;       // +0x70
+    int32_t                            _sheetHeight;       // +0x74
+    System::String                     _imageName;      // +0x78  ctor 180031d55, dtor 18011762a
+    System::String                     _sheetName;      // +0x80  ctor 180031d59, dtor 1801175f8
+    System::String                     _materialName;      // +0x88  ctor 180031d60, dtor 1801175c5
 };
 
 static_assert(sizeof(Font) == 0x90, "sizeof(UI::Font) == 0x90 (MOV EDX,0x90 at 0x18003214f)");
 static_assert(alignof(Font) == 8, "UI::Font aligns to 8 (the vptr)");
-static_assert(offsetof(Font, _string20)      == 0x20, "Font::_string20 @ +0x20");
-static_assert(offsetof(Font, _field28)       == 0x28, "Font::_field28 @ +0x28");
+static_assert(offsetof(Font, _fontName)      == 0x20, "Font::_fontName @ +0x20");
+static_assert(offsetof(Font, _characterSet)       == 0x28, "Font::_characterSet @ +0x28");
 static_assert(offsetof(Font, _charToGlyph)   == 0x30, "Font::_charToGlyph @ +0x30");
 static_assert(offsetof(Font, _charToGlyph._size) == 0x38,
               "Font::_charToGlyph._size @ +0x38 (CMP EAX,[RBP+0x38] at 0x180116d0a)");
@@ -305,12 +306,12 @@ static_assert(offsetof(Font, _ellipsisWidth) == 0x58, "Font::_ellipsisWidth @ +0
 static_assert(offsetof(Font, _spaceWidth)    == 0x5c, "GetSpaceWidth 0x180031e00 reads +0x5c");
 static_assert(offsetof(Font, _spriteSheet)   == 0x60, "GetSpriteSheet 0x180031d90 reads +0x60");
 static_assert(offsetof(Font, _material)      == 0x68, "Font::_material @ +0x68");
-static_assert(offsetof(Font, _field70)       == 0x70, "Font::_field70 @ +0x70");
-static_assert(offsetof(Font, _field74)       == 0x74, "Font::_field74 @ +0x74");
-static_assert(offsetof(Font, _string78)      == 0x78, "Font::_string78 @ +0x78");
-static_assert(offsetof(Font, _string80)      == 0x80, "Font::_string80 @ +0x80");
-static_assert(offsetof(Font, _string88)      == 0x88, "Font::_string88 @ +0x88");
-static_assert(offsetof(Font, _string20) == sizeof(Object::External),
+static_assert(offsetof(Font, _sheetWidth)       == 0x70, "Font::_sheetWidth @ +0x70");
+static_assert(offsetof(Font, _sheetHeight)       == 0x74, "Font::_sheetHeight @ +0x74");
+static_assert(offsetof(Font, _imageName)      == 0x78, "Font::_imageName @ +0x78");
+static_assert(offsetof(Font, _sheetName)      == 0x80, "Font::_sheetName @ +0x80");
+static_assert(offsetof(Font, _materialName)      == 0x88, "Font::_materialName @ +0x88");
+static_assert(offsetof(Font, _fontName) == sizeof(Object::External),
               "Font's own bytes begin right after Object::External");
 
 }  // namespace UI

@@ -241,7 +241,7 @@ bool MakeGhost(Ghost& gh, const ModelDescription* md, int grp, const Math::Vecto
     gh.mesh->_color[3] = cloth;
     gh.mesh->_opacity = kOpacity;
     gh.mesh->_opacityPrev = kOpacity;
-    gh.group = mg.field_0x00;
+    gh.group = mg.animations;
     gh.clip = -1;
     PlayClip(gh, clip);
     gh.mesh->Update(System::Time{0});

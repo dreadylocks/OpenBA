@@ -17,8 +17,8 @@
 // (src/platform/win/input_dinput_win.cpp; deleted by SDL-5 with its layout asserts).
 //
 // Device handles are opaque (`void*`), kept by Input::Device at retail's offsets (+0x11D8
-// / +0x11E0 / +0x11E8): DirectInput's interfaces under the I1 backend, null under SDL,
-// which owns its devices. Results are DirectInput's HRESULT values (kOk, kInputLost,
+// / +0x11E0 / +0x11E8): null under SDL, which owns its devices. Results are DirectInput's
+// HRESULT values (kOk, kInputLost,
 // kNotAcquired): the pollers' re-acquire loop tests them, as retail's does.
 // ============================================================================
 
@@ -67,6 +67,12 @@ void Release(void* object);
 // ---------------------------------------------------------------------------
 void Poll();
 
+// NOT RETAIL (issue #100). Whether a text box has the keyboard: Input::KeyMap's text-input
+// latch, raised by UI::EditElement while it has focus. Input::Device::Update reports it before
+// each poll; a platform with a screen keyboard shows it while true (platform_input_hooks.h
+// TextEntryChanged). Retail had no screen keyboard to show.
+void SetTextEntryActive(bool active);
+
 // ---------------------------------------------------------------------------
 // The DirectInput path's two reads (IDirectInputDevice8::GetDeviceState).
 // ---------------------------------------------------------------------------
@@ -92,6 +98,16 @@ void ScreenToClient(void* window, Point* inOut);
 // GetSystemMetrics(SM_SWAPBUTTON) != 0: the pollers swap buttons 0 and 1 when true.
 bool ButtonsSwapped();
 
+// The Win32 / DirectInput values this seam keeps (the SDL twin maps onto them).
+constexpr int32_t kVkLButton    = 0x01;     // VK_LBUTTON
+constexpr int32_t kVkRButton    = 0x02;     // VK_RBUTTON
+constexpr int32_t kVkMButton    = 0x04;     // VK_MBUTTON
+constexpr int32_t kVkEscape     = 0x1B;     // VK_ESCAPE
+constexpr int32_t kVkF1         = 0x70;     // VK_F1 (VK_F1..VK_F12 are consecutive)
+constexpr int32_t kVkF12        = 0x7B;     // VK_F12
+constexpr int32_t kAsyncKeyDown = 0x8000;   // GetAsyncKeyState's bit 15: down now
+constexpr int32_t kDiKeyDown    = 0x80;     // DirectInput key / rgbButtons byte: down
+
 // ---------------------------------------------------------------------------
 // The launcher's Shift test (Engine::PlatformConfigure 0x1800a1670; Phase D.4 SDL-5).
 // ---------------------------------------------------------------------------
@@ -106,6 +122,15 @@ bool ButtonsSwapped();
 // src/platform/posix/input_posix.cpp (SDL_GetModState after a pump: false at launch,
 // known_port_issues row 1278).
 bool ShiftHeld();
+
+// ---------------------------------------------------------------------------
+// NOT RETAIL (P11, docs/android/P11_PHONE_BUGS.md §3): which device moved the pointer last.
+// ---------------------------------------------------------------------------
+// True when the last mouse motion or button event the pump read was synthesised from a touch
+// (SDL's SDL_TOUCH_MOUSEID: a finger on a touch screen), false for a real mouse, a pen or before
+// any pointer event. The mouse the game reads (Input::Device) does not tell them apart.
+// Body: src/platform/sdl/pump_sdl.cpp (every platform pumps through SDL). Main thread.
+bool PointerIsTouch();
 
 }  // namespace Input
 }  // namespace Platform

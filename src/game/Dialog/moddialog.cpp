@@ -13,12 +13,12 @@
 //
 // (B.4 acceptance MOD: RtIO::Mod is the real class -- String / Filename / Array
 // members -- so its readers below take them by name.)
-// SpriteSheet::m_field30 is `uint64_t` (R-UI) and
-// MaterialInstance::AddTexture takes the RtSystem::String POD (R-GFX).
+// SpriteSheet::m_materialInstance is a Graphics::MaterialInstance* and
+// MaterialInstance::AddTexture takes a const System::String&.
 
 // ENDGAME B.3.5 batch K1: the runtime type headers come FIRST — they reach
 // src/engine/volume/Volume.h, whose global-scope `struct Rectangle` is hidden by
-// <wingdi.h>'s `Rectangle()` once <windows.h> has been seen through resolve.h.
+// <wingdi.h>'s `Rectangle()` once <windows.h> has been seen.
 #include "ui/TextElement.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "ui/ImageElement.h"   // ENDGAME B.3.6 UI callers (K2)
 #include "ui/ButtonElement.h"
@@ -62,7 +62,9 @@
 #include "save/SaveLoad.h"             // B3R: Save::SavedState
 #include "system/Configuration.h"      // B3R: System::Configuration::GetVersionString
 #include "Game/exe_constants.h"   // B3R: kRdata_*
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // B3R: System::MemoryAllocator::MemAlloc
+#include "io/Persistence.h"             // fix.mods_persist: Persistence::WriteSettings
+#include "ext/registry.h"               // Ext::Fix().mods_persist
 
 
 // ============================================================
@@ -158,15 +160,14 @@ conflict_done:
 
         // Format version string: "versionMinor (versionString)"
         {
-            uint32_t versionMajor = (uint32_t)mod.i18;
-            uint32_t versionMinor = (uint32_t)mod.i1c;
+            uint32_t versionMajor = (uint32_t)mod.version;
+            uint32_t versionMinor = (uint32_t)mod.userVersion;
 
             // GetVersionString returns a String for the version major (as game build version)
-            // ?GetVersionString@Configuration@System@@ is a by-value static; its door
-            // placement-constructed the result over this (empty) local.
+            // ?GetVersionString@Configuration@System@@ is a by-value static.
             System::String buildStr = System::Configuration::GetVersionString(versionMajor, false);
 
-            System::String formatted = System::String::Format("%i (%s)", (uint64_t)versionMinor, buildStr._data);
+            System::String formatted = System::String::Format("%i (%s)", (int)versionMinor, buildStr._data);
 
             static_cast<UI::TextElement*>(entry.textModVersion.Get())->SetParameter(0, formatted);
         }
@@ -181,9 +182,9 @@ conflict_done:
         //   0x10ffffff = disabled (white/transparent)
         uint32_t rowColor;
         if (enabled) {
-            rowColor = hasConflict ? 0x40ff0000 : 0x20c0ffc0;
+            rowColor = hasConflict ? kRowTintConflict : kRowTintEnabled;
         } else {
-            rowColor = 0x10ffffff;
+            rowColor = kRowTintIdle;
         }
         entry.rowBorder->SetColor(rowColor);
 
@@ -211,8 +212,8 @@ conflict_done:
 //
 // Finds buttonCancel/buttonOk/tableMods, then for each installed mod:
 //   1. Clones the dialog template element and adds it to tableMods
-//   2. Finds 10 child elements by name, assigns IDs (1000+/2000+/3000+/4000+/5000+i)
-//   3. Hides buttonUp+buttonTop for first mod, buttonDown for last
+//   2. Finds 11 child elements by name, assigns IDs (1000+/2000+/3000+/4000+/5000+i)
+//   3. Disables buttonUp+buttonTop for first mod, buttonDown for last
 //   4. Builds 48x48 ImageBuffer + MaterialInstance + SpriteSheet thumbnail
 //   5. Appends the 0x58-byte row to `entries`
 // After loop: calls RefreshDisplay, loads browser controller, hides browse UI.
@@ -367,19 +368,18 @@ void ModDialog::OnOpened() {
             entry.spriteSheet = sprSheet;
 
             // The sheet's material instance (+0x30).
-            sprSheet->m_field30 = matInst;
+            sprSheet->m_materialInstance = matInst;
 
             // operator= empty strings at +0x40 and +0x38 (the two String fields).
-            // LEFT: SpriteSheet holds them as char* (H5, R-UI's header).
             System::String emptyStr1, emptyStr2;
             sprSheet->m_groupName = emptyStr1;
             sprSheet->m_textureName = emptyStr2;
 
             // w/h at +0x48/+0x4c = 48 (0x30)
-            sprSheet->m_field48 = 0x30;
-            sprSheet->m_field4C = 0x30;
+            sprSheet->m_imageWidth = 0x30;
+            sprSheet->m_imageHeight = 0x30;
             // Zero +0x50 (one qword store in the transcription: the flag and its pad)
-            sprSheet->m_field50 = false;
+            sprSheet->m_padForFiltering = false;
             for (uint8_t& b : sprSheet->_pad51) b = 0;
 
             // AddSpriteInfo(sheet, empty, empty, 0, 0, 48, 48)
@@ -531,7 +531,7 @@ void ModDialog::ShowDetails(int32_t index) {
 //      d. ShowDialog() — blocks until user responds
 //      e. If result 1 or 2 (OK/confirm):
 //         - SaveList(), CloseAndReload()
-//         - Menu: MainMenu_Reload(parentMenu)
+//         - Menu: parentMenu->ReturnToMenu()
 //         - Game: create SavedState, call game reload
 //      f. If other: RefreshList (cancel)
 //   3. Close dialog
@@ -578,6 +578,21 @@ void ModDialog::Apply() {
         if ((unsigned)(result - 1) < 2) {
             // User confirmed: save and reload
             modification->SaveList();
+            // FIX mods_persist (docs/retail_bugs.md section 23), NOT RETAIL. In a game retail's
+            // SaveList only copies the list to _savedMods (Loader::Load cleared _savingSettings for
+            // the game loop), so the next main menu's RefreshList reads the old list back from the
+            // settings and remounts it: the change is undone. With the row on, the list is also put in
+            // the settings here, the same ModEnabled_ / ModIndex_ keys SaveList writes at the menu, and
+            // the next menu reads back the set this game runs with.
+            if (Ext::Fix().mods_persist && gameWorld != nullptr && modification->_savingSettings == 0) {
+                modification->_savingSettings = 1;
+                modification->SaveList();
+                modification->_savingSettings = 0;
+            }
+            // FIX mods_persist: retail writes settings.cfg only at a clean shutdown
+            // (Persistence::WriteSettings 0x1800b88e0, from Engine::Shutdown), so a crash during or
+            // after the reload loses the change. With the row on the list is written now.
+            if (Ext::Fix().mods_persist) ::IO::Persistence::_singleton->WriteSettings();
             CloseAndReload();   // 0x14006e9b0
 
             if (gameWorld == nullptr) {
@@ -588,7 +603,7 @@ void ModDialog::Apply() {
                 void* savedState = System::MemoryAllocator::MemAlloc(0x10, 4);
                 Save::SavedState* statePtr = nullptr;
                 if (savedState) {
-                    statePtr = ::new (savedState) Save::SavedState();   // ??0SavedState 0x1800c0ee0 (its door placement-news the class)
+                    statePtr = ::new (savedState) Save::SavedState();   // ??0SavedState 0x1800c0ee0
                 }
 
                 // The current loop's slot 7 (SaveRestore) prepares the game for
@@ -633,11 +648,11 @@ void ModDialog::Apply() {
 //
 // Always calls base DialogInstance::OnElementEvent at the end.
 
-void ModDialog::OnElementEvent(Object::InternalPtr<UI::Element>* param2, int32_t msg, int32_t id, int32_t p5, int32_t p6, int32_t p7, void* p8) {
-    if (msg == 0x12)
+void ModDialog::OnElementEvent(Object::InternalPtr<UI::Element>* param2, UI::EventId msg, int32_t id, int32_t p5, int32_t p6, int32_t p7, void* p8) {
+    if (msg == UI::EventId::Activated)
         printf("[ModDialog::OnEvent] click id=%d\n", id);
 
-    if (msg == 0x12) {  // Button click event
+    if (msg == UI::EventId::Activated) {  // Button click event
         IO::Modification* modification = ::IO::Modification::_singleton;
 
         if (id == 100) {

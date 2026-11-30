@@ -5,7 +5,7 @@
 // `MarketLocationComponent` (registers a market as a town market location) as a
 // real C++ class with a compiler-generated vtable and its state controller as an
 // EMBEDDED MEMBER (B38_RULES.md D1-D6, D9 #8: the tree had none). No fields of its
-// own. The engine/types POD is a forwarder.
+// own.
 //
 // RETAIL (B38_SLOTS.md §2 / §6, bytes read 2026-09-26):
 //   reflected "MarketLocationComponent", parent "ControllerComponent", ti 0x1401c4560
@@ -44,7 +44,7 @@ public:
     ~MarketLocationComponent() override = default;                      // [0]  0x140008900
     void          Persist(IO::Stream& stream) override;                       // [3]  0x14004efa0
     void          OnRemove() override;                                  // [7]  0x14004ef60
-    int         GetDefaultState() const override { return 2; }          // [16] 0x1400026c0
+    int         GetDefaultState() const override { return SmId(BuildingState::Built); }          // [16] 0x1400026c0
     Controller* GetController() override { return &_controller; }       // [17] 0x140004080
 
     StateController _controller;   // +0x28 the embedded controller (D6)

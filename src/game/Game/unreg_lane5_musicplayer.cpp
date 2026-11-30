@@ -1,57 +1,32 @@
 // src/game/Game/unreg_lane5_musicplayer.cpp
 // Code-fn wave LANE 5 — MusicPlayer::Update (exe 0x1400a40e0).
 //
-// WHAT WAS BROKEN WITH IT UNREGISTERED
-// ------------------------------------
+// THE CALLER
+// ----------
 // GameUpdateLoop::Update step 7 (src/game/Game/gameupdateloop.cpp, the
 // `post_simulation:` block) does
 //
-//     if (fn_MusicPlayer_Update) fn_MusicPlayer_Update(self->m_musicPlayer);
+//     m_musicPlayer->Update();   // 0x1400a40e0
 //
-// with `fn_MusicPlayer_Update = ResolveAddr(Module::Exe, 0x1400a40e0)`. That
-// address is unregistered, so the pointer is null and the call is SKIPPED
-// every frame — a null-guard-and-SKIP consumer. The observable effect is that
-// **background music never plays at all**: this function is the one and only
-// writer of the music-player state and the one and only caller of
-// Audio::Scene::PlayEffect for the music channel. Retail's sole caller is
-// GameUpdateLoop::Update itself (Ghidra xrefs to 0x1400a40e0: one
+// every frame. Without it **background music never plays at all**: this
+// function is the one and only writer of the music-player state and the one
+// and only caller of Audio::Scene::PlayEffect for the music channel. Retail's
+// sole caller is GameUpdateLoop::Update itself (Ghidra xrefs to 0x1400a40e0: one
 // UNCONDITIONAL_CALL from FUN_140096380 plus its own .pdata unwind record).
 //
-// The Ghidra/our-tree name "AmbientSound::Update" (gameupdateloop.cpp:131) is a
-// MISNOMER, already flagged in engine/types/GameUpdateLoop.h +0x80. The body is
+// The Ghidra/our-tree name "AmbientSound::Update" (gameupdateloop.cpp) is a
+// MISNOMER; src/game/Game/GameUpdateLoop.h types +0x80 as MusicPlayer*. The body is
 // a music-track selector: pick a track whose [monthLo..monthHi] and
 // [moodLo..moodHi] windows both contain the current month and the town mood.
 //
-// WHY IT WAS HELD BACK — and why that blocker is now gone
-// -------------------------------------------------------
-// gameupdateloop_load.cpp step 27 builds the MusicPlayer struct at
-// GameUpdateLoop+0x80 with `+0x08 MusicTrackList* = nullptr (Find deferred)`
-// and carries a comment naming this exact function as blocked, because the
-// retail body reads `*(int*)(musicPlayer[+0x08] + 0x28)` (the track count) with
-// NO null check — wiring it against a null +0x08 is an instant read-of-0x28.
-//
-// That premise held when the comment was written but no longer does: MusicList
-// (the "Game/MusicTracks.rsc" resource type) has since been fully ported —
-// factory, 9-slot vtable @0x14015ee40, faithful Serialize, REGISTER_TYPE — in
-// src/game/Game/musiclist.cpp, and RegisterMusicListVtable() is called from
-// standalone/address_registry.cpp:1797. So the resource is loadable today.
-//
-// DEVIATION FROM RETAIL (deliberate, documented)
-// ----------------------------------------------
-// Retail does the Find once, in GameUpdateLoop::Load. Doing it there means
-// editing gameupdateloop_load.cpp, which this lane must not touch (six lanes
-// share one tree). Instead this file does the SAME FindOrLoad lazily, once, on
-// the first Update where +0x08 is still null, and caches the result in +0x08 —
-// which is exactly the field retail's Load would have filled. Nothing else in
-// the tree reads +0x08, so a first-frame load is observationally equivalent to
-// a load-time one. **If the integrator prefers it in Load, move the
-// EnsureTrackList() body into step 27 and delete it here; the rest of this file
-// is unchanged either way.**
-//
-// GATE: DEFAULT-ON as of the lane D close-out (2026-09-06); BANISHED_LIVE_MUSIC=0
-// is the kill-switch. It was opt-in because the authoring lane could not build or
-// run the game and the port was therefore UNPROVEN. It is proven now -- see the
-// measured PLAY line quoted above.
+// THE TRACK LIST (+0x08)
+// ----------------------
+// The retail body reads `*(int*)(musicPlayer[+0x08] + 0x28)` (the track count)
+// with NO null check. GameUpdateLoop::Load step 27 (gameupdateloop_load.cpp) fills
+// +0x08 with the "Game/MusicTracks.rsc" MusicList on every Load, as retail
+// 0x1400972bb..0x140097321 does. (Review F-188: the Find used to be deferred to a
+// once-per-process static here, so every game after the first had no list and no
+// music.)
 //
 // FAITHFULNESS NOTE (an unguarded deref left in on purpose)
 // ---------------------------------------------------------
@@ -69,7 +44,7 @@
 // -----------------------------------------------
 // MusicPlayer (GameUpdateLoop+0x80, 0x18 bytes, MemAlloc'd by Load step 27):
 //   +0x00 uint32  currentEffectHandle   (seeded -1)
-//   +0x08 MusicList*                    (seeded null — see EnsureTrackList)
+//   +0x08 MusicList*                    (Load step 27's Find)
 //   +0x10 uint64  lastTrackExternalPtr  (seeded 0)
 // MusicList (src/game/Game/musiclist.cpp): +0x20 data, +0x28 count, stride 0x18
 //   entry +0x00 ExternalPtr<SoundEffect>   +0x08 float moodLo   +0x0c float moodHi
@@ -107,6 +82,8 @@
 #include "Entity/CitizenBehavior.h"
 #include "Component/CitizenComponent.h"
 #include "audio/SoundEffect.h"
+#include "ext/registry.h"                           // Ext::Fix().stable_order
+#include "ext/stable_order/presentation_random.h"   // FIX stable_order (NOT RETAIL): the track pick's Random
 
 namespace {
 
@@ -118,40 +95,13 @@ constexpr float kMonthsPerYear     = 12.0f;     // DAT_1401721b8
 // proved this function reaches the mixer:
 //     [MusicPlayer] MusicTracks.rsc -> 00000271db93d780 tracks=15
 //     [MusicPlayer] PLAY track=12/15 ext=271db912ee8 scene=00000271db7aa138 -> handle=1536
-// (autostart new game, standalone_error.log:2565-2566). The lazy EnsureTrackList Find
-// resolved, all 15 tracks parsed, the month/mood filter selected one and
+// (autostart new game, standalone_error.log:2565-2566). The MusicTracks.rsc Find (then
+// a lazy one here, now Load step 27) resolved, all 15 tracks parsed, the month/mood filter selected one and
 // Audio::Scene::PlayEffect returned a live handle.
 
 // DWORD_1401c7190 is CitizenDescription's type-id cell (Table 1).
 uint32_t CitizenDescriptionTypeId() {
     return CitizenDescription::TypeId();
-}
-
-// See the DEVIATION note in the file header. Retail's GameUpdateLoop::Load
-// fills musicPlayer+0x08; ours defers it, so fill it here on first use.
-void EnsureTrackList(MusicPlayer* mp) {
-    if (mp->trackList) return;
-    static bool attempted = false;
-    if (attempted) return;              // one shot — never re-hit the loader
-    attempted = true;
-
-    if (!::Object::ExternalFactory::_singleton) {
-        fprintf(stderr, "[MusicPlayer] SKIP — factory unavailable (factory=%p)\n",
-                ::Object::ExternalFactory::_singleton);
-        fflush(stderr);
-        return;
-    }
-
-    System::Filename fname("Game/MusicTracks.rsc");
-    // ENDGAME B.3.3 step 6A: member call on the real Object::ExternalFactory.
-    // The resource is the MusicList.
-    MusicList* list = ::Object::ExternalFactory::_singleton
-            ->FindOrLoadAs<MusicList>(fname);
-    mp->trackList = list;
-
-    fprintf(stderr, "[MusicPlayer] MusicTracks.rsc -> %p tracks=%d\n", static_cast<void*>(list),
-            list ? list->_entries._size : -1);
-    fflush(stderr);
 }
 
 } // namespace
@@ -171,9 +121,8 @@ void MusicPlayer::Update() {
     if (!audioScene) return;
     if (audioScene->IsEffectPlaying(mp->effect)) return;
 
-    EnsureTrackList(mp);
     MusicList* trackList = mp->trackList;
-    if (!trackList) return;   // deviation-only guard: retail's Load guaranteed it
+    if (!trackList) return;   // port-only guard: retail reads the count unguarded (see the file header)
 
     // --- Town mood: average health and happiness over the citizen list, -----
     // each normalised by the corresponding max on citizen[0]'s description.
@@ -219,10 +168,10 @@ void MusicPlayer::Update() {
     matches.reserve(4);
     for (int i = 0; i < trackCount; ++i) {
         const MusicListTrack* e = &tracks[i];
-        const int   monthLo = e->field_0x10;
-        const int   monthHi = e->field_0x14;
-        const float moodLo  = e->field_0x08;
-        const float moodHi  = e->field_0x0C;
+        const int   monthLo = e->minMonth;
+        const int   monthHi = e->maxMonth;
+        const float moodLo  = e->minStatus;
+        const float moodHi  = e->maxStatus;
         if (monthLo <= month && month <= monthHi && moodLo <= mood && mood <= moodHi) {
             matches.push_back(e->sound);
         }
@@ -236,10 +185,14 @@ void MusicPlayer::Update() {
         return;                       // nothing eligible this month/mood
     } else {
         System::Random* rng = gw->m_random;
+        // FIX stable_order (NOT RETAIL, docs/extensions/handins/STABLEORDER.md, docs/retail_bugs.md §36):
+        // retail (0x1400a40e0) draws the track from the WORLD Random when the current track stops
+        // playing, a wall-clock moment. With the row on, from the presentation Random.
+        if (Ext::Fix().stable_order) rng = &Ext::StableOrder::PresentationRandom();
         if (!rng) return;
         pick = static_cast<int>(rng->Rand(static_cast<uint32_t>(n)));
         // Don't immediately repeat the last track: step one past it, wrapping.
-        if (matches[static_cast<size_t>(pick)] == mp->field_0x10) {
+        if (matches[static_cast<size_t>(pick)] == mp->lastTrack) {
             ++pick;
         }
         if (pick >= n) pick = 0;
@@ -261,5 +214,5 @@ void MusicPlayer::Update() {
             static_cast<void*>(audioScene), handle);
     fflush(stderr);
     mp->effect = handle;
-    mp->field_0x10 = matches[static_cast<size_t>(pick)];
+    mp->lastTrack = matches[static_cast<size_t>(pick)];
 }

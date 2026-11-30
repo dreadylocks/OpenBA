@@ -81,9 +81,8 @@ public:
     // ---- exported, NOT PORTED, no caller: declared, deliberately undefined --
     CharacterSet(const CharacterSet& src);              // 0x180037720
     CharacterSet& operator=(const CharacterSet& src);   // 0x1800377b0
-    // 0x180037440 — the minted record's type id (characterset.cpp).
-    // The reflection block's statics go through `System::MemoryAllocator`,
-    // a door for the whole of step 6 (B36_RULES section 7). Placement is
+    // 0x180037440 — TypeId (DECLARE_TYPE; the record is defined in characterset.cpp).
+    // CreateNewObject allocates through Object::detail::InternalMemAlloc. Placement is
     // spelt `::new (p) CharacterSet()` (B9-5): these stay undefined.
     static void* operator new(std::size_t bytes);              // 0x180037460
     static void* operator new(std::size_t bytes, void* place); // 0x1800374d0
@@ -92,17 +91,17 @@ public:
     // the null-tested in-place ctor. Defined and registered in characterset.cpp.
 
 public:
-    // ---- the 0x08 bytes CharacterSet adds (public: the doors reach them) ----
-    System::String _string20;     // +0x20  the one member; see the banner
+    // ---- the 0x08 bytes CharacterSet adds (public) --------------------------
+    System::String _characters;     // +0x20  the one member; see the banner
 };
 
 static_assert(sizeof(CharacterSet) == 0x28,
               "UI::CharacterSet is 0x28 bytes (MOV EDX,0x28 in slot 0, 0x1800378a0)");
 static_assert(alignof(CharacterSet) == 8, "UI::CharacterSet aligns to 8 (the vptr)");
-static_assert(offsetof(CharacterSet, _string20) == 0x20,
+static_assert(offsetof(CharacterSet, _characters) == 0x20,
               "CharacterSet +0x20: released by ~CharacterSet 0x1800cb840, "
               "serialized by 0x1800cb7b0");
-static_assert(offsetof(CharacterSet, _string20) == sizeof(Object::External),
+static_assert(offsetof(CharacterSet, _characters) == sizeof(Object::External),
               "CharacterSet's own bytes begin right after Object::External");
 
 }  // namespace UI

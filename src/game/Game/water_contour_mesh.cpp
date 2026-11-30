@@ -16,7 +16,7 @@
 //       quad strip (V = arc length along the flow, U = 0..1 across the channel).
 //   * helper f3e0 @ 0x14001f3e0 — vertex weld/dedup -> index (phase-2 weld).
 //   * helper sub_74a0 @ 0x1400074a0 — 16-byte vertex append (the growable-vector
-//       idiom, equivalent to engine_funcs' fn_Array_Resize_Stride16B).
+//       idiom, VecPush below).
 //
 // DATA FLOW (verified, this session):
 //   b260's param_2 == the worldgen heightfield scratch `hf` (the same struct
@@ -33,10 +33,10 @@
 //     vertex/index accumulators, all .rdata constants, and the final
 //     VertexBuffer/IndexBuffer::Create calls are byte/offset-faithful to the
 //     b260 disassembly.
-//   * fb00 STAGE A is now a FAITHFUL geometric port (fb00_BuildBody_Faithful),
-//     replacing the old per-node offset approximation (kept as fb00_BuildBody
-//     for A/B via env BANISHED_WATER_OLD_STAGEA, and as an auto-fallback for
-//     degenerate <3-point bodies). The faithful path reproduces retail's actual
+//   * fb00 STAGE A is a FAITHFUL geometric port (fb00_BuildBody_Faithful). The
+//     per-node offset approximation fb00_BuildBody is the auto-fallback for
+//     degenerate <3-point bodies that produce no geometry. The faithful path
+//     reproduces retail's actual
 //     Stage-A geometry, verified against the 0x1400cfb00 disassembly:
 //       - edge records: endpoints shifted (+0.5 x, -0.5 y) = DAT_140172114, unit
 //         dir, unit perp = (-dir.y, dir.x), length;
@@ -79,18 +79,16 @@
 //   DAT_14017228c = -16.0    streamwise V offset start
 //   g_fUVScale    = 1.0
 //
-// Gated behind BANISHED_WATER_CONTOUR (default OFF). When OFF the flat-water /
-// no-detail default is unchanged.
+// WorldGeometry::BuildWaterMesh runs unconditionally (worldgen.cpp step 7).
 
 // ENDGAME B.3.5 Video/Graphics caller batch: Video::{Vertex,Index}Buffer are
-// real classes. Ahead of "resolve.h" — resolve.h pulls <windows.h>, whose
-// <wingdi.h> declares a global `Rectangle` FUNCTION that hides
-// `Volume::Rectangle`'s class name inside Volume.h's own static_asserts.
+// real classes.
 #include "video/Buffers.h"
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "Game/WorldGeometry.h"
 #include "Game/WorldGeometryElements.h"
 #include "Game/TerrainHeightfield.h"
+#include "ext/custom_maps/custom_maps.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md)
 #include "ext/neighbour/continents_world.h"   // EXT SEAM: Neighbour::Continents::AddSea (NOT RETAIL)
 #include <cstdint>
 #include <cstdio>
@@ -647,7 +645,7 @@ void WorldGeometry::BuildWaterShores(const TerrainHeightfield* hf) {
     int featureCount = hf->waterFeatures._size;
     RawArraySetSize(*rangeB, featureCount);   // 0x1400ab66b: CALL 0x14001efd0
 
-    int   N        = _fieldD0;           // heightmap edge
+    int   N        = _heightRowStride;           // heightmap edge
     const int16_t* hmap = _heights.data;      // int16 heightmap
     int   halfGrid = _gridSize >> 1;
     const TerrainStamp* featBase = hf->waterFeatures._data;
@@ -677,6 +675,12 @@ void WorldGeometry::BuildWaterShores(const TerrainHeightfield* hf) {
         re.values[3]  = 0;                // idxCount  (filled after)
 
         int zFeat = (int)((float)f - kZBaseP2);   // z = featureIdx - 191
+        // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): a custom map's coverage features
+        // share one z and a full weight, so neighbouring tiles meet without a seam.
+        const bool coverage = Ext::CustomMaps::IsCoverageFeature(f);
+        if (coverage) {
+            zFeat = Ext::CustomMaps::CoverageZ();
+        }
 
         // Per-feature local weld set (matches the b260 per-feature local_1c8).
         int est = (xmax - xmin + 1) * (ymax - ymin + 1) * 4;
@@ -711,8 +715,7 @@ void WorldGeometry::BuildWaterShores(const TerrainHeightfield* hf) {
                     // the whole bbox (measured: interior == cellsTested), so the gate
                     // reduces to `someUnderwater` and the shore falloff is gradual.
                     // NOTE: this is NOT why unmeshed ponds look like dark holes — those
-                    // are basins that reach neither list b260 meshes. See
-                    // project_water_contour_phase2_tarns_dark.
+                    // are basins that reach neither list b260 meshes.
                     float w = 1.0f - (dist - radius) / r2;
                     if (w >= 0.0f) {
                         if (w > 1.0f) w = 1.0f;
@@ -736,8 +739,9 @@ void WorldGeometry::BuildWaterShores(const TerrainHeightfield* hf) {
                     gv.uv[0] = (int16_t)(int)(corner[k][0] * kPosScale);  // planar UV = pos.xy
                     gv.uv[1] = (int16_t)(int)(corner[k][1] * kPosScale);
                     gv.normal[0] = 0x7f; gv.normal[1] = 0x7f;
-                    gv.normal[2] = (uint8_t)(int64_t)(weight[k] * kAOScale);
-                    gv.normal[3] = 0x00;
+                    gv.normal[2] = coverage ? (uint8_t)0xff : (uint8_t)(int64_t)(weight[k] * kAOScale);
+                    // EXT SEAM (NOT RETAIL, docs/extensions/handins/CUSTOMMAPS.md): retail writes 0 here
+                    gv.normal[3] = Ext::CustomMaps::CoverageWaterOrigin(coverage);
                     ci[k] = WeldAdd(&weld, &gv);
                 }
                 uint16_t quad[6] = { ci[0], ci[1], ci[2], ci[0], ci[2], ci[3] };

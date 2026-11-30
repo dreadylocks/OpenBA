@@ -20,7 +20,6 @@
 
 class CitizenComponent;
 
-// ---- ambient_externalptr_serialize.cpp
 namespace Audio { class SoundEffect; }
 namespace IO { class Serializer; }
 
@@ -103,6 +102,10 @@ class Component;
 // height +0x28 / +0x2A; one retail body for every such tree, B13); instantiated per node type
 // in citizenai_housing_idle.cpp.
 template <class Node> void CitizenAI_Reg_helper_e360(Node** rootSlot, Node** walk);  // 0x14000e360  // B8: stays free -- already the template over the node type (explicit instantiations in citizenai_housing_idle.cpp); nothing erased
+
+// ---- citizenai_sortbypriority.cpp
+struct StateCandidate;   // Component/StateCandidate.h
+void CitizenAI_SortByPriority(StateCandidate* base, int count);  // 0x14002fe10 (the CRT qsort, comparator inlined: descending by priority)
 
 // ---- citizenai_work_scheduler.cpp
 class WorkScheduler; class WorkComponent; class Work; class Profession;
@@ -246,16 +249,12 @@ class WorkPlaceComponent;
 //   +0x28 _minWorkerCount, +0x2c _maxWorkerCount, +0x30 _maxArea, +0x34 _scaleWorkersWithSize.
 // If _scaleWorkersWithSize (+0x34) == 0: return _defaultWorkers (+0x24) flat.
 // Else: trunc(w*h / _maxArea * _defaultWorkers + 1) clamped to [1, _defaultWorkers].
-// (WorkComponent::CalcMaxWorkers; NOT the registered body, WorkComponent_CalcMaxWorkers in
-// tutorial_base.cpp: R5, two bodies.)
+// (WorkComponent::CalcMaxWorkers, defined in workcomponent.cpp.)
 
 // ---- componentdescription.cpp
 struct NamedExternalRef;
 
 // ---- keystone_a_map.cpp (B3R G-Game: read by src/game/Game/gamegrid_serialize.cpp)
 
-// ---- inline bodies (moved from engine/funcs/engine_funcs.h, its "TO MOVE: Component"
-// section; no .cpp. B3R Leftovers. Storage_AddItem, the third body there, had no caller
-// and was deleted.)
-#include "Entity/exe_bodies.h"   // fn_FindComponent_Work (read by citizencomponent.cpp's fn_CitizenComponent_HasVacancy)
+#include "Entity/exe_bodies.h"
 

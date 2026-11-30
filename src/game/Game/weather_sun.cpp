@@ -83,10 +83,11 @@ EnvironmentSetting* WeatherSimulation::BlendLighting(EnvironmentSetting* out) co
         }
     }
     // EXT SEAM (NOT RETAIL, docs/extensions/handins/NOFOG.md):
-    // ext.no_fog (class A): the fog maximum of the blended record is zero, so no fog is mixed into the
-    // picture. Every reader of the frame's lighting goes through this function. With the row off
-    // FogMax returns the same bits it was given, so the faithful record is unchanged.
-    out->fogMax = Ext::NoFog::FogMax(out->fogMax, ::Ext::Ext().no_fog);
+    // ext.no_fog (class A) with ext.fog_distance: the blended record's fog near and far pushed out, or at
+    // the key's 100 its fog maximum zero, so no fog is mixed into the picture. Every reader of the frame's
+    // lighting goes through this function. With the row off Apply touches nothing, so the faithful record
+    // is unchanged.
+    Ext::NoFog::Apply(out->fogNear, out->fogFar, out->fogMax, ::Ext::Ext().no_fog, ::Ext::Val().fog_distance);
     return out;
 }
 
@@ -97,15 +98,15 @@ void WeatherSimulation::DrawUpdate(Video::Context& context) {
     Graphics::SunLight* sun = GameUpdateLoop::_singleton->m_sunLight;   // +0x100
 
     // The four terrain weather floats, to +0x3B8 and to pixel constant 4 (+0x288).
-    context._unknown03b8.x = field_0x1C.x;
-    context._unknown03b8.y = field_0x1C.y;
-    context._unknown03b8.z = field_0x1C.z;
-    context._unknown03b8.w = field_0x1C.w;
-    context._pixelConstantStaging.pixel[4].x = field_0x1C.x;
-    context._pixelConstantStaging.pixel[4].y = field_0x1C.y;
-    context._pixelConstantStaging.pixel[4].z = field_0x1C.z;
-    context._pixelConstantStaging.pixel[4].w = field_0x1C.w;
-    context._dirty |= 0x10800;
+    context._userPosition.x = terrainWeatherParams.x;
+    context._userPosition.y = terrainWeatherParams.y;
+    context._userPosition.z = terrainWeatherParams.z;
+    context._userPosition.w = terrainWeatherParams.w;
+    context._pixelConstantStaging.pixel[4].x = terrainWeatherParams.x;
+    context._pixelConstantStaging.pixel[4].y = terrainWeatherParams.y;
+    context._pixelConstantStaging.pixel[4].z = terrainWeatherParams.z;
+    context._pixelConstantStaging.pixel[4].w = terrainWeatherParams.w;
+    context._dirty |= RtVideo::kDirtyGlobalConstants | RtVideo::kDirtyPixelConstants;
 
     // The fog colour's fourth channel is the record's fog maximum.
     context.SetFog(setting.fogNear, setting.fogFar,

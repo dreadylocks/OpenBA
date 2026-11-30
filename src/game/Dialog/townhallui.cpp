@@ -10,19 +10,6 @@
 //   InitInventory, InitAgriculture, UpdateGraph, UpdateGeneral,
 //   UpdateProfessions, UpdateProduction, UpdateAgriculture,
 //   UpdateInventory, UpdateAll, OnProfessionButton, OnProfessionSpinner
-//
-// READS LEFT AT AN OFFSET (B.4, owner named on each line):
-//   GameUpdateLoop::m_citizenList (the town manager, CitizenBehavior: WORK-a):
-//     its citizen list, homes, statistics history, production records, entity
-//     trees and lists.
-//   GameUpdateLoop::m_dayCounter (W0: void*): the year and the time of year.
-//   ProfessionList::arrayData (GAME-b: void*, H5 raw) and Profession's String
-//     keys (GAME-b: H5 raw).
-//   StorageComponent::storageSlots (W0 raw storage).
-//   ComponentDescription::_subDescs (COMP-c: void**).
-//   UI::Element::_description (R-UI-a: void*).
-//   The exe helpers' untyped parameters (the
-//   CitizenEmploy strategies, Avl38SetInsert 0x140014890: toolbar_utility_helpers.cpp).
 
 #include "Dialog/Panels.h"
 #include "Dialog/TownHallUI.h"
@@ -77,13 +64,15 @@
 #include "Object/factory_registration.h"
 #include <cstddef>
 #include "Dialog/exe_bodies.h"
-#include "Component/exe_bodies.h"   // B3R: CitizenEmploy_Strat_*
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "Component/exe_bodies.h"
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
 #include "Action/PathAvl.h"   // AvlRebalance (0x140013480)
-#include "Work/exe_bodies.h"   // B3R: WorkBase_TreeNodeFree_14c30
+#include "Work/exe_bodies.h"   // B3R: WorkBase_TreeNodeFree
 #include "Game/Calendar.h"     // GameUpdateLoop::m_dayCounter (year, yearTime)
 #include "Game/PlayerToolManager.h"   // CenterOnEntity 0x140103040
 #include "Component/AttendanceComponent.h"   // B4 S4 RT2: InternalPtr<AttendanceComponent>::Get() needs the class complete
+// EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEMETRICS.md): ext.storage_metrics (class A), the Storage tab
+#include "ext/storage_metrics/storage_metrics.h"
 
 // ============================================================
 // Helpers
@@ -158,13 +147,13 @@ void TownHallUI::InitGraph() {
 
     UI::NumberElement** const numberPtrs[5] = { &number0, &number1, &number2, &number3, &number4 };
     for (int i = 0; i < 5; i++) {
-        System::String fmtBuf = System::String::Format("number%i", (uint64_t)i);
+        System::String fmtBuf = System::String::Format("number%i", (int)i);
         *numberPtrs[i] = static_cast<UI::NumberElement*>(_container->FindElement(fmtBuf).Get());
     }
 
     UI::LabelElement** const labelPtrs[4] = { &label0, &label1, &label2, &label3 };
     for (int i = 0; i < 4; i++) {
-        System::String fmtBuf = System::String::Format("label%i", (uint64_t)i);
+        System::String fmtBuf = System::String::Format("label%i", (int)i);
         *labelPtrs[i] = static_cast<UI::LabelElement*>(_container->FindElement(fmtBuf).Get());
     }
 
@@ -276,7 +265,7 @@ void TownHallUI::InitProfessions() {
         UI::ButtonElement* button = CastElement<UI::ButtonElement>(rowElem->Child(4).Get());
         profEntry.button = button;
 
-        // Get profession type entry: profList->types[i]
+        // Get profession type entry: profList->professions[i]
         Profession* profTypeId = profList->professions.GetData()[i];
         profEntry.workers = i;  // profession index
 
@@ -703,7 +692,7 @@ void TownHallUI::UpdateGraph() {
     // Arrays, one per series; series 0's count is the current tick).
     CitizenBehavior* town =
         GameUpdateLoop::_singleton->m_citizenList;
-    const Collection::Array<int>* history = town->field_0x150._data;
+    const Collection::Array<int>* history = town->statHistory._data;
 
     // Cache game tick
     cachedGameTick = history[0]._size;
@@ -779,7 +768,7 @@ void TownHallUI::UpdateGraph() {
         UI::LabelElement* const* labelPtr = labelSlots[g];
 
         if (seriesIdx < 0) {
-            (*labelPtr)->SetFlagsOnOff(1, 0);
+            (*labelPtr)->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         } else {
             graphData->AddGraph(colors[g]);
 
@@ -808,7 +797,7 @@ void TownHallUI::UpdateGraph() {
             UI::String lblCopy = lblStr;
             (*labelPtr)->SetText(&lblCopy);
 
-            (*labelPtr)->SetFlagsOnOff(0, 1);
+            (*labelPtr)->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
             pointCount = graphSeries[4];
             graphCount++;
@@ -898,7 +887,7 @@ void TownHallUI::UpdateGeneral() {
     textMonth->SetText(&monthCopy);
 
     // Home count
-    int homeCount = town->field_0x20._size;
+    int homeCount = town->residences._size;
     numberHomes->SetValue(static_cast<int32_t>(homeCount));
 
     // Citizen counts
@@ -909,13 +898,13 @@ void TownHallUI::UpdateGeneral() {
 
     // Educated % (at +0xa0: retail writes it to "percentClothed")
     {
-        System::String fmtBuf = System::String::Format("%i", (uint64_t)(uint32_t)(int)(educatedPct + 0.5f));
+        System::String fmtBuf = System::String::Format("%i", (int)(uint32_t)(int)(educatedPct + 0.5f));
         percentClothed->SetParameter(0, fmtBuf);
     }
 
     // Clothed % (at +0xa8: retail writes it to "percentEducated")
     {
-        System::String fmtBuf = System::String::Format("%i", (uint64_t)(uint32_t)(int)(clothedPct + 0.5f));
+        System::String fmtBuf = System::String::Format("%i", (int)(uint32_t)(int)(clothedPct + 0.5f));
         percentEducated->SetParameter(0, fmtBuf);
     }
 
@@ -965,11 +954,11 @@ void TownHallUI::UpdateProfessions() {
 
     // Set header text parameters
     {
-        System::String fmtBuf = System::String::Format("%i", (uint64_t)yearSpan);
+        System::String fmtBuf = System::String::Format("%i", (int)yearSpan);
         limitPrevUsedHdr->SetParameter(0, fmtBuf);
     }
     {
-        System::String fmtBuf = System::String::Format("%i", (uint64_t)yearSpan);
+        System::String fmtBuf = System::String::Format("%i", (int)yearSpan);
         limitPrevProdHdr->SetParameter(0, fmtBuf);
     }
 
@@ -994,9 +983,9 @@ void TownHallUI::UpdateProfessions() {
             prodLimits[i].stock->SetValue(static_cast<int32_t>(stock));
 
             int usedCur = town->QueryProductionStat(resIdx - 1, currentYearTick, endTick);   // 0x140090f20
-            int usedStock = town->professionResources._data[i].field_0x0C;
+            int usedStock = town->professionResources._data[i].consumedCount;
             int prodCur = town->QueryProductionStat(resIdx, currentYearTick, endTick);   // 0x140090f20
-            int prodStock = town->professionResources._data[i]._field10;
+            int prodStock = town->professionResources._data[i].producedCount;
             int usedPrev = town->QueryProductionStat(resIdx - 1, prevStart, prevEnd);   // 0x140090f20
             int prodPrev = town->QueryProductionStat(resIdx, prevStart, prevEnd);   // 0x140090f20
 
@@ -1159,7 +1148,7 @@ void TownHallUI::UpdateProduction() {
             invTable[i].label->SetSprite(&spriteBuf);
 
             // Create UIString from ValueDescription+0x30 (stringTable) and +0x38 (stringName)
-            UI::String uiStrBuf(::Object::ExternalPtr<UI::StringTable>(valDesc->_ref30), valDesc->_s38);
+            UI::String uiStrBuf(::Object::ExternalPtr<UI::StringTable>(valDesc->_stringTable), valDesc->_stringName);
 
             // Set text on label element
             invTable[i].label->SetText(&uiStrBuf);
@@ -1167,7 +1156,7 @@ void TownHallUI::UpdateProduction() {
             // Set number value on the number element (+8 from label)
             invTable[i].count->SetValue(static_cast<int32_t>(entries[i].value));
 
-            // Set active flag (vtable +0x50 with -1)
+            // Set the number's color to 0xFFFFFFFF (vtable +0x50, SetColor)
             invTable[i].count->SetColor(static_cast<uint32_t>(-1));
         }
         displayIdx = entryCount;
@@ -1188,13 +1177,13 @@ void TownHallUI::UpdateProduction() {
             // Set value to 0
             invTable[i].count->SetValue(static_cast<int32_t>(0));
 
-            // Set inactive flag (vtable +0x50 with 0)
+            // Set the number's color to 0 (vtable +0x50, SetColor)
             invTable[i].count->SetColor(0u);
         }
     }
 
-    // entryArr frees its own buffer (rtcoll::MemFree, the same 0x1800c7ad0 that
-    // fn_MemFreeStatic resolves) when it goes out of scope here.
+    // entryArr frees its own buffer (rtcoll::MemFree, which calls System::MemoryAllocator::MemFree
+    // 0x1800c7ad0) when it goes out of scope here.
 }
 
 // ============================================================
@@ -1210,10 +1199,10 @@ void TownHallUI::UpdateAgriculture() {
     // Build temporary BST from the town's description list (+0x120/+0x128)
     AgricultureNode* tempBSTRoot = nullptr;
     int tempBSTCount = 0;
-    int entityCount = town->field_0x120._size;
+    int entityCount = town->availableFarmTypes._size;
 
     for (int i = 0; i < entityCount; i++) {
-        const ComponentDescription* entityPtr = town->field_0x120._data[i];
+        const ComponentDescription* entityPtr = town->availableFarmTypes._data[i];
 
         if (!tempBSTRoot) {
             // First node — allocate root
@@ -1295,12 +1284,12 @@ next_entity: ;
 
                 // Original always sets sprite/text when found in BST (even if selectDesc is NULL)
                 // Create sprite from SelectDescription+0x20/+0x28
-                UI::Sprite spriteBuf(::Object::ExternalPtr<UI::SpriteSheet>(selectDesc->_ref20), selectDesc->_s28);
+                UI::Sprite spriteBuf(::Object::ExternalPtr<UI::SpriteSheet>(selectDesc->_spriteSheet), selectDesc->_spriteName);
 
                 agriLabels[displayIdx]->SetSprite(&spriteBuf);
 
                 // Create UIString from SelectDescription+0x30/+0x38
-                UI::String uiStrBuf(::Object::ExternalPtr<UI::StringTable>(selectDesc->_ref30), selectDesc->_s38);
+                UI::String uiStrBuf(::Object::ExternalPtr<UI::StringTable>(selectDesc->_stringTable), selectDesc->_stringName);
 
                 agriLabels[displayIdx]->SetText(&uiStrBuf);
 
@@ -1310,7 +1299,7 @@ next_entity: ;
             }
 
             // Show element (SetFlagsOnOff hide=0, show=1)
-            agriLabels[displayIdx]->SetFlagsOnOff(0, 1);
+            agriLabels[displayIdx]->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
             displayIdx++;
 
@@ -1322,7 +1311,7 @@ next_entity: ;
     // Hide remaining label elements
     if (displayIdx < agriLabels.GetSize()) {
         for (int i = displayIdx; i < agriLabels.GetSize(); i++) {
-            agriLabels[i]->SetFlagsOnOff(1, 0);
+            agriLabels[i]->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         }
     }
 
@@ -1362,7 +1351,7 @@ void TownHallUI::UpdateInventory() {
         Profession* profTypeId = profList->professions.GetData()[p];
 
         // Look up profession type in the town's profession tree (+0x100)
-        ProfessionBucket* bstNode = town->field_0x100._root;
+        ProfessionBucket* bstNode = town->workplacesByProfession._root;
         while (bstNode) {
             Profession* nodeKey = bstNode->element.key;
             if (profTypeId < nodeKey)
@@ -1418,7 +1407,7 @@ void TownHallUI::UpdateInventory() {
         int entityArrayCount = profEntry.entities.GetSize();
         profEntry.buildingsNumber->SetValue(static_cast<int32_t>(entityArrayCount));
 
-        // Set visibility via vtable+0x40 (UI::Element slot 8, Enable)
+        // Enable the button when the row has entities (vtable+0x40, UI::Element slot 8, Enable)
         profEntry.button->Enable(entityArrayCount > 0);
     }
 
@@ -1470,17 +1459,17 @@ void TownHallUI::UpdateInventory() {
 // TownHallUI::UpdateAll (0x14007d590)
 // ============================================================
 // Collects entities from 4 entity lists in game data, zeros
-// and populates invBST counters, then updates inventory and
-// agriculture table UI based on component types.
+// and populates invBST counters by component type (storage,
+// trading post, home).
 void TownHallUI::UpdateAll() {
     CitizenBehavior* town =
         GameUpdateLoop::_singleton->m_citizenList;
 
     // Phase 1: For each tracked description (+0x110/+0x118),
     // zero or insert entry in invBST
-    int trackedCount = town->field_0x110._size;
+    int trackedCount = town->knownRawMaterials._size;
     for (int i = 0; i < trackedCount; i++) {
-        ComponentDescription* entityPtr = town->field_0x110._data[i];
+        ComponentDescription* entityPtr = town->knownRawMaterials._data[i];
 
         // Look up in invBST
         InventoryNode* bstNode = InvBST_Find(invBST.root, entityPtr);
@@ -1505,8 +1494,8 @@ void TownHallUI::UpdateAll() {
     // The town's first four arrays (+0x00/+0x10/+0x20/+0x30, each {data, count})
     Collection::Array<ComponentEntity*> entityArr;
 
-    Object::InternalPtr<ComponentEntity>* const lists[4] = { town->field_0x00._data, town->field_0x10._data, town->field_0x20._data, town->field_0x30._data };
-    const int32_t listCounts[4] = { town->field_0x00._size, town->field_0x10._size, town->field_0x20._size, town->field_0x30._size };
+    Object::InternalPtr<ComponentEntity>* const lists[4] = { town->storageLocations._data, town->marketLocations._data, town->residences._data, town->tradePosts._data };
+    const int32_t listCounts[4] = { town->storageLocations._size, town->marketLocations._size, town->residences._size, town->tradePosts._size };
     for (int listIdx = 0; listIdx < 4; listIdx++) {
         for (int j = 0; j < listCounts[listIdx]; j++) {
             entityArr.SetSize(entityArr.GetSize() + 1, lists[listIdx][j].Get());
@@ -1555,8 +1544,8 @@ void TownHallUI::UpdateAll() {
         }
     }
 
-    // entityArr frees its own buffer (rtcoll::MemFree, the same door
-    // fn_MemFreeStatic resolves) when it goes out of scope here.
+    // entityArr frees its own buffer (rtcoll::MemFree, which calls System::MemoryAllocator::MemFree
+    // 0x1800c7ad0) when it goes out of scope here.
 }
 
 // ============================================================
@@ -1585,8 +1574,8 @@ void TownHallUI::OnProfessionSpinner(int index) {
     // NO g_wpcRosterOnly guard (removed 2026-08-17, together with the two sibling
     // spinners this comment used to point at). The fault it named — READ of 0x10 in
     // Detach's e710 getter on a LOWER, which this handler does via
-    // fn_CitizenList_RemoveWorker — is now guarded at the source
-    // (workplacecomponent.cpp:276 returns early on a null accessor). "Our objects can't
+    // CitizenBehavior::RemoveWorker — is guarded at the source
+    // (WorkPlaceComponent::Detach returns early on a null DestroyComponent). "Our objects can't
     // survive it" stopped being true when that guard landed. Meanwhile the flag also
     // gates Attach's clear of the "no workers" status bit, so holding it left the ? icon
     // up over every building staffed from this tab. Measured on the lower path too: a
@@ -1599,12 +1588,12 @@ void TownHallUI::OnProfessionSpinner(int index) {
     if (current < desired) {
         int toAdd = desired - current;
         for (int i = 0; i < toAdd; i++) {
-            // FindAvailableBuilding takes the town manager and the profession as integers.
+            // FindAvailableBuilding writes an available workplace of the profession (or null) into retBuf[0].
             CitizenBehavior* const townKey = GameUpdateLoop::_singleton->m_citizenList;
             Profession* const profKey = GameUpdateLoop::_singleton->m_professionList->professions.GetData()[index];
 
             ComponentEntity* retBuf[2] = {nullptr, nullptr};
-            townKey->FindAvailableBuilding(retBuf, profKey);   // 0x14008d100 (door misnamed fn_CitizenList_RequestWorker)
+            townKey->FindAvailableBuilding(retBuf, profKey);   // 0x14008d100
             ComponentEntity* slot = retBuf[0];
 
             // Try idle -> working -> student -> any. Each strategy returns its
@@ -1676,7 +1665,7 @@ bool TownReady() {
     if (!townMgr || !profList) return false;
     if (profList->professions.GetSize() <= 0 || profList->professions.GetData() == nullptr) return false;
     if (gw->m_dayCounter == nullptr) return false;
-    if (townMgr->field_0x150._data == nullptr) return false;           // stat-history series
+    if (townMgr->statHistory._data == nullptr) return false;           // stat-history series
     if (townMgr->professionResources._data == nullptr) return false;   // production records
     return true;
 }
@@ -1698,9 +1687,7 @@ inline bool Bound(const TownHallUI* self) {
 
 // One-shot gate diagnostic — prints WHICH component of Ready()/TownReady() is
 // missing (a silently-skipping gate looks identical to "blank dialog"). Logs a
-// handful of lines once per session; also callable at world-build time via
-// TownHallSA_Diag (gameupdateloop.cpp) so the dialog-independent gates are
-// visible without opening the panel.
+// handful of lines once per session, from the first OnUpdate.
 void DiagPrint(const char* where, const TownHallUI* self) {
     // ENDGAME B.3.9 CG2 / TR: every type-id entry this diagnostic used to list
     // retired — their class statics always answer. B3R: so did the twelve
@@ -1720,13 +1707,13 @@ void DiagPrint(const char* where, const TownHallUI* self) {
                 static_cast<void*>(gw), gw->m_citizenList, static_cast<void*>(profList),
                 profList ? profList->professions.GetSize() : -1,
                 gw->m_dayCounter,
-                townMgr ? townMgr->field_0x150._data : nullptr,
+                townMgr ? townMgr->statHistory._data : nullptr,
                 townMgr ? static_cast<void*>(townMgr->professionResources._data) : nullptr);
         // UpdateGeneral's two data sources: the town citizen list (+0xa0/+0xa8,
         // CitizenComponent_OnAdd) and the residence list (+0x20/+0x28, helper_9de0).
         if (townMgr)
             fprintf(stderr, "[TownHallSA]   citizens(+0xa8)=%d homes(+0x28)=%d\n",
-                    townMgr->citizens._size, townMgr->field_0x20._size);
+                    townMgr->citizens._size, townMgr->residences._size);
     } else {
         fprintf(stderr, "[TownHallSA]   GameUpdateLoop::_singleton=%p\n",
                 static_cast<void*>(GameUpdateLoop::_singleton));
@@ -1753,6 +1740,9 @@ void TownHallUI::OnCreated() {
     InitInventory();
     InitGraph();
     InitAgriculture();
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEMETRICS.md): ext.storage_metrics (class A) adds
+    // its Storage tab after the game's own
+    Ext::StorageMetrics::TownHallCreated(this, tabElement);
 }
 
 // ============================================================
@@ -1762,7 +1752,9 @@ void TownHallUI::OnCreated() {
 void TownHallUI::OnSerializeSettings(IO::Stream& stream) {
     if (!townhallui_sa::Built(this) || !townhallui_sa::Ready() || !townhallui_sa::TownReady()) return;
 
-    int tabIndex = tabElement->_activeTab;
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEMETRICS.md): ext.storage_metrics (class A), its
+    // Storage tab is recorded as a tab retail has
+    int tabIndex = Ext::StorageMetrics::SavedTab(this, tabElement->_activeTab);
     int combo1 = productionCombo->_currentItem;
     int combo2 = inventoryCombo->_currentItem;
     int combo3 = sortCombo->_currentItem;
@@ -1791,6 +1783,9 @@ void TownHallUI::OnSerializeSettings(IO::Stream& stream) {
         graphCombo->SetCurrentItem(combo5);
         UpdateGraph();
     }
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEMETRICS.md): ext.storage_metrics (class A) notes,
+    // for this session only, that the window closed on an added tab, and goes back to it on reopening
+    Ext::StorageMetrics::TownHallSettings(this, serializer.GetDirection() == IO::kReading);
 }
 
 // ============================================================
@@ -1823,7 +1818,7 @@ void TownHallUI::OnUpdate(const System::Time& /*time*/) {
     }
     CitizenBehavior* town =
         GameUpdateLoop::_singleton->m_citizenList;
-    int currentTick = town->field_0x150._data[0]._size;
+    int currentTick = town->statHistory._data[0]._size;
 
     if (this->cachedGameTick != currentTick) {
         this->cachedGameTick = currentTick;
@@ -1833,24 +1828,27 @@ void TownHallUI::OnUpdate(const System::Time& /*time*/) {
     UpdateInventory();
     UpdateAll();
     if ((agriBST.tail)++ % 30 == 0) TownHallUI::OnUpdateLayout();
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEMETRICS.md): ext.storage_metrics (class A) keeps
+    // its Storage tab's figures current while it shows
+    Ext::StorageMetrics::TownHallUpdate(this);
 }
 
 // ============================================================
 // TownHallUI::OnElementEvent (vtable +0x48)
 // ============================================================
 // [9] 0x14007c180
-void TownHallUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t msg, int32_t id,
+void TownHallUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId msg, int32_t id,
                                 int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     if (!townhallui_sa::Built(this) || !townhallui_sa::Ready() || !townhallui_sa::TownReady()) return;
     int profCount = GameUpdateLoop::_singleton->m_professionList->professions.GetSize();
 
-    if (msg == 0x12) {
+    if (msg == UI::EventId::Activated) {
         if (id > 0x1998 && id <= 0x1999 + profCount)
             OnProfessionButton(id - 0x1999);
-    } else if (msg == 0x14) {
+    } else if (msg == UI::EventId::SelectionChanged) {
         if (id == 0x1964 || id == 0x1965)
             UpdateGraph();
-    } else if (msg == 0x15) {
+    } else if (msg == UI::EventId::ValueChanged) {
         if (id > 0x1965 && id <= 0x1966 + profCount)
             OnProfessionSpinner(id - 0x1966);
     }
@@ -1865,8 +1863,7 @@ void TownHallUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, i
 // (all slots no-op, see ui_dialog_stub_factories.cpp — that stub registration is
 // REMOVED there to avoid a duplicate REGISTER_TYPE), so the dialog opened with every
 // field left on its .rsc template default: the "general statistics" numbers never
-// populated. This installs a real per-class vtable wiring the fully-reimplemented
-// methods above, following the StorageUI/WorkPlaceUI promotion pattern.
+// populated. TownHallUI's virtual overrides (TownHallUI.h) are the methods above.
 //
 // Vtable offsets (verified from the exe TownHallUI vtable @ 0x14015dce0):
 //   +0x00 (idx0)  ScalarDtor — frees the prof/prod/inv/agri arrays + 3 BSTs
@@ -1886,8 +1883,8 @@ void TownHallUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, i
 // + citizen_employ_cascade.cpp and called by name.
 
 
-// World-build-time gate diagnostic (called once from GameUpdateLoop::Update at an
-// early frame, see gameupdateloop.cpp). B3R: the publish this called
+// Called from GameUpdateLoop::Update (gameupdateloop.cpp); the body only latches a
+// one-shot flag from frame 120 on and prints nothing. B3R: the publish this called
 // (townhallui_sa::EnsureGlobals) had been emptied at B.3.9 -- every global it
 // filled is a class static now -- and is deleted. The entry point stays while
 // gameupdateloop.cpp calls it.
@@ -1904,6 +1901,9 @@ extern "C" void TownHallSA_Diag(int frameNum) {
 // 0x140015930) -- retail's descending-offset order; then ~DialogController ->
 // ~Internal.
 TownHallUI::~TownHallUI() {
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/STORAGEMETRICS.md): ext.storage_metrics (class A) forgets
+    // the window's Storage tab
+    Ext::StorageMetrics::TownHallClosed(this);
 }
 
 

@@ -24,10 +24,12 @@
 //    Neither survives: Video::Device::PlatformStartup -> AdjustDisplay gives the window
 //    its real style, size and place before it is shown.
 //  * The window is created HIDDEN (retail: dwStyle 0, no WS_VISIBLE: also hidden) and
-//    with SDL_WINDOW_VULKAN (D4_RULES C5: the dxvk-native route needs it). On Windows that
-//    flag makes SDL load the Vulkan loader (vulkan-1.dll) when the window is created, and
-//    creation FAILS without one: a machine with D3D11 but no Vulkan runtime now fails at
-//    "failed to create window". Recorded in the SDL-B hand-in.
+//    with the graphics-API flag Platform::Window::PrepareCreate returns (the render
+//    backend's on Windows and Apple: none for DX11, SDL_WINDOW_VULKAN for Vulkan,
+//    SDL_WINDOW_METAL for Metal; SDL_WINDOW_VULKAN on Linux, D4_RULES C5). The Vulkan
+//    flag makes SDL load the Vulkan loader when the window is created, and creation
+//    FAILS without one; the DX11 build asks for no flag (review F-208), so a machine with
+//    D3D11 but no Vulkan runtime opens its window as retail's did.
 //  * UpdateWindow (a WM_PAINT for an empty update region of a hidden window) has no SDL
 //    spelling and is not made. SetCursor(NULL) is (SDL step W5): Platform::Cursor::Set
 //    with a null handle selects SDL's "no cursor" (src/platform/sdl/cursor_sdl.cpp), so
@@ -35,6 +37,7 @@
 // ============================================================================
 
 #include "platform_window.h"
+#include "display_geometry.h"   // PointsToPixels (MaximizeOnPrimaryDisplay)
 #include "platform_window_hooks.h"
 #include "window_sdl_internal.h"
 
@@ -45,6 +48,7 @@
 #include <SDL3/SDL_video.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace Platform {
@@ -95,7 +99,8 @@ void* NativeHandle() {
     return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window),
                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
 #else
-    // dxvk-native: "HWNDs can become SDL_Window*s" (plan §C, D4_RULES C5).
+    // Off Windows the handle is the SDL_Window* itself (plan §C, D4_RULES C5); the Vulkan
+    // backend makes its surface on it through SDL.
     return g_window;
 #endif
 }
@@ -105,7 +110,7 @@ void* NativeHandle() {
 // ============================================================================
 // Were IsWindowVisible / ShowWindow(SW_SHOWDEFAULT) on the SDL-created HWND
 // (src/platform/win/window_win.cpp) and the SDL pair in src/platform/posix/window_posix.cpp;
-// both files are gone. RENDER-3 routed the retail call sites here (VideoDX11-x64.dll, now
+// neither file holds them now. RENDER-3 routed the retail call sites here (VideoDX11-x64.dll, now
 // src/render/dx11/devicedata.cpp; plus our BootWindow reveal):
 //
 //   0x180004340  the swap-chain resize helper (DeviceData_Resize):
@@ -158,6 +163,41 @@ void ShowDefault(void* /*window*/) {
         SDL_ShowWindow(w);
         ConfigureBackgroundWindow(w);
     }
+}
+
+// NOT RETAIL, harness only (platform_window.h). Retail never maximises its window; a stress run
+// does, so its view does not depend on the persisted window rect or on an outside window manager
+// (PowerToys FancyZones moves and maximises a new window on the active monitor). The window is
+// first brought onto the primary display so a run on a desk of mixed monitors still draws the
+// primary's work area. SDL_MaximizeWindow is ShowWindow(SW_MAXIMIZE) on Windows.
+bool MaximizeOnPrimaryDisplay(void* /*window*/, Rect* display) {
+    std::memset(display, 0, sizeof(*display));
+    SDL_Window* w = Sdl::GameWindow();
+    if (w == nullptr) return false;
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(w);
+    if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_FULLSCREEN)) return false;
+    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    SDL_Rect usable;
+    if (primary == 0 || !SDL_GetDisplayUsableBounds(primary, &usable)) return false;
+    if (flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) {
+        SDL_RestoreWindow(w);
+        SDL_SyncWindow(w);
+    }
+    // The client origin a little inside the work area: the title bar lands on the primary too.
+    SDL_SetWindowPosition(w, usable.x + 32, usable.y + 32);
+    SDL_SyncWindow(w);
+    if (!SDL_MaximizeWindow(w)) return false;
+    SDL_SyncWindow(w);
+    SDL_Rect bounds;
+    const SDL_DisplayID on = SDL_GetDisplayForWindow(w);
+    if (on != 0 && SDL_GetDisplayBounds(on, &bounds)) {
+        const float d = PixelDensity(w);
+        display->left   = PointsToPixels(static_cast<float>(bounds.x), d);
+        display->top    = PointsToPixels(static_cast<float>(bounds.y), d);
+        display->right  = PointsToPixels(static_cast<float>(bounds.x + bounds.w), d);
+        display->bottom = PointsToPixels(static_cast<float>(bounds.y + bounds.h), d);
+    }
+    return (SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) != 0;
 }
 
 int64_t DefaultWindowProc(void* /*window*/, uint32_t /*message*/, uint64_t /*wParam*/,

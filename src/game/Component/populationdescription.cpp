@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <new>
 #include "Component/ComponentDescription.h"   // B8 RT2: ::Object::SerializeExternal<ComponentDescription> (the downcast needs it complete)
+#include "Game/PathType.h"                    // PathBits::Walk (the default habitat)
 
 // ctor (inlined into create 0x14000afb0 / createInPlace 0x14000aff0):
 // `??0External@Object@@` (Description()), the stamps (the compiler's), then
@@ -42,12 +43,12 @@ PopulationDescription::PopulationDescription()
     : Description(),
       _habitatBlock(8),
       _herdBlock(0x20),
-      _habitatTerrain(0xe1f),
+      _habitatTerrain(Bits(PathBits::Walk)),
       _blockingTerrain(0),
       _blockedByEntity(true),
       _habitatDensity(4),
       _densityGrowth(1),
-      _i44(1),
+      _populationDecreasePerHarvest(1),
       _rescan(false),
       _herdTemplate(nullptr) {}
 
@@ -61,7 +62,7 @@ bool PopulationDescription::Serialize(IO::Stream& stream) {
     ser.Serialize(_blockedByEntity, nullptr);
     ser.Serialize(_habitatDensity, nullptr);
     ser.Serialize(_densityGrowth, nullptr);
-    ser.Serialize(_i44, nullptr);
+    ser.Serialize(_populationDecreasePerHarvest, nullptr);
     ser.Serialize(_rescan, nullptr);
     ::Object::SerializeExternal<ComponentDescription>(ser, _herdTemplate);   // 0x140002340
     _name.Serialize(ser);

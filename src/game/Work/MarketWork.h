@@ -4,7 +4,7 @@
 //
 // MarketWork — the market vendor's work (walk the town's storage, take goods the
 // houses need and bring them to the market): a tree of the citizens assigned
-// (+0x48, count +0x50; nodes carry a demand array at +0x08). A REAL class with a
+// (+0x48, count +0x50; nodes carry a carry list at +0x08). A REAL class with a
 // compiler-generated vtable.
 //
 // RETAIL (B38_SLOTS.md §6): reflected "MarketWork", parent "Work", ti 0x1401c6b70,
@@ -19,8 +19,8 @@
 //   [11] 0x140029860 GetPriority (`+0x50 > 0`, shared by 13 tables)
 //   [12] = Work (0x140006b10)
 //   MarketComponent's CreateWork (resourceproduce_creatework.cpp, block MI-B) builds
-//   a MarketWork BY HAND and stamps 0x140161710; that registration serves
-//   MarketWork::Vtable() (B38 D5).
+//   a MarketWork with the default ctor below and Work::InitFromEntity (retail inlines
+//   Work_Ctor25 and stamps 0x140161710).
 // ============================================================================
 
 #include <cstdint>
@@ -39,7 +39,7 @@ class MarketWork final : public Work {
 public:
     MarketWork();                                                   // 0x1400f1f70
 
-    // frees the +0x48 demand tree
+    // frees the +0x48 claim tree and its carry lists
     ~MarketWork() override;                                         // [0]  0x14002a910
     void  Persist(IO::Stream& stream) override;                           // [3]  0x1400f1d70
     int   Execute(CitizenComponent** citizenHolder, System::Time* ctx) override;  // [4]  0x1400eff80
@@ -118,7 +118,7 @@ public:
     };
 
     // --- MarketWork fields (+0x48) ---
-    ClaimTree _field48;          // +0x48: the claim tree {root +0x48, count +0x50}
+    ClaimTree _claims;          // +0x48: the claim tree {root +0x48, count +0x50}
 };
 
 static_assert(sizeof(MarketWork::Carry) == 0x10, "MarketWork carry entry stride 0x10 (Execute 0x1400f18c0)");
@@ -167,8 +167,8 @@ void WorkLeaf_MarketTreeCleanup_2af40(MarketWork::ClaimNode* const* ctx, MarketW
 
 static_assert(sizeof(MarketWork) == 0x58, "MarketWork is 0x58 (retail create MemAlloc)");
 static_assert(alignof(MarketWork) == 8, "MarketWork is 8-aligned");
-static_assert(offsetof(MarketWork, _field48) == 0x48, "MarketWork +0x48");
-static_assert(offsetof(MarketWork, _field48.count) == 0x50, "MarketWork +0x50");
+static_assert(offsetof(MarketWork, _claims) == 0x48, "MarketWork +0x48");
+static_assert(offsetof(MarketWork, _claims.count) == 0x50, "MarketWork +0x50");
 static_assert(sizeof(MarketWork::ClaimTree) == 0x10, "Set header {root, count} + pad");
 static_assert(offsetof(MarketWork::ClaimTree, root) == 0x0, "ClaimTree::root");
 static_assert(offsetof(MarketWork::ClaimTree, count) == 0x8, "ClaimTree::count");

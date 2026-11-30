@@ -20,7 +20,7 @@
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Game/ProfessionList.h"
 #include "Game/Profession.h"
-#include "Action/exe_bodies.h"           // B3R: Pf_RecursiveChildSum_123070
+#include "Action/exe_bodies.h"
 #include "Object/internal_factory_audit.h"   // ObjAudit::IsRegistered (stale weak-ref guard)
 #include "system/String.h"
 #include "system/Value.h"
@@ -28,7 +28,6 @@
 #include <cstdio>
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "ui/Element.h"  // ENDGAME B.3.6 UI callers (K3)
-#include "object/VSlot.h"   // B.3.x W0: Object::SlotAddressOf (the [JobArrow] probe)
 #include "ui/Sprite.h"  // ENDGAME B.3.6 UI callers (K3)
 #include "ui/SpriteSheet.h"  // ENDGAME B.3.6 UI callers (K3)
 #include "object/External.h"  // ENDGAME B.3.6 UI callers (K3)
@@ -47,7 +46,7 @@
 #include "Component/CitizenDescription.h"
 #include "Entity/ComponentEntity.h"
 #include "Entity/CitizenBehavior.h"
-#include "Component/exe_bodies.h"   // CitizenEmploy_Strat_*, WorkPlaceComponent_SetMaxWorkers, fn_StorageCountQuery
+#include "Component/exe_bodies.h"
 #include "Game/PlayerToolManager.h"   // CenterOnEntity 0x140103040
 
 namespace {
@@ -156,9 +155,9 @@ void PopulateCounts(WorkPlaceUI* self) {
                               profession->stringName);
             label->SetSprite(&sprite);
         }
-        System::String fmt1 = System::String::Format("%d", static_cast<uint64_t>(roster));
+        System::String fmt1 = System::String::Format("%d", static_cast<int>(roster));
         label->SetParameter(0, fmt1);
-        System::String fmt2 = System::String::Format("%d", static_cast<uint64_t>(capacity));
+        System::String fmt2 = System::String::Format("%d", static_cast<int>(capacity));
         label->SetParameter(1, fmt2);
     }
 
@@ -191,7 +190,7 @@ void PopulateCounts(WorkPlaceUI* self) {
                 if (citizen->profession == profession) ++assigned;
             }
         }
-        System::String fmt = System::String::Format("%d", static_cast<uint64_t>(static_cast<uint32_t>(assigned)));
+        System::String fmt = System::String::Format("%d", static_cast<int>(static_cast<uint32_t>(assigned)));
         text->SetParameter(0, fmt);
     }
 }
@@ -206,7 +205,7 @@ void PopulateCounts(WorkPlaceUI* self) {
 //   if (wc->workState == 0) wc->workState = CalcStartingJobCount(wc);   // FUN_14012e5c0
 //   SetMaxWorkers(wpc, wc->workState + delta);                  // 0x14012fb00
 // No clamping here — retail bounds the player with the button-enable tail in
-// OnUpdateLayout (up: capacity < WorkDescription _i2c; down: capacity > _i28, or
+// OnUpdateLayout (up: capacity < WorkDescription _maxWorkerCount; down: capacity > _minWorkerCount, or
 // > 1 on the laborer branch), so the spinner is bounded by a greyed arrow.
 void WorkPlaceUI::AdjustJobCount(int delta) {
     ::Object::Base* source = _dataSource;
@@ -236,8 +235,8 @@ void WorkPlaceUI::AdjustJobCount(int delta) {
     if (work->workState == 0) work->workState = work->CalcMaxWorkers();   // 0x14012e5c0
     const int cur = work->workState;
 
-    // No g_wpcRosterOnly wrapper here: the ported SetMaxWorkers body holds that guard
-    // across its own eviction loop (destroycomponent_workerrelease.cpp).
+    // No g_wpcRosterOnly hold, here or in SetMaxWorkers: this is gameplay time and the
+    // re-homed workers' Attach must clear the receiving workplace's icon (row 1349).
     const int rosterBefore = workPlace->workers._size;
     workPlace->SetMaxWorkers(cur + delta);   // 0x14012fb00
 
@@ -317,9 +316,9 @@ void WorkPlaceUI::OnCreated() {
     WorkDescription* workDesc = ::Object::IsDerivedFromNullSafe(descSource, WorkDescription::TypeId())
         ? static_cast<WorkDescription*>(descSource) : nullptr;
 
-    if (workDesc && !workDesc->_b20) {
-        jobCountUp->SetFlagsOnOff(1, 0);
-        jobCountDown->SetFlagsOnOff(1, 0);
+    if (workDesc && !workDesc->_allowCountChange) {
+        jobCountUp->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        jobCountDown->SetFlagsOnOff(UI::kElementFlagHidden, 0);
     }
 }
 
@@ -352,31 +351,31 @@ void WorkPlaceUI::OnUpdateLayout() {
         printf("[WorkPlaceUI] HIDDEN: wpComp=%p profession(+0x48)=NULL entity=%p\n",
                static_cast<void*>(workPlace), static_cast<void*>(entity));
 #endif
-        _container->SetFlagsOnOff(1, 0);
+        _container->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         return;
     }
 
-    _container->SetFlagsOnOff(0, 1);
+    _container->SetFlagsOnOff(0, UI::kElementFlagHidden);
 
     ProfessionList* professions = GameUpdateLoop::_singleton->m_professionList;
 #ifdef _DEBUG
     printf("[WorkPlaceUI] entity=%p wpComp=%p workComp=%p jobType=%p jt+0x20=%d prof=%p\n",
         static_cast<void*>(entity), static_cast<void*>(workPlace), static_cast<void*>(work),
-        static_cast<void*>(workDesc), workDesc ? static_cast<int>(workDesc->_b20) : -1,
+        static_cast<void*>(workDesc), workDesc ? static_cast<int>(workDesc->_allowCountChange) : -1,
         static_cast<void*>(workPlace->profession));
 #endif
-    bool showJobArrows = workDesc->_b20;
-    if (!showJobArrows && workPlace->profession == professions->field_0x38) {
+    bool showJobArrows = workDesc->_allowCountChange;
+    if (!showJobArrows && workPlace->profession == professions->builderProfession) {
         // The laborer-style profession: the arrows show while a BuildComponent exists.
         if (entity->FindComponent<BuildComponent>() != nullptr)   // 0x14000d6c0
             showJobArrows = true;
     }
     if (showJobArrows) {
-        jobCountUp->SetFlagsOnOff(0, 1);
-        jobCountDown->SetFlagsOnOff(0, 1);
+        jobCountUp->SetFlagsOnOff(0, UI::kElementFlagHidden);
+        jobCountDown->SetFlagsOnOff(0, UI::kElementFlagHidden);
     } else {
-        jobCountUp->SetFlagsOnOff(1, 0);
-        jobCountDown->SetFlagsOnOff(1, 0);
+        jobCountUp->SetFlagsOnOff(UI::kElementFlagHidden, 0);
+        jobCountDown->SetFlagsOnOff(UI::kElementFlagHidden, 0);
     }
 
     uint32_t workerCount = static_cast<uint32_t>(workPlace->workers._size);
@@ -403,7 +402,7 @@ void WorkPlaceUI::OnUpdateLayout() {
 
     // Count the town's adults of this profession, and its laborers.
     CitizenBehavior* town = GameUpdateLoop::_singleton->m_citizenList;
-    Profession* laborer = professions->field_0x30;
+    Profession* laborer = professions->laborerProfession;
 
     int workplaceWorkerCount = 0;
     int laborerCount = 0;
@@ -438,25 +437,27 @@ void WorkPlaceUI::OnUpdateLayout() {
     if (work->workState == 0) work->workState = work->CalcMaxWorkers();   // 0x14012e5c0
     int wpMaxCount = work->workState;
 
-    // stderr, NOT stdout, and no longer _DEBUG-only. stdout stalls in this build, so
-    // this line was invisible for its entire life. It is the discriminator for
-    // "6/6 assigned but no citizens available": `workers` comes from the roster
-    // while `assigned`/`laborers` come from the citizen loop.
+    // The discriminator for "6/6 assigned but no citizens available": `workers` comes from
+    // the roster while `assigned`/`laborers` come from the citizen loop. Debug builds only:
+    // it runs on every UI update of an open workplace window (2.4 million lines in a tester's
+    // 2-hour session when it shipped). stderr, not stdout: stdout stalls in this build.
+#ifdef _DEBUG
     fprintf(stderr,
         "[WorkPlaceUI] workers=%u/%u assigned=%d laborers=%d wpMax=%d citizens=%d "
         "wpProf=%p laborProf30=%p jt+0x28=%d jt+0x2c=%d jt+0x34=%d\n",
         workerCount, capacity, workplaceWorkerCount, laborerCount, wpMaxCount,
         citizenCount, static_cast<void*>(workPlace->profession), static_cast<void*>(laborer),
-        workDesc ? workDesc->_i28 : -1,
-        workDesc ? workDesc->_i2c : -1,
-        workDesc ? static_cast<int>(workDesc->_b34) : -1);
+        workDesc ? workDesc->_minWorkerCount : -1,
+        workDesc ? workDesc->_maxWorkerCount : -1,
+        workDesc ? static_cast<int>(workDesc->_scaleWorkersWithSize) : -1);
     fflush(stderr);
+#endif
 
-    if (workPlace->profession == professions->field_0x38) {
+    if (workPlace->profession == professions->builderProfession) {
         // The laborer-style profession with a BuildComponent: the limit is the
         // smaller of the description's maximum and the InteractComponent's count.
         if (entity->FindComponent<BuildComponent>() != nullptr) {   // 0x14000d6c0
-            int maxCap = workDesc->_i2c;
+            int maxCap = workDesc->_maxWorkerCount;
             InteractComponent* interact = entity->FindComponent<InteractComponent>();   // 0x140002ed0
             int posCount = interact->NodeCount(1);   // 0x140123070
             if (posCount < maxCap) {
@@ -469,47 +470,10 @@ void WorkPlaceUI::OnUpdateLayout() {
         }
     }
 
-    int jobMinCount = workDesc->_i28;
+    int jobMinCount = workDesc->_minWorkerCount;
 
-    // TEMPORARY INSTRUMENTATION (2026-08-15). The hunting cabin's job up-arrow is
-    // greyed out in the UI; the up-arrow's ONLY enable condition is
-    // wpMaxCount < _i2c. Print both sides of that comparison, the predicate's
-    // outcome, and each arrow's Enable slot (an unwired slot would swallow the
-    // enable). Symbolize these with nm against build/debug/OpenBA.exe.
-    {
-        static long long s_n = 0;
-        if ((++s_n % 120) == 1) {
-            const int jobMax = workDesc->_i2c;
-            // The slot comes from the member, never a literal index (B3X_RULES X3).
-            auto enableSlot = [](UI::Element* b) -> void* {
-                return b ? Object::SlotAddressOf(b, &UI::Element::Enable) : nullptr;
-            };
-            auto vptrOf = [](UI::Element* b) -> void* {
-                return b ? *reinterpret_cast<void**>(b) : nullptr;   // LEFT: diagnostic prints the vptr  // CAST-OK: crash_walk
-            };
-            std::fprintf(stderr, "[JobArrow] jobType=%p wpMaxCount=%d min(+0x28)=%d "
-                         "max(+0x2c)=%d -> upEnabled=%d downEnabled=%d | "
-                         "jobUp=%p vt=%p Enable=%p | jobDown=%p Enable=%p | "
-                         "wkUp=%p Enable=%p | wkDown=%p Enable=%p\n",
-                         static_cast<void*>(workDesc), wpMaxCount, jobMinCount, jobMax,
-                         wpMaxCount < jobMax ? 1 : 0,
-                         (wpMaxCount != jobMinCount && wpMaxCount > jobMinCount) ? 1 : 0,
-                         static_cast<void*>(jobCountUp), vptrOf(jobCountUp), enableSlot(jobCountUp),
-                         static_cast<void*>(jobCountDown), enableSlot(jobCountDown),
-                         static_cast<void*>(workerCountUp), enableSlot(workerCountUp),
-                         static_cast<void*>(workerCountDown), enableSlot(workerCountDown));
-            std::fflush(stderr);
-        }
-    }
-    jobCountUp->Enable(wpMaxCount < workDesc->_i2c);
+    jobCountUp->Enable(wpMaxCount < workDesc->_maxWorkerCount);
     jobCountDown->Enable(wpMaxCount != jobMinCount && wpMaxCount > jobMinCount);
-}
-
-// [8] STANDALONE DEVIATION (retail inherits the base slot) — the tree's wiring, kept.
-// The framework dispatches only slot 8 each frame, so the refresh is driven
-// here and stays live as buildings complete.
-void WorkPlaceUI::OnUpdate(const System::Time& /*time*/) {
-    WorkPlaceUI::OnUpdateLayout();
 }
 
 // ============================================================
@@ -524,10 +488,10 @@ void WorkPlaceUI::OnUpdate(const System::Time& /*time*/) {
 //        + the seat strategies / RemoveWorker (0x140091180): the seat/unseat
 //        pair that actually converts a laborer into a worker of this profession.
 //   0x1454           workPlaceButton   -> CycleWorkplace (0x1400876d0)
-void WorkPlaceUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t msg, int32_t id,
+void WorkPlaceUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId msg, int32_t id,
                                  int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     if (!SA_DialogEntityAlive(this)) return;
-    if (msg != 0x12) return;                        // button click
+    if (msg != UI::EventId::Activated) return;                        // button click
     if (id < 0x1450 || id > 0x1454) return;         // one of the 5 armed controls
 
     if (id == 0x1454) { CycleWorkplace(); return; }

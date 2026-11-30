@@ -43,6 +43,7 @@
 #include "Object/factory_registration.h"
 #include "Player/edittool_funcs.h"
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -78,21 +79,21 @@ void Init() {
     const char* e = Opt().autoStaff;
     if (e && e[0]) {
         if (e[0] == '0') { s_interval = -1; return; }
-        const int v = std::atoi(e);
+        const int v = HarnessAtoi(e);
         s_interval = (v > 1) ? v : kIntervalDflt;
     } else {
         // No explicit request: stand in for the player only when nobody is at the
         // keyboard. An attended session must keep its own agency over staffing.
         //
         // BANISHED_AUTOSTART is NOT part of that test, despite naming an automated
-        // thing. It means only "skip the menu and start a game" — `make sa-run` sets
+        // thing. It means only "skip the menu and start a game" — `tools/build.sh run` sets
         // it for every ordinary interactive session, so treating it as "no player"
         // armed this driver underneath a human
         // and made every panel in the game close by itself.
         //
         // The cost of that miscategorisation was entirely diagnostic: SeatViaPanel
         // acquires the SHARED EditTool, selects its own subject and then calls
-        // EditTool_CloseInfoDialog, so it silently destroyed whatever panel the player
+        // EditTool::CloseInfoDialog, so it silently destroyed whatever panel the player
         // had open, roughly every five seconds. It logs only when it actually gains a
         // seat, so a workplace permanently under capacity (roster 6 of cap 12) re-ran
         // the whole open/click/close cycle forever while printing nothing at all —
@@ -176,7 +177,7 @@ int SeatViaPanel(PlayerToolManager* entityUI, ComponentEntity* ent, WorkPlaceCom
             static const int unseat = EnvOnValue(Opt().autoStaffUnseat) ? 1 : 0;
             if (unseat && wpc->workers._size > 0) {                    // +0x60
                 const int b = wpc->workers._size;
-                wpUi->OnElementEvent(nullptr, 0x12, 0x1451, 0, 0, 0, nullptr);
+                wpUi->OnElementEvent(nullptr, UI::EventId::Activated, 0x1451, 0, 0, 0, nullptr);
                 std::fprintf(stderr, "[AutoStaff] UNSEAT click: roster %d -> %d\n",
                              b, wpc->workers._size);
                 std::fflush(stderr);
@@ -185,7 +186,7 @@ int SeatViaPanel(PlayerToolManager* entityUI, ComponentEntity* ent, WorkPlaceCom
             for (int i = 0; i < want; ++i) {
                 const int before = wpc->workers._size;                  // +0x60
                 // msg 0x12 = button command, id 0x1450 = workerCountUp.
-                wpUi->OnElementEvent(nullptr, 0x12, 0x1450, 0, 0, 0, nullptr);
+                wpUi->OnElementEvent(nullptr, UI::EventId::Activated, 0x1450, 0, 0, 0, nullptr);
                 const int after = wpc->workers._size;
                 if (after <= before) break;      // nobody left to seat — stop asking
                 gained += after - before;
@@ -198,8 +199,7 @@ int SeatViaPanel(PlayerToolManager* entityUI, ComponentEntity* ent, WorkPlaceCom
 
 }  // namespace
 
-// The tool manager (gameupdateloop.cpp hands its `m_toolManager`; its local
-// declaration still spells the parameter void*).
+// The tool manager (gameupdateloop.cpp hands its `m_toolManager`).
 extern "C" void PanelStaffingDriver_Tick(PlayerToolManager* entityUI, int frameNum) {
 
     Init();

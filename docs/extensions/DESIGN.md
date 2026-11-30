@@ -30,7 +30,7 @@ never here.
 |---|---|---|---|---|
 | 0 Faithful | retail's behaviour | retail's | -- | here, and only here |
 | 1 Fix | a retail bug corrected at its faithful lever | retail's, unchanged | **ON** | boot/stress/quit only |
-| 2 Extension | a feature retail never had | by class (below) | **class A ON, B / C OFF** (ruled 2026-10-18; `eye_camera` is class A but OFF: it changes how the game is played; so is `no_fog`: it changes how the map looks) | boot/stress/quit only |
+| 2 Extension | a feature retail never had | by class (below) | **class A ON, B / C OFF** except the B / C rows ruled ON for 1.0.3 (2026-11-08: `path_workers`, `fast_paths`, `anim_batch`, `spread_warmth`, `drain_split`, `walk_batch_grid`, `restricted_foods`, `item_priority`, `tool_names`, `recipe_skip`, `high_limits`, `boat_lane`, `walk_on_ice`, `map_overlays`, and `better_camera` (Wider zoom, a desktop only: the Android first run seeds it off); `work_cand` was one (ruled ON 2026-11-09) until it was ruled faithful perf work and retired 2026-11-18 (WORKCAND.md section 7.1, "Retiring a row" in section 3); `terrain_edit`, `town_screenshot`, `family_tree` stay OFF; a new game's save lists each one as an `ext:` pseudo-mod, see below) (class A ruled 2026-10-18; `eye_camera` is class A but OFF: it changes how the game is played; `no_fog` was one too (it changes how the map looks), ON on a desktop since 1.0.3 at `ext.fog_distance` 0 = retail's fog, and `camera_angle` ships ON at tilt 50 = retail's pitch; so is `phone_menu`: it moves the desktop menu, and the Android first run turns it on; so is `fps_cap`: it caps a desktop's game, which retail leaves uncapped, and the Android first run turns it on at 60; `staggered_passes` was one too until 1.0.3, now ON on every platform, ruled 2026-11-08; so was `render_backend`, ON since 1.0.3 so the dual Windows exe starts on Vulkan, DirectX 11 as its fallback) | boot/stress/quit only |
 
 A **fix** is one branch at the one site `retail_bugs.md` names as the lever, retail's path kept
 in the other arm. It never changes what is serialized. It may change sim outcomes (that is the
@@ -143,8 +143,10 @@ state its extension owns, never a UI object, and that state is not written durin
 record, told apart by a kind byte, with a must-understand flag beside it. *Extension records* are the
 above: one per active B / C extension, always must-understand, and they ARE the lock set (an unknown id
 or a newer `formatVersion` is fatal). *Host records* are the per-town state of a shared surface (the
-toolbar window: open, where, which page), PRESENTATION ONLY: anything a reload must restore for the
-town to play on as saved is an extension record. A host record is never in the lock set; an unknown
+toolbar window: open, where, which page), or of a window one class A extension puts in place of
+a retail window that retail keeps in its pinned set (the Professions window of
+`ext.dynamic_professions`: open, where). They are PRESENTATION ONLY: anything a reload must restore
+for the town to play on as saved is an extension record. A host record is never in the lock set; an unknown
 host, a newer host version or a payload its codec refuses is dropped with a log line and the host keeps
 its defaults. Host records are written only beside at least one extension record, so a town with only
 class A (or no) extensions still writes zero bytes and its window does not reopen. Retail's equivalent
@@ -160,10 +162,11 @@ separate axis, a *surface*, and every surface is built once as a host that exten
 
 | Surface | Host | What an extension contributes |
 |---|---|---|
-| Extensions dialog (front end) | `src/game/Dialog/ExtensionsDialog.*` | its registry row (mandatory) |
+| Extensions dialog (front end) | `src/game/Dialog/ExtensionsDialog.*` | its registry row (mandatory), in the Optional tab when `defaultOn` is false, in the Default tab when it is true |
 | Enhanced tab (Options dialog) | `src/ext/enhanced_tab/` | rows for its class A values (`EnhancedTab::Contribution`: open / apply / close) |
 | In-game toolbar window | one extension button on the toolbar opening a window of pages, built with the first extension that needs it | a page, offered only while the extension is active for the town |
-| Toolbar tool button (this fork) | the same host's `Ext::Toolbar::ToolButton` list (`src/ext/toolbar/toolbar.h`): a button in a toolbar group that starts a tool | a button for a baked-in fork feature that is a tool, not a page (the user, 2026-11-24: `docs/fork/COPY_MOVE.md`) |
+| A tab in one of the game's own tabbed windows | the window's own `UI::TabElement` (the Town Hall's: `TownHallUI::tabElement`), `AddTab` after the game's tabs | the tab's button and page (our text `.rsc`), for a report that belongs with that window's own (`ext.storage_metrics`, `handins/STORAGEMETRICS.md`); the tab the window remembers is recorded as one retail has |
+| A tool button in a toolbar group | the toolbar host (`Ext::Toolbar::InsertAt` / `ButtonTemplate` / `Style` / `Click` / `SyncButton`); a group can hold several of ours (`Ext::Toolbar::kMaxButtons`, this fork) | a placement tool that belongs beside the game's own tools (`ext.road_upgrade` in the roads group, ruled 2026-11-11, `handins/ROADUPGRADE.md`), or a baked-in fork feature that is a tool, not a page (an `Ext::Toolbar::ToolButton`; the user, 2026-11-24: `docs/fork/COPY_MOVE.md`) |
 
 A new window is never a new class and never a button per feature: the toolbar gets ONE extension
 button, the window shows one page per active contributing extension, and with no active contributor
@@ -351,25 +354,57 @@ underscores dropped (`MYLIST`).
 | Enhanced tab rows | `src/ext/<id>/enhanced_entry.cpp`, accessor `Ext::EnhancedTab::<Id>Entry()` declared in `enhanced_tab.h` |
 | toolbar page | `src/ext/<id>/toolbar_page.cpp`, accessor `Ext::Toolbar::<Id>Page()` declared in `src/ext/toolbar/toolbar.h` |
 | class C codec | `src/ext/<id>/save_state.cpp`, accessor `Ext::<Id>::Codec()` declared in `<id>.h`; the struct `Ext::SaveTail::StateCodec` in `savetail.h`; the table `kCodecs` + `Ext::SaveTail::FindCodec(id)` in `src/ext/state_codecs.cpp` (linked into the unit build too, so a codec stays standard C++ with no engine headers) |
-| host codec | a shared host's `Ext::SaveTail::HostCodec` (`id`, its own `formatVersion`, `encode` / `decode` / `reset`) in the host's own directory (`src/ext/toolbar/window_state.cpp`: `Toolbar::WindowCodec()`, host id `toolbar`); the table `Ext::SaveTail::FindHostCodec(id)` in `src/ext/host_codecs.cpp` (linked into the unit build too), only for hosts of the Surfaces table |
+| host codec | a shared host's `Ext::SaveTail::HostCodec` (`id`, its own `formatVersion`, `encode` / `decode` / `reset`) in the host's own directory (`src/ext/toolbar/window_state.cpp`: `Toolbar::WindowCodec()`, host id `toolbar`; `src/ext/dynamic_professions/window_state.cpp`: host id `professions`); the table `Ext::SaveTail::FindHostCodec(id)` in `src/ext/host_codecs.cpp` (linked into the unit build too), only for the hosts of the Surfaces table and the replaced retail windows of "Host records" |
 | byte helpers | `Ext::SaveTail::Writer` (`U32`, `I32`, `String`, `Bytes`) and `Ext::SaveTail::Reader` (`U32`, `I32`, `String`, `Bytes`, `AtEnd`), promoted from `savetail.cpp` to `savetail.h` by the first codec; no per-extension copies |
 | codec callbacks | `encode` / `decode` / `reset`; the wire format is documented at the top of `save_state.cpp` ("Wire format v<n>") |
 | load and reset arms | `Ext::SaveTail::ApplyState(records, &offending)` hands each record's payload to its codec, once, after the manifest's lock on both load routes; `Ext::SaveTail::ResetAllState()` runs every codec's `reset` (new game, and inside `Ext::UnlockForGame` for the lock's owner only) |
 | toolbar host | `src/ext/toolbar/toolbar.{h,cpp}`, `toolbar_window.cpp`: `Contribution { id, caption, page, open, changed, close }`, `Offered()`, `InsertAt` / `Style` / `Toggle` for the button, `kPageIdSpan` / `IdBaseFor` / `OwnsId` for element ids, the shared helpers `OurString` / `SetTableText` / `Lower` |
 | element lookup | `Ext::FindElement<T>(page, name)` in `src/ext/ui/find_element.h` (the Enhanced tab's contributions use it) |
+| list rows that fill the list | `Ext::ListWidth(content)` in `src/ext/ui/list_width.h` (the scrolling list's viewport width, from its container); the controller gives the cells that width as `_minWidth` and the cell's `Flags _flags = ExpandWidth;` lays its last element across it (the Foods page); when the element that takes the space is not the last, its `_minWidth` is raised by the space instead (the Priority page's `FitRow`); never a pixel width for the row in the page's `.rsc` |
 | derived-data cache | `src/ext/derived_cache/` (`Ext::DerivedCache::Store`, the shared one `OpenShared()` / `Shared()`), files in `<Documents>\Banished\Cache\`; a user names itself by a producer FourCC and an encoder version in its `Key` (`AOB4`, `CompressAo::kEncoderVersion`; `PKIX`, ext.package_cache's package directory, handins/PKGCACHE.md); the one cap `ext.derived_cache_mb` (owned by its first user, compress_ao); never opened under the faithful profile (handins/COMPRESSAO.md) |
 | shared GPU objects | `src/render/common/share_gpu_data/share_table.h` (`GpuShare::Table`: key = device + descriptor blob + content hash, users counted, the table's own reference; backend-neutral), the DX11 create-or-share `src/render/dx11/share_gpu_data/share_create.h`; a backend shares only immutable objects (SHAREGPUDATA.md) |
 | resource records (the stream cache) | `src/ext/stream_cache/`: `stream_record.h` (`Ext::StreamCache::Recorder` / `Bundle` / `RecordView`: the ranges of a decompressed resource stream a load consumed, with their bytes, per packed entry and per package, kept as chunks in the derived cache), `segment_stream.h` (`SegmentStream`: the IO::Stream a load reads from a record), the seams `Object::ExternalFactory::_extLoadBegin` / `_extLoadEnd`, `IO::CompressedStream::_extReadTap`, `Engine::LoaderLoop::_extLoadDone`, `CreateOnDemand::g_altLocate` / `g_altSkip` (STREAMCACHE.md) |
+| resource-table shortcuts | `src/engine/object/resource_ext.h` (`Object::ExtVisitReplay` / `Object::ExtFindFast`, the seams `Object::ExternalFactory::_extVisitReplay` / `_extFindFast`, the change feed `Object::NotifyResourceEvent` with `Object::ResourceEvent`); `src/ext/visit_replay/` (`edge_store.h`: `Ext::VisitReplay::EdgeStore`, a row's recorded hit-arm calls) and `src/ext/find_fastpath/` (`request_table.h`: `Ext::FindFastpath::RequestTable`, request characters to a row); the hit arm's halves `RtObject_ExternalFactory_ArmMark` / `VisitRow` / `AddDirect` (VISITREPLAY.md) |
 | first-use GPU creates | `src/render/common/create_on_demand/`: `payload.h` (`CreateOnDemand::Locator` = package mapping + entry offset / size + decompressed pos / len, the extension's own refcounted read-only `PackageMaps` detached by `IO::FileSystem::_extHandleClosing`, `RedecodeRange`), `stream_locate.h` (`Locate` / `Skip` over a CompressedStream on a packed entry), `lazy_table.h` (`LazyTable`: one materialization per object, by a use or a prefetch worker; `Pause` / `Resume` around the device), `pending_levels.h`; the DX11 records `src/render/dx11/create_on_demand/lazy_create.h` (CREATEONDEMAND.md) |
 | our `.rsc` text | `src/ext/ui/Dialog/<Id>Page.rsc`, root object `page<Id>`; elements `<kind><Id><What>` (`tableMyList`, `checkMyListRow`, `comboAmbientOcclusion`); strings in `Dialog/ExtensionsStringTable.rsc`, `_name = "<Id><What>"` |
-| sprites | `src/ext/ui/Dialog/Sprite/Extensions/Entry_<id>.png` (the dialog row's icon), `Toolbar_extensions.png` (the one shared button); baked by `tools/ext_sprites_bake.py` |
+| sprites | `src/ext/ui/Dialog/Sprite/Extensions/Entry_<id>.png` (the dialog row's icon), `Glyph_<id>.png` (a white picture-button glyph, drawn by a `GLYPHS` table of a `tools/ext_icons/*.py` module), `Toolbar_extensions.png` (the one shared button); baked by `tools/ext_sprites_bake.py` |
 | per-object flag | never a new field in a retail class (every `sizeof` is asserted): a side table in the extension keyed by the object's id, or a documented spare bit; engine-side seams are `_ext<What>` static data pointers (`Graphics::SunLight::_extShadowFitView`, `Graphics::Renderer::_extDrawItemList`); a seam with more than one call point is one function pointer taking a point constant (`Engine::MainLoop::_extFrame`, `Engine::LoaderLoop::_extFrame` with `kExtUpdate` / `kExtDraw`), and counters a loader-thread body publishes are a struct of relaxed atomics behind a null pointer (`Engine::UpdateLoop::_extLoadProgress`); a backend-side seam is a `g_ext<What>` atomic in the backend (`VideoDX11::g_extDrawBatchVs`) |
 | draw-item tag | an extension's own draw items carry a key value the faithful code never emits, named in the extension's rules header (`Ext::TerrainBatch::kRunTag`, WorldGeometry key bits `0xC000`) and tested at the faithful draw's branch by an `Is<What>Key` helper; the unit tests prove no retail key matches |
+| finger input | the platform's finger events go to ONE sink, `Platform::Touch::SetSink` (`src/platform/common/platform_touch.h`, body `src/platform/sdl/touch_sdl.cpp`; a set sink turns SDL's touch-to-mouse off); what the game sees is written after the poll through `Input::Device::_extAfterUpdate` (one latched pointer state per poll, one-step edges on the KeyMap-bound input of an action, never a scancode); camera motion from fingers goes through ext.touch_mode's hold, `Ext::TouchMode::Hold(Source::Fingers, ...)` (ext.touch_pointer, `docs/android/P11_TOUCH_POINTER.md`); a finger pressing a dialog keeps an aiming tool's ghost through `Ext::TouchPointer::HoldToolAim` / `ToolAimHeld` / `ToolCursor` (PlayerToolManager::Update, the tool draw flag, the tools' cursor ray), and a held press counts tooltip hover time through `UI::UserInterface::_extHoverWhileDown` (ext.phone_menu, `docs/android/P11B_POINTER.md`) |
+| a fix on a seam another row owns | the owner's hook calls the fix's own function (`src/ext/<id>/<id>.h`) before its own row's test, so the fix runs with that row off; the fix tests its own bool (`Ext::DialogPositionDrift::OnSetUpperLeft`, called from ext.phone_menu's `Place` at `UserInterface::kExtPlaceUpperLeft`; handins/DIALOGPOSITIONDRIFT.md) |
 | seam comment | `// EXT SEAM (NOT RETAIL, docs/extensions/handins/<ID>.md): <one line of what and when>` at every faithful site, including dialog arms |
 | log prefix | `[<Id>]` on stderr (`[ExtSave]`, `[AmbientOcclusion]`); never stdout |
 | hand-in / block | `docs/extensions/handins/<ID>.md`; a follow-up block `<ID>2`, `<ID>-<PART>` (`FAA-SHADOW2`) |
 | unit tests | `tests/unit/ext_<id>_test.cpp`, cases `ext_<id>_<what_it_proves>` |
 | list / status rows | `docs/extensions/LIST.MD` (`Ext C | <display name> | ...`), `docs/runtime_port/STATUS.md` |
+| retired row | one line in `kRetired` (`src/ext/registry.cpp`): `{ "<id>", Tier::<tier>, <last formatVersion>, "<fate>" }`, append only; `Ext::RetiredSaveEntry` / `FindRetired` (`registry.h` RETIRED ROWS), `Ext::SaveTail::DropRetired`; tests in `tests/unit/ext_retired_test.cpp` |
+
+**Retiring a row (ruled 2026-11-18, first used by `work_cand`, WORKCAND.md section 7.1).** A row leaves the
+table when its behaviour becomes unconditional (a class B perf row ruled faithful perf work), or when it is
+dropped or folded into another row. The row, its bool, every `Ext()` / `Fix()` reader, its icon and its
+directory under `src/ext/` go; code that stays moves into the module it serves (the faithful-perf comment
+replaces the EXT SEAM one), and its tests move with it. What must not go is the id: it gets one line, append
+only, in the retired table `kRetired` (`src/ext/registry.cpp`, declared in `registry.h` "RETIRED ROWS"):
+the id, the tier (its old settings prefix), the last `formatVersion` any save carried for it (0 for a fix or
+a class A row, which no save names) and what became of it. The table is consulted at the three places that
+read a save's extension set, and only up to that last version:
+- block 0's mod list: `Ext::PseudoModLoadStatus` returns 0 and `Ext::PseudoModNoticeFor` None for its
+  `ext:<id>` entry, so `SaveLoadDialog::DoLoad` shows no notice;
+- block 1's manifest: `SaveTail::Validate` accepts its record, and `SaveTail::DropRetired` takes it out
+  (one `[ExtSave]` line) before `Ext::LockForGameWithSet` and `ApplyState`, so the game's B / C set is the
+  save's other rows and a class C row's payload is discarded with it. **A class C row is not retired
+  this way without a migration (ruled 2026-11-18):** its saved state moves first, to the row or the
+  module that takes it over, and only then does its id get a line here;
+- `settings.cfg`: `ext.<id>` / `fix.<id>` was never asked for by `Resolve` once the row left the table, and
+  `Persistence::WriteSettings` writes the whole settings map back, so the old line stays in the file, inert
+  (ruled 2026-11-18: it is kept, not cleaned out).
+New saves cannot name it (they are written from the live table), and it can never be a live row again
+(`ext_retired_table_shape`): an old save's record would read as the new row's. A version above the last one,
+or an id that is neither live nor retired, stays exactly as before: notice `NotInBuild`, then `UnknownId`,
+fatal. No notice is added for a save made with the row OFF: it carries no `ext:` entry and no record, so
+there is nothing for the save-compat mechanism (section 2) to report, and a behaviour ruled faithful perf
+work is tier 0 (as PATHDIST's region pool and the other faithful perf bodies), which loads every save,
+retail's included, without one. Its divergence is recorded once, in `docs/known_port_issues.md`.
 
 **Rules that carry over unchanged.** No doors (`tools/acceptance/acceptance.sh` at target: nothing
 registers or resolves a body by retail name or address). No null guard on a faithful crash. Every
@@ -384,7 +419,10 @@ profile.
 
 **Menu.** The front end gets an Extensions button beside Mods with its own icon (a new `.rsc` and
 sprite is fine). The dialog lists fixes and extensions with the class letter, the lock state
-("live" / "locked for this game"), the toggle, and the description. A B/C toggle in-game shows the
+("live" / "locked for this game"), the toggle, and the description, in two tabs in registry order:
+Optional (shown when the dialog opens: the rows with `defaultOn` false, where the player adds
+extras) and Default (the rows with `defaultOn` true: every fix and the default-on extensions, where
+one is switched off). The split is presentation only: keys, lock and save manifest are unchanged. A B/C toggle in-game shows the
 same restart/reload notice the Mods dialog shows.
 
 ## 4. Order of work

@@ -12,7 +12,7 @@
 // Factory  : MemAlloc 0x78 + External ctor + vtable + field defaults (zero).
 // Serialize (vtable +0x28, 0x1400478f0 CreateFencedDescription_Slot5), stream order:
 //   enum  @ +0x20  (encoding vtable +0x98, 3-arg variant: (encoding, field, 0))
-//   ExternalRefArray(count=6) @ +0x28  (FUN_1400049c0 / fn_ExternalRefArray_Serialize)
+//   ExternalRefArray(count=6) @ +0x28  (FUN_1400049c0 / Object::SerializeExternalArray)
 //   int   @ +0x58
 //   int   @ +0x5c
 //   int   @ +0x60
@@ -21,9 +21,6 @@
 //   ExternalPtr @ +0x70  (FUN_140002340 / Reimpl_ExternalPtr_Serialize_StringTable)
 // GetVersion (vtable +0x18, 0x1400479c0): mov eax,3; ret -> version 3.
 // Dtor (vtable +0x00, 0x140004960): External::~External + free.
-//
-// NOTE: fn_ExternalRefArray_Serialize -> exe FUN_1400049c0, null in standalone until
-// 0x1400049c0 is registered (REPORTED). param4 is a dead init -> nullptr safe.
 //
 // Field knowledge harvested from engine/reimpl/createfenceddescription.cpp.
 // Decompiled from Application-x64.exe (READ-ONLY recon).
@@ -48,27 +45,27 @@
 // the defaults.
 CreateFencedDescription::CreateFencedDescription()
     : Description(),
-      _u20(0),
-      _i58(0),
-      _i5c(0),
-      _i60(0),
-      _i64(0),
-      _b68(false),
-      _ref70(nullptr) {
-    for (auto& r : _refs) r = nullptr;
+      _placeBits(0),
+      _maxWidth(0),
+      _maxHeight(0),
+      _minWidth(0),
+      _minHeight(0),
+      _centerBuilding(false),
+      _allowAndRemove(nullptr) {
+    for (auto& r : _sections) r = nullptr;
 }
 
 // [5] 0x1400478f0: stream order as retail.
 bool CreateFencedDescription::Serialize(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
-    ser.Serialize(_u20, nullptr);
-    ::Object::SerializeExternalArray<ComponentDescription>(ser, 6, _refs);   // ExtPtr[6] +0x28 (0x1400049c0)
-    ser.Serialize(_i58, nullptr);
-    ser.Serialize(_i5c, nullptr);
-    ser.Serialize(_i60, nullptr);
-    ser.Serialize(_i64, nullptr);
-    ser.Serialize(_b68, nullptr);
-    ::Object::SerializeExternal<ComponentDescription>(ser, _ref70);
+    ser.Serialize(_placeBits, nullptr);
+    ::Object::SerializeExternalArray<ComponentDescription>(ser, 6, _sections);   // ExtPtr[6] +0x28 (0x1400049c0)
+    ser.Serialize(_maxWidth, nullptr);
+    ser.Serialize(_maxHeight, nullptr);
+    ser.Serialize(_minWidth, nullptr);
+    ser.Serialize(_minHeight, nullptr);
+    ser.Serialize(_centerBuilding, nullptr);
+    ::Object::SerializeExternal<ComponentDescription>(ser, _allowAndRemove);
     return true;
 }
 

@@ -4,7 +4,7 @@
 //
 // `ClearResourceComponent` as a real C++ class with a compiler-generated vtable and its
 // state controller as an EMBEDDED MEMBER (B38_RULES.md D1-D6; there is no
-// multiple inheritance). The engine/types POD is a forwarder to this file.
+// multiple inheritance).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §2 and §6, bytes read 2026-09-26):
 //   reflected "ClearResourceComponent", parent "ControllerComponent", ti 0x1401c7238
@@ -43,7 +43,7 @@ public:
     // 0x140118640
     ~ClearResourceComponent() override;                           // [0]  0x140031770
     void          Persist(IO::Stream& stream) override;                 // [3]  0x1401185e0
-    int         GetDefaultState() const override { return 2; }  // [16] 0x1400026c0
+    int         GetDefaultState() const override { return SmId(BuildingState::Built); }  // [16] 0x1400026c0
     Controller* GetController() override { return &_controller; }  // [17] 0x140004080
 
     // state handler (the controller hands it its owner, node+0x18)

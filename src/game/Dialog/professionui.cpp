@@ -7,7 +7,7 @@
 // Struct layout:
 //   +0x00: DialogController base (0x30)
 //   +0x30: int* countsArray          // per-profession citizen count
-//   +0x38: (unused/zeroed)
+//   +0x38: uint32_t count, +0x3C: uint32_t capacity (of countsArray)
 //   +0x40: void** spinnerElements    // InternalBasePtr[] for spinner elements
 //   +0x48: uint32_t spinnerCount
 //   +0x4C: uint32_t spinnerCapacity
@@ -27,7 +27,7 @@
 //   +0x10: void* parent
 //   +0x18: void* left
 //   +0x20: void* right
-//   +0x28: int color (red-black flag)
+//   +0x28: int16 balance, +0x2A: int16 height (AVL)
 //   +0x2C: (padding)
 //
 // Decompiled from Application-x64.exe.
@@ -62,8 +62,8 @@
 #include "Component/WorkDescription.h"   // X::TypeId() (B.3.9 CG2)
 #include "Component/WorkPlaceComponent.h"   // X::TypeId() (B.3.9 CG2)
 #include "Component/WorkComponent.h"   // X::TypeId() (B.3.9 CG2)
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
-#include "Component/exe_bodies.h"   // B3R: CitizenEmploy_Strat_*
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
+#include "Component/exe_bodies.h"
 
 #include "Dialog/ProfessionUI.h"
 #include "Game/Profession.h"
@@ -74,11 +74,6 @@
 #include "Component/CitizenComponent.h"
 #include "Component/CitizenDescription.h"
 #include "Component/MapComponent.h"
-
-// LEFT in this file (B4 P2 DLG-2): the town's worker functions
-// (CitizenEmploy_Strat_*, FindAvailableBuilding) take the
-// citizen list and the profession as integers and are called from other blocks'
-// files: one cast per argument, `// LEFT: SIG` (wave X).
 
 // ============================================================
 // File-local helpers: AVL BST rotations + rebalance
@@ -206,26 +201,17 @@ static void BSTRebalance_Impl(ProfNode** treeRootPtr, ProfNode** startNodePtr) {
     }
 }
 
-// ---- ProfessionUI: PROMOTED to the real reimpl (profession-assignment bring-up) -
+// ---- ProfessionUI ---------------------------------------------------------------
 // The toolbar "professions" overlay (Template\UtilityProfessions.rsc). Its controller
-// lists every profession with a worker-count spinner + a "goto" button. The real
-// reimpl lives in src/game/Dialog/professionui.cpp; the generic stub left every slot
-// a no-op so the overlay opened empty. Wire the three real slots:
+// lists every profession with a worker-count spinner + a "goto" button:
 //   Slot5 (+0x28, setup)  — builds the profession table, spinner/number element
 //                           caches, and the profession→index BST; self-calls Slot8.
 //   Slot8 (+0x40, update) — recounts citizens per profession each frame and refreshes
-//                           the spinner values + worker-slot numbers. DialogInstance::
-//                           OnUpdate dispatches this every frame once the controller is
-//                           attached — INCLUDING before Slot5 has populated the caches,
-//                           at which point the reimpl would deref the null spinner array
-//                           (+0x40). Guard: skip until setup has run (the counts
-//                           array + the spinner array both non-null).
+//                           the spinner values + worker-slot numbers. No set-up test:
+//                           OnOpened runs before the dialog is queued for updates.
 //   Slot9 (+0x48, event)  — spinner change reassigns citizens between professions
-//                           (uses the CitizenList Find/Request/Remove worker fns already
-//                           registered for the Town Hall profession tab); button click
-//                           centers the camera on a citizen of that profession.
-// Construction stays the stub alloc+zero+vtable; the framework fills the base
-// dialog/datasource fields afterward — same shape as the MapUI/ImmigrationUI promotions.
+//                           (the CitizenBehavior worker finders and RemoveWorker); button
+//                           click centers the camera on a citizen of that profession.
 namespace professionui_sa {
     // ENDGAME B.3.9 CG2: EnsureTypeIds retired — it healed TypeId_NumberEditElement
     // (a per-file lazy-fill of the exe-side global) which the conversion below to
@@ -380,54 +366,51 @@ void ProfessionUI::OnOpened() {
                 newNode->height = 0;
                 *bstRootPtr = newNode;
             }
+            professionIndexCount = professionIndexCount + 1;   // 0x14007712d, the root arm's JMP
         } else {
-            // BST insert + rebalance
+            // BST insert + rebalance, in retail's order (0x140077068..0x14007712d): walk
+            // first, allocate only at the null child, rebalance from the parent walked to
+            // ([RSP+0x38]), then count. An equal key (JNC 0x140077131) allocates nothing,
+            // rebalances nothing and does not count.
             ProfNode* current = existingRoot;
-            ProfNode* newNode = static_cast<ProfNode*>(System::MemoryAllocator::MemAlloc(0x30, 8));
-            if (newNode) {
-                newNode->key = profDesc;
-                newNode->index = bstIndex;
-                newNode->_pad0C = 0;
-                newNode->parent = nullptr;
-                newNode->left = nullptr;
-                newNode->right = nullptr;
-                newNode->balance = 0;   // one dword store over balance / height
-                newNode->height = 0;
-
-                bool inserted = false;
-                while (!inserted) {
-                    Profession* curKey = current->key;
-                    if (profDesc > curKey) {
-                        ProfNode* right = current->right;
-                        if (right == nullptr) {
-                            newNode->parent = current;
-                            current->right = newNode;
-                            inserted = true;
-                        } else {
-                            current = right;
-                        }
-                    } else if (profDesc < curKey) {
-                        ProfNode* left = current->left;
-                        if (left == nullptr) {
-                            newNode->parent = current;
-                            current->left = newNode;
-                            inserted = true;
-                        } else {
-                            current = left;
-                        }
+            bool duplicate = false;
+            ProfNode** childSlot = nullptr;
+            while (childSlot == nullptr && !duplicate) {
+                Profession* curKey = current->key;
+                if (profDesc < curKey) {
+                    if (current->left == nullptr) {
+                        childSlot = &current->left;    // 0x1400770e4, node + 0x18
                     } else {
-                        // Duplicate key
-                        System::MemoryAllocator::MemFree(newNode);
-                        inserted = true;
+                        current = current->left;
                     }
-                }
-                if (newNode->parent != nullptr) {
-                    ProfNode* nodePtr = newNode;
-                    BSTRebalance_Impl(&professionIndexRoot, &nodePtr);
+                } else if (curKey < profDesc) {
+                    if (current->right == nullptr) {
+                        childSlot = &current->right;   // 0x1400770a7, node + 0x20
+                    } else {
+                        current = current->right;
+                    }
+                } else {
+                    duplicate = true;                  // 0x14007707b JNC 0x140077131
                 }
             }
+            if (!duplicate) {
+                ProfNode* newNode = static_cast<ProfNode*>(System::MemoryAllocator::MemAlloc(0x30, 8));
+                if (newNode) {
+                    newNode->key = profDesc;
+                    newNode->index = bstIndex;
+                    newNode->_pad0C = 0;
+                    newNode->parent = current;
+                    newNode->left = nullptr;
+                    newNode->right = nullptr;
+                    newNode->balance = 0;   // one dword store over balance / height
+                    newNode->height = 0;
+                }
+                *childSlot = newNode;
+                ProfNode* rebalanceFrom = current;   // [RSP+0x38], the parent
+                BSTRebalance_Impl(&professionIndexRoot, &rebalanceFrom);   // 0x140013480
+                professionIndexCount = professionIndexCount + 1;            // 0x14007712d
+            }
         }
-        professionIndexCount = professionIndexCount + 1;
 
         // Set text, sprite, tooltip on text/label element from profession description
         UI::String uiStr(profDesc->stringTable,
@@ -478,12 +461,12 @@ void ProfessionUI::OnOpened() {
         // NB: retail hides child index 2 here (verified in the 0x140076CA0 disassembly:
         // `MOV R8D,0x2` before the Child call), NOT index 4 — hiding 4 wrongly removed the
         // laborer's goto button.
-        Profession* noneProfession = profListPtr->field_0x30;
+        Profession* noneProfession = profListPtr->laborerProfession;
         if (profDesc == noneProfession) {
-            number->SetFlagsOnOff(1, 0);   // child[3] numberAvailable
+            number->SetFlagsOnOff(UI::kElementFlagHidden, 0);   // child[3] numberAvailable
 
             UI::Element* ofTextChild = cellElem->Child(2).Get();   // child[2] ofText
-            ofTextChild->SetFlagsOnOff(1, 0);
+            ofTextChild->SetFlagsOnOff(UI::kElementFlagHidden, 0);
         }
 
         // Advance table position
@@ -594,7 +577,7 @@ void ProfessionUI::OnUpdate(const System::Time& /*time*/) {
         Profession* profKey = profArrayPtr[p];
 
         // Look up profession in world BST at citizenMgr+0x100 to get entity count
-        ProfessionBucket* bstNode = citizenMgr->field_0x100._root;
+        ProfessionBucket* bstNode = citizenMgr->workplacesByProfession._root;
         int entityCount = 0;
 
         while (bstNode) {
@@ -617,7 +600,7 @@ void ProfessionUI::OnUpdate(const System::Time& /*time*/) {
         int totalWorkers = 0;
         for (int e = 0; e < entityCount; e++) {
             // Re-search BST each iteration (original does this to get fresh entity list)
-            ProfessionBucket* bstNode2 = citizenMgr->field_0x100._root;
+            ProfessionBucket* bstNode2 = citizenMgr->workplacesByProfession._root;
             ProfessionBucket* hit = nullptr;
             while (bstNode2) {
                 Profession* nk = bstNode2->element.key;
@@ -661,7 +644,7 @@ void ProfessionUI::OnUpdate(const System::Time& /*time*/) {
 // Handles spinner value change for profession assignment.
 // When user adjusts the spinner for a profession:
 //   - If new value > current count: add citizens to that profession
-//     (tries idle -> working -> student -> any fallback)
+//     (tries relocate -> nearest housed laborer -> fullest house -> idle laborer)
 //   - If new value < current count: remove citizens from that profession
 // Then refreshes the display via Slot8 (vtable +0x40).
 //
@@ -671,13 +654,12 @@ void ProfessionUI::HandleSpinner(int profIndex) {
     // NO g_wpcRosterOnly guard (removed 2026-08-17). It used to be held here because the
     // Attach/Detach visual block "faults on inert standalone objects (READ of 0x10 in
     // Detach's e710 getter when the player lowered a builder count)". That exact fault is
-    // now guarded at the source — workplacecomponent.cpp:276 returns early on a null
-    // accessor — so the premise expired and the guard outlived it. Holding it here was not
-    // free: the same flag gates Attach's clear of the "no workers" status bit, so every
-    // seat made through this spinner left the ? icon up over a fully-staffed building.
-    // g_wpcRosterOnly is a world-BUILD shim (see its definition); a spinner click is
-    // gameplay time, which is exactly when the visual is meant to run. See the block above
-    // WorkPlaceUI idx9 in workplaceui.cpp for the full measurement.
+    // now guarded at the source — WorkPlaceComponent::Detach (workplacecomponent.cpp) returns
+    // early on a null DestroyComponent — so the premise expired and the guard outlived it.
+    // Holding it here was not free: the same flag gates Attach's clear of the "no workers"
+    // status bit, so every seat made through this spinner left the ? icon up over a
+    // fully-staffed building. g_wpcRosterOnly is a world-BUILD shim (see its definition); a
+    // spinner click is gameplay time, which is exactly when the visual is meant to run.
     int64_t idx = (int64_t)profIndex;
 
     // Get spinner element at this index and read desired value
@@ -689,8 +671,6 @@ void ProfessionUI::HandleSpinner(int profIndex) {
 
 
     // Add citizens if desired > current
-    // (LEFT: FindAvailableBuilding takes the citizen list and the profession as
-    // integers — Game/exe_bodies.h, a wave-X family of another agent: one cast each below)
     if (current < desired) {
         uint64_t toAdd = (uint64_t)(uint32_t)(desired - current);
         do {
@@ -699,10 +679,10 @@ void ProfessionUI::HandleSpinner(int profIndex) {
 
             // Request a worker slot
             ComponentEntity* retBuf[2] = {nullptr, nullptr};
-            citizenList->FindAvailableBuilding(retBuf, profId);   // 0x14008d100 (door misnamed fn_CitizenList_RequestWorker)
+            citizenList->FindAvailableBuilding(retBuf, profId);   // 0x14008d100
             ComponentEntity* slot = retBuf[0];
 
-            // Try to find a citizen: idle -> working -> student -> any
+            // Try to find a citizen: relocate -> nearest housed laborer -> fullest house -> idle laborer
             ComponentEntity* slotCopy = slot;
             CitizenComponent* findBuf[1] = {nullptr};
             CitizenComponent** result = citizenList->FindWorkerToRelocate(findBuf, &slotCopy, profId);   // 0x14008cbf0
@@ -819,7 +799,7 @@ void ProfessionUI::HandleButton(int profIndex) {
                 // Found matching citizen -- check if same profession still (re-read after CheckPtr)
                 citizen = citizenArray[*rotIdx].Get();
                 if (citizen->profession != profId) {
-                    // Profession changed between checks -- still go to this citizen
+                    // Profession changed between checks -- return without centering
                     return;
                 }
 
@@ -858,14 +838,14 @@ void ProfessionUI::HandleButton(int profIndex) {
 // ============================================================
 // ProfessionUI::Slot9 (vtable +0x48) -- Event handler
 // ============================================================
-// Handles spinner changes (msg 0x12) and button clicks (msg 0x15).
+// Handles spinner changes (msg 0x15) and button clicks (msg 0x12 or 0x15).
 // Spinner: reassigns citizens between professions.
 // Button: finds a citizen of that profession and centers camera on them.
 //
 // Original: 0x140076C10.
 
 // [9] 0x140076c10
-void ProfessionUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t param3, int32_t param4,
+void ProfessionUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId param3, int32_t param4,
                                   int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     // 0x140076c10 starts `CMP R8D,0x12` / `0x15`: no set-up test (element events
     // reach an opened dialog only).
@@ -876,8 +856,8 @@ void ProfessionUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/,
 
     // Original logic: msg 0x15 handles BOTH spinner (300-range) and button (500-range).
     // msg 0x12 also handles button (500-range).
-    if (param3 != 0x12) {
-        if (param3 != 0x15) return;
+    if (param3 != UI::EventId::Activated) {
+        if (param3 != UI::EventId::ValueChanged) return;
         // msg 0x15: spinner value changed -- reassign citizens
         if (param4 >= 300 && param4 <= profCount + 300) {
             HandleSpinner(param4 - 300);

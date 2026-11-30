@@ -6,8 +6,8 @@
 //
 // B.4 PLAYER: the helpers read their receivers by name. The tool's owner (Tool
 // +0x10) is the PlayerToolManager: its +0x00 is the open tool dialog, its +0x48
-// the tick-sound throttle. The manager's header is block GAME-b's, so these stay
-// free functions taking the typed manager (LEFT as members, listed).
+// the tick-sound throttle. CloseToolDialog and PlayTickSound are PlayerToolManager
+// members (Game/PlayerToolManager.h).
 
 #include <new>
 #include "ui/DialogInstance.h"
@@ -42,10 +42,10 @@
 //   }
 // param_1 is the tool's owner, the PlayerToolManager (Tool +0x10).
 void PlayerToolManager::CloseToolDialog() {
-    if (field_0x00 != nullptr) {
-        Object::InternalPtr<UI::DialogInstance> local(field_0x00);
+    if (toolDialog != nullptr) {
+        Object::InternalPtr<UI::DialogInstance> local(toolDialog);
         GameUpdateLoop::_singleton->m_userInterface->CloseDialog(&local);
-        field_0x00 = nullptr;
+        toolDialog = nullptr;
     }
 }
 
@@ -64,7 +64,7 @@ void PlayerToolManager::CloseToolDialog() {
 //   }
 // param_1 is the tool's owner, the PlayerToolManager (Tool +0x10).
 void PlayerToolManager::PlayTickSound() {
-    if (field_0x48 < 1) {
+    if (tickSoundCooldown < 1) {
         System::Time t;
         RtSystem_Time_Ctor(&t, 0.0f);
         GameUpdateLoop::_singleton->m_audioScene->PlayEffect(
@@ -73,7 +73,7 @@ void PlayerToolManager::PlayTickSound() {
         // Re-set the throttle timer to 0.05s (DAT_1401720d4 == 0.05f).
         System::Time throttle;
         RtSystem_Time_Ctor(&throttle, 0.05f);
-        field_0x48 = throttle._ticks;
+        tickSoundCooldown = throttle._ticks;
     }
 }
 
@@ -136,7 +136,7 @@ void DragPlacementTool_ClearPathEntities_1018d0(const void* /*unused*/, int minC
                     ComponentEntity* resolved = local;
                     EntityList* entityList = gw->m_entityList;
                     // skip if flag bit 10 (0x400) already set at entity+0x40
-                    if ((resolved->_entityFlags >> 10 & 1) == 0) {
+                    if ((resolved->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
                         resolved->MarkForRemoval();
                         entityList->removalList.SetSize(entityList->removalList._size + 1,
                                                         resolved);   // 0x140003110
@@ -148,8 +148,8 @@ void DragPlacementTool_ClearPathEntities_1018d0(const void* /*unused*/, int minC
 }
 
 // ============================================================
-// DEFERRED notes kept from the port:
-//  - 0x1400ff5d0 (cited as "TerrainValidate" in dragplacementtool.cpp) is
-//    MID-FUNCTION (inside 0x1400feec0-0x1400ff6d3). The TRUE callee in
-//    DragPlacementTool_Slot14 (0x1400fbae0) is 0x14009f5d0.
+// Note kept from the port:
+//  - 0x1400ff5d0 is MID-FUNCTION (inside 0x1400feec0-0x1400ff6d3). The terrain
+//    validation DragPlacementTool::CalcCost (0x1400fbae0) calls is 0x14009f5d0
+//    (TerrainValidate in dragplacementtool.cpp).
 // ============================================================

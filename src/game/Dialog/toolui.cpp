@@ -12,7 +12,7 @@
 //   +0x40 = flags: +0x40=pinned, +0x41=dragging
 //   +0x44 = drag offset X (int32)
 //   +0x48 = drag offset Y (int32)
-//   +0x4C = flags: +0x4C=hasUIDesc, +0x4D=drag pending
+//   +0x4C = flags: +0x4C=pinOnDrag, +0x4D=drag pending
 //   +0x50 = pending mouse X (int32)
 //   +0x54 = pending mouse Y (int32)
 //
@@ -28,7 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include "Player/exe_bodies.h"   // B3R: HighlightClear_Impl
+#include "Player/exe_bodies.h"
 #include "object/Internal.h"   // ENDGAME B.3.3 step 6B
 #include "ui/Element.h"  // ENDGAME B.3.6 UI callers (K3)
 #include "ui/DialogInstance.h"  // ENDGAME B.3.6 UI callers (K3)
@@ -42,6 +42,7 @@
 #include <new>  // ENDGAME B.3.6 UI callers (K3)
 #include "ui/TextElement.h"  // ENDGAME B.3.6 UI callers round 2 (K3)
 #include "input/Input.h"  // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 #include "Component/ComponentDescription.h"   // X::TypeId() (B.3.8 callers)
 #include "Component/ToolbarDescription.h"   // X::TypeId() (B.3.8 callers)
 #include "Component/UIDescription.h"   // X::TypeId() (B.3.8 callers)
@@ -53,6 +54,8 @@
 #include "Game/PlayerToolManager.h"
 #include "Player/Tool.h"
 #include "Player/EditTool.h"
+#include "ext/map_overlays/map_overlays.h"   // ext.map_overlays (NOT RETAIL): g_on
+#include "ext/map_overlays/map_window.h"     // ext.map_overlays (NOT RETAIL): the map window's overlay tabs
 
 // src/game/Object/factory_registration.cpp
 
@@ -104,7 +107,7 @@ void UIDescription::AddControllers(UI::DialogInstance* const* dialog, Object::Ba
             [[maybe_unused]] const UIDescriptionEntry& e = entries[j];
             printf("[UIDescAdd]   entry[%d]@%p type=%u elemDesc=%p config=%p tabDesc=%p "
                    "nameStrPtr=%p\n", j, static_cast<const void*>(&e), static_cast<uint32_t>(e.type),
-                   static_cast<void*>(e.ref08), static_cast<void*>(e.ref10), static_cast<void*>(e.ref18),
+                   static_cast<void*>(e.element), static_cast<void*>(e.config), static_cast<void*>(e.tabButton),
                    static_cast<const void*>(e.name._data));
         }
         fflush(stdout);
@@ -112,18 +115,17 @@ void UIDescription::AddControllers(UI::DialogInstance* const* dialog, Object::Ba
 
     // WAVE 10 LANE UIORACLE — a REACHABILITY census, not a trace.
     //
-    // `?AddTab@TabElement@UI@@` is ported and registered, and this loop is its
-    // ONLY caller in the process (the DLL never calls its own AddTab — four
-    // xrefs, not one a CALL). Its predictive oracle nevertheless reported
+    // `?AddTab@TabElement@UI@@` is ported, and this loop is its only caller
+    // outside src/ext/ (the DLL never calls its own AddTab — four xrefs, not one
+    // a CALL). Its predictive oracle nevertheless reported
     // rounds=0 on every route driven, and `rounds=0` reads identically to "no
-    // route exists" and to "the port is dead"
-    // (reference_uncalled_port_is_not_verified.md). These three counters
+    // route exists" and to "the port is dead". These three counters
     // separate those: they say how many controller entries this loop saw, how
     // many named an element at all, and how many took the TAB path. A route
     // that reports entries>0 and tab==0 has been MEASURED not to build tabs;
     // one that reports entries==0 never ran this function at all.
     //
-    // Free when off; dumped by UIDescTabCensusDump() under BANISHED_UIDESC_CENSUS.
+    // Dumped to stderr by UIDescTabCensusDump() at exit (armed at static init above).
     extern uint64_t g_uidescEntries, g_uidescFound, g_uidescTab;
     for (int i = 0; i < count; i++) {
         ++g_uidescEntries;
@@ -140,8 +142,8 @@ void UIDescription::AddControllers(UI::DialogInstance* const* dialog, Object::Ba
             (*dialog)->AddController(
                 entry.type,
                 dataSource,
-                Object::ExternalPtr<UI::DialogControllerConfig>(entry.ref10),   // controllerConfig
-                Object::ExternalPtr<UI::ElementDescription>(entry.ref08),       // elementDesc
+                Object::ExternalPtr<UI::DialogControllerConfig>(entry.config),   // controllerConfig
+                Object::ExternalPtr<UI::ElementDescription>(entry.element),       // elementDesc
                 entry.name);
             continue;
         }
@@ -153,14 +155,14 @@ void UIDescription::AddControllers(UI::DialogInstance* const* dialog, Object::Ba
 
         // Create a new tab page: AddTab(tabDesc, elementDesc)
         Object::InternalPtr<UI::Element> tabPage = tabElement->AddTab(
-            Object::ExternalPtr<UI::ElementDescription>(entry.ref18),   // tabDesc
-            Object::ExternalPtr<UI::ElementDescription>(entry.ref08));  // elementDesc
+            Object::ExternalPtr<UI::ElementDescription>(entry.tabButton),   // tabDesc
+            Object::ExternalPtr<UI::ElementDescription>(entry.element));  // elementDesc
 
         // The 5-arg AddController with the tab page element
         (*dialog)->AddController(
             entry.type,
             dataSource,
-            Object::ExternalPtr<UI::DialogControllerConfig>(entry.ref10),       // controllerConfig
+            Object::ExternalPtr<UI::DialogControllerConfig>(entry.config),       // controllerConfig
             Object::InternalPtr<UI::Element>(tabPage.Get()));                   // tab page element
     }
 }
@@ -284,7 +286,7 @@ void ToolUI::OnCreated() {
             pinned = 0;
         } else {
             borderTitle->SetElementId(0);
-            borderTitle->SetFlagsOnOff(0x10000, 0);
+            borderTitle->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
             // retail: one word store of 1 at +0x40 (pinned = 1, dragging = 0)
             pinned = 1;
             dragging = 0;
@@ -306,6 +308,11 @@ void ToolUI::OnCreated() {
 
         // Register sub-controllers from UIDescription
         uiDesc->AddControllers(&_dialog, _dataSource);
+
+        // ext.map_overlays: the overlay views beside retail's map content, injected the same way (NOT RETAIL;
+        // only the window that now holds a MapUI gets them).
+        if (Ext::MapOverlays::g_on)
+            Ext::MapOverlays::AddMapWindowTabs(_dialog, _dataSource);
     }
 }
 
@@ -315,7 +322,7 @@ void ToolUI::OnCreated() {
 // pointer at controller+0x28 stays non-null while the entity's class-info is
 // already torn down, so ::Object::IsDerivedFromNullSafe(datasource, ...) reads a nulled
 // typeinfo (+0x10) inside Runtime — AV'd live 2026-07-20. Retail never probes
-// the datasource in per-frame dialog slots; its drag-arm (EntityUI::Slot8,
+// the datasource in per-frame dialog slots; its drag-arm (EntityUI::OnUpdate,
 // 0x140066AD0) is scoped by construction: EntityUI exists only on entity
 // dialogs. This helper reproduces that scoping dialog-side, entity untouched.
 static bool ToolUI_DialogHasEntityUI(const UI::DialogInstance* dialog) {
@@ -325,20 +332,20 @@ static bool ToolUI_DialogHasEntityUI(const UI::DialogInstance* dialog) {
 // The mouse position in UI units (KeyMap axes 0 / 1 scaled by the dialog's
 // UserInterface _uiScale), as OnUpdate reads it.
 static int ToolUI_MouseX(const Input::KeyMap* keyMap, const UI::DialogInstance* dialog) {
-    short axisX = keyMap->GetValue(0, 0);
+    short axisX = keyMap->GetValue(0, ToUnderlying(GameKey::MouseX));
     float scaleX = dialog->_ui->_uiScale;
     return (int)((float)(int)axisX * scaleX);
 }
 static int ToolUI_MouseY(const Input::KeyMap* keyMap, const UI::DialogInstance* dialog) {
-    short axisY = keyMap->GetValue(0, 1);
+    short axisY = keyMap->GetValue(0, ToUnderlying(GameKey::MouseY));
     float scaleY = dialog->_ui->_uiScale;
     return (int)((float)(int)axisY * scaleY);
 }
 
 // The node of the tool manager's +0x50 set keyed by `key` (the ToolUI's
-// description; the set also holds entity keys: the compare is by address).
+// description; the compare is by address).
 static PinnedToolNode* ToolUI_FindTracked(const ComponentDescription* key) {
-    PinnedToolNode* node = GameUpdateLoop::_singleton->m_toolManager->field_0x50.root;
+    PinnedToolNode* node = GameUpdateLoop::_singleton->m_toolManager->pinnedToolDialogs.root;
     while (node != nullptr) {
         const ComponentDescription* nodeKey = node->key;
         if (key < nodeKey) {
@@ -371,21 +378,9 @@ void ToolUI::OnUpdate(const System::Time& /*time*/) {
     if (Input::Configuration::_singleton == nullptr
         || GameUpdateLoop::_singleton == nullptr) return;
 
-    // --- Standalone drag-enable for entity / citizen info panels ---------------
-    // Retail arms the entity panel's title-bar drag through EntityUI's per-frame
-    // input handler (exe 0x140066AD0 EntityUI::Slot8), which UNCONDITIONALLY sets
-    // this ToolUI controller's pinOnDrag = 1 every frame. In standalone that
-    // EntityUI input slot is not dispatched per frame, so pinOnDrag is never set
-    // and the entity/citizen panel can never arm a drag. Utility dialogs are
-    // unaffected: they drag via the borderTitle handle (pinned, set in OnCreated)
-    // and their datasource is a ComponentDescription, not a ComponentEntity.
-    //
-    // Scope it DIALOG-side — "does this dialog carry an EntityUI controller?" via
-    // GetController — never by type-checking the datasource entity (a datasource
-    // mid-teardown has a nulled class-info; crashed live 2026-07-20).
-    bool entityDialog = ToolUI_DialogHasEntityUI(_dialog);
-    if (entityDialog)
-        pinOnDrag = 1;
+    // Retail starts at the pending-drag test: it never writes pinOnDrag (+0x4C) here.
+    // An entity panel's pinOnDrag is set every frame by EntityUI::OnUpdate (slot 8,
+    // 0x140066ad0).
 
     // Pending drag: check mouse movement threshold
     if (isDragPending != 0) {
@@ -411,7 +406,7 @@ void ToolUI::OnUpdate(const System::Time& /*time*/) {
         }
 
         // Check if mouse button released
-        short btn = keyMap->GetValue(0, 5);
+        short btn = keyMap->GetValue(0, ToUnderlying(GameKey::MouseLeft));
         if (btn == 0) {
             isDragPending = 0;
         }
@@ -438,15 +433,16 @@ void ToolUI::OnUpdate(const System::Time& /*time*/) {
             node->y = newY;
         }
 
-        // If entity is a ComponentEntity, update via SelectEntity.
-        // Same landmine as the drag-arm block above: IsDerivedFrom on a datasource
-        // whose entity is mid-teardown reads nulled class-info. Only reachable
-        // mid-drag, but a demolition can complete during a drag — gate on the
-        // dialog-side entityDialog fact (so description datasources are never
-        // probed) and on SA_DialogEntityAlive (weak-ref null / 0x400 marked), which
-        // is only meaningful/safe once we know the datasource is an entity.
+        // If the datasource is a ComponentEntity, track its panel position: retail
+        // IsDerivedFrom(_dataSource, ComponentEntity) && _dataSource != null.
+        // NOT RETAIL: the dialog-side EntityUI test and SA_DialogEntityAlive (weak-ref
+        // null / 0x400 marked) run first. IsDerivedFrom on a datasource whose entity is
+        // mid-teardown reads a nulled class-info (AV live 2026-07-20, see
+        // ToolUI_DialogHasEntityUI); a demolition can complete during a drag, and what
+        // leaves such a datasource on an open panel is not found yet. For a live entity
+        // or a description datasource the outcome is retail's.
         Object::Base* dataSource = _dataSource;
-        bool isEntity = entityDialog && dataSource != nullptr &&
+        bool isEntity = ToolUI_DialogHasEntityUI(_dialog) && dataSource != nullptr &&
                         SA_DialogEntityAlive(this) &&
                         ::Object::IsDerivedFromNullSafe(dataSource, ComponentEntity::TypeId());
         if (isEntity && dataSource != nullptr) {
@@ -459,7 +455,7 @@ void ToolUI::OnUpdate(const System::Time& /*time*/) {
         }
 
         // Check if mouse button released
-        short btn = keyMap->GetValue(0, 5);
+        short btn = keyMap->GetValue(0, ToUnderlying(GameKey::MouseLeft));
         if (btn == 0) {
             dragging = 0;
         }
@@ -479,9 +475,9 @@ void ToolUI::OnUpdate(const System::Time& /*time*/) {
 // Original: 0x14007BC30.
 
 // [9] 0x14007bc30
-void ToolUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t msg, int32_t id,
+void ToolUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId msg, int32_t id,
                             int32_t mouseX, int32_t mouseY, int32_t /*e*/, void* /*userData*/) {
-    if (msg == 2) {
+    if (msg == UI::EventId::LeftPress) {
         if (id == 0) {
             if (pinned != 0) {
                 // Already pinned — start drag immediately
@@ -500,17 +496,17 @@ void ToolUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32
                 return;
             }
         }
-    } else if (msg == 5) {
+    } else if (msg == UI::EventId::LeftRelease) {
         // Mouse up — cancel both drag modes
         dragging = 0;
         isDragPending = 0;
         return;
-    } else if (msg > 7 && msg < 0x0B) {
+    } else if (msg >= UI::EventId::DialogLeftPress && msg <= UI::EventId::DialogMiddlePress) {
         // Focus events (8, 9, 10) — bring dialog to front
         Object::InternalPtr<UI::DialogInstance> dialogRef(_dialog);
         _dialog->_ui->BringDialogToFront(&dialogRef);
         return;
-    } else if (msg == 0x12 && id == 1) {
+    } else if (msg == UI::EventId::Activated && id == 1) {
         // Close button — close dialog and remove from entity tracking.
         // B7 LX (row 994 G33): retail 0x14007bc30's close arm is CloseDialog and the
         // tracked-set walk, nothing else. The EditTool-deselect block that stood here

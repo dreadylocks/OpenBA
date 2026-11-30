@@ -68,6 +68,8 @@
 #include "Game/exe_constants.h"
 #include "Game/terrain_sidecar.h"     // [terrain sidecar] NoteWrite after the +0x29 store
 #include "Game/cell_stamp.h"   // AMBMEMO: CellStamp::NoteWrite after a cell store
+#include "ext/item_limits/item_limits.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
 
 // ============================================================
 // Helpers
@@ -81,7 +83,7 @@
 //   0x140105ed0 AnimalComponent::ReleaseToWander  0x1401240a0 LivestockComponent::PenInPasture
 //   0x140128570 PastureComponent::ComputeCapacity
 //   0x14012fc00 WorkPlaceComponent_SetAccepting
-//   0x14009f770 MapGrid_StampCellRefs_9f770 (below)
+//   0x14009f770 Map::StampCellRefs (below)
 //   0x140123070 Pf_RecursiveChildSum_123070 (footprint cell count)
 //   0x140122e20 Pf_EntityResolvePos_2e20     (footprint cell position)
 //   0x140006330 WorkAcc_FindComponent_6330   (RawMaterialDescription on a template)
@@ -96,10 +98,6 @@
 //   0x1400c48a0 EntityList_RegisterEntity_Impl
 //   0x1400c3720 ComponentEntity_CtorFromDescription
 //   .rdata 0x140172204 = 90.0f, the quarter-turn the dropped pile is rotated by.
-// LEFT (B.4 COMP-d): GameUpdateLoop m_citizenList / m_game / m_entityList are void* (W0
-// header); the Map's cells and RawMaterialComponent's quantity word (COMP-e) are
-// untyped; the leaves above take their
-// objects as int64_t / uintptr_t (other blocks' bodies).
 namespace {
 
 // The town manager at GameUpdateLoop+0xf0: the free-livestock list (+0x80), the pasture
@@ -163,7 +161,7 @@ void LivestockComponent::SetPasture(PastureComponent* const* pastureRef) {
 // pasture can take — behaviourally identical, no allocation.
 //
 // This is the path that turns the "easy start" free-roaming cows/sheep/chickens
-// (spawned by the start-config simple pool) into a stocked pasture.
+// (spawned by MapGenerator::SpawnStartingHerd) into a stocked pasture.
 // ============================================================
 void PastureComponent::AdoptWanderers() {
     CitizenBehavior* town = Town();
@@ -229,9 +227,6 @@ void PastureComponent::Reproduce() {
             animal->_entity->RefreshEntityFlags();   // 0x1400c3470
         }
         if (animals._size < limit) {
-            std::fprintf(stderr, "[Pasture] BIRTH: pasture=%p parent=%p (count=%d limit=%d)\n",
-                         static_cast<void*>(this), static_cast<void*>(animal), animals._size, limit);
-            std::fflush(stderr);
             AnimalComponent* parent = animal;
             SpawnLivestock(&parent);   // 0x140128670
         }
@@ -336,10 +331,6 @@ void PastureComponent::ReleaseAllAnimals() {
 // Returns AL = 0 (`& 0xff..00`) so sibling state nodes still run.
 // ============================================================
 char PastureComponent::EnterOperational() {
-    std::fprintf(stderr, "[Pasture] state 2 ENTER (operational) pasture=%p type=%p\n",
-                 static_cast<void*>(this), static_cast<void*>(livestockType));
-    std::fflush(stderr);
-
     AdoptWanderers();   // 0x140127140
 
     CitizenBehavior* town = Town();
@@ -358,9 +349,6 @@ char PastureComponent::EnterOperational() {
 // Returns AL = 0.
 // ============================================================
 char PastureComponent::EnterTeardown() {
-    std::fprintf(stderr, "[Pasture] state 3 ENTER (teardown) pasture=%p count=%d\n",
-                 static_cast<void*>(this), animals._size);
-    std::fflush(stderr);
     ReleaseAllAnimals();
     return 0;
 }
@@ -415,8 +403,14 @@ void PastureProduce(PastureComponent* self) {
 
     const ProfessionResourceEntry& row =
         w->m_citizenList->professionResources._data[static_cast<int>(lsDesc->_type)];       // +0x170, +0x28
-    const bool full = row.currentCount >= row.maxCount;                                       // SETGE, kept in [rbp+0x7f]
+    bool full = row.currentCount >= row.maxCount;                                             // SETGE, kept in [rbp+0x7f]
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/ITEMLIMITS.md): ext.item_limits (class C). The byproduct
+    // at its own item limit is "full" too: the production is spent with no pile, as retail's category test.
+    if (!full && Ext::ItemLimits::ByproductAtLimit(produced)) {
+        full = true;
+    }
 
+    const bool mapOverlays = Ext::MapOverlays::g_on;   // ext.map_overlays: tested once, above the loop
     while (self->production > rawDesc->_lowCreateCount) {
         self->production -= rawDesc->_lowCreateCount;
         if (full) continue;
@@ -442,15 +436,15 @@ void PastureProduce(PastureComponent* self) {
             if (occ != nullptr && occ->FindComponent<RawMaterialComponent>() == nullptr) {   // 0x1400223c0
                 // Not a pile: clear the occupant off the cell and take it
                 // (0x140126a5c-0x140126ae2; the same retype as the cemetery's grave).
-                const uint8_t old = rec.terrainType;                              // +0x29
-                const bool wasWalk = ((1u << (old & 0x1f)) & 0x1e0u) != 0;       // old 5..8
-                map->field_0xA2 |= static_cast<uint8_t>(wasWalk);
-                rec.terrainType = 2;
+                const uint8_t old = static_cast<uint8_t>(rec.terrainType);       // +0x29
+                const bool wasZoneless = ((1u << (old & 0x1f)) & Bits(PathBits::Zoneless)) != 0;   // old 5..8
+                map->zonesStale |= static_cast<uint8_t>(wasZoneless);
+                rec.terrainType = PathType::Normal;
                 TerrainSidecar::NoteWrite(&rec);   // [terrain sidecar] mirror (missing until PERFXEXT)
                 CellStamp::NoteWrite(&rec);   // [AMBMEMO] cell write clock
-                if (wasWalk)
+                if (wasZoneless)
                     map->regionGraph->MarkCellDirty(cell % map->size, cell / map->size);   // +0x70, 0x1400a8c90
-                map->pathfinder->SetCellTerrain(cell, 2);                                   // +0x68, 0x1400a6fe0
+                map->pathfinder->SetCellTerrain(cell, ToUnderlying(PathType::Normal));      // +0x68, 0x1400a6fe0
                 rec.occupant = nullptr;
                 CellStamp::NoteWrite(&rec);   // [AMBMEMO] cell write clock
                 occ = nullptr;
@@ -489,7 +483,11 @@ void PastureProduce(PastureComponent* self) {
         }
         const int idx = static_cast<int>(ResourceCategory(produced));
         if (idx >= 0)
-            town->professionResources._data[idx]._field10 += perUnit;
+            town->professionResources._data[idx].producedCount += perUnit;
+        if (mapOverlays) {
+            // ext.map_overlays: livestock produce (wool, milk, eggs), at the pasture
+            Ext::MapOverlays::OnProducedAt(produced, pastureEntity, perUnit);
+        }
 
         w->m_entityList->RegisterEntity(&entRef, produced->_category);   // 0x1400c48a0
 
@@ -537,17 +535,18 @@ static void PastureCtrl_PopulateTable() {
     using namespace ::ControllerLive;
     auto& t = PastureDispatch::table;
     if (t.count != 0) return;                       // idempotent
-    // state 2 (the controller's DEFAULT state): operational.
-    //   enter = helper_70c0, per-frame (trans38) = sub_67e0, transitions -> {3}
-    TableRegisterState(t, 2, &PastEnterOperational,
+    // state 2 Built (the controller's DEFAULT state): operational.
+    //   enter = helper_70c0, per-frame (trans38) = sub_67e0, transitions -> {Demolish}
+    TableRegisterState(t, BuildingState::Built, &PastEnterOperational,
                        nullptr, &PastTickOperational, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    // state 3: teardown. enter = helper_6e40, no per-frame, transitions -> {6,4,5}
-    TableRegisterState(t, 3, &PastEnterTeardown,
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    // state 3 Demolish: teardown. enter = helper_6e40, no per-frame,
+    //   transitions -> {Collapse, HaulAway, Deconstruct} (6, 4, 5)
+    TableRegisterState(t, BuildingState::Demolish, &PastEnterTeardown,
                        nullptr, nullptr, nullptr);
-    TableAddTransition(t, 6, nullptr);
-    TableAddTransition(t, 4, nullptr);
-    TableAddTransition(t, 5, nullptr);
+    TableAddTransition(t, BuildingState::Collapse, nullptr);
+    TableAddTransition(t, BuildingState::HaulAway, nullptr);
+    TableAddTransition(t, BuildingState::Deconstruct, nullptr);
     std::fprintf(stderr, "[Pasture] state table populated: %d states (2=operational, "
                  "3=teardown)\n", t.count);
     std::fflush(stderr);
@@ -711,7 +710,7 @@ uint64_t Map::StampCellRefs(int x, int y, int w, int h, ComponentDescription* re
     for (int64_t dx = 0; dx < w; ++dx) {
         for (int64_t dy = 0; dy < h; ++dy) {
             const int64_t cell = (dy + y) * dim + x + dx;
-            cells[cell].field_0x10 = ref;
+            cells[cell].lastGrownDescription = ref;
         }
     }
     return 0;

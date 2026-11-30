@@ -10,7 +10,11 @@ namespace Ext {
 namespace Toolbar {
 
 const Contribution* const* All(int* n) {
-    static const Contribution* const list[] = { &RestrictedFoodsPage() };
+    static const Contribution* const list[] = { &RestrictedFoodsPage(), &ItemPriorityPage(),
+                                                &TerrainEditPage(), &TownScreenshotPage(),
+                                                &FamilyTreePage(), &ShowGridPage(),
+                                                &FpsCounterPage(),
+                                                &BuildingFinderPage() };
     *n = static_cast<int>(sizeof(list) / sizeof(list[0]));
     return list;
 }

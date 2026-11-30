@@ -21,13 +21,15 @@
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "Entity/ComponentEntity.h"   // B4: the component array by name
 #include "Entity/EntityList.h"        // B4: GameUpdateLoop::m_entityList
-#include "Entity/CitizenBehavior.h"     // B4: m_citizenList->field_0x120
+#include "Entity/CitizenBehavior.h"     // B4: m_citizenList->availableFarmTypes
 #include "Component/ComponentDescription.h"
 #include "Object/factory_registration.h"
 #include "Component/CropFieldComponent.h"
 #include "Component/NaturalResourceDescription.h"
 #include "Component/StateMachineComponent.h"
+#include "Component/BuildingState.h"
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include "object/TypeInfo.h"
 #include "object/VSlot.h"       // Object::SlotAddressOf
 #include <cstdint>
@@ -55,7 +57,7 @@ void Init() {
         std::fflush(stderr);
         return;
     }
-    s_mode = std::atoi(e);
+    s_mode = HarnessAtoi(e);
     if (s_mode <= 0) s_mode = 1;
     std::fprintf(stderr, "[CropStart] ENABLED mode=%d — switch demo crop fields on%s\n",
                  s_mode, s_mode >= 2 ? " and post the plant command" : "");
@@ -80,7 +82,7 @@ Component* FindComp(ComponentEntity* ent, uint32_t tid) {
 }
 
 // Post a node event through the entity's StateMachineComponent, exactly as
-// OrchardComponent_Command does: smc+0x48 is the SM, sm+0x00 the node, node vtable
+// OrchardComponent::Command does: smc+0x48 is the SM, sm+0x00 the node, node vtable
 // slot 2 is PostEvent(node, sm, curIdx, eventId), and smc+0x51 carries the index.
 void PostNodeEvent(StateMachineComponent* smc, int eventId) {
     if (!smc) return;
@@ -133,8 +135,8 @@ void Fire(int frame) {
             const uint32_t tidNatRes = NaturalResourceDescription::TypeId();
             GameUpdateLoop* gw2 = GameUpdateLoop::_singleton;
             CitizenBehavior* town = gw2 ? gw2->m_citizenList : nullptr;    // +0xf0
-            ComponentDescription** types = town ? town->field_0x120._data : nullptr;   // +0x120
-            const int typeN = town ? town->field_0x120._size : 0;                // +0x128
+            ComponentDescription** types = town ? town->availableFarmTypes._data : nullptr;   // +0x120
+            const int typeN = town ? town->availableFarmTypes._size : 0;                // +0x128
             // VARIETY, not just "a crop": collect every planable type and hand each
             // field the NEXT one, rather than the first match for all of them.
             //
@@ -186,7 +188,9 @@ void Fire(int frame) {
                      frame, (void*)comp, (unsigned)before,
                      (unsigned)c->hasCrop,                                // +0x49
                      c->slots._size);                                     // +0x60
-        if (s_mode >= 2) PostNodeEvent(static_cast<StateMachineComponent*>(FindComp(ent, tidSM)), 3);
+        if (s_mode >= 2)
+            PostNodeEvent(static_cast<StateMachineComponent*>(FindComp(ent, tidSM)),
+                          SmId(BuildingEvent::Plant));
         std::fflush(stderr);
     }
     if (found == 0) {

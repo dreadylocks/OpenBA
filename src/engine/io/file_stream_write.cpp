@@ -16,23 +16,10 @@
 // comment is not load-bearing for the code, which is exactly why nothing else
 // would ever have caught it — recorded rather than silently fixed.
 //
-// slot bodies — the seven are one vtable row and an A/B that could only move
-// some of them could not attribute anything).
-//
 // SPLIT OUT OF file_stream.cpp PURELY FOR THE PLATFORM SEAM (PLAN.md §4.1
 // decision 1): these two call `WriteFile` and `SetFilePointer` and nothing else
 // in the family does. Both were read out of Runtime-x64.dll's OWN import table
 // with `pefile` — `0x18014b108 WriteFile`, `0x18014b0f0 SetFilePointer`.
-//
-// ---------------------------------------------------------------------------
-// WHY THESE SEVEN SLOTS, AND WHY NOW
-// ---------------------------------------------------------------------------
-// `??_7FileStream@IO@@6B@` and `??_7BinaryFileStream@IO@@6B@` are minted as of
-// Wave 19 phase 0b and BOTH trap on the SAME seven bodies: their slots 1..7 are
-// BYTE-IDENTICAL (verified here by reading both tables' bytes, not inherited),
-// and the two rows differ ONLY in slot 0's deleting-destructor thunk. So one
-// body of work clears 8 + 8 = 16 trap slots across 9 distinct functions.
-// **Scope a DATA row by FUNCTION, never by slot.**
 //
 // ---------------------------------------------------------------------------
 // TWO SIGNATURE FACTS THE EXPORT TABLE SETTLES AND `FileStream.h` DOES NOT
@@ -64,11 +51,6 @@ namespace RtIO {
 
 using RtIo::FileStream;
 
-// Attendance for the two bodies in this file; published to the cutover probe
-// through file_stream.cpp's block so every slot's count prints in one place.
-uint64_t g_fsWrite = 0, g_fsWriteFull = 0;
-uint64_t g_fsSeek = 0, g_fsSeekPlatform = 0;
-
 // (Wave 20 lane PROMOTE's vptr-identity counter used to be declared here and
 // called from both bodies below. It died WHOLE with `IO::BinaryFileStream` —
 // B34_RULES section 4.1, and file_stream.cpp says why.)
@@ -84,10 +66,11 @@ uint64_t g_fsSeek = 0, g_fsSeekPlatform = 0;
 // `IO::FileStream`'s two WIN32 member bodies — ENDGAME B.3.4 block 4 (STREAMS)
 // ============================================================================
 // Slots 2 and 4 of ??_7FileStream@IO@@6B@ live here rather than in
-// file_stream.cpp because they are the two that talk to Win32 directly. The
-// other five members are next door; this block opens `namespace IO` after the
-// `RtIO` doors close, for the reason B34_BRIEFS section A.2 gives (a member of
-// `IO::X` cannot be defined inside the sibling namespace `RtIO`).
+// file_stream.cpp because they are the two that reach the OS file handle
+// directly (Platform::FileWrite / FileSeek32). The other five members are next
+// door; this block opens `namespace IO` after `RtIO` closes, for the reason
+// B34_BRIEFS section A.2 gives (a member of `IO::X` cannot be defined inside
+// the sibling namespace `RtIO`).
 namespace IO {
 
 // ============================================================================
@@ -108,8 +91,6 @@ namespace IO {
 // THE CURSOR IS ADVANCED UNCONDITIONALLY, before the comparison (0x1800aabcc),
 // so it moves even on the short-write path.
 bool FileStream::Write(int len, const void* buf) {
-    ++RtIO::g_fsWrite;
-
     uint32_t written = 0;                                       // 1800aabb8
     Platform::FileWrite(_file.winHandle,      // 1800aaba5: [RCX+0x38]
                         buf, static_cast<uint32_t>(len), &written);  // 1800aabc1 WriteFile
@@ -117,7 +98,6 @@ bool FileStream::Write(int len, const void* buf) {
     _file.cursor += static_cast<int32_t>(written);              // 1800aabcc: ADD [RBX+0x2c]
 
     const bool ok = (static_cast<int32_t>(written) == len);     // 1800aabd5
-    if (ok) ++RtIO::g_fsWriteFull;
     return ok;
 }
 
@@ -141,16 +121,13 @@ bool FileStream::Write(int len, const void* buf) {
 // `SetFilePointer(h, pos, nullptr, FILE_BEGIN)` — `FILE_BEGIN` is 0 and arrives
 // as `XOR R9D,R9D` at 0x1800aac2d, the high-order-word pointer as `XOR R8D,R8D`.
 bool FileStream::SetCurrentPos(int pos) {
-    ++RtIO::g_fsSeek;
-
     _file.cursor = pos;                                  // 1800aac1c — BEFORE the branch
 
     // Unsigned: -1 and -2 take the Win32 path, a packed descriptor does not.
-    if (static_cast<uint32_t>(_file.handle) <= 0xFFFFFFFDu) {   // 1800aac16/1f
+    if (RtIO::FileInfo::IsPackedHandle(_file.handle)) {         // 1800aac16/1f
         return true;                                     // 1800aac21
     }
 
-    ++RtIO::g_fsSeekPlatform;
     const uint32_t got = Platform::FileSeek32(
         _file.winHandle,        // 1800aac29
         pos);                                             // 1800aac33 SetFilePointer(.., NULL, FILE_BEGIN)

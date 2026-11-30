@@ -3,9 +3,9 @@
 // shared exe sub-helpers (Wave 3, Action).
 //
 // The per-class Action .cpp files (createnaturalresource.cpp, animatenaturalresource.cpp,
-// removenaturalresource.cpp) call these by name through Action/exe_bodies.h (B3R); the
-// registration (RegisterActionCnrBatch in standalone/reg_action_cnr.cpp) stays for
-// readers other blocks still have.
+// removenaturalresource.cpp) call these by name: they are members declared in their classes'
+// headers (Game/Map.h, Component/GrowthComponent.h, Component/ModelComponent.h,
+// Component/NaturalResourceComponent.h).
 //
 // Each function is a literal port of the decompiled exe helper — no behavior is
 // invented or "improved". Every exe sub-call is a call of its body by name.
@@ -14,20 +14,20 @@
 
 // The runtime type headers come FIRST: they pull src/engine/volume/Volume.h,
 // whose global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()`
-// once <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 batch I2.
+// once <windows.h> has been seen.  ENDGAME B.3.5 batch I2.
 #include "graphics/Geometry.h"
-#include "graphics/Mesh.h"      // ENDGAME B.3.5 batch K1: reaches Volume.h, so BEFORE resolve.h
+#include "graphics/Mesh.h"      // ENDGAME B.3.5 batch K1: reaches Volume.h, so FIRST
 #include <new>
 #include "object/External.h"
 #include "object/TypeInfo.h"
 #include "graphics/Camera.h"
 #include "Entity/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Work/exe_bodies.h"              // WorkBase_FindComponent_3050, WorkAcc_FindComponent_*
-#include "Component/exe_bodies.h"         // FloorComponent_FindResData, ModelComponentNotify_Reimpl
+#include "Work/exe_bodies.h"
+#include "Component/exe_bodies.h"
 #include "Game/WorkScheduler.h"           // WorkScheduler::FindWorkAtCell (0x1400f8d50)
 #include "Work/Work.h"
-#include "Game/exe_bodies.h"              // Reimpl_MapGetTerrainPos
+#include "Game/exe_bodies.h"
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
 #include "Game/exe_constants.h"           // kRdata_*
@@ -58,22 +58,24 @@
 #include "Entity/CitizenBehavior.h"
 #include "Entity/EntityList.h"
 #include "Game/Map.h"
+#include "ext/map_overlays/map_overlays.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/MAPOVERLAYS.md): ext.map_overlays
 
 // ============================================================
 // Exe sub-helpers and constants (shared by this batch), called by name (B3R).
-//   0x140003f60 ActCNR_FindComponent_3f60 (this file)   0x140003050 WorkBase_FindComponent_3050
-//   0x140004680 FloorComponent_FindResData               0x1400c2b70 ModelComponentNotify_Reimpl
-//   0x1400c3470 ActHunt_NotifyEntityChanged_c3470        0x140006330 WorkAcc_FindComponent_6330
+//   0x140003f60 FindComponent<ModelComponent>              0x140003050 FindComponent<WorkComponent>
+//   0x140004680 FindComponent<MapComponent>                0x1400c2b70 ComponentEntity::SendEvent
+//   0x1400c3470 ComponentEntity::RefreshEntityFlags
+//   0x140006330 FindDescription<RawMaterialDescription>
 // 0x1401260f0 closure sub-helpers:
-//   0x1400c2ea0 ActHunt_MarkEntityRemoval_c2ea0          0x140003110 ActHunt_DynArraySetCount_3110
-//   0x1400f8d50 RemovalCalc_helper_8d50 (RemovalTool_helper_8d50)
-//   0x1400c3720 ComponentEntity_CtorFromDescription (ComponentEntity_CopyCtor)
-//   0x1400223c0 ActRm_FindComponent_223c0                0x140129760 ActRm_PositionEntity_9760
+//   0x1400c2ea0 ComponentEntity::MarkForRemoval            0x140003110 removalList.SetSize
+//   0x1400f8d50 WorkScheduler::FindWorkAtCell (RemovalTool_helper_8d50)
+//   0x1400c3720 ComponentEntity(ComponentDescription*) (ComponentEntity_CopyCtor)
+//   0x1400223c0 FindComponent<RawMaterialComponent>        0x140129760 Component::PositionRawMaterial
 //   0x140022480 FindDescription<WorkPlaceDescription> (template, result discarded)
-//   0x140088ef0 ActRm_RegisterRawMaterial_88ef0          0x1400c48a0 EntityList_RegisterEntity_Impl
-//   0x140022520 WorkAcc_FindComponent_22520              0x140044810 ActRm_DynArrayPush4_44810
-// 0x140126540 closure: 0x14009f3e0 Reimpl_MapGetTerrainPos (CharacterComponent_impl_f3e0)
-// 0x140126440 closure: 0x1401250f0 ActMvDep_AnimHelper_50f0 (AnimalComponent_helper_50f0)
+//   0x140088ef0 CitizenBehavior::CountProducedMaterial     0x1400c48a0 EntityList::RegisterEntity
+//   0x140022520 FindComponent<AutoPickupComponent>         0x140044810 AutoPickupComponent::Append
+// 0x140126540 closure: 0x14009f3e0 Map::GetTerrainPos (CharacterComponent_impl_f3e0)
+// 0x140126440 closure: 0x1401250f0 ModelComponent::PlayAnimation (AnimalComponent_helper_50f0)
 // Import slots: 0x140152958 Math::Vector4::Vector4(const Scalar&), 0x140152b00
 // System::Time::Time(float) = RtSystem_Time_Ctor.
 // Float constants (Game/exe_constants.h): 0x1401720f4 (divisor in FUN_140120db0, a bit
@@ -94,14 +96,15 @@ inline float RdataF(uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof f); 
 // ============================================================
 // Reimpl of CreateNaturalResource_helper_cb00 (FUN_14009cb00) — cell terrain
 // availability check. Returns 1 (true) in the low byte if the cell is unavailable
-// (terrain bit 0/1, field_0x2A set, or pending in the field_0xE8 tree), else 0.
+// (terrain bit 0/1, roadType set, or pending in the pendingRoadCells tree), else 0.
 // ============================================================
 uint64_t Map::CheckCellTerrain(int cellIndex) const {
     const MapCell& rec = cells.GetData()[cellIndex];
-    uint32_t passBits = 1u << (rec.terrainType & 0x1f);
+    uint32_t passBits = Bits(PathBitOf(rec.terrainType));
     uint64_t high = passBits;   // retail's RAX before the tree walk
-    if (((passBits & 2) == 0) && ((passBits & 1) == 0) && (rec.field_0x2A == 0xff)) {
-        const AvlNode28* node = field_0xE8.root;
+    if (((passBits & Bits(PathBits::Fast)) == 0) && ((passBits & Bits(PathBits::Faster)) == 0) &&
+        (rec.roadType == MapCell::kNoRoadBatch)) {
+        const AvlNode28* node = pendingRoadCells.root;
         while (true) {
             while (true) {
                 if (node == nullptr) return 0;
@@ -130,7 +133,7 @@ void GrowthComponent::SetProgress(float progress) {
     displayScale = clamped;
 
     ModelComponent* target = model.Get();
-    if (!config->_b64) {
+    if (!config->_zScale) {
         float g = (growth <= uvScale) ? growth : uvScale;
         float scalar = g;
         {
@@ -157,7 +160,7 @@ void GrowthComponent::SetProgress(float progress) {
     float rf = GameUpdateLoop::_singleton->m_random->RandFloat();
     float timeScale = kRdata_140172234;   // 0x140172234
     System::Time timeObj = {};
-    RtSystem_Time_Ctor(&timeObj, rf * static_cast<float>(desc->_i50) * timeScale);   // slot 0x140152b00
+    RtSystem_Time_Ctor(&timeObj, rf * static_cast<float>(desc->_seedTimeMonths) * timeScale);   // slot 0x140152b00
 
     uint32_t flagsOld = _flags;
     spawnTimer = timeObj;
@@ -220,7 +223,7 @@ void ModelComponent::SelectMesh(uint16_t variant, int16_t subVariant) {
 // ============================================================
 // Reimpl of AnimateNaturalResource_helper_6440 (FUN_140126440) — NaturalResourceComponent:
 // set the animation index.
-// If the description (type-gated 0x1401c7b68) _b64 == 0: if the dead bit (_flags bit 21) is
+// If the description (type-gated 0x1401c7b68) _animated == 0: if the dead bit (_flags bit 21) is
 // set, run RemoveNatRes (FUN_1401260f0) with a null IBP. Else: play the animation on the
 // entity's ModelComponent, set _flags bit 2, and on a low-16-bit flag change with a
 // non-null entity, notify the entity.
@@ -230,7 +233,7 @@ void NaturalResourceComponent::SetAnimation(uint32_t animIdx) {
     const NaturalResourceDescription* d = (::Object::IsDerivedFromNullSafe(desc, NaturalResourceDescription::TypeId()))
                                               ? static_cast<const NaturalResourceDescription*>(desc) : nullptr;
 
-    if (!d->_b64) {
+    if (!d->_animated) {
         if (((_flags >> 0x15) & 1) != 0) {
             ComponentEntity* nullIBP = nullptr;
             RemoveResource(&nullIBP, 0);
@@ -261,7 +264,7 @@ uint64_t NaturalResourceComponent::PlaceAtCell(int cellIndex) {
 
     const NaturalResourceDescription* d = (::Object::IsDerivedFromNullSafe(desc, NaturalResourceDescription::TypeId()))
                                               ? static_cast<const NaturalResourceDescription*>(desc) : nullptr;
-    float jitter = d->_f60;
+    float jitter = d->_positionTolerance;
 
     float halfBias = kRdata_140172114;   // 0x140172114
     float half = static_cast<float>(map->size >> 1) - halfBias;
@@ -318,7 +321,7 @@ void NaturalResourceComponent::RemoveResource(ComponentEntity* const* citizenIBP
 
     // Mark the entity for removal unless already marked (bit 10 of its flags).
     if (parent != nullptr) {
-        if (((parent->_entityFlags >> 10) & 1) == 0) {
+        if ((parent->_entityFlags & Bits(ComponentFlags::MarkedForRemoval)) == 0) {
             parent->MarkForRemoval();   // 0x1400c2ea0
             entityList->removalList.SetSize(entityList->removalList._size + 1, parent);   // 0x140003110
         }
@@ -361,7 +364,7 @@ void NaturalResourceComponent::RemoveResource(ComponentEntity* const* citizenIBP
     Work* surf = gameWorld->m_tutorial->FindWorkAtCell(cell);   // 0x1400f8d50
     uint32_t surfMatId = 0xffffffff;
     if (surf != nullptr) {
-        surfMatId = static_cast<uint32_t>(surf->field_24);   // Work +0x24
+        surfMatId = static_cast<uint32_t>(surf->_queueOrder);   // Work +0x24
     }
 
     // Spawn a new raw-material entity cloned from the resource description's template.
@@ -396,6 +399,10 @@ void NaturalResourceComponent::RemoveResource(ComponentEntity* const* citizenIBP
     // register, in retail's order.
     ComponentEntity* regIBP = *citizenIBP;
     gameWorld->m_citizenList->CountProducedMaterial(&regIBP, harvestFlag, d->_building, amount);   // 0x140088ef0
+    if (Ext::MapOverlays::g_on) {
+        // ext.map_overlays: a natural resource cut, mined or harvested, at the workplace (the pile when none)
+        Ext::MapOverlays::OnProducedAt(d->_building, regIBP != nullptr ? regIBP : newEntity, amount);
+    }
 
     Object::InternalPtr<ComponentEntity> listIBP = newEntity;
     gameWorld->m_entityList->RegisterEntity(&listIBP,   // 0x1400c48a0

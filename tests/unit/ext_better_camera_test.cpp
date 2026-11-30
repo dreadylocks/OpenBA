@@ -1,10 +1,9 @@
 // ============================================================================
 // tests/unit/ext_better_camera_test.cpp -- ext.better_camera
 // ============================================================================
-// src/ext/better_camera/better_camera.h without the game: the registry row (class A, off by default, the
-// profile keys), the pitch blend (row off = retail's expression to the last bit; row on = the same tilt at every
-// zoom, equal to retail's NEAR tilt), the wider zoom limits and their normalisation, and the clamp back into
-// retail's range when the row is turned off mid-game.
+// src/ext/better_camera/better_camera.h without the game: the registry row (class B, on by default, the
+// profile keys), the pitch blend (retail's expression to the last bit), the wider zoom limits and their
+// normalisation, and the clamp back into retail's range when the row is turned off mid-game.
 // ============================================================================
 #include "unit.h"
 #include "ext/better_camera/better_camera.h"
@@ -50,12 +49,12 @@ UNIT_TEST(ext_better_camera_registry_row) {
     if (!e) return;
     CHECK(e->tier == Ext::Tier::Extension);
     CHECK(e->cls == Ext::Class::B);                                   // the save records it: the zoom target and distance can leave retail's range
-    CHECK(!e->defaultOn);                                             // class B ships off
+    CHECK(e->defaultOn);                                              // ON on a desktop since 1.0.3 (ruled 2026-11-08; Android seeds it off)
     CHECK(e->displayName != nullptr && *e->displayName != 0 && e->description != nullptr && *e->description != 0);
     CHECK(e->formatVersion == 1);                                     // class B carries a format version (the pseudo-mod's)
     CHECK(Ext::SettingsKey(*e) == "ext.better_camera");
 
-    CHECK(!ResolveText("").ext.better_camera);                        // absent key = the default (off)
+    CHECK(ResolveText("").ext.better_camera);                         // absent key = the default (on, a desktop)
     CHECK(ResolveText("ext.better_camera=1\n").ext.better_camera);
     CHECK(!ResolveText("ext.better_camera=0\n").ext.better_camera);
     CHECK(!ResolveText("profile=faithful\next.better_camera=1\n").ext.better_camera);   // the faithful profile turns it off
@@ -71,22 +70,6 @@ UNIT_TEST(ext_better_camera_off_is_retails_pitch_to_the_last_bit) {
             CHECK(got == RetailPitch(manual, normZ));                 // exact, not approximate
         }
     }
-}
-
-UNIT_TEST(ext_better_camera_steady_tilt_is_the_same_at_every_zoom) {
-    for (int m = 0; m <= 8; ++m) {
-        const float manual = m * 0.125f;
-        const float nearTilt = manual * kNearMan - (1.0f - manual) * kNearFlat;          // retail's tilt fully zoomed in
-        CHECK(std::fabs(RetailPitch(manual, 0.0f) - nearTilt) < 1e-4f);                  // (the near end of retail's blend)
-        for (int i = -50; i <= 150; ++i) {
-            const float normZ = i * 0.01f;
-            const float got = Ext::BetterCamera::PitchTarget(manual, normZ, kFarMan, kFarFlat, kNearMan, kNearFlat, true);
-            CHECK(std::fabs(got - nearTilt) < 1e-3f);
-        }
-    }
-    // Retail really does flatten: with the row off the zoomed-out tilt differs from the zoomed-in one.
-    CHECK(std::fabs(RetailPitch(0.0f, 1.0f) - RetailPitch(0.0f, 0.0f)) > 20.0f);
-    CHECK(std::fabs(RetailPitch(1.0f, 1.0f) - RetailPitch(1.0f, 0.0f)) > 20.0f);
 }
 
 UNIT_TEST(ext_better_camera_zoom_limits) {
@@ -132,4 +115,58 @@ UNIT_TEST(ext_better_camera_a_wide_target_cannot_push_the_faithful_pitch_out_of_
             CHECK(got >= lo - 1e-3f && got <= hi + 1e-3f);                                    // clamped: never outside
         }
     }
+}
+
+UNIT_TEST(ext_better_camera_far_plane_covers_the_terrain) {
+    using Ext::BetterCamera::FarPlane;
+    const float retailFar = 512.0f;
+    // Row off, or no terrain: retail's value, bit for bit.
+    for (float half : {0.0f, 128.0f, 384.0f, 512.0f}) {
+        const float off = FarPlane(false, retailFar, half);
+        CHECK(std::memcmp(&off, &retailFar, sizeof off) == 0);
+    }
+    const float none = FarPlane(true, retailFar, 0.0f);
+    CHECK(std::memcmp(&none, &retailFar, sizeof none) == 0);
+    // Never nearer than retail's plane, whatever the terrain's size.
+    CHECK(FarPlane(true, retailFar, 8.0f) == retailFar);
+    // Row on: past the farthest ground from any eye over the terrain at the row's highest zoom. The eye is
+    // within the terrain's footprint and at most kZoomMax above the ground plane.
+    for (float half : {256.0f, 384.0f, 512.0f}) {   // Small, Medium, Large (strides 513, 769, 1025)
+        const float farZ = FarPlane(true, retailFar, half);
+        CHECK(farZ > retailFar);
+        for (float ex : {-half, 0.0f, half}) {
+            for (float ey : {-half, 0.0f, half}) {
+                const float dx = std::fabs(ex) + half;
+                const float dy = std::fabs(ey) + half;
+                const float z = Ext::BetterCamera::kZoomMax;
+                CHECK(std::sqrt(dx * dx + dy * dy + z * z) < farZ);
+            }
+        }
+    }
+    // The report's map (Medium, the ground -384 .. +384): retail's plane stops well short of the far rim.
+    CHECK(FarPlane(true, retailFar, 384.0f) > 1086.0f);
+}
+
+UNIT_TEST(ext_better_camera_pan_clamp_keeps_retails_floor) {
+    using Ext::BetterCamera::PanClampDistance;
+    // Retail's factor (camera_input.cpp: kClampBase 100, kClampSpan 150), from the distance the clamp reads.
+    const auto factor = [](float distance) {
+        const float f = 1.0f - (distance - 100.0f) / 150.0f;
+        return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+    };
+    // The identity over every distance retail can hold, bit for bit.
+    for (int i = 0; i <= 1300; ++i) {
+        const float d = i * 0.1f;
+        if (d > 130.0f) break;
+        const float c = PanClampDistance(d);
+        CHECK(std::memcmp(&c, &d, sizeof c) == 0);
+    }
+    // Past retail's far limit the clamp reads the limit: the factor stays at retail's smallest, 0.8.
+    CHECK(PanClampDistance(130.01f) == 130.0f);
+    CHECK(PanClampDistance(Ext::BetterCamera::kZoomMax) == 130.0f);
+    CHECK(std::fabs(factor(PanClampDistance(Ext::BetterCamera::kZoomMax)) - 0.8f) < 1e-6f);
+    // The report: unclamped, the focus is held to the middle third of the map at the row's far limit.
+    CHECK(factor(Ext::BetterCamera::kZoomMax) < 0.34f);
+    for (int d = 6; d <= 200; ++d)
+        CHECK(factor(PanClampDistance(static_cast<float>(d))) >= 0.8f - 1e-6f);
 }

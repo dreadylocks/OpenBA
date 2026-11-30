@@ -10,7 +10,7 @@
 //   +0x28: int32 cameraY       — cell Y offset within chunk
 //   +0x2C: int32 cameraChunkCol — chunk column index
 //
-// Slot8 (Apply) computes absolute camera position:
+// Slot8 (Begin) computes absolute camera position:
 //   absX = cameraChunkRow * mapCellSize + cameraX
 //   absY = cameraChunkCol * mapCellSize + cameraY
 // Then writes to the camera object at GameWorld+0x120.
@@ -87,9 +87,9 @@ void TutorialSetupCamera::Begin() {
     int32_t absY = cameraChunkCol * cellSize + cameraY;
 
     // Write to camera object
-    camera->field_0xA8 = absX;
-    camera->field_0xA4 = true;   // Flag: camera position is set / needs update
-    camera->field_0xAC = absY;
+    camera->cameraMoveStartCell = absX;
+    camera->cameraMoveActive = true;   // Flag: camera position is set / needs update
+    camera->cameraMoveEndCell = absY;
 }
 
 // ============================================================

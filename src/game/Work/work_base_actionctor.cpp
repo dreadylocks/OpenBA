@@ -7,19 +7,14 @@
 #include "Work/exe_bodies.h"
 // PlayAnimation) and appends them to the citizen's action stack (CitizenComponent
 // +0x278 = its CharacterComponent, whose +0x48 is the stack; the SendComponentMessage
-// goes into CharacterComponent::field_0x58). Called by name from the Work .cpp call
-// sites (cleararea / foresterwork / herbalistwork / pasturework / tendarea /
-// plantorchard / fishingwork / pickup).
+// goes into CharacterComponent::actionStack.completionAction). Called by name from the Work
+// .cpp call sites (cleararea / buildroad / foresterwork / herbalistwork / pasturework /
+// tendarea / plantorchard / fishingwork / pickup).
 //
 // Each function is an instruction-faithful port of the decompiled exe helper; do
 // NOT "improve" behavior. Every exe sub-callee these ctors invoke is one of our own
 // bodies, called by name (B3R; the table is below).
 //
-// LEFT (every body): the callers in other blocks hand the citizen / target references
-// as void*, and the action ctors (ACT's C bodies) take their entity references as
-// uint64_t* / uintptr_t and return void*; each call keeps the one conversion its
-// signature asks for. CharacterComponent declares its +0x58 InternalPtr as Action*
-// (COMP-a), so DeletePtr is reached through the base view.
 //
 
 #include <new>
@@ -58,24 +53,24 @@
 // Sub-callees, called by name (B3R)
 // ============================================================
 // Engine base helpers (InternalBasePtr ctor/deleteptr, IsDerivedFrom) are the real
-// Object classes. The exe sub-callees are our own bodies, declared in the module
-// exe_bodies.h headers:
-//   0x1400c29a0 Entity_impl_29a0 (heading, XMM0)   ActChild_Entity29a0_c29a0
-//   0x1400c5400 TaskListCleanup                    WorkBase_TaskListCleanup_c5400
-//   0x1400c54e0 TaskListAppend                     Pf_ActStackPush_54e0
-//   0x1400c3470 Work-target detach (c1eb0 tail)    ActHunt_NotifyEntityChanged_c3470
-//   0x1400012d0 Entity_FindComponent_Family        ActMv_FindComponentFamily_12d0
-//   0x1400cb1d0 SendComponentMessage copy-ctor     Pf_SendComponentMessageCopyCtor_b1d0
-//   0x1400c5da0 CompleteTask copy-ctor             Pf_CompleteTaskCopyCtor_5da0
-//   0x140042890 ShowTool ctor                      ActChild_ShowToolCtor_42890
-//   0x1400cadf0 RemoveNaturalResource copy-ctor    ActChild_RemoveNRCopyCtor_cadf0
-//   0x1400c57d0 AnimateNaturalResource copy-ctor   ActChild_AnimateNRCopyCtor_c57d0
-//   0x1400c6a20 CreateNaturalResource copy-ctor    ActChild_CreateNRCopyCtor_c6a20
-//   0x1400c9720 PerformWork_Action_Ctor7           Pf_PerformWorkCtor7_9720
+// Object classes. The exe sub-callees are our own bodies, declared in the Action/ and
+// Entity/ headers:
+//   0x1400c29a0 Entity_impl_29a0 (heading, XMM0)   HeadingToward
+//   0x1400c5400 TaskListCleanup                    ActionStack::Clear
+//   0x1400c54e0 TaskListAppend                     ActionStackPush
+//   0x1400c3470 Work-target detach (c1eb0 tail)    ComponentEntity::RefreshEntityFlags
+//   0x1400012d0 Entity_FindComponent_Family        ComponentEntity::FindComponent<CharacterComponent>
+//   0x1400cb1d0 SendComponentMessage copy-ctor     SendComponentMessage::SendComponentMessage
+//   0x1400c5da0 CompleteTask copy-ctor             CompleteTask::CompleteTask
+//   0x140042890 ShowTool ctor                      ShowTool::ShowTool
+//   0x1400cadf0 RemoveNaturalResource copy-ctor    RemoveNaturalResource::RemoveNaturalResource
+//   0x1400c57d0 AnimateNaturalResource copy-ctor   AnimateNaturalResource::AnimateNaturalResource
+//   0x1400c6a20 CreateNaturalResource copy-ctor    CreateNaturalResource::CreateNaturalResource
+//   0x1400c9720 PerformWork_Action_Ctor7           PerformWork::PerformWork
 //               (RCX=self, RDX=entity, XMM2=heading, R9D=actionType, [stack]=time,
 //                byte p6, int p7 -- verified via disassembly)
-//   0x1400c9170 MoveTo ctor                        Pf_MoveToCtor_9170
-//   0x1400c9b70 PickupRawMaterial copy-ctor        WorkAct_PickupRawMaterialCopyCtor_c9b70 (below)
+//   0x1400c9170 MoveTo ctor                        MoveTo::MoveTo
+//   0x1400c9b70 PickupRawMaterial copy-ctor        PickupRawMaterial::PickupRawMaterial (below)
 //   0x140006270 FindComponent<StorageComponent>
 //   0x14012cf10 StorageComponent::QueryCount       (the member)
 //   slot 0x140152b60 MemoryAllocator::MemAlloc     System::MemoryAllocator::MemAlloc
@@ -164,9 +159,9 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
         sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
     }
     ibpA = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibpA;
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibpA;
 
     // --- CompleteTask action ---
     obj = System::MemoryAllocator::MemAlloc(0x38, 8);
@@ -180,7 +175,7 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
     ibpB = ct;
     WA_Append(list, &ibpB);
 
-    // --- ShowTool (~Hoe = -2) action ---
+    // --- ShowTool (~Hoe = -1) action ---
     obj = System::MemoryAllocator::MemAlloc(0x30, 8);
     Action* st = nullptr;
     if (obj) {
@@ -210,16 +205,16 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
 
     // --- compute performWork param_5 from the description's +0x80 ---
     int pwParam = 8;
-    if (derivedTarget->_u80 < 0xb)
-        pwParam = static_cast<int>(derivedTarget->_u80) + 9;
+    if (derivedTarget->_toolType < 0xb)
+        pwParam = static_cast<int>(derivedTarget->_toolType) + 9;
 
     // --- if the description's +0x64 (byte) is set: inline PerformWork + two AnimateNaturalResource ---
-    if (derivedTarget->_b64) {
+    if (derivedTarget->_animated) {
         void* inlineObj = System::MemoryAllocator::MemAlloc(0x48, 8);
         Action* pw = nullptr;
         if (inlineObj) {
-            uint32_t resKind = derivedTarget->_u80;
-            int64_t res70   = derivedTarget->_time70._ticks;
+            uint32_t resKind = derivedTarget->_toolType;
+            int64_t res70   = derivedTarget->_postAnimateTime._ticks;
             // the inlined PerformWork ctor 0x1400c9720 (useTool = 0, +0x44 = resKind): the real ctor.
             pw = new (inlineObj) PerformWork(citizenRef, heading, static_cast<uint32_t>(pwParam),
                                              res70, 0, static_cast<int>(resKind));
@@ -254,8 +249,8 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
     Action* pw7 = nullptr;
     if (obj) {
         CitizenComponent* entityInner = *citizenRef;
-        int resKind  = static_cast<int>(derivedTarget->_u80);
-        int64_t time = derivedTarget->_time68._ticks;
+        int resKind  = static_cast<int>(derivedTarget->_toolType);
+        int64_t time = derivedTarget->_preAnimateTime._ticks;
         pw7 = new (obj) PerformWork(&entityInner, heading, pwParam, time, 1, resKind);
     }
     ibpA = pw7;
@@ -266,7 +261,7 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
     Action* mv = nullptr;
     if (obj) {
         int pathType = 1; // Slow default (disasm: EBX=1 at 0x1400c2123)
-        switch (derivedTarget->_u80) {
+        switch (derivedTarget->_toolType) {
             case 0: case 1: case 4: case 5: case 6: case 7: pathType = 2; break; // Fast
             case 2: case 3: pathType = 3; break;                                  // Fastest
             case 0xffffffff: pathType = 1; break;                                 // Slow
@@ -275,7 +270,7 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
         float speed = kRdata_140172280;
-        mv = new (obj) MoveTo(&family, pathType, 0, worldPos, 0xe1f, 0, speed);
+        mv = new (obj) MoveTo(&family, pathType, 0, worldPos, PathBits::Walk, 0, speed);
     }
     ibpA = mv;
     WA_Append(list, &ibpA);
@@ -285,7 +280,7 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
     Action* st2 = nullptr;
     if (obj) {
         CitizenComponent* entityInner = *citizenRef;
-        int toolType = static_cast<int>(derivedTarget->_u80);
+        int toolType = static_cast<int>(derivedTarget->_toolType);
         st2 = new (obj) ShowTool(&entityInner, toolType);
     }
     ibpA = st2;
@@ -320,8 +315,8 @@ void WorkAct_PerformWorkCtor_c1eb0(CitizenComponent* const* citizenRef, uint32_t
 // placement-news it on the MemAlloc it tested). 0x1400c9bbe `MOV RAX,[RBX]` and 0x1400c9bc9
 // `MOV RAX,[RDI]` read both slots with no test (row 1181).
 PickupRawMaterial::PickupRawMaterial(CitizenComponent* const* p2, ComponentEntity* const* p3)
-    : _field20(*p2),
-      _field28(*p3) {
+    : _citizen(*p2),
+      _pile(*p3) {
 }
 
 // ============================================================
@@ -356,7 +351,6 @@ void WorkAct_PerformWorkCtor9_c0ad0(CitizenComponent* const* citizenRef, uint32_
 
     // heading = Entity_impl_29a0(worldPos, &target inner) — returned in XMM0.
     // 0x1400c0b31 MOV RAX,[R12]: the target reference read with no test (B6 14d G25).
-    // LEFT: SIG WorkAct_PerformWorkCtor9_c0ad0 (the caller hands the pile reference as void*).
     ComponentEntity* targetInner = *targetIBP;
     float heading = 0.0f;
     {
@@ -389,14 +383,14 @@ void WorkAct_PerformWorkCtor9_c0ad0(CitizenComponent* const* citizenRef, uint32_
     }
     ::Object::InternalPtr<Action> ibpSm;
     ibpSm = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibpSm;
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibpSm;
 
     // --- path-mask byte from the pile's map cell (terrain type +0x29) ---
     // 0x1400c0c24-0x1400c0c44: [0x1401c3dd8]+0xf8 and the cell read with no test.
     Map* grid = GameUpdateLoop::_singleton->m_game;
-    uint8_t cellFlag = grid->cells.GetData()[static_cast<int64_t>(cellIdx)].terrainType;
+    PathType cellFlag = grid->cells.GetData()[static_cast<int64_t>(cellIdx)].terrainType;
 
     // --- inline PerformWork action, kind 7 ---
     obj = System::MemoryAllocator::MemAlloc(0x48, 8);
@@ -467,7 +461,7 @@ void WorkAct_PerformWorkCtor9_c0ad0(CitizenComponent* const* citizenRef, uint32_
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();
         int pathType = (carried > 0) ? 4 : 1;
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
-        int mask = static_cast<int>((1u << (cellFlag & 0x1f)) | 0xe1fu);
+        PathBits mask = PathBitOf(cellFlag) | PathBits::Walk;
         mv = new (obj) MoveTo(&family, pathType, 0, worldPos, mask, 0, WA_MoveSpeed());
     }
     ibpB = mv;
@@ -513,9 +507,9 @@ void WorkAct_PlayAnimationCtor_c2490(CitizenComponent* const* citizenRef, uint32
         sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
     }
     ibp30 = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibp30;
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibp30;
 
     // --- CompleteTask action (param_3 forwarded as param_5) ---
     obj = System::MemoryAllocator::MemAlloc(0x38, 8);
@@ -538,8 +532,8 @@ void WorkAct_PlayAnimationCtor_c2490(CitizenComponent* const* citizenRef, uint32
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();
         // The real ctor (Action(), fields zeroed; +0x28 animation = 0), then the stores.
         PlayAnimation* a = new (inlineObj) PlayAnimation();
-        a->_field20 = entityInner;
-        a->_field30 = timeVal;   // PlayAnimation +0x30 is the System::Time (B.4 ACT-b)
+        a->_entity = entityInner;
+        a->_duration = timeVal;   // PlayAnimation +0x30 is the System::Time (B.4 ACT-b)
         pa = a;
     }
     ibpRes20 = pa;
@@ -554,8 +548,8 @@ void WorkAct_PlayAnimationCtor_c2490(CitizenComponent* const* citizenRef, uint32
 //   param_3 = workEntity InternalBasePtr* (the entity)
 //   param_4 = unused (u32, used as SendComponentMessage msg id slot init)
 //   param_5 = float* targetPos (MoveTo destination)
-//   param_6 = float* srcPos (used to compute heading; the original calls Vector3 sub
-//             + Normalize + Heading but discards the result)
+//   param_6 = float* srcPos (heading = Vector3(srcPos - targetPos) -> Normalize -> Heading,
+//             passed to PerformWork_Ctor7 as XMM2)
 //   param_7 = typeId (u32, second SendComponentMessage msg id)
 //   param_8 = u32 (SendComponentMessage param_4)
 //   param_9 = u32 (SendComponentMessage param_6)
@@ -581,9 +575,9 @@ void WorkAct_GrazingWorkCtor_bb0a0(CitizenComponent* const* citizenRef, uint32_t
         sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
     }
     ibp30 = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibp30;
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibp30;
 
     // --- CompleteTask action ---
     obj = System::MemoryAllocator::MemAlloc(0x38, 8);
@@ -605,7 +599,7 @@ void WorkAct_GrazingWorkCtor_bb0a0(CitizenComponent* const* citizenRef, uint32_t
         heading = nv.Heading();
     }
 
-    // --- ShowTool (~Hoe = -2) ---
+    // --- ShowTool (~Hoe = -1) ---
     obj = System::MemoryAllocator::MemAlloc(0x30, 8);
     Action* st = nullptr;
     if (obj) {
@@ -647,7 +641,7 @@ void WorkAct_GrazingWorkCtor_bb0a0(CitizenComponent* const* citizenRef, uint32_t
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
         float speed = kRdata_140172280;
-        mv = new (obj) MoveTo(&family, 3 /*Fastest*/, 0, targetPos, 0xe1f, 0, speed);
+        mv = new (obj) MoveTo(&family, 3 /*Fastest*/, 0, targetPos, PathBits::Walk, 0, speed);
     }
     ibpResA = mv;
     WA_Append(list, &ibpResA);
@@ -668,7 +662,7 @@ void WorkAct_GrazingWorkCtor_bb0a0(CitizenComponent* const* citizenRef, uint32_t
 // ============================================================
 //   param_1  = citizen InternalBasePtr*
 //   param_2  = priority (u32)
-//   param_3  = workEntity inner (u64; CompleteTask/CreateNaturalResource param_2)
+//   param_3  = plantDesc (ComponentDescription*; CreateNaturalResource +0x20)
 //   param_4  = unused (u32, SendComponentMessage msg id slot init)
 //   param_5  = float* position (MoveTo destination)
 //   param_6  = u32 (CreateNaturalResource param_4)
@@ -702,9 +696,9 @@ void WorkAct_PlantWorkCtor_be6e0(CitizenComponent* const* citizenRef, uint32_t p
         sm = new (obj) SendComponentMessage(&entityInner, &msgId, 0, &innerIbp, 0);
     }
     ibp40 = sm;
-    if (character->actionStack.field_0x10 != nullptr)
-        character->actionStack.field_0x10.DeletePtr();
-    character->actionStack.field_0x10 = ibp40;
+    if (character->actionStack.completionAction != nullptr)
+        character->actionStack.completionAction.DeletePtr();
+    character->actionStack.completionAction = ibp40;
 
     // --- CompleteTask action (param_5 = param_7) ---
     obj = System::MemoryAllocator::MemAlloc(0x38, 8);
@@ -734,7 +728,7 @@ void WorkAct_PlantWorkCtor_be6e0(CitizenComponent* const* citizenRef, uint32_t p
         WA_Append(list, &ibp40);
     }
 
-    // --- ShowTool (~Hoe = -2) ---
+    // --- ShowTool (~Hoe = -1) ---
     obj = System::MemoryAllocator::MemAlloc(0x30, 8);
     Action* st = nullptr;
     if (obj) {
@@ -775,7 +769,7 @@ void WorkAct_PlantWorkCtor_be6e0(CitizenComponent* const* citizenRef, uint32_t p
         ComponentEntity* entityInner = (*citizenRef)->_entity.Get();
         CharacterComponent* family = entityInner->FindComponent<CharacterComponent>();   // 0x1400012d0
         float speed = kRdata_140172280;
-        mv = new (obj) MoveTo(&family, 3 /*Fastest*/, 0, position, 0xe1f, 0, speed);
+        mv = new (obj) MoveTo(&family, 3 /*Fastest*/, 0, position, PathBits::Walk, 0, speed);
     }
     ibpRes8 = mv;
     WA_Append(list, &ibpRes8);

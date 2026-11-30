@@ -5,24 +5,26 @@
 
 
 #include "autostart.h"
+#include "mod_click_guard.h"   // ModDialogClickRowInRange (review F-294)
 #include "options.h"
+#include "clamped_atoi.h"     // review F-087: checked parse of BANISHED_* text
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include "save/SaveLoad.h"   // -Iruntime/types: ENDGAME B.3.7 callers (K5)
+#include "save/SaveLoad.h"   // -Isrc/engine: ENDGAME B.3.7 callers (K5)
 
 // Captured by MainMenuDialog::OpenNewGame (src/game/Dialog/mainmenudialog.cpp).
 class NewGameDialog;    // Dialog/NewGameDialog.h
 extern "C" {
     NewGameDialog* g_StandaloneNewGameDialog = nullptr;
 }
-// Captured by MainMenuDialog_OpenLoad (src/game/Dialog/mainmenudialog.cpp; its local
+// Captured by MainMenuDialog::OpenLoad (src/game/Dialog/mainmenudialog.cpp; its local
 // declaration still spells the pointer void*: the same symbol, the stored value is the
 // dialog it creates).
 class SaveLoadDialog;   // Dialog/SaveLoadDialog.h
 SaveLoadDialog* g_StandaloneSaveLoadDialog = nullptr;
-// Captured by MainMenuDialog_OpenTutorial (same file, same void* local declaration).
+// Captured by MainMenuDialog::OpenTutorial (same file, same void* local declaration).
 // ScenarioDialog and TutorialDialog are ONE class -- the Tutorial button is the only
 // way to reach it.
 class ScenarioDialog;   // Dialog/ScenarioDialog.h
@@ -48,7 +50,6 @@ namespace AutoStart {
 namespace {
 
 // Dialog command/event protocol (matches the UI dispatcher).
-constexpr int kMsg_ButtonClick = 0x12;
 constexpr int kButtonId_New    = 0;   // MainMenuDialog "buttonNew"
 constexpr int kButtonId_Load   = 2;   // MainMenuDialog "buttonLoad" (kButton_Load)
 constexpr int kButtonId_Quit   = 6;   // MainMenuDialog "buttonQuit"
@@ -77,8 +78,10 @@ enum class Phase {
 //   <id>   click element id <id> on the most recently opened ModDialog
 //   d<id>  click element id <id> on the most recently opened ModDetailsDialog
 //   m<id>  click element id <id> on the MainMenuDialog (e.g. m7 re-opens Mods)
-// Only the mod dialogs are addressable for now; add a *_LastOpened() per
-// dialog type to extend it.
+//   n<id>  click element id <id> on the NewGameDialog MainMenuDialog::OpenNewGame built
+//          (e.g. n20, ext.custom_maps' Load custom map button)
+// Only the mod dialogs, the New Game dialog and the MainMenuDialog are addressable; add a
+// *_LastOpened() per dialog type to extend it.
 char  s_menuClicks[256] = {0};
 char* s_menuClickCursor = nullptr;
 
@@ -118,11 +121,11 @@ constexpr int kNewGameTimeoutFrames = 600;   // ~10s at 60fps
 
 // Invoke a dialog's UI::DialogInstance::OnElementEvent (retail slot 8, +0x40)
 // as a synthetic button click: (element=null, msg, id). Every dialog driven
-// here (MainMenu / NewGame / SaveLoad / ModDetails / Mod) derives from
+// here (MainMenu / NewGame / SaveLoad / Scenario / ModDetails / Mod) derives from
 // UI::DialogInstance. The three trailing ints and userData were never set by
 // the old raw 4-argument call; the by-name call passes 0 / nullptr. The four
 // trailing arguments are the harness's choice: retail has no such caller.
-void InjectClick(UI::DialogInstance* dialog, int msg, int id) {
+void InjectClick(UI::DialogInstance* dialog, UI::EventId msg, int id) {
     dialog->OnElementEvent(
         nullptr, msg, id, 0, 0, 0, nullptr);
 }
@@ -149,7 +152,7 @@ void Init() {
 
     // BANISHED_AUTOLOAD drives menu -> Load -> select save -> Load click, the
     // full retail load-from-save path (SaveLoadDialog list scan, DoLoad,
-    // SetOperation(2), loader-loop chain, GameUpdateLoop::Load restore branch).
+    // SetOperation(2 kOpLoad), loader-loop chain, GameUpdateLoop::Load restore branch).
     // Value: a save NAME to load ("Auto", "Save0", ...); "1" defaults to the
     // autosave "Auto". (Save/load wave 2026-08-27.)
     if (Opt().autoload) {
@@ -258,7 +261,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
         fprintf(stderr, "[AutoStart] menu settled (mainMenu=%p) — injecting New Game "
                "click\n", (void*)mainMenu);
         s_lastMenu = mainMenu;
-        InjectClick(mainMenu, kMsg_ButtonClick, kButtonId_New);
+        InjectClick(mainMenu, UI::EventId::Activated, kButtonId_New);
         s_phase        = Phase::WaitNewGame;
         s_newGameFrame = 0;
         break;
@@ -275,7 +278,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
         if (setupDone) {
             fprintf(stderr, "[AutoStart] NewGameDialog ready (self=%p) — injecting "
                    "Start click (buttonOk)\n", newGame);
-            InjectClick(newGame, kMsg_ButtonClick, kEventId_Ok);
+            InjectClick(newGame, UI::EventId::Activated, kEventId_Ok);
             if (--s_gamesLeft > 0) {
                 // Rearm for the next game. WaitMenuSettle refuses to fire on the
                 // menu we just clicked (s_lastMenu), so the few frames the old menu
@@ -314,7 +317,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
 
         fprintf(stderr, "[AutoStart] menu settled (mainMenu=%p) - injecting click id=%d\n",
                 (void*)mainMenu, s_menuButtonId);
-        InjectClick(mainMenu, kMsg_ButtonClick, s_menuButtonId);
+        InjectClick(mainMenu, UI::EventId::Activated, s_menuButtonId);
         s_phase      = s_menuClickCursor ? Phase::MenuClicks : Phase::Done;
         s_phaseFrame = 0;
         break;
@@ -331,32 +334,39 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
 
         if (tok[0] == 'm') {
             UI::DialogInstance* mainMenu = menuDLT->_dialogInstance;
-            int id = std::atoi(tok + 1);
+            int id = HarnessAtoi(tok + 1);
             fprintf(stderr, "[AutoStart] AUTOMENU_CLICKS: MainMenuDialog=%p id=%d\n", (void*)mainMenu, id);
-            if (mainMenu) InjectClick(mainMenu, kMsg_ButtonClick, id);
+            if (mainMenu) InjectClick(mainMenu, UI::EventId::Activated, id);
+        } else if (tok[0] == 'n') {
+            NewGameDialog* dlg = g_StandaloneNewGameDialog;
+            int id = HarnessAtoi(tok + 1);
+            fprintf(stderr, "[AutoStart] AUTOMENU_CLICKS: NewGameDialog=%p id=%d\n", static_cast<void*>(dlg), id);
+            if (dlg) InjectClick(dlg, UI::EventId::Activated, id);
         } else if (tok[0] == 'd') {
             ModDetailsDialog* dlg = ModDetailsDialog_LastOpened();
-            int id = std::atoi(tok + 1);
+            int id = HarnessAtoi(tok + 1);
             fprintf(stderr, "[AutoStart] AUTOMENU_CLICKS: ModDetailsDialog=%p id=%d\n", dlg, id);
-            if (dlg) InjectClick(dlg, kMsg_ButtonClick, id);
+            if (dlg) InjectClick(dlg, UI::EventId::Activated, id);
         } else {
             ModDialog* dlg = ModDialog_LastOpened();
-            int id = std::atoi(tok);
+            int id = HarnessAtoi(tok);
             fprintf(stderr, "[AutoStart] AUTOMENU_CLICKS: ModDialog=%p id=%d\n", static_cast<void*>(dlg), id);
             // A fabricated click on a per-row id (1000..5999: row = id % 1000)
             // must name a row the dialog actually built. The real UI cannot
             // deliver such a click without the element, but this driver can,
             // and with no .pkm installed (WinData/_mods_off holds them) the
             // entry array count at +0xC0 is 0 and the row handler faults reading
-            // its entry. Mirror WaitLoadDialog's saveCount gate: skip loudly.
+            // its entry. Mirror WaitLoadDialog's saveCount gate: skip loudly. Move up
+            // on row 0 and move down on the last row name a neighbour row that does
+            // not exist either (review F-294; mod_click_guard.h).
             ModDialog* modDlg = dlg;
             if (dlg && id >= 1000 && id < 6000) {
                 const int rows = modDlg->entries.GetSize();   // +0xC0, entries' count
                 const int row  = id % 1000;
-                if (row >= rows) {
+                if (!ModDialogClickRowInRange(id, rows)) {
                     fprintf(stderr, "[AutoStart] WARN: AUTOMENU_CLICKS token %d names row %d "
-                                    "but the ModDialog has %d row(s) -- skipped (are any "
-                                    ".pkm files installed in WinData?)\n", id, row, rows);
+                                    "(or its neighbour) but the ModDialog has %d row(s) -- skipped "
+                                    "(are any .pkm files installed in WinData?)\n", id, row, rows);
                     dlg = nullptr;
                 }
             }
@@ -367,7 +377,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
                 // left them unset) are the harness's choice: retail has no such
                 // caller.
                 Object::InternalPtr<UI::Element> nullElem;
-                modDlg->OnElementEvent(&nullElem, kMsg_ButtonClick, id, 0, 0, 0, nullptr);
+                modDlg->OnElementEvent(&nullElem, UI::EventId::Activated, id, 0, 0, 0, nullptr);
             }
         }
         if (!s_menuClickCursor) s_phase = Phase::Done;
@@ -384,7 +394,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
 
         fprintf(stderr, "[AutoStart] menu settled (mainMenu=%p) — injecting Load click\n",
                 (void*)mainMenu);
-        InjectClick(mainMenu, kMsg_ButtonClick, kButtonId_Load);
+        InjectClick(mainMenu, UI::EventId::Activated, kButtonId_Load);
         s_phase        = Phase::WaitLoadDialog;
         s_newGameFrame = 0;
         break;
@@ -403,7 +413,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
         }
         SaveLoadDialog* d = dlg;
         // Wait for the list scan: refreshFlag (+0xBB) cleared AND saveCount
-        // (+0xC4) populated by SaveLoadDialog_Load's refresh pass.
+        // (+0xC4) populated by SaveLoadDialog::OnUpdate's refresh pass.
         int saveCount = d->saveCount;
         if (d->refreshFlag != 0 || saveCount <= 0) {
             if (s_newGameFrame > kNewGameTimeoutFrames) {
@@ -428,7 +438,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
         d->selectedIndex = pick;   // +0xC0 (SelectEntry sans sound)
         fprintf(stderr, "[AutoStart] save list ready (%d entries) — selecting #%d "
                "(\"%s\") and injecting Load click\n", saveCount, pick, s_loadName);
-        InjectClick(dlg, kMsg_ButtonClick, kSLD_LoadClick);
+        InjectClick(dlg, UI::EventId::Activated, kSLD_LoadClick);
         // DoLoad runs inside the click, and on an unattended run every modal on its
         // path (confirmLoad, the mods / `ext:` notices) is answered there and then
         // (SaveLoad_ModalShowDialog). So loadFlag (+0xBA) is already 1 if the load
@@ -461,7 +471,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
 
         fprintf(stderr, "[AutoStart] menu settled (mainMenu=%p) — injecting Tutorial "
                 "click\n", (void*)mainMenu);
-        InjectClick(mainMenu, kMsg_ButtonClick, kButtonId_Tutorial);
+        InjectClick(mainMenu, UI::EventId::Activated, kButtonId_Tutorial);
         s_phase        = Phase::WaitTutorialDialog;
         s_newGameFrame = 0;
         break;
@@ -503,7 +513,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
 
         fprintf(stderr, "[AutoStart] tutorial list ready (%d entries) — selecting #%d "
                 "and injecting Load click\n", count, pick);
-        InjectClick(dlg, kMsg_ButtonClick, kSD_LoadClick);
+        InjectClick(dlg, UI::EventId::Activated, kSD_LoadClick);
         // BANISHED_AUTOSTART_GAMES=<n> alongside AUTOTUTORIAL rearms the driver so a
         // quit-to-main-menu (PAUSEMENU_BUTTON=5) is followed by n NEW GAMES. Added
         // 2026-09-07 for a user-reported repro that the pre-existing games-loop could
@@ -535,7 +545,7 @@ void TickMenu(MenuDialogLoopT* menuDLT) {
 
         fprintf(stderr, "[AutoStart] menu settled (mainMenu=%p) — injecting Quit click\n",
                (void*)mainMenu);
-        InjectClick(mainMenu, kMsg_ButtonClick, kButtonId_Quit);
+        InjectClick(mainMenu, UI::EventId::Activated, kButtonId_Quit);
         s_phase = Phase::Done;
         break;
     }

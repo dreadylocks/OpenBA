@@ -4,7 +4,7 @@
 //
 // `BoatComponent` as a real C++ class with a compiler-generated vtable and its
 // state controller as an EMBEDDED MEMBER (B38_RULES.md D1-D6; there is no
-// multiple inheritance). The engine/types POD is a forwarder to this file.
+// multiple inheritance).
 //
 // RETAIL (Application-x64.exe, B38_SLOTS.md §2 and §6, bytes read 2026-09-26):
 //   reflected "BoatComponent", parent "ControllerComponent", ti 0x1401c4020
@@ -41,6 +41,30 @@ class CharacterComponent;   // Component/CharacterComponent.h
 
 struct BoatCtrlTag { using Owner = class BoatComponent; };   // the handlers' receiver (controller_state_table.h)
 
+// The boat controller's state ids (the state table built by BoatCtrl_PopulateTable). The table API
+// takes the enum (the controller_state_table.h overloads); GetDefaultState returns SmId(BoatState::X).
+enum class BoatState : int32_t {
+    Outbound      = 0,   // follow the route to the dock (0x1400453f0 / 0x140045250); the default state
+    FinalApproach = 1,   // drive straight at the dock position (0x140045150 / 0x140044ff0)
+    Docked        = 2,   // enter 0x140044f70 posts the merchant-docked event to the trading post
+    Departing     = 3,   // retrace the route outward (0x140044ec0 / 0x140044d10)
+    Gone          = 4,   // delete the boat once the route runs out (0x140044cd0 / 0x140044c40)
+};
+
+// The boat controller's event ids (Controller::PostEvent takes int: static_cast<int>(BoatEvent::X)).
+enum class BoatEvent : int32_t {
+    Depart = 0,   // state 2 only, 0x140044f00 -> Departing; posted by TradeComponent::LeaveDocked
+    Abort  = 1,   // states 0/1/2, 0x140045670 -> Gone; posted by BoatComponent::SetDestination(nullptr)
+};
+
+class InteractComponent;
+namespace System { class String; }
+// 0x140123880 Entity::FindAttachPoint (body: boatcomponent_route.cpp): a named attach point ("boat" for a
+// trading post's dock) of `comp` or one of its child use locations, in world position and heading.
+// False when none carries the name. Also read by ext.winter_ice (the boats' open channel).
+extern "C" bool BoatRoute_FindAttachPoint(InteractComponent* comp, const System::String* nameStr, float* outPos,
+                                          float* outYaw);
+
 class BoatComponent final : public ControllerComponent {
     DECLARE_EXE_TYPE(BoatComponent)
 
@@ -52,7 +76,7 @@ public:
     // 0x140046770
     ~BoatComponent() override;                                    // [0]  0x140003970
     void          Persist(IO::Stream& stream) override;                 // [3]  0x1400465d0
-    int         GetDefaultState() const override { return 0; }  // [16] 0x140003730
+    int         GetDefaultState() const override { return SmId(BoatState::Outbound); }  // [16] 0x140003730
     Controller* GetController() override { return &_controller; }  // [17] 0x140003720
 
     // ---- non-virtual members (retail addresses) ----
@@ -104,6 +128,13 @@ static_assert(offsetof(BoatComponent, _controller) == 0x78,
 static_assert(offsetof(BoatComponent, _controller) + offsetof(ControllerComponent::Controller, _owner) == 0x90,
               "controller back-pointer at +0x90 (ctor 0x140046800)");
 static_assert(offsetof(BoatComponent, destination) == 0x28, "BoatComponent::destination @ +0x28");
+// NOT RETAIL. Whether the world has a boat polyline SetDestination can build a route from (polyline 0: two
+// or more points, one of them in the play area; ext.custom_maps' bmap.h BoatRouteExists). Retail's maps
+// always do; a custom map with no water path has none, and the route builder then reads a missing
+// polyline. The trading post asks before it summons a merchant. True when the world cannot be read, so
+// retail's path stays retail's.
+bool MerchantRouteExists();
+
 static_assert(offsetof(BoatComponent, model) == 0x30, "BoatComponent::model @ +0x30");
 static_assert(offsetof(BoatComponent, character) == 0x38, "BoatComponent::character @ +0x38");
 static_assert(offsetof(BoatComponent, dockPosition) == 0x40, "BoatComponent::dockPosition @ +0x40");

@@ -53,8 +53,7 @@
 #include "audio/SoundEffect.h"   // B8 RT2: ::Object::SerializeExternal<Audio::SoundEffect> (the downcast needs it complete)
 
 // Exe-internal array resize helper for the 0x18-byte track entries
-// (0x14001c3c0). The exe-internal addr is not registered, so the faithful local
-// resize below, with the same default-init, is what runs.
+// (0x14001c3c0): the faithful local resize below, with the same default-init.
 namespace { std::atomic<bool> s_resizeWarned{false}; }
 
 // ============================================================
@@ -111,10 +110,10 @@ static void MusicList_ResizeEntries_Fallback(Collection::Array<MusicListTrack>& 
         } else {
             // Default-init a fresh entry (matches exe FUN_14001c3c0).
             elem->sound      = nullptr;
-            elem->field_0x08 = 0.0f;
-            elem->field_0x0C = 1.0f;
-            elem->field_0x10 = 0;
-            elem->field_0x14 = 11;
+            elem->minStatus = 0.0f;
+            elem->maxStatus = 1.0f;
+            elem->minMonth = 0;
+            elem->maxMonth = 11;
         }
     }
 
@@ -143,7 +142,7 @@ bool MusicList::Serialize(IO::Stream& stream) {
     // GetDirection, retail 0x180006210, reads the stream's +8). (The old test of
     // the serializer's stream pointer for null is gone: it holds the stream
     // reference above.)
-    // FUN_14001c3c0 is unregistered; the resize is the local mirror above.
+    // The resize (FUN_14001c3c0) is the local mirror above.
     if (static_cast<int>(ser.GetDirection()) == 0) {
         MusicList_ResizeEntries_Fallback(_entries, count);
     }
@@ -156,16 +155,16 @@ bool MusicList::Serialize(IO::Stream& stream) {
         for (int i = 0; i < count; ++i) {
             // ORDER IS LOAD-BEARING: float@+0x08, float@+0x0c, int@+0x10,
             // int@+0x14, then the reference @+0x00.
-            ser.Serialize(elem[i].field_0x08, nullptr);
-            ser.Serialize(elem[i].field_0x0C, nullptr);
-            ser.Serialize(elem[i].field_0x10, nullptr);
-            ser.Serialize(elem[i].field_0x14, nullptr);
+            ser.Serialize(elem[i].minStatus, nullptr);
+            ser.Serialize(elem[i].maxStatus, nullptr);
+            ser.Serialize(elem[i].minMonth, nullptr);
+            ser.Serialize(elem[i].maxMonth, nullptr);
             // +0x00 is an Object::External REFERENCE (the track's audio resource),
             // NOT a String. The original element serializer (exe FUN_1400019a0) is
             // the templated ExternalPtr::Serialize (encoding/ref-mode aware: reads a
             // uint refId in reference mode, else a bool + path String) — NOT
-            // System::String::Serialize. Reimpl_ExternalPtr_Serialize_StringTable(0x14000bf40) is
-            // the byte-identical instantiation (same one UIDescription's element
+            // System::String::Serialize. ::Object::SerializeExternal<Audio::SoundEffect> below
+            // (retail 0x14000bf40) is the byte-identical instantiation (same one UIDescription's element
             // ptrs use). Reading +0x00 as a bare String consumed the wrong byte
             // count and drifted the whole element loop past EOF.
             ::Object::SerializeExternal<Audio::SoundEffect>(ser, elem[i].sound);

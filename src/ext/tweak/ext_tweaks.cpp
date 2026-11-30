@@ -14,7 +14,24 @@ std::mutex g_mu;
 Ao         g_ao;
 Faa        g_faa;
 Bbs        g_bbs;
+Water      g_water;
+Ice        g_ice;
+BetterClouds::Look g_clouds;
+FancyTerrain::Look g_terrain;
+DepthOfField::Look g_dof;
+RenderPipe::ReplayLook g_replay;
+LeafLod::Look g_leafLod;
 }  // namespace
+
+LeafLod::Look LeafLodValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_leafLod;
+}
+
+void SetLeafLod(const LeafLod::Look& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_leafLod = v;
+}
 
 Ao AoValues() {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -44,6 +61,66 @@ Bbs BbsValues() {
 void SetBbs(const Bbs& v) {
     std::lock_guard<std::mutex> lock(g_mu);
     g_bbs = v;
+}
+
+Water WaterValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_water;
+}
+
+void SetWater(const Water& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_water = v;
+}
+
+Ice IceValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_ice;
+}
+
+void SetIce(const Ice& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_ice = v;
+}
+
+FancyTerrain::Look TerrainValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_terrain;
+}
+
+void SetTerrain(const FancyTerrain::Look& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_terrain = v;
+}
+
+RenderPipe::ReplayLook ReplayValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_replay;
+}
+
+void SetReplay(const RenderPipe::ReplayLook& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_replay = v;
+}
+
+DepthOfField::Look DofValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_dof;
+}
+
+void SetDof(const DepthOfField::Look& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_dof = v;
+}
+
+BetterClouds::Look CloudsValues() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_clouds;
+}
+
+void SetClouds(const BetterClouds::Look& v) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_clouds = v;
 }
 
 }  // namespace Tweak

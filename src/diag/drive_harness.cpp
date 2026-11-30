@@ -110,7 +110,7 @@ void ApplyCamera(const Drive::Frame& f) {
     pc->target.y = TileToWorld(f.cameraY, dim);
     if (f.cameraDist >= 0.0f) {
         pc->distance = f.cameraDist;
-        g->m_toolManager->field_0x3C = f.cameraDist;
+        g->m_toolManager->zoomTarget = f.cameraDist;
     }
     if (f.cameraYaw >= 0.0f) pc->yaw = f.cameraYaw;
 }

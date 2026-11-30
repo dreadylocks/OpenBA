@@ -8,7 +8,7 @@
 // Struct size: 0x50, vtable at 0x140163590
 //
 // Key logic:
-//   1. Compute base growth rate from config (1.0 / (config+0x28 * 60.0))
+//   1. Compute base growth rate from config (1.0 / (config+0x28 * 300.0))
 //   2. Apply seasonal temperature modulation if config+0x2C flag set
 //   3. Accumulate growth: resource+0x28 += dt * growthRate * tempModifier
 //   4. If growth < 0 and not flagged: reset and harvest
@@ -22,13 +22,13 @@
 #include "object/TypeInfo.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
 #include "system/MemoryAllocator.h"   // System::MemoryAllocator::MemAlloc / MemFree
-#include "Action/exe_bodies.h"            // ActHunt_*, ActCNR_* helpers
-#include "Work/exe_bodies.h"              // WorkBase_FindComponent_52c0, WorkLeaf_FootprintOwnerCheck_120c30
+#include "Action/exe_bodies.h"
+#include "Work/exe_bodies.h"
 #include "Entity/ComponentEntity.h"   // ComponentEntity(ComponentDescription*) (0x1400c3720)
 #include "Entity/EntityList.h"        // EntityList::RegisterEntity (0x1400c48a0)
 #include "Game/exe_constants.h"           // kRdata_*
 #include "math/Math.h"                    // Math::Vector4, Math::Scalar
-#include "Object/factory_registration.h"   // ::Object::GetTypeIdByName (standalone sibling-id fallback)
+#include "Object/factory_registration.h"
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
@@ -38,17 +38,16 @@
 #include "system/Value.h"   // ENDGAME B.3.4b System caller batch
 #include "Component/exe_bodies.h"
 #include "ext/neighbour/shared_map.h"   // EXT SEAM (NOT RETAIL, ext.neighbour): shared spreading and plant ends
-#include "Player/exe_bodies.h"   // PlayerPath_CharComp_f5d0 (0x14009f5d0), the spawn placement test
+#include "Player/exe_bodies.h"
 
 // ============================================================
 // Helpers, called by name (B3R)
 // ============================================================
-//   0x1400c3470 ActHunt_NotifyEntityChanged_c3470 -- flag notification
-//   0x14011fba0 GrowthComponent_SpawnSubResource   0x140120470 GrowthComponent_SetResourceAmount
-//   0x140120410 GrowthComponent_GetResourceIndex   0x140126780 GrowthComponent_ResetGrowthState
-//   0x140118950 GrowthComponent_ModifyFlags        (all below)
-// DAT_1401c3dd8 (the game world) is read through g_pGameWorldSingleton, the engine_funcs
-// global bound to the same cell.
+//   0x1400c3470 ComponentEntity::RefreshEntityFlags -- flag notification
+//   0x14011fba0 GrowthComponent::SpawnSubResource   0x140120470 GrowthComponent::SetResourceAmount
+//   0x140120410 GrowthComponent::GetResourceIndex   0x140126780 NaturalResourceComponent::ResetGrowthState
+//   0x140118950 Component::ModifyFlags              (these five below)
+// DAT_1401c3dd8 (the game world) is GameUpdateLoop::_singleton.
 
 namespace {
 // The .rdata float constants (Game/exe_constants.h) that are stored as bit patterns.
@@ -96,7 +95,7 @@ static void DoHarvestReset(GrowthComponent* comp, const Map* resourceMgr, float 
     // had an extra deref (*(uintptr_t*)gridBase), which read the zeroed first qword
     // of tile-record 0 and wrote to ~0x10 → access violation (misattributed to a
     // "missing resourceMgr grid"; the grid exists — see maptilegrid.cpp).
-    resourceMgr->cells._data[(int64_t)resIdx].field_0x10 = ownerPos;   // Map +0x80, MapCell +0x10
+    resourceMgr->cells._data[(int64_t)resIdx].lastGrownDescription = ownerPos;   // Map +0x80, MapCell +0x10
 
     NaturalResourceComponent* resource = comp->resource.Get();
 
@@ -123,9 +122,6 @@ static bool PlantEndsHere(GrowthComponent* comp) {
     return Neighbour::SharedMap::DecidesNature(cell % map->size, cell / map->size);
 }
 
-// Step-2 body-init (vtable slot [4], +0x20, original 0x1401206f0). Forward-declared
-// here so the Update guard can lazily invoke it if StartupComponents did not run.
-
 // ============================================================
 // Reimplemented exe helpers (callee bodies for the guarded call sites above)
 // ============================================================
@@ -136,22 +132,22 @@ static bool PlantEndsHere(GrowthComponent* comp) {
 
 // Sub-helpers used by the bodies below, called by name (B3R):
 //   0x140004680 FindComponent<MapComponent> -- the footprint (tile x / y)
-//   0x140120c30 WorkLeaf_FootprintOwnerCheck_120c30 -- spawn-site validity check
+//   0x140120c30 GrowthDescription::CheckFootprint -- spawn-site validity check
 //               (growthComp/config, x, y) -> bool(low byte)
 //   0x140003f60 FindComponent<ModelComponent> -- the parent's meshGroup, the child's mesh pick
-//   0x1400c3720 ComponentEntity_CtorFromDescription -- ComponentEntity copy-ctor
+//   0x1400c3720 ComponentEntity(ComponentDescription*) -- ComponentEntity copy-ctor
 //   0x1400052c0 FindComponent<NaturalResourceComponent> / 0x14000c460
 //               FindComponent<GrowthComponent>
-//   0x140126540 ActCNR_SetupModelAtCell_126540 (Entity_impl_6540) -- place a freshly-spawned
+//   0x140126540 NaturalResourceComponent::PlaceAtCell (Entity_impl_6540) -- place a freshly-spawned
 //               sub-resource entity: records its tile (+0x28/+0x2a), builds a yaw transform
 //               via FromYawPitchOffset and writes it to the entity transform
 //               (+0x148..+0x168), then Geometry::SetTransform. (The literal was once the
 //               dropped-digit typo 0x140006540, mid-HealerDescription_Factory.)
-//   0x140120db0 ActCNR_SetGrowthProgress_120db0 -- set growth value (float) on entity
-//   0x140125320 / 0x1401253d0 ActCNR_NR_GetSubVariantCount_125320 / ActCNR_NR_SetVariant_1253d0
-//   0x1400c48a0 EntityList_RegisterEntity_Impl -- register new entity into world entity list
+//   0x140120db0 GrowthComponent::SetProgress -- set growth value (float) on entity
+//   0x140125320 / 0x1401253d0 ModelComponent::MeshCount / ModelComponent::SelectMesh
+//   0x1400c48a0 EntityList::RegisterEntity -- register new entity into world entity list
 //   0x140003f60 FindComponent<ModelComponent> (the GrowthComponent::Startup +0x30 accessor)
-//   0x140126440 ActCNR_SetAnimIndex_126440 (AnimateNaturalResource_helper_6440) -- anim kick
+//   0x140126440 NaturalResourceComponent::SetAnimation (AnimateNaturalResource_helper_6440) -- anim kick
 // Random on world singleton (+0xd8); world resource manager (+0xf8); world flags (+0xd0).
 
 // Reimpl of FUN_140118950 — Component::ModifyFlags: +0x20 = (f|or)&~andNot; notify the
@@ -189,7 +185,7 @@ void GrowthComponent::SetResourceAmount(float amount) {
     int64_t cell = (int64_t)((int)x + (int)y * map->size);
     // DAT_14017222c is the byte<->float scale (255.0)
     const float divisor = RdataF(kRdata_14017222c);
-    uint8_t* cellByte = &grid[cell].field_0x2C;
+    uint8_t* cellByte = &grid[cell].soilQuality;
     float fv = (float)(*cellByte) / divisor;
     if (0.0f <= amount) fv = fv * fv * amount;
     else fv = fv - amount;
@@ -224,14 +220,14 @@ void GrowthComponent::SpawnSubResource(GrowthDescription* cfg) {
     // UV scale retail passes to the placement test below -- the two constants were confused.)
     // No zero test: retail divides 1.0f by the float of [cfg+0x48]; a 0 gives +inf and the
     // COMISS never skips (B8 audit Q1: the port returned on 0 until 2026-10-10).
-    int spawnChanceDenom = cfg->_i48;
+    int spawnChanceDenom = cfg->_seedChance;
     if (roll > kRdata_14017214c / (float)spawnChanceDenom) return;
 
     MapComponent* res = _entity->FindComponent<MapComponent>();   // 0x140004680
     int16_t baseX = static_cast<int16_t>(res->tileX0);
     int16_t baseY = static_cast<int16_t>(res->tileY0);
 
-    int tol = cfg->_i4c;
+    int tol = cfg->_seedDistance;
     int x = (int)baseX + rng->RandTol(static_cast<int32_t>(tol));
     int y = (int)baseY + rng->RandTol(static_cast<int32_t>(tol));
     if (!(x >= 0 && y >= 0 && x < map->size && y < map->size)) return;
@@ -313,12 +309,13 @@ GrowthComponent::GrowthComponent()
 //   resource@+0x28 = first sibling component of the natural-resource type
 //                    (FUN_1400052c0, by type id DAT_1401c7b30).
 //   +0x30          = sibling of type DAT_1401c7a50 (FUN_140003f60).
-//   config@+0x38   = the GrowthDescription (comp+0x18). The original validates
-//                    IsDerivedFrom(desc, GrowthDescription typeId 0x1401c77e8);
-//                    in standalone the factory tree is incomplete so IsDerivedFrom
-//                    is unreliable (see ComponentEntity_CtorFromDescription's
-//                    IsDerivedFromOrTrust note) — trust comp+0x18, which the
-//                    copy-ctor set to this component's own GrowthDescription.
+//   config@+0x38   = the GrowthDescription (comp+0x18). Retail keeps it only when
+//                    IsDerivedFrom(desc, GrowthDescription typeId 0x1401c77e8)
+//                    holds and stores null otherwise (0x140120760..0x140120771).
+//                    NOT RETAIL (docs/known_port_issues.md row 1428): the body
+//                    stores comp+0x18 untested, and its null-owner return, fallback
+//                    ModelComponent scan, null-config test and null-world test
+//                    have no retail counterpart.
 //   growthScale@+0x4c = config+0x20 <= 0 ? -1.0 (never harvest)
 //                       : RandFloatTol(rng) * config+0x24 + config+0x20.
 void GrowthComponent::Startup() {
@@ -329,13 +326,10 @@ void GrowthComponent::Startup() {
     resource = owner->FindComponent<NaturalResourceComponent>();   // 0x1400052c0
 
     // +0x30 — sibling ModelComponent (type DAT_1401c7a50), used by FUN_140120db0 to
-    // write the growth-staged mesh scale. The shared FUN_140003f60 reimpl finds it via
-    // the raw .rdata ModelComponent type-id (0x1401c7a50), which resolves NULL in
-    // standalone → it returned null, so +0x30 never linked and tree growth-staging was a
-    // no-op (BANISHED_MATURE_TREES stood in). Prefer the shared finder; if it yields
-    // null, fall back to a
-    // SELF-CONTAINED ModelComponent scan via GetTypeIdByName. Scoped here so it cannot
-    // change the shared produce/animation callers of 3f60 (verified paths).
+    // write the growth-staged mesh scale. Prefer the shared finder; if it yields
+    // null, fall back to a SELF-CONTAINED scan of the entity's components for
+    // ModelComponent::TypeId(). Scoped here so it cannot change the shared
+    // produce/animation callers of 3f60.
     ModelComponent* res30 = owner->FindComponent<ModelComponent>();   // 0x140003f60
     if (res30 == nullptr) {
         const uint32_t s_tidModel = ModelComponent::TypeId();   // B.3.8: was a lazy by-name cache (B6-5)
@@ -358,11 +352,11 @@ void GrowthComponent::Startup() {
     config = cfg;
 
     // growthScale@+0x4c.
-    float minScale = cfg ? cfg->_f20 : -1.0f;
+    float minScale = cfg ? cfg->_maxGrowth : -1.0f;
     if (minScale <= 0.0f) {
         growthScale = -1.0f;   // 0xbf800000
     } else {
-        float range = cfg->_f24;
+        float range = cfg->_maxGrowthTolerance;
         float r = 0.0f;
         GameUpdateLoop* world = GameUpdateLoop::_singleton;
         if (world) {
@@ -391,13 +385,13 @@ void GrowthComponent::OnRemove() {
     ComponentDescription* ownerDesc = _entity->_description;
     const int cellIndex = GetResourceIndex();
     const float clamped = (kRdata_14017214c > growth) ? growth : kRdata_14017214c;
-    const float amount = (map->cells._data[cellIndex].field_0x10 == ownerDesc)
-                             ? clamped * config->_f3c
-                             : clamped * config->_f40;
+    const float amount = (map->cells._data[cellIndex].lastGrownDescription == ownerDesc)
+                             ? clamped * config->_soilQualityChangeOnRemove
+                             : clamped * config->_soilQualityChangeOnDecay;
     SetResourceAmount(amount);
 
     map = GameUpdateLoop::_singleton->m_game;
-    map->cells._data[GetResourceIndex()].field_0x10 = _entity->_description;
+    map->cells._data[GetResourceIndex()].lastGrownDescription = _entity->_description;
 }
 
 // [9] 0x140120050. RDX is a pointer to the elapsed System::Time (EntityList
@@ -407,7 +401,7 @@ void GrowthComponent::Update(const System::Time* time) {
 
     // [LIVE-COMPONENT BRING-UP GUARD] On an inert-spawned standalone component the
     // body is zeroed unless Startup ran. config(+0x38) and the resource
-    // sub-component(+0x28) are populated by GrowthComponent_Startup (step 2 of the
+    // sub-component(+0x28) are populated by GrowthComponent::Startup (step 2 of the
     // recipe), which the entity-spawn pipeline invokes via vtable+0x20 in
     // ComponentEntity_StartupComponents. As a belt-and-suspenders, if the body is
     // still zero but the description(+0x18) is present, run the body-init now
@@ -421,7 +415,7 @@ void GrowthComponent::Update(const System::Time* time) {
     // — everything Startup computes EXCEPT +0x38, which is just a copy of the
     // description already sitting at +0x18. So after a load the one genuinely missing
     // field is +0x38, and running the whole body-init to get it RE-ROLLS +0x4c from the
-    // RNG (see GrowthComponent_Startup), throwing away the per-instance harvest
+    // RNG (see GrowthComponent::Startup), throwing away the per-instance harvest
     // threshold the save restored. That is a silent load-fidelity bug: the plant keeps
     // its growth but changes when it becomes harvestable, differently on every load.
     //
@@ -444,7 +438,7 @@ void GrowthComponent::Update(const System::Time* time) {
     GrowthDescription* cfg = config;
 
     // Base growth rate: 1.0 / (config+0x28 * 300.0)
-    float configGrowthTime = cfg->_f28;
+    float configGrowthTime = cfg->_growthInMonths;
     float growthRate = fOne / (configGrowthTime * fGrowthTimeScale);
 
     // Get current growth value from resource component at +0x28
@@ -453,14 +447,14 @@ void GrowthComponent::Update(const System::Time* time) {
 
     // Apply seasonal temperature modulation
     float tempModifier = fOne;
-    if (cfg->_b2c) {
+    if (cfg->_temperatureDependent) {
         // Get current temperature from world singleton
         // world->weather(+0x130)->temp(+0x18)
         float currentTemp = GameUpdateLoop::_singleton->m_weather->temperature;
 
         // Compute temperature distance from optimal
-        float optimalTemp = cfg->_f30;
-        float tempRange = cfg->_f34;
+        float optimalTemp = cfg->_growthTemp;
+        float tempRange = cfg->_growthTempRange;
 
         // fabsf via double abs with bitmask (matches original bitwise pattern)
         double diff = static_cast<double>(currentTemp - optimalTemp);
@@ -509,14 +503,14 @@ void GrowthComponent::Update(const System::Time* time) {
         }
 
         // Sub-resource spawning check
-        if (cfg->_b44) {
-            float spawnThreshold = cfg->_f54;
+        if (cfg->_autoSeed) {
+            float spawnThreshold = cfg->_growthForSeeding;
             if (spawnThreshold <= newGrowth && newGrowth != spawnThreshold) {
                 // Accumulate spawn timer at comp+0x40
                 spawnTimer._ticks += deltaTime->_ticks;
 
                 float spawnTimerSec = spawnTimer.AsSeconds();
-                float spawnInterval = static_cast<float>(cfg->_i50) * fGrowthTimeScale;
+                float spawnInterval = static_cast<float>(cfg->_seedTimeMonths) * fGrowthTimeScale;
 
                 if (spawnInterval < spawnTimerSec) {
                     do {
@@ -544,7 +538,7 @@ void GrowthComponent::Update(const System::Time* time) {
                     float harvestAmount = (newGrowth <= fOne) ? newGrowth : fOne;
 
                     // Set resource amount scaled by config+0x40
-                    float configResourceScale = cfg->_f40;
+                    float configResourceScale = cfg->_soilQualityChangeOnDecay;
                     DoHarvestReset(this, resourceMgr, harvestAmount * configResourceScale);
 
                     // Clear flags bits 3,4 via ModifyFlags(this, 0, 0x18)
@@ -554,7 +548,7 @@ void GrowthComponent::Update(const System::Time* time) {
         }
     } else if (PlantEndsHere(this)) {   // EXT SEAM (NOT RETAIL, ext.neighbour): true outside a shared map
         // Growth went negative -- do full harvest/reset
-        float configResourceScale = cfg->_f40;
+        float configResourceScale = cfg->_soilQualityChangeOnDecay;
         DoHarvestReset(this, resourceMgr, configResourceScale);
 
         // Clear flags bits 3,4 directly
@@ -612,7 +606,7 @@ void GrowthComponent::PostUpdate() {
     if (target > kOne) target = kOne;
 
     GrowthDescription* desc = config;
-    float descFloor = desc->_f60;
+    float descFloor = desc->_minScale;
     if (descFloor > target) target = descFloor;
 
     float cur = displayScale;
@@ -630,7 +624,7 @@ void GrowthComponent::PostUpdate() {
     // meshInstance+0x10c..+0x118).
     float* color = model.Get()->meshInstance._color;
 
-    if (desc->_b64) {
+    if (desc->_zScale) {
         // Crop form: spread (x,y) reaches full early, height (z) tracks growth.
         float spread = scale / kCropSpreadDiv;
         if (spread < 0.0f)      spread = 0.0f;

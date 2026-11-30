@@ -28,9 +28,8 @@
 // src/engine/graphics/wave23_lane_gfxbody.cpp §5.1): the 0x48 STRIDE of
 // AnimationState and the meaning of +0x18 / +0x28 / +0x38. `Update` itself
 // never touches those three, so this header cannot and does not claim to have
-// re-derived them; it names their source instead
-// (reference_a_measured_number_sitting_beside_an_asserted_one.md is exactly the
-// defect being avoided).
+// re-derived them; it names their source instead, because an inherited number
+// beside measured ones reads as measured.
 //
 // NOT PINNED, and left as explicit holes rather than invented: AnimationState
 // +0x24, +0x30..+0x37, +0x40..+0x47; AnimationLayer +0x14, +0x31..+0x37;
@@ -88,7 +87,7 @@ struct AnimationLayer {
     //        fast path that uses the frame delta verbatim.
     float   speed;
 
-    int32_t _unpinned_14;   // +0x14  no reader in Update
+    int32_t _pad14;   // +0x14  no reader in Update
 
     // +0x18  accumulated playback position in System::Time ticks.
     //        Read/written at 0x1800fdd49, 0x1800fdd80, 0x1800fdd98,
@@ -107,12 +106,12 @@ struct AnimationLayer {
     //        (`MOV BYTE PTR [RAX+0x30],0x1` at 0x1800fdb84).
     uint8_t restarted;
 
-    uint8_t _unpinned_31[7];   // +0x31  no reader in Update
+    uint8_t _pad31[7];   // +0x31  no reader in Update
 };
 static_assert(sizeof(AnimationLayer) == 0x38, "Graphics AnimationLayer stride is 0x38");
 static_assert(offsetof(AnimationLayer, group) == 0x0, "AnimationLayer::group");
-static_assert(offsetof(AnimationLayer, _unpinned_14) == 0x14, "AnimationLayer::_unpinned_14");
-static_assert(offsetof(AnimationLayer, _unpinned_31) == 0x31, "AnimationLayer::_unpinned_31");
+static_assert(offsetof(AnimationLayer, _pad14) == 0x14, "AnimationLayer::_pad14");
+static_assert(offsetof(AnimationLayer, _pad31) == 0x31, "AnimationLayer::_pad31");
 static_assert(offsetof(AnimationLayer, clipIndex)     == 0x08, "AnimationLayer::clipIndex @ +0x08");
 static_assert(offsetof(AnimationLayer, handle)        == 0x0c, "AnimationLayer::handle @ +0x0c");
 static_assert(offsetof(AnimationLayer, speed)         == 0x10, "AnimationLayer::speed @ +0x10");
@@ -128,29 +127,29 @@ static_assert(offsetof(AnimationLayer, restarted)     == 0x30, "AnimationLayer::
 // this header claims nothing about the other 0x48 of it.
 // ============================================================================
 struct AnimationClipPrefix {
-    uint8_t  _head_00[0x08];  // +0x00  no reader in Update
+    uint8_t  events[0x08];  // +0x00  no reader in Update
 
     // +0x08  event count. `> 0` (together with the caller's 8th bool and
     //        layer index 0) is what gates the Animation::ApplyEvents call
     //        (`CMP DWORD PTR [RBP+0x8],R12D / JLE` at 0x1800fdd61).
     int32_t  eventCount;
 
-    uint8_t  _head_0c[0x24];  // +0x0c  no reader in Update
+    uint8_t  eventCapacityAndNames[0x24];  // +0x0c  no reader in Update
 
     int32_t  frameFirst;      // +0x30  subtrahend in the loop-restart fraction
     int32_t  frameLast;       // +0x34  frameLast - frameFirst is the denominator
-    int32_t  _unpinned_38;    // +0x38  no reader in Update
+    int32_t  rate;    // +0x38  no reader in Update
 
     // +0x3c  looping flag. Non-zero => wrap `time` modulo `duration` and add a
     //        restart offset; zero => clamp `time` to `duration`
     //        (`CMP BYTE PTR [RBP+0x3c],0x0 / JE` at 0x1800fdd84).
     uint8_t  looping;
-    uint8_t  _unpinned_3d[3]; // +0x3d
+    uint8_t  _pad3d[3]; // +0x3d
 
     int32_t  loopFrame;       // +0x40  ZERO short-circuits the whole fraction to 0
-    int32_t  _unpinned_44;    // +0x44
+    int32_t  frameRate;    // +0x44
     float    loopScale;       // +0x48  final multiplier
-    int32_t  _unpinned_4c;    // +0x4c
+    int32_t  boneCount;    // +0x4c
     // +0x50  read as an INT and cvtdq2ps'd to float.
     //
     // *** THIS IS THE CLIP'S FRAME COUNT, NOT ITS FRAME RATE. Corrected
@@ -163,7 +162,7 @@ struct AnimationClipPrefix {
     // and +0x50 is the number of keyframes; `loopScale` at +0x48 above has no
     // reader in GetPoseAtTime and is left as this lane named it.
     int32_t  frameCount;      // +0x50
-    int32_t  _unpinned_54;    // +0x54
+    int32_t  _pad54;    // +0x54
 
     // +0x58  clip duration in System::Time ticks (int64, compared against
     //        `layer.time` with a SIGNED 64-bit CMP at 0x1800fdd8a).
@@ -181,13 +180,13 @@ static_assert(sizeof(AnimationClipPrefix) == 0x60,
               "the PREFIX of an animation clip Update reads ends at +0x60; the "
               "record itself is 0x70 and this struct deliberately covers only "
               "the part that has a named reader");
-static_assert(offsetof(AnimationClipPrefix, _head_00) == 0x0, "AnimationClipPrefix::_head_00");
-static_assert(offsetof(AnimationClipPrefix, _head_0c) == 0xC, "AnimationClipPrefix::_head_0c");
-static_assert(offsetof(AnimationClipPrefix, _unpinned_38) == 0x38, "AnimationClipPrefix::_unpinned_38");
-static_assert(offsetof(AnimationClipPrefix, _unpinned_3d) == 0x3D, "AnimationClipPrefix::_unpinned_3d");
-static_assert(offsetof(AnimationClipPrefix, _unpinned_44) == 0x44, "AnimationClipPrefix::_unpinned_44");
-static_assert(offsetof(AnimationClipPrefix, _unpinned_4c) == 0x4C, "AnimationClipPrefix::_unpinned_4c");
-static_assert(offsetof(AnimationClipPrefix, _unpinned_54) == 0x54, "AnimationClipPrefix::_unpinned_54");
+static_assert(offsetof(AnimationClipPrefix, events) == 0x0, "AnimationClipPrefix::events");
+static_assert(offsetof(AnimationClipPrefix, eventCapacityAndNames) == 0xC, "AnimationClipPrefix::eventCapacityAndNames");
+static_assert(offsetof(AnimationClipPrefix, rate) == 0x38, "AnimationClipPrefix::rate");
+static_assert(offsetof(AnimationClipPrefix, _pad3d) == 0x3D, "AnimationClipPrefix::_pad3d");
+static_assert(offsetof(AnimationClipPrefix, frameRate) == 0x44, "AnimationClipPrefix::frameRate");
+static_assert(offsetof(AnimationClipPrefix, boneCount) == 0x4C, "AnimationClipPrefix::boneCount");
+static_assert(offsetof(AnimationClipPrefix, _pad54) == 0x54, "AnimationClipPrefix::_pad54");
 
 // ============================================================================
 // Graphics::AnimationState — 0x48 bytes.
@@ -223,33 +222,17 @@ static_assert(offsetof(AnimationClipPrefix, _unpinned_54) == 0x54, "AnimationCli
 // ############################################################################
 // ENDGAME B.3.5 step 5, block H1 — the REAL `Graphics::AnimationState`.
 //
-// The three `RtGraphics::` PODs that describe the same 0x48 bytes all KEEP
-// LIVING (B4b-1): `RtGraphics::AnimationState` above (lane GFXBIG's, the view
-// `Update` reads), `RtGraphics::AnimStateRec` in AnimationManager.h (the
-// serializer's view) and `RtGraphics::AnimationLayer` above (the nested record).
-// `tests/unit/graphics_animation_abi_test.cpp` cross-asserts the class against
-// all three so none of them can drift.
-//
-// *** THE 0x18-BYTE PREFIX RELATIONSHIP, RECORDED HERE BECAUSE THE OTHER END OF
-// IT IS NOT THIS BLOCK'S TO TOUCH. *** `src/engine/graphics/Mesh.h:134-139`
-// embeds a 0x18-byte prefix of this record inside `Graphics::MeshInstance` as
-// `MeshAnimationState` — the bool at +0x00, the `Array<Layer>` header at +0x08
-// and nothing past +0x18. That header belongs to block b35-E (the Geometry
-// tree) and block H1 does not edit it. The consequence a later block must
-// honour: `MeshAnimationState` is a PREFIX VIEW, not the class. It is NOT a
-// duplicate POD in B34_RULES section 1.5.2's sense that could be collapsed by
-// including this header, because it genuinely describes fewer bytes — a
-// `MeshInstance` carries the first 0x18 of an `AnimationState` inline and the
-// rest of the record lives in the AnimationManager's instance pool. B35_RULES
-// section 13's line about it ("a PREFIX view, not the class") stands, and the
-// unit test pins `offsetof(_rootOffset) == 0x18` so the boundary cannot move
-// without failing.
+// Two `RtGraphics::` PODs KEEP LIVING beside the class (B4b-1):
+// `RtGraphics::AnimStateRec` in AnimationManager.h (the serializer's view of the
+// 0x48 record) and `RtGraphics::AnimationLayer` above (the nested record).
+// `tests/unit/graphics_animation_abi_test.cpp` cross-asserts the classes against
+// both so neither can drift.
 //
 // NOTHING IS RETIRED. There is no `??_7AnimationState@Graphics@@6B@`, no
 // `_typeInfo`, no deleting-dtor row — the class is NON-POLYMORPHIC (both its
 // constructors and its destructor are `QEAA`). The `?_singleton@AnimationManager
-// @Graphics@@` cell three of these bodies read stays an `RT_DATA_SLOT` read per
-// B35_RULES section 9 / RULE B4b-4.
+// @Graphics@@` cell three of these bodies read is the class static
+// `Graphics::AnimationManager::_singleton`.
 //
 // GREP HAZARD: inside a `namespace Graphics {` block a bare `AnimationState` or
 // `AnimationLayer` now binds the CLASS. Spell the PODs `RtGraphics::` there.
@@ -308,7 +291,7 @@ public:
         int32_t _clipIndex;      // +0x08  index into _group->_clips, scaled 0x70
         int32_t _handle;         // +0x0c  packed (instance << 8 | frame), or < 0
         float   _speed;          // +0x10
-        int32_t _unpinned_14;    // +0x14  no reader in any body read
+        int32_t _pad14;    // +0x14  no reader in any body read
         // B.4: System::Time, retail's type -- `GetPoseAtTime` takes `+0x18` as
         // its `const Time&` (0x1800fcc20) and the fade weight reads the other two
         // as tick counts.
@@ -316,7 +299,7 @@ public:
         System::Time _fadeLength;    // +0x20  > 0 is what ARMS the countdown
         System::Time _fadeRemaining; // +0x28  <= 0 removes the layer
         bool    _restarted;      // +0x30  bool: SerializeBool (0x18005cb40)
-        uint8_t _unpinned_31[7]; // +0x31
+        uint8_t _pad31[7]; // +0x31
     };
 
     // ---- the members retail exports ----------------------------------------
@@ -335,15 +318,14 @@ public:
     AnimationState& operator=(const AnimationState&);
 
     // ?Serialize@AnimationState@Graphics@@QEAAXAEAVSerializer@IO@@@Z 0x1800fe250
-    //   PORTED HERE — the body moved out of animationstate.cpp's
-    //   `RtGraphics_AnimationState_Serialize`.
+    //   PORTED — the body is this member, defined in animationstate.cpp.
     //
     // *** IT SERIALIZES ONLY THE LAYERS AND THE BOOL. *** `_pose`, `_nodes` and
     // `_rootOffset` are derived state that `Update` recomputes next tick.
     void Serialize(IO::Serializer& s);
 
     // ?ResetAnimationState@AnimationState@Graphics@@QEAAXXZ  0x1800fd930
-    //   PORTED HERE — the body moved out of animationstate.cpp.
+    //   PORTED — the body is this member, defined in animationstate.cpp.
     void ResetAnimationState();
 
     // ?PlayAnimation@AnimationState@Graphics@@QEAAXV?$ExternalPtr@VAnimationGroup
@@ -351,8 +333,8 @@ public:
     // AEBVTime@System@@2M_N@Z   0x1800fdf50
     //
     // PORTED — the body IS this member, in animationstate_transforms.cpp's
-    // `namespace Graphics` block, and the registered door delegates to it
-    // (ENDGAME B.3.5 block GC). This note used to say the body stayed put
+    // `namespace Graphics` block (ENDGAME B.3.5 block GC). This note used to say
+    // the body stayed put
     // because it carried its lane's diff-oracle scaffolding and "moving a body
     // out from under its own scaffolding is a second change riding on this one".
     // THAT SCAFFOLDING IS GONE: the five replay captures in that file had no
@@ -407,22 +389,14 @@ public:
     bool IsInstanced() const;
 
     // The three `AEAA`/`AEBA` members — retail PRIVATE, and the mangling says so
-    // (`A` is the private access code). This DLL exports its private members
-    // (reference_aeaa_is_private_not_unexported.md).
+    // (`A` is the private access code). This DLL exports its private members.
     //
-    // THEY ARE PUBLIC HERE, not private, and block GC changed that when it moved
-    // their bodies onto the members: each one's registered door is an
-    // `extern "C"` FREE function that has to make the qualified call, and a free
-    // function cannot be a friend of this class without a declaration this
-    // header does not need. That is exactly the reason and the wording block G
-    // recorded for `MaterialInstance::FindConstant` / `FindTexture`
-    // (`wave28_lane_gfxbody.cpp`), and retail's own access code is kept in the
+    // THEY ARE PUBLIC HERE, not private; retail's own access code is kept in the
     // comment rather than in the C++.
     //
-    // ALL THREE BODIES ARE NOW MEMBERS. `CopyInstancedToUnique` and
+    // ALL THREE BODIES ARE MEMBERS. `CopyInstancedToUnique` and
     // `UpdateNodes` are in `animationstate_transforms.cpp`, `UpdateRootOnly` in
-    // `wave28_lane_gfxbody.cpp` — each in that file's `namespace Graphics` block,
-    // with its lane's attendance counters left in the door.
+    // `wave28_lane_gfxbody.cpp` — each in that file's `namespace Graphics` block.
     //
     // ?CopyInstancedToUnique@ 0x1800fd4c0 — `this` IS NEVER READ (RCX is
     //   overwritten four instructions in); the parameter stays for the ABI.
@@ -461,8 +435,8 @@ static_assert(alignof(AnimationState) == 8, "Graphics::AnimationState aligns to 
 static_assert(sizeof(AnimationState::Layer) == 0x38,
               "Graphics::AnimationState::Layer stride is 0x38");
 static_assert(offsetof(AnimationState::Layer, _group) == 0x0, "Layer::_group");
-static_assert(offsetof(AnimationState::Layer, _unpinned_14) == 0x14, "Layer::_unpinned_14");
-static_assert(offsetof(AnimationState::Layer, _unpinned_31) == 0x31, "Layer::_unpinned_31");
+static_assert(offsetof(AnimationState::Layer, _pad14) == 0x14, "Layer::_pad14");
+static_assert(offsetof(AnimationState::Layer, _pad31) == 0x31, "Layer::_pad31");
 static_assert(offsetof(AnimationState, _instanced)  == 0x00, "AnimationState::_instanced @ +0x00");
 static_assert(offsetof(AnimationState, _layers)     == 0x08, "AnimationState::_layers @ +0x08");
 
@@ -533,11 +507,10 @@ static_assert(std::is_standard_layout<InstancedAnimationState>::value,
 
 }  // namespace Graphics
 
-// ==== B3R W0-P0c: Runtime bodies reached by retail address ====
-// ENDGAME B.3R (B3R_RULES R5): each body below is registered at the retail
-// address in its trailing comment and read through the registry today. It is
-// declared here, copied from its definition (linkage, namespace, types), so the
-// reader can call it by name. Nothing calls it through this declaration yet.
+// ==== B3R W0-P0c: Runtime bodies called by name ====
+// ENDGAME B.3R (B3R_RULES R5): each body below carries its retail address in its
+// trailing comment. It is declared here, copied from its definition (linkage,
+// namespace, types), so its readers call it by name.
 namespace rt { namespace io { struct Serializer; } }   // io/Serializer.h
 
 // ---- graphics/animationstate.cpp: three `Array<T>::Serialize` instantiations
@@ -555,8 +528,9 @@ void RtGraphics_SerializeTransformArray(Collection::Array<Math::Transform>* a,
 // B.4 Y RT: the hand-derived row of `Array<Graphics::AnimationState>`
 // (src/engine/collection/array_graphics_anim.cpp): SetSize 0x18005b1e0's
 // zeroing init, the copy ctor 0x18005b660, the element destroy 0x18005bce0 that
-// ~Array 0x18005bbb0 runs. The tree's AnimationState ctor / dtor are declared
-// and undefined (retail's are these rows), so `AnimationStateArray` names it.
+// ~Array 0x18005bbb0 runs. The tree's InstancedAnimationState ctor / dtor are
+// declared and undefined (retail's are these rows), so `AnimationStateArray`
+// names it.
 namespace rtcoll { namespace gfxanim {
 extern const ArraySpec kSpec_AnimState;
 } }

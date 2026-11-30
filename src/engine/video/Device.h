@@ -17,18 +17,14 @@
 // `Video::Device`, `Video::Device::{RefreshRate,DisplayMode,Adapter,
 // GraphicsInterface,InterfaceSlot}`, `Video::Configuration` and
 // `Video::RenderBuffer` are now REAL C++ classes under their retail names, in
-// `namespace Video`, with their exported members declared as members and the
-// registered doors delegating to them with a qualified non-virtual call.
+// `namespace Video`, with their exported members declared as members.
 //
 // ONE DEFINITION, NOT TWO (B34B_RULES B4b-1, and the brief's "where class and
 // POD are field-identical prefer ONE definition and an alias"). The old PODs
 // lived in `namespace RtVideo` and were FIELD-IDENTICAL to the retail classes,
 // so there is nothing to duplicate: `RtVideo::Device` & co. are now ALIASES of
-// the real classes. `src/engine/engine/singleton_ctors.cpp`,
-// `src/engine/graphics/sunlight.cpp`, `src/engine/save/saveload_draw.cpp`,
-// `src/engine/video/companion_data.cpp` and
-// `src/engine/video/context_lifecycle.cpp` — five files in four other owners'
-// sets — keep compiling untouched because of those aliases. Nested types get an
+// the real classes; `src/engine/engine/singleton_ctors.cpp` and
+// `tests/unit/video_device_abi_test.cpp` still spell them that way. Nested types get an
 // alias too: `RtVideo::Adapter` is `Video::Device::Adapter`, which is where
 // retail's `??0Adapter@Device@Video@@` says it lives.
 //
@@ -43,8 +39,8 @@
 //   * `RenderBuffer`, `IndexBuffer`, `VertexBuffer` (Buffers.h) — their
 //                       ctors/dtors maintain the `_firstRenderBuffer` /
 //                       `_firstBuffer` intrusive lists under the Device lock,
-//                       and the list head is an `RT_DATA_SLOT` read, not a C++
-//                       static (RULE B4b-4, B35_RULES §9).
+//                       and the list heads are C++ class statics defined in
+//                       dynamic_resources.cpp.
 //   * `Configuration` — `??0Configuration@Video@@QEAA@XZ` (0x1800f6f10) is
 //                       UNPORTED; retail constructs the singleton from a static
 //                       initializer, never through an allocation (measured this
@@ -56,7 +52,7 @@
 //                       §1.4's `System::Compression` precedent).
 //   * `DisplayMode` / `RefreshRate` — retail exports NO default `DisplayMode`
 //                       constructor (only `@HH@Z` and the copy ctor), while
-//                       `video_mode_sort.cpp:169` default-constructs one as a
+//                       `video_mode_sort.cpp:166` default-constructs one as a
 //                       swap temporary exactly as retail leaves it
 //                       uninitialised — a declared ctor set would forbid the
 //                       faithful spelling. So their ctor/dtor DOORS stay free
@@ -81,11 +77,10 @@
 //
 // AGREEMENT WITH src/app/video_interface.cpp
 // ---------------------------------------------
-// That file writes DIRECTLY into the live Device object at hardcoded offsets
-// (`kSlot0 = 0xb0`, `kSlotStride = 0x18`, module/+0x00, GetDeviceName/+0x08,
-// CreateDeviceData/+0x10) to pre-fill the DX11 plugin slot. `Device::dllSlots`
-// below is that same array, at the same offset, with the same stride and the
-// same member order, and the static_asserts pin it. `src/app/main.cpp`
+// That file fills the DX11 plugin slot and the DX9 placeholder slot of the live
+// Device object through `Device::dllSlots` below, by the named fields `module`,
+// `getDeviceName` and `createDeviceData`; the static_asserts pin the array's
+// offset (+0xb0), stride (0x18) and member order. `src/app/main.cpp`
 // (+0xf8 active interface index, +0x100 DeviceData*) and `src/render/dx11/*.cpp`
 // (+0x100) agree too. Nothing in this header contradicts a hardcoded offset
 // anywhere else in the tree — see docs/history/runtime_port/WAVE6_LANE_B.md §3.
@@ -98,6 +93,7 @@
 // unrelated memory.
 // ============================================================================
 
+#include <atomic>   // NOT RETAIL: Device::_extLockWaiters
 #include <cstdint>
 #include <cstddef>
 #include <type_traits>
@@ -152,25 +148,26 @@ class VideoProgramData;
 // The critical section is declared as an opaque byte block on purpose — RULE
 // B5-6. This header is included from src/engine/, which PLAN §4.1 decision 1
 // keeps free of <windows.h>, and the owner-tid/depth words at +0x88/+0x8c are
-// read at those exact offsets by src/render/dx11/contextdata.cpp and by the four
-// `{Image,Index,Vertex,Render}Buffer::Platform{Construct,Destruct}` bodies. It
+// read and written by name in src/engine/video/buffers_lock.cpp, whose lock the four
+// `{Image,Index,Vertex,Render}Buffer::Platform{Construct,Destruct}` bodies take. It
 // is NOT a `std::mutex` and NOT a scoped guard; the hand-rolled recursive
 // acquire lives in src/engine/video/buffers_lock.cpp.
 //
 // LIFECYCLE EXPORTS — DOORS, NOT MEMBERS (RULE B5-6):
-//   ??0Device@Video@@QEAA@W4DeviceType@01@@Z   0x1800f7160  UNPORTED
+//   ??0Device@Video@@QEAA@W4DeviceType@01@@Z   0x1800f7160  rtengine::Ctor_VideoDevice
+//                                                           (engine/singleton_ctors.cpp)
 //   ??0Device@Video@@QEAA@AEBV01@@Z            0x18000ced0  UNPORTED (copy ctor)
 //   ??1Device@Video@@QEAA@XZ                   0x1800f7290  Video_Device_Dtor
 //                                                           (video_resources.cpp)
 //   ??4Device@Video@@QEAAAEAV01@AEBV01@@Z      0x18000d0b0  UNPORTED (operator=)
-//   ??2Device@Video@@SAPEAX_K@Z                0x18000c9b0  UNPORTED (operator new)
+//   ??2Device@Video@@SAPEAX_K@Z                0x18000c9b0  RtVideo_Device_OperatorNew
 //   ??2Device@Video@@SAPEAX_KPEAX@Z            0x18000ca20  UNPORTED (placement new)
-//   ??3Device@Video@@SAXPEAX@Z                 0x18000ca30  UNPORTED (operator delete)
+//   ??3Device@Video@@SAXPEAX@Z                 0x18000ca30  RtVideo_Device_OperatorDelete
+//                                                           (both engine/engine_lifecycle.cpp)
 //
 // STATIC DATA — `?_singleton@Device@Video@@0PEAV12@EA` @ 0x1801fe7a8 is the
-// class static `Device::_singleton` (ENDGAME B.3.9 VID, B39_RULES D7): the
-// minted row is redirected onto it, so the name door, the address door and the
-// member are the same bytes while foreign readers still reach it by name.
+// class static `Device::_singleton` (ENDGAME B.3.9 VID, B39_RULES D7), defined
+// in device.cpp.
 // ----------------------------------------------------------------------------
 class Device {
 public:
@@ -299,7 +296,7 @@ public:
         // OTHER side of the seam. Wave 6 lane B could only say "ctor = -1,
         // meaning not recovered" from the Runtime bodies, which merely copy the
         // pair into Device+0x14/+0x18. `src/render/dx11/devicedata.cpp`'s
-        // `DeviceData_EnumerateInterfaces` is the WRITER, and it writes the DXGI
+        // `DeviceData::EnumerateInterfaces` is the WRITER, and it writes the DXGI
         // enumeration coordinates: `rec.dxgiAdapterIndex = adapterIndex` from
         // `IDXGIFactory1::EnumAdapters1`'s loop counter and `rec.dxgiOutputIndex =
         // outputIndex` from `IDXGIAdapter1::EnumOutputs`'s. The shipped plugin's
@@ -309,7 +306,7 @@ public:
         // is "no adapter/output chosen yet".
         int32_t      dxgiAdapterIndex;  // +0x2C  ctor = -1 (same qword store as +0x28)
         int32_t      dxgiOutputIndex;   // +0x30  ctor = -1
-        int32_t      field34;           // +0x34  not written by the ctor; tail padding or an unrecovered field
+        int32_t      pad34;           // +0x34  not written by the ctor; tail padding or an unrecovered field
     };
 
     // ------------------------------------------------------------------------
@@ -388,9 +385,12 @@ public:
 
     // ---- the recursive render lock (RULE B5-6) -----------------------------
     // ?Lock@Device@Video@@QEAAXXZ                0x18000ca90  dynamic_resources.cpp
-    void Lock();
+    // ACQUIRE / RELEASE: clang's thread-safety analysis (system/thread_annotations.h) checks that a
+    // function pairs them. ext.render_pipe hands the held lock from the main thread to its render
+    // thread, which the analysis cannot follow: those functions say so where they do it.
+    void Lock() ACQUIRE(lock);
     // ?Unlock@Device@Video@@QEAAXXZ              0x18000cac0  dynamic_resources.cpp
-    void Unlock();
+    void Unlock() RELEASE(lock);
     // ?VerifyLock@Device@Video@@QEAAXXZ          0x18000cae0  NOT PORTED
     void VerifyLock();
 
@@ -440,12 +440,12 @@ public:
     // ?GetCurrentDisplayMode@Device@Video@@QEBAHXZ 0x18000d440  NOT PORTED
     int  GetCurrentDisplayMode() const;
     // ?GetDefaultResolution@Device@Video@@QEBAHAEBUAdapter@12@@Z 0x1800f7540
-    //   device_startup.cpp (member) -> device_window.cpp (EnumDisplaySettingsW)
+    //   device_window.cpp (EnumDisplaySettingsW)
     int  GetDefaultResolution(const Adapter& adapter) const;
     // ?GetDefaultRefreshRate@Device@Video@@QEAAHAEBVDisplayMode@12@H@Z 0x1800f7600  NOT PORTED
     int  GetDefaultRefreshRate(const DisplayMode& mode, int hz);
     // ?AdjustDisplay@Device@Video@@QEAAXXZ       0x1800f7e20
-    //   device_enum_types.cpp (member) -> device_adjustdisplay.cpp
+    //   device_adjustdisplay.cpp
     void AdjustDisplay();
     // ?LogDisplay@Device@Video@@QEBAXXZ          0x1800f7640  NOT PORTED
     void LogDisplay() const;
@@ -455,9 +455,9 @@ public:
 
     // ---- configuration ------------------------------------------------------
     // ?ValidateConfiguration@Device@Video@@QEAAXAEAH0000000@Z 0x1800f7370  device.cpp
-    //   The EIGHT-int& out-parameter overload. THE DOOR DECIDES THE OVERLOAD:
-    //   this one is registered from device.cpp, the no-argument one from
-    //   device_startup.cpp, and the two ordinals are adjacent (4532 / 4533).
+    //   The EIGHT-int& out-parameter overload, defined in device.cpp; the
+    //   no-argument one is in device_startup.cpp, and the two ordinals are
+    //   adjacent (4532 / 4533).
     void ValidateConfiguration(int& renderer, int& adapterIdx,
                                int& width, int& height,
                                int& refreshNum, int& refreshDen,
@@ -492,7 +492,7 @@ public:
     //   (declared `void*` rather than `HWND`: this header stays <windows.h>-free.)
     void* GetWindow();
     // ?SizeWindow@Device@Video@@SAHPEAUHWND__@@I_K_J@Z 0x1800f7d20
-    //   device_startup.cpp (member) -> device_window.cpp. A WM_SIZE
+    //   device_window.cpp. A WM_SIZE
     //   callback whose ADDRESS PlatformStartup hands to the Application.
     static int SizeWindow(void* hwnd, unsigned msg, uint64_t wparam, int64_t lparam);
     // ?MoveWindow@Device@Video@@SAHPEAUHWND__@@I_K_J@Z 0x1800f7d90  ditto (WM_EXITSIZEMOVE)
@@ -507,7 +507,7 @@ public:
     // Each of the eleven `Create*Data` members is a one-line forward into a
     // `Video::DeviceData` vtable slot by BYTE OFFSET (B35_RULES §1, and
     // CompanionData.h tabulates the slot per factory). None is ported: our tree
-    // reaches those slots directly, by offset, from the owner's constructor.
+    // calls those `DeviceData` virtuals directly, by name, from the owners' bodies.
     // ?GetData@Device@Video@@QEAAPEAVDeviceData@2@XZ 0x18000cb20  NOT PORTED
     DeviceData* GetData();
     // ?CreateContextData@Device@Video@@...        0x1800f85d0  NOT PORTED  (slot  9, +0x48)
@@ -545,6 +545,28 @@ public:
     // foreign readers (dx11, UI, Graphics) read it directly.
     static Device* _singleton;
 
+    // EXT SEAM (NOT RETAIL, src/ext/render_backend/render_backend.h): PlatformStartup's loop, after slot
+    // `index`'s CreateDevice failed and its DeviceData was torn down, asks whether to try the same slot
+    // again (the dual exe's second backend behind slot 1, selected by the call). Null by default: retail
+    // steps to the next slot. A class static, so the layout below is untouched.
+    static bool (*_extInterfaceRetry)(int index);
+
+    // EXT SEAM (NOT RETAIL, docs/extensions/handins/SMOOTHREPLAY.md): true only around the
+    // BeginCommands of a frame ext.render_pipe's render thread replays while the main thread's steps
+    // run. Such a begin answers a pending settings change, a lost device or a swap chain to rebuild
+    // with `false` and touches nothing: the rebuild is left to the next ordinary begin, which never
+    // runs beside a step. False by default (every other begin is retail's). Written and read by the
+    // emitting thread; a main-thread begin runs only while the render thread is joined.
+    static bool _extReplayBegin;
+
+    // EXT SEAM (NOT RETAIL, SMOOTHREPLAY.md section 4): how many threads are inside Lock() waiting
+    // for the render lock, counted only while this points at a counter. The lock is an unfair
+    // critical section: the render thread's replayed frames drop and retake it back to back, and a
+    // step that needs it (an upload) would otherwise wait until they end. The extension reads the
+    // count and stops replaying when it is not zero. Null by default, under the faithful profile and
+    // without a render thread: Lock() is retail's alone.
+    static std::atomic<int32_t>* _extLockWaiters;
+
     // ========================================================================
     // Data — retail layout, unchanged from Wave 6 lane B.
     // ========================================================================
@@ -562,11 +584,11 @@ public:
     // The two adapter fields were "meaning not recovered" until B.3.5 block D2
     // read the WRITER on dx11's side — see Adapter::dxgiAdapterIndex /
     // dxgiOutputIndex above. `src/render/dx11/devicedata.cpp` reads THESE two copies
-    // back (its `Dev::kOutputIndex` is +0x18) to re-find the output it enumerated.
+    // back (`dev->dxgiOutputIndex`, +0x18) to re-find the output it enumerated.
     int32_t           refreshRateIndex;    // +0x10  index into the chosen mode's refresh list, or -1
     int32_t           dxgiAdapterIndex;    // +0x14  copied verbatim from Adapter+0x2C
     int32_t           dxgiOutputIndex;     // +0x18  copied verbatim from Adapter+0x30
-    int32_t           gap1C;               // +0x1C  ctor-zeroed; no writer found
+    int32_t           pad1C;               // +0x1C  ctor-zeroed; no writer found
     DisplayMode*      modeData;            // +0x20  Array<DisplayMode>::_data      (ApplyChangedSettings)
     int32_t           modeCount;           // +0x28  Array<DisplayMode>::_size      (ApplyChangedSettings)
     int32_t           modeCapacity;        // +0x2C  Array<DisplayMode>::_capacity  (inferred from the Array shape)
@@ -588,22 +610,22 @@ public:
     Platform::LockStorage lock;            // +0x60  CRITICAL_SECTION (InitializeCriticalSection + spin 5000)
                                            //        RULE B5-6: opaque, never a std::mutex;
                                            //        built in place by Platform::MutexInit.
-    uint32_t          lockOwnerThreadId;   // +0x88  RenderBuffer::PlatformConstruct / ~RenderBuffer
-    int32_t           lockRecursionCount;  // +0x8C  ditto
+    uint32_t          lockOwnerThreadId GUARDED_BY(lock);    // +0x88  RenderBuffer::PlatformConstruct / ~RenderBuffer
+    int32_t           lockRecursionCount GUARDED_BY(lock);   // +0x8C  ditto
     void*             windowHandle;        // +0x90  HWND, copied from Application::_singleton[0] by Startup
     int32_t           maxAnisotropy;       // +0x98  max anisotropic filter level; read by
-                                           //        src/game/Dialog/optionsdialog.cpp:359 as
-                                           //        `*(int*)(vidDev + 0x98)`. Not written by the
+                                           //        src/game/Dialog/optionsdialog.cpp:318 as
+                                           //        `vidDev->maxAnisotropy`. Not written by the
                                            //        ctor — adapter enumeration fills it.
     uint8_t           settingsChanged;     // +0x9C  ApplyChangedSettings sets it to 1
-    uint8_t           field9D;             // +0x9D  ctor zeroes it in the same 2-byte store
-    uint8_t           gap9E[2];            // +0x9E..+0x9F
+    uint8_t           adjustingDisplay;             // +0x9D  ctor zeroes it in the same 2-byte store
+    uint8_t           pad9E[2];            // +0x9E..+0x9F
     void*             monitor;             // +0xA0  HMONITOR: AdjustDisplay hands it to GetMonitorInfoW
                                            //        (0x1800f7e68); the ctor zeroes it
-    uint8_t           gapA8[8];            // +0xA8  the ctor zeroes it; meaning not recovered
-    InterfaceSlot     dllSlots[3];         // +0xB0  DX9, DX11, GL — src/app/video_interface.cpp writes slot 1 here
+    uint8_t           unusedMonitorPair[8];            // +0xA8  the ctor zeroes it; meaning not recovered
+    InterfaceSlot     dllSlots[3];         // +0xB0  DX9, DX11, GL — src/app/video_interface.cpp writes slots 0 and 1 here
     int32_t           activeInterface;     // +0xF8  ctor = -1; Startup copies it back into Configuration::interfaceIndex
-    int32_t           gapFC;               // +0xFC
+    int32_t           padFC;               // +0xFC
     DeviceData*       deviceData;          // +0x100 src/render/dx11/ reads this at exactly this offset
 };
 
@@ -614,48 +636,36 @@ public:
 // which gives each field its default, and by Video::Configuration::Save
 // (0x1800f6d10), which gives each field its persisted NAME. The two agree.
 //
-// `sizeof` — B35_RULES §13 item 1 asked this block to close the gap by finding
-// "an allocation site or a MOV EDX in the retail DLL". MEASURED THIS PASS, and
-// the answer is that NO SUCH INSTRUMENT EXISTS:
-//   * `get_xrefs_to(0x1800f6f10)` — Ghidra's exhaustive index of direct
-//     CALL/JMP references — returns exactly two referencers and NEITHER is a
-//     call: the module entry point, and a 4-byte RVA `10 6F 0F 00` at
-//     `0x1801b0c0c`. That RVA is NOT a static-initializer table entry, which was
-//     this pass's first reading and is wrong: the 96 bytes around it
-//     (0x1801b0bf0..0x1801b0c4f) are an unbroken run of unrelated `.text` RVAs
-//     with no paired `this` column, i.e. a Control Flow Guard
-//     `__guard_fids_table`, which lists an address merely because something
-//     takes it as an indirect-call target. So there is NO `LEA RCX,[X]` + CALL
-//     thunk anywhere in `.text`, the constructor is only ever reached
-//     indirectly, and no static storage address X can be recovered statically to
-//     bound the size against the next symbol.
-//   * the ~60 referencers of the singleton cell 0x1801fe7a0 write it in exactly
-//     two places, `0x1800f6f6b` inside the ctor (`MOV [0x1801fe7a0],RCX` — the
-//     ctor storing its own `this`) and `0x1800f6f80` inside the dtor
-//     (`MOV [0x1801fe7a0],0`). Neither allocates.
+// `sizeof` is 0x44, read off its two allocation sites: Engine::Startup
+// (`MOV ECX,0x44` + `CALL 0x180011640` at 0x1800dbc1c) and
+// Engine::PlatformConfigure (the same pair at 0x1800a19b0). Each inlines the
+// ctor after the allocation: the same stores as 0x1800f6f10, ending with the
+// singleton store `MOV [0x1801fe7a0],RAX` (0x1800dbc87, 0x1800a1a1b).
+//   * the exported ctor 0x1800f6f10 has no CALL referencer: `get_xrefs_to`
+//     returns the module entry point and a 4-byte RVA `10 6F 0F 00` at
+//     `0x1801b0c0c`, neither a call.
+//   * the singleton cell 0x1801fe7a0 is also written by the ctor at
+//     `0x1800f6f6b` (`MOV [0x1801fe7a0],RCX` — the ctor storing its own
+//     `this`), by the dtor at `0x1800f6f80` (`MOV [0x1801fe7a0],0`), and at
+//     `0x18000f6c9`, `0x1800a19a4` and `0x1800db752`.
 //   * `?Shutdown@Configuration@Video@@` (0x1800f6670) is one instruction,
-//     `JMP 0x1800f6d10` — a tail jump into `Save`. It frees nothing, so there is
-//     no `operator delete` size either.
+//     `JMP 0x1800f6d10` — a tail jump into `Save`. It frees nothing.
 //   * the ctor's own last store is `MOV byte ptr [RCX+0x42],0x0` at
-//     `0x1800f6f64`, and no body anywhere in the DLL (`Save`,
-//     `ValidateConfiguration`, `ApplyChangedSettings` were all read) touches a
-//     byte above +0x42.
-// So the class is at least 0x43 bytes, 0x44 with natural 4-byte alignment, and
-// 0x44 stays an INFERENCE — a `static_assert(sizeof == 0x44)` here would be an
-// assertion that cannot fail for the right reason, which is exactly the shape
-// B35_RULES §1.3 calls a false witness. What IS asserted is every offset, that
-// the class is at least 0x43 bytes, and that it did not grow past 0x44.
+//     `0x1800f6f64`.
+// What is asserted is every offset, that the class is at least 0x43 bytes, and
+// that it did not grow past 0x44.
 // `tests/unit/video_device_abi_test.cpp` restates the bound at runtime.
 //
 // LIFECYCLE EXPORTS — DOORS, NOT MEMBERS (see the header banner):
-//   ??0Configuration@Video@@QEAA@XZ                 0x1800f6f10  UNPORTED
+//   ??0Configuration@Video@@QEAA@XZ                 0x1800f6f10  Ctor_VideoConfiguration
+//                                                                (engine/singleton_ctors.cpp)
 //   ??1Configuration@Video@@QEAA@XZ                 0x1800f6f80  Video_Configuration_Dtor
 //                                                                (video_resources.cpp)
 //   ??4Configuration@Video@@QEAAAEAV01@AEBV01@@Z    0x18000d520  UNPORTED
 //
 // STATIC DATA — `?_singleton@Configuration@Video@@0PEAV12@EA` @ 0x1801fe7a0
 // is the class static `Configuration::_singleton` (ENDGAME B.3.9 VID, B39_RULES
-// D7): the minted row is redirected onto it.
+// D7), defined in device.cpp.
 // ----------------------------------------------------------------------------
 class Configuration {
 public:
@@ -671,11 +681,9 @@ public:
     static Configuration* Get();
 
     // ?_singleton@Configuration@Video@@0PEAV12@EA (0x1801fe7a0) — the class
-    // static (ENDGAME B.3.9 VID, B39_RULES D7). RtVideoPortInit redirects the
-    // minted storage row onto it, so the name door, the address door and this
-    // member are the same bytes. Written by the ctor door (singleton_ctors.cpp)
-    // and cleared by Engine's platform shutdown. PUBLIC while foreign readers
-    // remain.
+    // static (ENDGAME B.3.9 VID, B39_RULES D7), defined in device.cpp. Written
+    // by the ctor (singleton_ctors.cpp) and cleared by Engine's platform
+    // shutdown. PUBLIC while foreign readers remain.
     static Configuration* _singleton;
 
     // ---- the eighteen accessor pairs, 0x18000d5a0..0x18000d7f0 -------------
@@ -704,7 +712,7 @@ public:
     int  GetShadowMapScalar() const;   // 0x18000d690   NOT PORTED
     int  GetShaderDetail() const;      // 0x18000d6a0   NOT PORTED
     int  GetReflectionDetail() const;  // 0x18000d6b0   NOT PORTED
-    // 0x18000d6c0 names +0x42, which this header calls `field42`; Startup does
+    // 0x18000d6c0 names +0x42, which this header calls `hideWindow`; Startup does
     // not read it and Save does not write it.
     bool HideWindow() const;           // 0x18000d6c0   NOT PORTED
 
@@ -748,7 +756,7 @@ public:
     int32_t  refreshDenominator;// +0x3C  ctor = 1;  Save -> "RefreshD"
     uint8_t  fullscreen;        // +0x40  ctor = 1;  Save -> "Fullscreen"      (bool)
     uint8_t  vsync;             // +0x41  ctor = 1;  Save -> "VSync"           (bool)
-    uint8_t  field42;           // +0x42  ctor = 0;  not persisted — the ctor's LAST store
+    uint8_t  hideWindow;           // +0x42  ctor = 0;  not persisted — the ctor's LAST store
 };
 
 // ----------------------------------------------------------------------------
@@ -758,14 +766,14 @@ public:
 // (0x1800f4320), which fills the intrusive list links and the platform object.
 // Create (0x1800f3f10) writes +0x00, +0x08, +0x10 and +0x14 then tail-calls
 // slot 1 of the object at +0x28. The size is confirmed independently by
-// src/game/Game/minimap_paint.cpp:193, which MemAllocs exactly 0x30 bytes for
-// one and then calls the retail ctor on it.
+// src/game/Game/minimap_paint.cpp:111, which MemAllocs exactly 0x30 bytes for
+// one and then calls `Video_RenderBuffer_Ctor` on it.
 //
 // +0x18/+0x20 are next/prev of a CIRCULAR doubly linked list of every live
 // RenderBuffer, whose head is `?_firstRenderBuffer@RenderBuffer@Video@@`
-// (0x1801fe790, an `RT_DATA_SLOT` read — RULE B4b-4 / B35_RULES §9, three
-// by-name doors). Maintaining that list is exactly why the ctor and the dtor
-// stay DOORS and this class gets no real ctor/dtor.
+// (0x1801fe790, the class static `_firstRenderBuffer` below). Maintaining that
+// list is exactly why the ctor and the dtor stay the free functions
+// `Video_RenderBuffer_Ctor` / `Video_RenderBuffer_Dtor` and this class gets no real ctor/dtor.
 //
 // B.3.5 BLOCK D2, RULE B5-2.3: this class is now the SINGLE definition of that
 // layout. `src/render/dx11/dx11_backend_access.h`'s `RenderBufferOwner` — which pinned
@@ -885,7 +893,7 @@ static_assert(offsetof(Video::Device::Adapter, multisampleCap) == 0x24, "Adapter
 static_assert(offsetof(Video::Device::Adapter, maxFilterLevel) == 0x28, "Adapter::maxFilterLevel");
 static_assert(offsetof(Video::Device::Adapter, dxgiAdapterIndex) == 0x2C, "Adapter::dxgiAdapterIndex");
 static_assert(offsetof(Video::Device::Adapter, dxgiOutputIndex) == 0x30, "Adapter::dxgiOutputIndex");
-static_assert(offsetof(Video::Device::Adapter, field34) == 0x34, "Adapter::field34");
+static_assert(offsetof(Video::Device::Adapter, pad34) == 0x34, "Adapter::pad34");
 // ENDGAME B5 DEV-B: the name is the real one-pointer String, not its data pointer.
 static_assert(std::is_same<decltype(Video::Device::Adapter::name), System::String>::value,
               "Adapter::name is a System::String member");
@@ -913,9 +921,9 @@ static_assert(offsetof(Video::Device::InterfaceSlot, createDeviceData) == 0x10, 
 
 // ---- Video::Device ----
 static_assert(sizeof(Video::Device) == 0x108, "Device is 0x108 bytes");
-static_assert(offsetof(Video::Device, gap1C) == 0x1C, "Device::gap1C");
-static_assert(offsetof(Video::Device, gap9E) == 0x9E, "Device::gap9E");
-static_assert(offsetof(Video::Device, gapFC) == 0xFC, "Device::gapFC");
+static_assert(offsetof(Video::Device, pad1C) == 0x1C, "Device::pad1C");
+static_assert(offsetof(Video::Device, pad9E) == 0x9E, "Device::pad9E");
+static_assert(offsetof(Video::Device, padFC) == 0xFC, "Device::padFC");
 static_assert(alignof(Video::Device) == 8, "Device aligns to 8");
 // RULE B5-6 in assert form: no vptr, no user ctor/dtor, so the object our ports
 // and dx11 read by named member is still exactly retail's bytes.
@@ -948,16 +956,16 @@ static_assert(offsetof(Video::Device, lockRecursionCount) == 0x8C, "Device::lock
 static_assert(offsetof(Video::Device, windowHandle) == 0x90, "Device::windowHandle");
 static_assert(offsetof(Video::Device, maxAnisotropy) == 0x98, "Device::maxAnisotropy — must match optionsdialog.cpp:359");
 static_assert(offsetof(Video::Device, settingsChanged) == 0x9C, "Device::settingsChanged");
-static_assert(offsetof(Video::Device, field9D) == 0x9D, "Device::field9D");
+static_assert(offsetof(Video::Device, adjustingDisplay) == 0x9D, "Device::adjustingDisplay");
 static_assert(offsetof(Video::Device, monitor) == 0xA0, "Device::monitor (B.4 R-VIDEO)");
-static_assert(offsetof(Video::Device, gapA8) == 0xA8, "Device::gapA8");
+static_assert(offsetof(Video::Device, unusedMonitorPair) == 0xA8, "Device::unusedMonitorPair");
 static_assert(offsetof(Video::Device, dllSlots) == 0xB0, "Device::dllSlots — must match src/app/video_interface.cpp kSlot0");
 static_assert(offsetof(Video::Device, activeInterface) == 0xF8, "Device::activeInterface — must match src/app/main.cpp:1068");
 static_assert(offsetof(Video::Device, deviceData) == 0x100, "Device::deviceData — must match src/render/dx11/buffers.cpp:209");
 
 // ---- Video::Configuration ----
-// NO `sizeof == 0x44` ASSERT: 0x44 is INFERRED, not measured — see the note at
-// the class. These two bracket it instead, from the ctor's last store.
+// The size is 0x44 (allocated at 0x1800dbc1c and 0x1800a19b0, see the note at
+// the class). These two bracket it, from the ctor's last store.
 static_assert(sizeof(Video::Configuration) >= 0x43,
               "Configuration must cover the ctor's last store at +0x42 (0x1800f6f64)");
 static_assert(offsetof(Video::Configuration, pad01) == 0x1, "Configuration::pad01");
@@ -985,7 +993,7 @@ static_assert(offsetof(Video::Configuration, refreshNumerator) == 0x38, "Configu
 static_assert(offsetof(Video::Configuration, refreshDenominator) == 0x3C, "Configuration::refreshDenominator");
 static_assert(offsetof(Video::Configuration, fullscreen) == 0x40, "Configuration::fullscreen");
 static_assert(offsetof(Video::Configuration, vsync) == 0x41, "Configuration::vsync");
-static_assert(offsetof(Video::Configuration, field42) == 0x42, "Configuration::field42");
+static_assert(offsetof(Video::Configuration, hideWindow) == 0x42, "Configuration::hideWindow");
 
 // ---- Video::RenderBuffer ----
 static_assert(sizeof(Video::RenderBuffer) == 0x30, "RenderBuffer is 0x30 bytes (minimap_paint.cpp:193 allocates 0x30)");
@@ -1008,8 +1016,7 @@ static_assert(offsetof(Video::RenderBuffer, platformData) == 0x28, "RenderBuffer
 // Here they never collided (the PODs were already in `RtVideo`) AND they were
 // field-identical, so the correct move is the other one the B.3.5 brief names:
 // ONE definition, aliases for the old spellings. Every existing `RtVideo::X`
-// user keeps compiling — including four files in other blocks' sets — and there
-// is exactly one layout to get wrong instead of two.
+// user keeps compiling, and there is exactly one layout to get wrong instead of two.
 // ============================================================================
 namespace RtVideo {
 
@@ -1025,26 +1032,15 @@ using Adapter           = ::Video::Device::Adapter;
 using GraphicsInterface = ::Video::Device::GraphicsInterface;
 using InterfaceSlot     = ::Video::Device::InterfaceSlot;
 
-// ----------------------------------------------------------------------------
-// Video::ImageBuffer flag bits that RenderBuffer::Create tests (+0x34).
-//
-// src/engine/video/ImageBuffer.h documents bit 0 (mip maps) only; these
-// three are new to Wave 6 lane B and are NOT added there because that header is
-// b35-C's. See WAVE6_LANE_B.md §4.
-// ----------------------------------------------------------------------------
-enum ImageBufferSizeFlag : uint32_t {
-    kImageBufferShadowScaled  = 1u << 6,  // size >>= Configuration::shadowScalar
-    kImageBufferBackBuffer    = 1u << 8,  // size == the back buffer's
-    kImageBufferHalfBackBuffer= 1u << 9,  // size == the back buffer's / 2
-};
+// (The ImageBuffer `_flags` bits RenderBuffer::Create tests are Video::ImageBuffer::Flags,
+// ImageBuffer.h, with the rest of the set.)
 
 }  // namespace RtVideo
 
-// ==== B3R W0-P0c: Runtime bodies reached by retail address ====
-// ENDGAME B.3R (B3R_RULES R5): each body below is registered at the retail
-// address in its trailing comment and read through the registry today. It is
-// declared here, copied from its definition (linkage, namespace, types), so the
-// reader can call it by name. Nothing calls it through this declaration yet.
+// ==== B3R W0-P0c: Runtime bodies called by name ====
+// ENDGAME B.3R (B3R_RULES R5): each body below is declared here, copied from its
+// definition (linkage, namespace, types), so a caller can call it by name; the
+// trailing comment is its retail address.
 
 // ---- video/companion_data.cpp
 void* Video_DisplayMode_Ctor(Video::Device::DisplayMode* self, int width, int height);  // 0x18000d300
@@ -1107,12 +1103,12 @@ void Video_Device_Dtor(RtVideo::Device* self);  // 0x1800f7290  ??1Device@Video@
 // unlock re-reads the singleton. The second pair is the body of the exported
 // `Device::Lock` / `Device::Unlock` (dynamic_resources.cpp), on the device
 // handed in.
-void RtVideoDeviceLock(Video::Device** deviceSingleton);
-void RtVideoDeviceUnlock(Video::Device** deviceSingleton);
-void RtVideoDeviceLockThis(Video::Device* device);
+void RtVideoDeviceLock(Video::Device** deviceSingleton) ACQUIRE((*deviceSingleton)->lock);
+void RtVideoDeviceUnlock(Video::Device** deviceSingleton) RELEASE((*deviceSingleton)->lock);
+void RtVideoDeviceLockThis(Video::Device* device) ACQUIRE(device->lock);
 // src/engine/video/video_resources_platform.cpp -- ??1Device's DeleteCriticalSection.
 void RtVideoDeleteDeviceLock(Video::Device* device);
-void RtVideoDeviceUnlockThis(Video::Device* device);
+void RtVideoDeviceUnlockThis(Video::Device* device) RELEASE(device->lock);
 
 // src/engine/video/device_startup.cpp -- prints the run-identity line (this
 // translation unit's build stamp). Called once, from RuntimeInit()

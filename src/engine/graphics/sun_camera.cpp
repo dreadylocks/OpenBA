@@ -25,7 +25,6 @@
 // `__thiscall GetSunCamera(SunLight *this, Renderer *param_1)` with an unnamed
 // `in_R8`, which gets BOTH the slot position and the argument count wrong; a
 // typedef copied from it writes 0xd8 bytes over the Renderer.
-// (reference_hidden_retslot_wild_write.md, reference_ghidra_drops_r8_static_lookat.md)
 //
 // ---------------------------------------------------------------------------
 // WHICH DRAW GROUP, AND WHICH CAMERA INSIDE IT
@@ -45,9 +44,10 @@
 // [-2, 15] — but it reads the value to clamp from `pts[i].z`, NOT
 // `pts[2i+1].z`. In the disassembly the store cursor is RBX (stride 0x18) and
 // the clamp source is `[RBP + RDI - 0x58]` with RDI = i*12, i.e. a stride-12
-// walk over the same array. For i == 0 the two coincide; for i >= 1 the clamp
-// takes the PREVIOUS iteration's already-clamped Z. It is a `p[i]` where the
-// source clearly meant `p[i*2+1]`.
+// walk over the same array. Point i is never the point just stored: at i == 0
+// it is this iteration's near point (pts[0]), at i == 1 and 3 the far points
+// stored by iterations 0 and 1, at i == 2 the near point of iteration 1, which
+// is never clamped. It is a `p[i]` where the source clearly meant `p[i*2+1]`.
 //
 // It is deterministic, it is what every shipped frame of the game has done,
 // and "fixing" it here would move shadow frusta relative to retail. Ported as
@@ -64,7 +64,7 @@
 // FP status word, and none of the inputs can trap.
 //
 // ---------------------------------------------------------------------------
-// CONSTANTS, lifted as raw bits (reference_crt_coefficients_must_be_lifted...)
+// CONSTANTS, lifted as raw bits
 // ---------------------------------------------------------------------------
 //   0x180161688 = 0x3e000000     0.125f   (1/8: eight points averaged)
 //   0x18016169c = 0x3f800000     1.0f
@@ -83,6 +83,7 @@
 #include "volume/Volume.h"
 #include "graphics/Camera.h"
 #include "graphics/SunLight.h"
+#include "graphics/shadow_zoom.h"   // NOT RETAIL (fix.shadow_zoom_pulse): ShadowZoom::SteadyHalf
 #include "video/ImageBuffer.h"   // B.4: Video::ImageBuffer::Width
 #include "../crt/msvc_libm.h"
 
@@ -124,8 +125,7 @@ inline float AbsF(float v) {
 // `Camera SunLight::GetSunCamera(Renderer&) const` — the one line block E
 // recorded as a comment and left for this block, because a by-value return needs
 // the COMPLETE type and `Graphics::Camera` was still a POD. The body below is
-// that member; the registered door keeps its name, both registrations and
-// retail's `(this, ret, renderer)` ABI, and delegates.
+// that member.
 //
 // TWO THINGS THE CONVERSION MADE NAMEABLE that this file had to spell as raw
 // offsets before, and both are now `static_assert`ed in Camera.h:
@@ -141,7 +141,7 @@ inline float AbsF(float v) {
 // `_drawGroups[0]._camera._frustum`. They are still read through the float
 // cursor `m`, because the arithmetic below is transcribed in retail's operand
 // order and re-spelling it as `axisX.x` per term would invite a reader to
-// re-group a float sum (reference_moved_term_hides_where_terms_cancel.md).
+// re-group a float sum, and a regrouped sum differs in the last bit where terms cancel.
 //
 // The result is constructed DIRECTLY IN THE HIDDEN RETURN SLOT, as retail does
 // (`MOV RCX,R12` immediately before `CALL 0x1800fe960`): the Camera
@@ -171,7 +171,7 @@ Camera SunLight::GetSunCamera(Renderer& renderer) const {
 
     // The shadow basis: look from the origin towards the sun direction vector.
     const Vector3    origin = { kZero, kZero, kZero };
-    // `_dirX/_dirY/_dirZ` are three consecutive floats (+0xc0); FromLookAt
+    // `_direction` is three consecutive floats (+0xc0); FromLookAt
     // takes them as the Vector3 they are.
     const Vector3    sunDir(self->_direction.x, self->_direction.y, self->_direction.z);
     const Transform3 look = Transform3::FromLookAt(origin, sunDir);
@@ -290,19 +290,42 @@ Camera SunLight::GetSunCamera(Renderer& renderer) const {
     const float skew   = RtLibm::Sqrt(AbsF((m[4] * kZero + m[3] * kZero) - m[5] * kOne));
     const float radius = RtLibm::Sqrt(r2);
 
-    cz = self->_direction.z * kEyePull + cz;
-    cx = self->_direction.x * kEyePull + cx;
-    cy = self->_direction.y * kEyePull + cy;
+    // EXT SEAM (NOT RETAIL, ext.camera_angle, SunLight::_extDeepSunBox): retail's box is a fixed 256 deep
+    // along the sun (the eye 128 back from the centre, the far plane at 256) while its width follows the
+    // view. A shallow tilt or a wide zoom puts ground more than 128 past the centre, on the side away
+    // from the sun; it lies past the far plane, its depth clamps to 1.0 and the LESS compare against the
+    // cleared map reads it as fully shadowed (a dark wedge over the distant terrain). With the seam on the
+    // depth follows the view's sphere; a view whose sphere fits retail's box keeps retail's numbers.
+    float eyePull = kEyePull;
+    float farW = kFarW;
+    if (SunLight::_extDeepSunBox != nullptr && *SunLight::_extDeepSunBox) {
+        constexpr float kCasterMargin = 64.0f;   // casters above the sphere toward the sun (peaks, trees)
+        const float pull = radius + kCasterMargin;
+        if (pull > NegF(kEyePull)) {
+            eyePull = NegF(pull);
+            farW = NegF(pull + radius + kOne);
+        }
+    }
+    cz = self->_direction.z * eyePull + cz;
+    cx = self->_direction.x * eyePull + cx;
+    cy = self->_direction.y * eyePull + cy;
 
     // `Video::ImageBuffer::Width()` (0x1800f2530) INLINED by retail: the flags
     // word at +0x34, the device's back-buffer width for bits 8 / 9 (signed /2),
     // else the image's own width shifted by `Configuration::shadowScalar` for
     // bit 6. The ported member is that ladder (buffers.cpp).
-    const int32_t dim = self->_depthTarget->Width();
+    // EXT SEAM (NOT RETAIL, ext.max_shadow_zoom, graphics/shadow_zoom.h): the snap follows the share
+    // of the map the casters are drawn into, which is retail's snap at that size. Shift 0 = retail.
+    const int32_t dim = self->_depthTarget->Width() >> SunLight::ExtShadowZoomShift();
+
+    // EXT SEAM (NOT RETAIL, fix.shadow_zoom_pulse, docs/retail_bugs.md section 33): the box's half size
+    // rounded up to a ladder, so the texel below holds still through a zoom. Null or false: retail's.
+    float half = radius * skew;
+    if (SunLight::_extSteadySunBox != nullptr && *SunLight::_extSteadySunBox) half = ShadowZoom::SteadyHalf(half);
 
     // One shadow-map texel, in world units. The snap below is what stops the
     // shadow edges crawling as the view camera pans.
-    const float texel = (radius * skew * kTwo) / static_cast<float>(dim);
+    const float texel = (half * kTwo) / static_cast<float>(dim);
 
     float a = p[1] * cy + p[0] * cx + p[2] * cz;
     float b = p[4] * cy + p[3] * cx + p[5] * cz;
@@ -319,11 +342,11 @@ Camera SunLight::GetSunCamera(Renderer& renderer) const {
     xf.translation.y = p[1] * a + p[4] * b + p[7] * c;
     xf.translation.z = p[2] * a + p[5] * b + p[8] * c;
 
-    const float w = NegF(radius * skew);
+    const float w = NegF(half);
 
     Frustum f;
     f.planes[0] = { kZero,  kOne,  kZero,  kOne  };
-    f.planes[1] = { kZero, -kOne,  kZero,  kFarW };
+    f.planes[1] = { kZero, -kOne,  kZero,  farW  };
     f.planes[2] = { kOne,   kZero, kZero,  w     };
     f.planes[3] = { -kOne,  kZero, kZero,  w     };
     f.planes[4] = { kZero,  kZero, -kOne,  w     };

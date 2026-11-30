@@ -42,8 +42,12 @@
 //    VK_NUMPADn are NumLock-on only), and VK_OEM_8 (index 104) has no key. The legacy
 //    path is off by default (Input/Legacy = 0).
 //  * No text input. Retail types from key indices and SelectCharacter's US table
-//    (editelement.cpp); SDL_StartTextInput is never called. Key repeat stays
+//    (editelement.cpp); SDL's text events are never read. Key repeat stays
 //    UpdateState's own 0.3 s / 0.25 s timer; SDL's repeat flag is never read.
+//  * The screen keyboard (issue #100). A text box's focus reaches the platform through
+//    SetTextEntryActive (TextEntryChanged on a change); ReadKeyboard ends with AddScreenKeys.
+//    Both hooks do nothing on Windows, Linux and macOS; Android shows its keyboard and feeds
+//    its keys through them (src/platform/android/input_android.cpp).
 // ============================================================================
 
 #include "platform_input.h"
@@ -166,13 +170,24 @@ float WheelSinceLastPump() {
 // also hides the cursor and confines it to the window for the drag, and on release puts it
 // back where SDL's own pointer moved to: retail's cursor stayed visible and free during a
 // rotate. Outside the drag x / y stay the cursor-position difference.
+// P8: where the system shows the pointer where the drag began once relative mode ends
+// (RotateDragReturnsCursor: Android's pointer capture), SDL's position is put back there too,
+// and the warp's own motion is drained, so neither the cursor nor the next poll's x / y jump.
 bool g_rotateDrag = false;
+float g_dragStartX = 0.0f;
+float g_dragStartY = 0.0f;
 
 void SetRotateDrag(bool on) {
     if (on == g_rotateDrag) return;
     SDL_Window* w = Window::Sdl::GameWindow();
     if (w == nullptr) return;
-    if (SDL_SetWindowRelativeMouseMode(w, on)) g_rotateDrag = on;
+    if (on) SDL_GetMouseState(&g_dragStartX, &g_dragStartY);
+    if (!SDL_SetWindowRelativeMouseMode(w, on)) return;
+    g_rotateDrag = on;
+    if (!on && RotateDragReturnsCursor()) {
+        SDL_WarpMouseInWindow(w, g_dragStartX, g_dragStartY);
+        SDL_GetRelativeMouseState(nullptr, nullptr);
+    }
 }
 
 // The live, LOGICAL buttons (SDL_GetGlobalMouseState: GetAsyncKeyState with
@@ -228,6 +243,12 @@ void SetSource(Source source) {
     g_virtualSource = source;
 }
 }  // namespace Virtual
+void SetTextEntryActive(bool active) {
+    static bool s_active = false;
+    if (active == s_active) return;
+    s_active = active;
+    TextEntryChanged(active);
+}
 
 int32_t ReadKeyboard(void* /*device*/, uint8_t dik[256]) {
     if (g_virtualActive) {
@@ -249,8 +270,9 @@ int32_t ReadKeyboard(void* /*device*/, uint8_t dik[256]) {
 
     std::memset(dik, 0, 256);
     for (int s = 0; s < count; ++s) {
-        if (state[s]) dik[kSdlScancodeToDik[s]] = 0x80;
+        if (state[s]) dik[kSdlScancodeToDik[s]] = kDiKeyDown;
     }
+    AddScreenKeys(dik);
     return kOk;
 }
 
@@ -331,11 +353,11 @@ int32_t ReadMouse(void* /*device*/, MouseState* out) {
     // Plan §G3 option (b): raw motion while the middle button (camera rotate) is held,
     // from the next poll on (this poll's motion was already read above).
     SetRotateDrag((b & SDL_BUTTON_MMASK) != 0);
-    out->buttons[0] = (b & SDL_BUTTON_LMASK)  ? 0x80 : 0;
-    out->buttons[1] = (b & SDL_BUTTON_RMASK)  ? 0x80 : 0;
-    out->buttons[2] = (b & SDL_BUTTON_MMASK)  ? 0x80 : 0;
-    out->buttons[3] = (b & SDL_BUTTON_X1MASK) ? 0x80 : 0;
-    out->buttons[4] = (b & SDL_BUTTON_X2MASK) ? 0x80 : 0;
+    out->buttons[0] = (b & SDL_BUTTON_LMASK)  ? kDiKeyDown : 0;
+    out->buttons[1] = (b & SDL_BUTTON_RMASK)  ? kDiKeyDown : 0;
+    out->buttons[2] = (b & SDL_BUTTON_MMASK)  ? kDiKeyDown : 0;
+    out->buttons[3] = (b & SDL_BUTTON_X1MASK) ? kDiKeyDown : 0;
+    out->buttons[4] = (b & SDL_BUTTON_X2MASK) ? kDiKeyDown : 0;
     out->buttons[5] = 0;
     out->buttons[6] = 0;
     out->buttons[7] = 0;
@@ -353,10 +375,10 @@ int16_t AsyncMouseButtonState(int32_t vk) {
     const SDL_MouseButtonFlags b = LiveButtons();
     SDL_MouseButtonFlags mask = 0;
     switch (vk) {
-        case 0x01: mask = SDL_BUTTON_LMASK; break;   // VK_LBUTTON
-        case 0x02: mask = SDL_BUTTON_RMASK; break;   // VK_RBUTTON
-        case 0x04: mask = SDL_BUTTON_MMASK; break;   // VK_MBUTTON
-        default:   break;
+        case kVkLButton: mask = SDL_BUTTON_LMASK; break;
+        case kVkRButton: mask = SDL_BUTTON_RMASK; break;
+        case kVkMButton: mask = SDL_BUTTON_MMASK; break;
+        default:         break;
     }
     return (b & mask) ? INT16_MIN : 0;
 }

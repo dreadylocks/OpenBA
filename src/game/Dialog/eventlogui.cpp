@@ -1,4 +1,4 @@
-// engine/src/ui/eventlogui.cpp
+// src/game/Dialog/eventlogui.cpp
 // Clean reimplementation of EventLogUI game logic.
 //
 // EventLogUI (0x80 bytes) — event log panel.
@@ -132,7 +132,7 @@ void EventLogUI::OnOpened() {
         // Copy the notification flag from the event log into the check box:
         // ONE byte, flags[i] (retail 0x140067a55 / 0x140067a69).
         static_cast<UI::CheckElement*>(btnElem)->_checked =
-            eventLogSingleton->field_0x10[i];
+            eventLogSingleton->notifyCategories[i];
 
         // Push button ptr to the notification array.
         ElementArray& notifyBtns = notifyButtons;
@@ -159,10 +159,13 @@ void EventLogUI::OnUpdateLayout() {
 
     // Rows are filled bottom-up: the newest visible event lands in the BOTTOM row.
     // Entry index for row `row` = firstIdx - (displayCount-1) + row, where
-    // firstIdx = totalEvents - scrollOffset - 1 (the newest visible entry). The exe
-    // skips the whole fill if firstIdx < 0 (no events yet). (0x140067471..)
+    // firstIdx = totalEvents - scrollOffset - 1 (the newest visible entry). A row whose
+    // index is below 0 is blanked and its button disabled. The loop runs whenever there is
+    // a row: retail's one early exit (0x140067485 JS) tests displayCount-1, the flags of
+    // the DEC at 0x14006747d (the MOVSXDs between them set none), NOT firstIdx. With no
+    // events yet, or scrolled past the oldest, every row is blanked.
     int firstIdx = totalEvents - scroll - 1;
-    if (firstIdx >= 0) {
+    if (displayCount - 1 >= 0) {
         int base = firstIdx - (displayCount - 1);
         EventLogEntry* eventArray = eventLog->entries.GetData();
         for (int row = displayCount - 1; row >= 0; row--) {
@@ -209,9 +212,9 @@ void EventLogUI::ToggleNotification(int32_t btnIdx) {
     EventLog* eventLog = EventLogAddress();
     // LEFT (audit WORK:H8, not executable in this file set): the source
     // UI::CheckElement::_checked is uint8_t (src/engine/ui/CheckElement.h) and the
-    // target EventLog::field_0x10 bool[6] (Game/EventLog.h); a uint8_t -> bool store
+    // target EventLog::notifyCategories bool[6] (Game/EventLog.h); a uint8_t -> bool store
     // would normalise the check box's raw byte, the byte store does not.
-    *reinterpret_cast<uint8_t*>(&eventLog->field_0x10[btnIdx]) = btnElem->_checked;   // LEFT: H8, byte_io candidate: retail 0x14006734f / 0x14006735b is MOVZX byte [check+0xd8] then MOV byte [eventLog+0x10+idx], a raw byte copy (MSVC bool to bool); the field stays bool because GameUpdateLoop serializes it through Serialize(6, bool*) (gameupdateloop_serialize.cpp:165); a uint8_t -> bool assignment adds a != 0 normalisation where retail moves the check box's byte (CheckElement::_checked, uint8_t): a byte_io marker candidate  // CAST-OK: byte_io (S4 ruling)
+    *reinterpret_cast<uint8_t*>(&eventLog->notifyCategories[btnIdx]) = btnElem->_checked;   // LEFT: H8, byte_io candidate: retail 0x14006734f / 0x14006735b is MOVZX byte [check+0xd8] then MOV byte [eventLog+0x10+idx], a raw byte copy (MSVC bool to bool); the field stays bool because EventLog::Serialize serializes it through Serialize(6, bool*) (gameupdateloop_serialize.cpp); a uint8_t -> bool assignment adds a != 0 normalisation where retail moves the check box's byte (CheckElement::_checked, uint8_t): a byte_io marker candidate  // CAST-OK: byte_io (S4 ruling)
 }
 
 // ============================================================
@@ -254,9 +257,9 @@ void EventLogUI::NavigateToRow(int32_t rowIdx) {
 // Original: 0x1400675D0.
 
 // [9] 0x1400675d0
-void EventLogUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t msg, int32_t id,
+void EventLogUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId msg, int32_t id,
                                 int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
-    if (msg != 0x12) return;
+    if (msg != UI::EventId::Activated) return;
 
     if (id == 100) {
         // buttonPrevious — scroll to older events
@@ -311,8 +314,6 @@ void EventLogUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, i
 //                       `const Time&`, which a void(*)(void*) override silently drops.
 //   +0x48 idx9 Slot9  = button dispatch (scroll / notify toggle / row click)
 //
-// EventLogUI_Slot5/7/9 read the event-log struct (gameWorld+0x138) but dereference
-// no exe-.rdata type-id globals, so no EnsureGlobals lazy-fill is needed.
 
 #include "Object/factory_registration.h"
 #include <cstddef>

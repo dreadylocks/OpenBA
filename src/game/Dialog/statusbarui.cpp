@@ -5,9 +5,9 @@
 // resources, weather, citizen status indicators.
 //
 // Vtable layout (reimpl names -> actual function):
-//   +0x28 (Draw/Slot5):     0x14007a3d0 — element finding/init (319 lines)
-//   +0x38 (Startup/Slot7):  0x1400798d0 — main HUD update (299 lines)
-//   +0x48 (OnRemove/Slot9): 0x14007a3a0 — status icon click handler (reimplemented)
+//   +0x28 (OnOpened/Slot5):       0x14007a3d0 — element finding/init (319 lines)
+//   +0x38 (OnUpdateLayout/Slot7): 0x1400798d0 — main HUD update (299 lines)
+//   +0x48 (OnElementEvent/Slot9): 0x14007a3a0 — status icon click handler (reimplemented)
 //
 // Original source: C:\Projects\Buildy\code\Game\Dialog/StatusBarUI.h
 //                  Dialog\StatusBarUI.cpp
@@ -44,7 +44,8 @@
 #include "Game/Calendar.h"
 #include "Game/WeatherSimulation.h"
 #include "Game/PlayerToolManager.h"
-#include "system/MemoryAllocator.h"   // B3R: the allocator doors
+#include "system/MemoryAllocator.h"   // System::MemoryAllocator
+#include "ext/registry.h"              // Ext::Fix().statusbar_empty_town
 
 // CitizenUI_UpdateIconDisplay_Impl is in the shared header Dialog/citizen_icon_helpers.h;
 // the icon group's Init (0x14006abf0) is TownHall_GroupRatingInit (Dialog/RatingGroup.h).
@@ -75,7 +76,7 @@ static T* FindNamed(StatusBarUI* self, const char* name) {
 }
 
 // ============================================================
-// StatusBarUI_Draw (0x14007a3d0, vtable +0x28):
+// StatusBarUI::OnOpened (0x14007a3d0, vtable +0x28):
 // Element initialization — finds all named UI elements
 // ============================================================
 
@@ -102,7 +103,7 @@ void StatusBarUI::OnOpened() {
 
     // --- Custom resource counters (numberCustom0..9) ---
     for (int i = 0; i < 10; i++) {
-        System::String fmtStr = System::String::Format("numberCustom%i", (uint64_t)i);
+        System::String fmtStr = System::String::Format("numberCustom%i", (int)i);
         numberCustom[i] = FindNamed<UI::NumberElement>(this, fmtStr);
     }
 
@@ -114,12 +115,12 @@ void StatusBarUI::OnOpened() {
     imageStatusTool    = FindNamed<UI::Element>(this, "imageStatusTool");
     imageStatusDisease = FindNamed<UI::Element>(this, "imageStatusDisease");
 
-    // Set element IDs 100-105 and hide initially (flag 0x10000 off)
+    // Set element IDs 100-105; each icon raises element events (flag 0x10000)
     UI::Element* const statusIcons[6] = { imageStatusHome, imageStatusFood, imageStatusCold,
                                           imageStatusJob, imageStatusTool, imageStatusDisease };
     for (int i = 0; i < 6; i++) {
         statusIcons[i]->SetElementId(100 + i);
-        statusIcons[i]->SetFlagsOnOff(0x10000, 0);
+        statusIcons[i]->SetFlagsOnOff(UI::kElementFlagRaisesEvents, 0);
     }
 
     // --- Status numbers (numberStatus*) ---
@@ -166,7 +167,7 @@ void StatusBarUI::OnOpened() {
 }
 
 // ============================================================
-// StatusBarUI_Startup (0x1400798d0, vtable +0x38):
+// StatusBarUI::OnUpdateLayout (0x1400798d0, vtable +0x38):
 // Main HUD update — called every frame
 // ============================================================
 // Iterates all citizens to count status problems (homeless, hungry,
@@ -264,7 +265,7 @@ void StatusBarUI::OnUpdateLayout() {
         statusNumbers[k]->SetFlagsOnOff(hideFlag, showFlag);
 
         // Set count text as parameter 0
-        System::String countStr = System::String::Format("%i", (uint64_t)statusCounts[k]);
+        System::String countStr = System::String::Format("%i", (int)statusCounts[k]);
         statusNumbers[k]->SetParameter(0, countStr);
 
         mask = (mask << 1) | (uint32_t)((int32_t)mask < 0);  // rotate left
@@ -272,15 +273,15 @@ void StatusBarUI::OnUpdateLayout() {
 
     // --- Update population text (3 params: adults, students, children) ---
     {
-        System::String str = System::String::Format("%i", (uint64_t)adultCount);
+        System::String str = System::String::Format("%i", (int)adultCount);
         textPopulation->SetParameter(0, str);
     }
     {
-        System::String str = System::String::Format("%i", (uint64_t)studentCount);
+        System::String str = System::String::Format("%i", (int)studentCount);
         textPopulation->SetParameter(1, str);
     }
     {
-        System::String str = System::String::Format("%i", (uint64_t)childCount);
+        System::String str = System::String::Format("%i", (int)childCount);
         textPopulation->SetParameter(2, str);
     }
 
@@ -294,7 +295,7 @@ void StatusBarUI::OnUpdateLayout() {
     if ((int)monthIdx > 11) monthIdx = 0;
 
     {
-        System::String monthKey = System::String::Format("Month%i", (uint64_t)monthIdx);
+        System::String monthKey = System::String::Format("Month%i", (int)monthIdx);
 
         // A UI::String of textSeason's own string table (+0xd8) and the key, then
         // SetText. B7 LX (row 994 G30): retail 0x1400798d0 tests neither textSeason
@@ -319,8 +320,8 @@ void StatusBarUI::OnUpdateLayout() {
 
     // --- Update weather icons ---
     // Weather check uses displayTemp (after conversion), compared to freezing F
-    int weatherType = weather->field_0x10;
-    if (displayTemp <= kFreezingF && weatherType == 0) {
+    int weatherType = static_cast<int32_t>(weather->weatherType);
+    if (displayTemp <= kFreezingF && weatherType == static_cast<int32_t>(WeatherType::Rain)) {
         weatherType = 4;  // snow
     }
 
@@ -397,6 +398,14 @@ static void StatusBarUI_StatusIconHandler_Impl(StatusBarUI* self, uint8_t iconIn
     // The town's citizens (no test of the town or of the count: 0x14007a120)
     const CitizenBehavior* town = game->m_citizenList;
     const int citizenCount = town->citizens._size;
+    // FIX statusbar_empty_town (review S-006, NOT RETAIL): retail 0x14007a120 has no count test.
+    // A click queued in frame N is dispatched in frame N+1 by UpdateEvents, after that frame's
+    // sim tick; when the tick removed the last citizen, the walk below wraps the index to 0 and
+    // reads citizens._data[0] past _size: the removed citizen, freed in retail by the same
+    // frame's EntityList drain (use after free), and in the port centred on as it dies. With the
+    // row on, a click in a town with no citizen does nothing.
+    if (Ext::Fix().statusbar_empty_town && citizenCount <= 0)
+        return;
     const uint32_t bitMask = 1u << (iconIndex & 0x1F);
     int checked = 0;
 
@@ -439,19 +448,19 @@ bound_test:
 }
 
 // ============================================================
-// StatusBarUI_OnRemove (0x14007a3a0, vtable +0x48):
+// StatusBarUI::OnElementEvent (0x14007a3a0, vtable +0x48):
 // Status icon click handler.
 //
-// Called when an element is activated (eventType == 2 = element click).
+// Called on a left press on an element (eventType == 2, UI::EventId::LeftPress).
 // Status icons imageStatusHome..imageStatusDisease have element IDs 100-105
-// (set during Draw/Startup initialization).
+// (set in OnOpened).
 //
 // On each click of icon N, cycles to the NEXT citizen whose StatusIconComponent
 // bits include bit N (1 << N), increments self->statusCitizenIndex,
 // navigates camera and opens CitizenUI for that citizen.
 //
 // The actual citizen search + navigation is done by the shared helper at
-// 0x14007a120 (fn_StatusBarUI_StatusIconHandler), which:
+// 0x14007a120 (StatusBarUI_StatusIconHandler_Impl), which:
 //   1. Checks game state flag (bails if paused/locked)
 //   2. Increments and wraps self->statusCitizenIndex within citizen count
 //   3. Iterates citizens starting at that index, finds StatusIconComponent
@@ -460,11 +469,11 @@ bound_test:
 // ============================================================
 
 // [9] 0x14007a3a0
-void StatusBarUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, int32_t eventType, int32_t eventId,
+void StatusBarUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, UI::EventId eventType, int32_t eventId,
                                  int32_t /*c*/, int32_t /*d*/, int32_t /*e*/, void* /*userData*/) {
     // Click events (2) on element ids 100..106: `param_4 - 100U < 7` (0x14007a3a0);
     // the six status icons carry 100..105 (OnOpened). Icon 0 = home (bit 0), ...
-    if (eventType == 2 && static_cast<uint32_t>(eventId - 100) < 7) {
+    if (eventType == UI::EventId::LeftPress && static_cast<uint32_t>(eventId - 100) < 7) {
         StatusBarUI_StatusIconHandler_Impl(this, static_cast<uint8_t>(eventId + 0x9c));
     }
 }
@@ -480,9 +489,9 @@ void StatusBarUI::OnElementEvent(Object::InternalPtr<UI::Element>* /*element*/, 
 // with every field on its .rsc default: title untitled, all statistics zero.
 //
 // Retail vtable (exe @ 0x14015d810):
-//   idx5 (+0x28) = 0x14007a3d0  element discovery      -> StatusBarUI_Draw
-//   idx7 (+0x38) = 0x1400798d0  full stats refresh      -> StatusBarUI_Startup
-//   idx9 (+0x48) = 0x14007a3a0  status-icon click       -> StatusBarUI_OnRemove
+//   idx5 (+0x28) = 0x14007a3d0  element discovery      -> StatusBarUI::OnOpened
+//   idx7 (+0x38) = 0x1400798d0  full stats refresh      -> StatusBarUI::OnUpdateLayout
+//   idx9 (+0x48) = 0x14007a3a0  status-icon click       -> StatusBarUI::OnElementEvent
 //
 // Slot 5 is dispatched by DialogInstance::OnOpened when the dialog is added
 // (UserInterface::AddDialog), slot 7 by DialogInstance::ComputeLayout from

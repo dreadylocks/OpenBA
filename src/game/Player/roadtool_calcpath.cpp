@@ -4,19 +4,19 @@
 // DragTool_OnKey dispatches vtable slot 13 (+0x68) on drag-release to commit whatever
 // the drag previewed. RoadTool's slot 13 was a Tool_Ret0 stub, so a road drag always
 // reported "invalid" (error sound, nothing placed) even though slot 14 (CalcCost) had
-// already priced a valid path. This file ports slot 13 and the three exe helpers it
-// needs; every deeper leaf was already ported + registered by earlier waves.
+// already priced a valid path. This file ports slot 13 and the two exe helpers it
+// needs; every deeper leaf is called by name (the list below).
 //
 // Ported here (all verified against the Application-x64.exe disassembly):
-//   0x140104d30  RoadTool::CalcPath            — slot 13, validate + place the run
-//   0x14009c960  RoadTool_PlaceRoadSegment     — one cell: BuildRoad work + queue + BST
-//   0x1400acd90  RoadTool_DecalStore           — record the road's decal by road type
-//   0x140026990  RoadTool_FindMapDescription   — find MapDescription on the descriptor
+//   0x140104d30  RoadTool::CalcPath                 — slot 13, validate + place the run
+//   0x14009c960  Map::PlaceRoadCell                 — one cell: BuildRoad work + queue + BST
+//   0x1400acd90  WorldGeometry::StoreBatchMaterial  — record the road's decal by road type
+// 0x140026990 (find MapDescription on the descriptor) is ComponentDescription::FindDescription.
 //
 // Leaves (every one is called by name since B3R; see the list below):
 //   0x14009ce00 road A* (keystone_a_zone)      0x1400af370 road-mesh rebuild (pf_road)
-//   0x1400e4b50 BuildRoad 8-arg ctor           0x1400f72e0 Work base ctor (reg_work_base)
-//   0x1400f88a0 work-scheduler insert          0x14001a4f0 AVL insert (reg_pf_avl)
+//   0x1400e4b50 BuildRoad 8-arg ctor           0x1400f72e0 Work base ctor (Work/Work.h)
+//   0x1400f88a0 work-scheduler insert          0x14001a4f0 AVL insert (Action/PathAvl.h)
 //   0x14009c700 road-cell removal handler      0x140001bb0/0x1400021d0 array resizers
 //
 // Map-grid layout used below (mapGrid = gameWorld+0xf8):
@@ -31,13 +31,13 @@
 #include <new>
 #include "Entity/exe_bodies.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
-#include "Action/exe_bodies.h"   // RoadTool_sub_ce00 (0x14009ce00), called by name
+#include "Action/exe_bodies.h"
 #include "Player/exe_bodies.h"
 #include "Action/exe_bodies.h"
 #include "Component/exe_bodies.h"
 #include "Game/exe_bodies.h"
 #include "Work/buildroad_funcs.h"
-#include "Work/BuildRoad.h"   // BuildRoad_CtorParams_Impl returns the BuildRoad (a Work)
+#include "Work/BuildRoad.h"   // BuildRoad (a Work), built with the 0x1400e4b50 ctor
 #include "graphics/Material.h"   // Graphics::MaterialInstance is-an Object::External (the decal store)
 #include "system/MemoryAllocator.h"
 #include "object/TypeInfo.h"
@@ -60,13 +60,13 @@
 namespace {
 
 // ---- leaves, called by name ---------------------------------------------------
-//   0x1400e4b50 BuildRoad_CtorParams_Impl (Work/buildroad_funcs.h)
-//   0x1400f88a0 CitizenAI_WorkScheduler_Insert (Component/exe_bodies.h)
+//   0x1400e4b50 BuildRoad::BuildRoad (Work/BuildRoad.h)
+//   0x1400f88a0 WorkScheduler::Insert (Game/WorkScheduler.h)
 //   0x14001a4f0 AvlInsert28 (Action/PathAvl.h)
-//   0x14009c700 RemovalCalc_helper_c700 (Player/exe_bodies.h) -- road-cell removal
-//   0x140001bb0 / 0x1400021d0 Reimpl_Array_Resize_Stride08 / _Stride04
-//               (Game/exe_bodies.h)
-//   0x14009ce00 RoadTool_sub_ce00 (Action/exe_bodies.h) -- the road A*; returns the
+//   0x14009c700 Map::RemovePendingRoad (Game/Map.h) -- road-cell removal
+//   0x140001bb0 Reimpl_Array_Resize_Stride08 (Game/exe_bodies.h), 0x1400021d0
+//               Collection::Array<int32_t>::SetSize
+//   0x14009ce00 Map::FindRoadPath (Game/Map.h) -- the road A*; returns the
 //               path length
 
 // Shared description scan: walk the ComponentDescription's sub-descriptions (+0x28
@@ -92,7 +92,7 @@ T* FindDescription(const ComponentDescription* entity) {
 
 // The pending-road BST at Map +0xE8 (AvlNode28: key +0x00, left +0x10, right +0x18).
 bool PendingRoad(const Map* map, int cellIdx) {
-    const AvlNode28* node = map->field_0xE8.root;
+    const AvlNode28* node = map->pendingRoadCells.root;
     while (node) {
         int key = node->key;
         if (cellIdx < key)      node = node->left;
@@ -150,7 +150,7 @@ void Map::PlaceRoadCell(uint32_t cellIdx,
     MapCell* cell = &cells.GetData()[(int)cellIdx];   // 0x14009c992: [RCX+0x80], no test
 
     // Only upgrade: bail unless the new road type outranks what is already there.
-    if (!(roadType < cell->field_0x2A)) return;
+    if (!(roadType < cell->roadType)) return;
     // EXT SEAM (NOT RETAIL, ext.neighbour M2): no road on the neighbour's land; this town's road
     // tiles are claimed. Both never act outside a lobby room's shared map.
     if (Neighbour::SharedMap::PeerHoldsCell(cellIdx)) return;
@@ -166,9 +166,9 @@ void Map::PlaceRoadCell(uint32_t cellIdx,
     // pending in the BST.
     {
         const MapCell* tb = &cells.GetData()[(int)cellIdx];
-        uint32_t terrainFlag = 1u << (tb->terrainType & 0x1f);
-        if ((terrainFlag & 2) == 0 && (terrainFlag & 1) == 0 &&
-            static_cast<int8_t>(tb->field_0x2A) == -1) {
+        uint32_t terrainFlag = Bits(PathBitOf(tb->terrainType));
+        if ((terrainFlag & Bits(PathBits::Fast)) == 0 && (terrainFlag & Bits(PathBits::Faster)) == 0 &&
+            tb->roadType == MapCell::kNoRoadBatch) {
             bool pending = PendingRoad(this, (int)cellIdx);
             if (!pending) {
                 CellTrace::NoteCount(this, cell, cell->footprintCount, 1, "PlaceRoadCell");
@@ -185,9 +185,9 @@ void Map::PlaceRoadCell(uint32_t cellIdx,
         new (&ownerIbp) ::Object::InternalBasePtr(nullptr);   // the IBP ctor 0x140152a90
         work = new (mem) BuildRoad(&ownerIbp, cellIdx,   // 0x1400e4b50
                                    mapDescVal, roadDescExtra,
-                                   cell->field_0x2A,      // existing road type
-                                   cell->field_0x2B,      // existing road state
-                                   cell->terrainType);    // terrain type
+                                   cell->roadType,      // existing road type
+                                   cell->roadAlpha,      // existing road state
+                                   static_cast<uint8_t>(cell->terrainType));    // terrain type
     }
 
     // 0x14009ca33 tests only MemAlloc's result (to skip the ctor); the object or null
@@ -204,11 +204,11 @@ void Map::PlaceRoadCell(uint32_t cellIdx,
     {
         int32_t key = static_cast<int32_t>(cellIdx);
         AvlNode28* inserted = nullptr;
-        AvlInsert28(&field_0xE8, &inserted, &key);   // Map +0xE8, the Set header
+        AvlInsert28(&pendingRoadCells, &inserted, &key);   // Map +0xE8, the Set header
     }
 
-    cell->field_0x2A = roadType;
-    cell->field_0x2B = 0x80;   // queued-for-construction marker
+    cell->roadType = roadType;
+    cell->roadAlpha = 0x80;   // queued-for-construction marker
 }
 
 // ============================================================================
@@ -233,28 +233,28 @@ bool RoadTool::CalcPath(int startCell, int endCell) {
     // Both endpoints must be road-legal terrain and unoccupied.
     const MapCell* cellA = &terrainBase[(int)sc];
     const MapCell* cellB = &terrainBase[(int)ec];
-    uint32_t flagA = 1u << (cellA->terrainType & 0x1f);
-    uint32_t flagB = 1u << (cellB->terrainType & 0x1f);
-    if ((flagA & 0x5e0) != 0 || (flagB & 0x5e0) != 0) return false;
+    uint32_t flagA = Bits(PathBitOf(cellA->terrainType));
+    uint32_t flagB = Bits(PathBitOf(cellB->terrainType));
+    if ((flagA & Bits(PathBits::NoRoad)) != 0 || (flagB & Bits(PathBits::NoRoad)) != 0) return false;
     if (cellA->blocker != nullptr || cellB->blocker != nullptr) return false;
 
     // Honour the owner's fixed-endpoint constraint (used by scripted/tutorial roads).
     const PlayerToolManager* controller = dialogPtr;
-    if (controller && controller->field_0x80) {
+    if (controller && controller->tutorialRestricted) {
         int gridSize = mapGrid->size;
         if (gridSize != 0) {
-            int a = controller->field_0x98;
-            int b = controller->field_0x9C;
+            int a = controller->tutorialStartCell;
+            int b = controller->tutorialEndCell;
             uint32_t ca = (uint32_t)(gridSize * (a / gridSize) + a % gridSize);
             uint32_t cb = (uint32_t)(gridSize * (b / gridSize) + b % gridSize);
             if ((ca != sc || cb != ec) && (ca != ec || cb != sc)) return false;
         }
     }
 
-    // Run the road A* over the span (same call CalcCost makes, mask 0xa17).
+    // Run the road A* (0x14009ce00) over the span with mask 0xa17 alone; CalcCost ORs in the endpoints' bits.
     int pathBuf[2048];
     int pathLen = 0;
-    pathLen = mapGrid->FindRoadPath(0xa17, sc, ec, nullptr, pathBuf, modifierFlag, 1);
+    pathLen = mapGrid->FindRoadPath(PathBits::RoadRoute, sc, ec, nullptr, pathBuf, modifierFlag, 1);
     if (pathLen == 0) {
         return false;
     }
@@ -276,8 +276,8 @@ bool RoadTool::CalcPath(int startCell, int endCell) {
         return false;
     }
     uint32_t mapDescVal = mapDesc->_cellType;
-    // +0x20 is the bool CreateRoadDescription serializes; retail reads its byte (0 or 1).
-    const uint8_t roadType       = static_cast<uint8_t>(roadDesc->_b20);
+    // +0x20 is the road type byte CreateRoadDescription serializes (the unsigned char overload, 0..255).
+    const uint8_t roadType       = static_cast<uint8_t>(roadDesc->_index);
     ComponentDescription* const roadDescExtra = roadDesc->_created;
 
     WorldGeometry* decalMgr = gameWorld->m_worldGeometry;
@@ -289,15 +289,11 @@ bool RoadTool::CalcPath(int startCell, int endCell) {
                                         (uint64_t)ec, mapDescVal, roadDescExtra);
     }
 
-    // 0x1400af370: the planned tiles join the road mesh now. PlaceRoadCell gives each one its road type
-    // (+0x2A) and the queued marker 0x80 (+0x2B), which RebuildRoadMesh writes into the vertex blend, so a
-    // planned road draws see-through until it is built. Without this call nothing rebuilt the mesh until
-    // some other road tile finished (FinishRoadCell), so a road laid while paused, or on a map with no road
-    // under construction, did not show at all (seen on Mac and Windows, 2026-11-25: the plan appeared only
-    // after the next tile anywhere was built). Retail shows a planned road at once, and the mesh is the
-    // only thing that draws it; whether retail rebuilds here or per tile in PlaceRoadCell is not
-    // disassembled yet (the result on screen is the same).
-    decalMgr->RebuildRoadMesh(mapGrid);
+    // Retail 0x140104f7f (the call right after the PlaceRoadCell loop, 0x140104f61): the road mesh is built
+    // again once every cell is placed. A queued cell (state 0x80) is drawn by the mesh, translucent, until a
+    // builder finishes it; without this call the drawn road stays invisible until the first cell is finished
+    // (FinishRoadCell rebuilds the mesh).
+    decalMgr->RebuildRoadMesh(mapGrid);   // 0x1400af370
 
     return true;
 }

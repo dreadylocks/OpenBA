@@ -27,7 +27,7 @@ class MenuDialogLoopT;
 
 namespace AutoUpdate {
 
-constexpr int32_t kRestartMenuButtonId = 15;   // after Extensions (13) and Multiplayer (14)
+constexpr int32_t kRestartMenuButtonId = 16;   // after Extensions (13), Game files (14) and Multiplayer (15)
 
 // main / WinMain, the first line (before CrashReport::KeepLastCrash and the logs): installs a staged
 // build, hands over to the installed one (macOS: execv, does not return), or rolls back a build

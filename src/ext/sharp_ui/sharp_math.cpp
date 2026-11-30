@@ -46,7 +46,9 @@ DrawChoice ChooseDraw(float uiScale, int32_t backBufferWidth, int32_t backBuffer
     return c;
 }
 
-// round(baseHeight * num / 3) for a positive height, in integers.
+// round(baseHeight * num / 3) for a positive height, in integers. Callers keep
+// baseHeight within kMaxFontBaseHeight (NOT RETAIL: review F-229, a _lineHeight
+// from the font file would overflow 2 * num * baseHeight).
 static int RoundThirds(int baseHeight, int num) {
     return (2 * num * baseHeight + 3) / 6;
 }
@@ -55,14 +57,20 @@ int VariantLow(int baseHeight)  { return RoundThirds(baseHeight, 2); }
 int VariantHigh(int baseHeight) { return RoundThirds(baseHeight, 4); }
 int VariantStep(int baseHeight) { return baseHeight >= kVariantCoarseFrom ? 2 : 1; }
 
+// True for a base height that has variants: positive and within kMaxFontBaseHeight.
+static bool HasVariants(int baseHeight) {
+    return baseHeight > 0 && baseHeight <= kMaxFontBaseHeight;
+}
+
 bool IsVariantHeight(int baseHeight, int height) {
-    if (baseHeight <= 0 || height == baseHeight) return false;
+    if (!HasVariants(baseHeight) || height == baseHeight) return false;
     const int lo = VariantLow(baseHeight);
     if (height < lo || height > VariantHigh(baseHeight)) return false;
     return (height - lo) % VariantStep(baseHeight) == 0;
 }
 
 int VariantCount(int baseHeight) {
+    if (!HasVariants(baseHeight)) return 0;
     int n = 0;
     for (int h = VariantLow(baseHeight); h <= VariantHigh(baseHeight); ++h)
         if (IsVariantHeight(baseHeight, h)) ++n;
@@ -70,7 +78,7 @@ int VariantCount(int baseHeight) {
 }
 
 int PickVariantHeight(int baseHeight, float pxPerUnit) {
-    if (baseHeight <= 0 || !(pxPerUnit > 0.0f)) return baseHeight;
+    if (!HasVariants(baseHeight) || !(pxPerUnit > 0.0f)) return baseHeight;
     const float want = static_cast<float>(baseHeight) * pxPerUnit;
     if (std::fabs(want - static_cast<float>(baseHeight)) < 0.5f) return baseHeight;
 
@@ -92,14 +100,14 @@ int PickVariantHeight(int baseHeight, float pxPerUnit) {
 int RetinaHigh(int baseHeight) { return RoundThirds(baseHeight, 8); }
 
 bool IsRetinaVariantHeight(int baseHeight, int height) {
-    if (baseHeight <= 0) return false;
+    if (!HasVariants(baseHeight)) return false;
     return height > VariantHigh(baseHeight) && height <= RetinaHigh(baseHeight) &&
            height % VariantStep(baseHeight) == 0;
 }
 
 int PickRetinaVariantHeight(int baseHeight, float pxPerUnit) {
     const int pick = PickVariantHeight(baseHeight, pxPerUnit);
-    if (pick != baseHeight || baseHeight <= 0 || !(pxPerUnit > 0.0f)) return pick;
+    if (pick != baseHeight || !HasVariants(baseHeight) || !(pxPerUnit > 0.0f)) return pick;
     const int step = VariantStep(baseHeight);
     const float want = static_cast<float>(baseHeight) * pxPerUnit;
     if (want <= static_cast<float>(VariantHigh(baseHeight) + step) ||
@@ -161,9 +169,36 @@ bool WantTwin2x(float pxPerUnitX, float pxPerUnitY) {
     return pxPerUnitX > 1.0f + kIntegerTolerance && pxPerUnitY > 1.0f + kIntegerTolerance;
 }
 
+int PickSheetFactor(float pxPerUnitX, float pxPerUnitY, const int* factors, int count) {
+    if (count <= 0 || !WantTwin2x(pxPerUnitX, pxPerUnitY)) return 0;
+    const float px = pxPerUnitX > pxPerUnitY ? pxPerUnitX : pxPerUnitY;
+    for (int i = 0; i < count; ++i) {
+        if (px <= static_cast<float>(factors[i]) + kIntegerTolerance) return factors[i];
+    }
+    return factors[count - 1];
+}
+
+bool ScaledSheetFits(int32_t baseW, int32_t baseH, int factor) {
+    if (baseW <= 0 || baseH <= 0 || factor <= 0) return false;
+    return static_cast<int64_t>(baseW) * factor <= kMaxScaledSheetSide &&
+           static_cast<int64_t>(baseH) * factor <= kMaxScaledSheetSide;
+}
+
 int PickFontHeight(int baseHeight, float pxPerUnit, float density, bool* keepRetail) {
     *keepRetail = false;
-    if (!(density > 1.0f)) return PickVariantHeight(baseHeight, pxPerUnit);
+    if (!(density > 1.0f)) {
+        // Outside the slider's retail range at 1x, on either side: retail's scaled quads, not the
+        // base glyphs at their own pixel size spaced by the layout's advances. Above it
+        // (ext.phone_menu's slider below 75 %, a ratio up to 4) the text came out small and
+        // letter-spaced; below it (a render scale under Full, where _uiScale is the UI percent over
+        // the render percent: UI 42 at Quarter is ratio 0.595) the glyphs overlapped. Inside
+        // retail's 75..150 % the selection is upstream's, unchanged.
+        const int pick = PickVariantHeight(baseHeight, pxPerUnit);
+        if ((pxPerUnit > kRetailRatioMax || pxPerUnit < kRetailRatioMin) && pick == baseHeight &&
+            !NativePickFitsRatio(baseHeight, pxPerUnit))
+            *keepRetail = true;
+        return pick;
+    }
     const int pick = PickRetinaVariantHeight(baseHeight, pxPerUnit);
     if (pick == baseHeight && !NativePickFitsRatio(baseHeight, pxPerUnit)) *keepRetail = true;
     return pick;

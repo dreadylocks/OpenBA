@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // src/render/common/better_trees/cutout_rewrite.h -- the cutout pattern match and the in-memory rewrite
-// of an alpha-tested ps_4_x blob (ext.foliage_aa, docs/extensions/FOLIAGE_AA.md §3 as amended by §6).
+// of an alpha-tested ps_4_x blob (ext.better_trees, docs/extensions/FOLIAGE_AA.md §3 as amended by §6).
 // ============================================================================
 // NOT RETAIL. Pure: no D3D, no retail bytes. It transforms the blob it is handed (the user's
 // installed shaders, at run time) and never writes one out.
@@ -31,7 +31,9 @@
 //   no fill + coverage: `mov P.x, rA.c` before the add (in four programs the add overwrites rA.c).
 //   coverage (Options::coverage, the MSAA-on path): the discard is dropped and
 //       P.x = saturate((P.x - cut) / max(fwidth(P.x), 1e-4) + 0.5)    (Golus' sharpened alpha)
-//       replaces the `mov o0.w, l(0)` by `mov o0.w, P.x` (the coverage for alpha-to-coverage).
+//       replaces the `mov o0.w, l(0)` by `mov o0.w, P.x` (the coverage for alpha-to-coverage);
+//       `discard_z P.x` right after (issue #253): a fragment of coverage 0 writes no sample anyway,
+//       so it is dropped instead of shaded (the same image).
 //   no coverage (MSAA off, §6.6): the discard stays, o0.w stays 0; only the fill applies.
 // Then the container fix-ups (instruction lengths, dcl_temps, chunk sizes, the checksum) and a
 // self-check: the result must re-parse and round-trip byte-identical with a valid checksum.

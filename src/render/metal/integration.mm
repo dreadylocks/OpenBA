@@ -16,6 +16,7 @@
 #include "better_trees/billboard_shadow_backend.h"
 #include "async_gpu_create/async_gpu_create_backend.h"
 #include "draw_batch/smoke_vs_backend.h"
+#include "draw_batch/instance_bank.h"
 #include "ext/render_pipe/finish_split.h"
 #include "graphics/renderer_ext_ao.h"
 #include "passes/assao_pass.h"
@@ -55,16 +56,22 @@ bool DepthReadable() {
 // supports every mode the interface carries, so there is no "not supported" answer to give.
 namespace FaaBackend {
 
-void Request(int mode, float fillK, float fillFloor, const BbsRewrite::Params* dither) {
-    VideoMetal::TreePasses::SetFoliage(mode, fillK, fillFloor, dither);
+void Request(int mode, float fillK, float fillFloor, const BbsRewrite::Params* dither, bool naturalGrowth) {
+    VideoMetal::TreePasses::SetFoliage(mode, fillK, fillFloor, dither, mode > 0 && naturalGrowth);
+}
+
+// Issue #253: Metal keeps the billboard colour copy with the blossom on every draw, which draws the same
+// pixels: the hint is ignored.
+void SetDrawBloom(bool bloom) {
+    (void)bloom;
 }
 
 }  // namespace FaaBackend
 
 namespace BbsBackend {
 
-void Request(bool on) {
-    VideoMetal::TreePasses::SetBillboardShadow(on);
+void Request(bool on, bool naturalGrowth) {
+    VideoMetal::TreePasses::SetBillboardShadow(on, on && naturalGrowth);
 }
 
 }  // namespace BbsBackend
@@ -106,6 +113,22 @@ bool Rewritten(const Video::VertexProgram* vp) {
 
 }  // namespace SmokeVsBackend
 
+// ext.draw_batch, issue #253 (wide instancing batches): the Metal transform bank stays retail's 52 slots,
+// so the backend answers "not supported": Cap() is 52 and the extension never asks for a wide slot.
+namespace InstanceBank {
+
+int32_t Cap() {
+    return 52;
+}
+
+void SetWide(Video::Context& context, int32_t slot, const Math::Matrix& m) {
+    (void)context;
+    (void)slot;
+    (void)m;
+}
+
+}  // namespace InstanceBank
+
 namespace Ext {
 namespace RenderPipe {
 
@@ -117,6 +140,14 @@ int32_t FinishPresent(Video::Context& ctx) {
 void FinishRecover(Video::Device& device, int32_t state) {
     (void)device;
     (void)state;
+}
+
+// The presented frame's command buffer times (backend.mm).
+bool GpuFrameUs(int64_t* us) {
+    long long v = 0;
+    if (!VideoMetal::GpuFrameTime(&v)) return false;
+    *us = static_cast<int64_t>(v);
+    return true;
 }
 
 }  // namespace RenderPipe

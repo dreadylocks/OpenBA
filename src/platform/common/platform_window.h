@@ -6,8 +6,9 @@
 // header. Implementations: SDL3 on every host since SDL-5 (src/platform/sdl/: the window
 // and its state in window_sdl.cpp, the pump in pump_sdl.cpp, geometry in display_sdl.cpp,
 // the cursor in cursor_sdl.cpp, ClipCursor in input_sdl.cpp). The Win32 bodies of step W1
-// (src/platform/win/window_win.cpp) are gone; src/platform/win/window_hook_win.cpp is
-// the Windows-only message observer the pump needs.
+// are gone: src/platform/win/window_win.cpp holds the Windows identity bodies of
+// platform_window_hooks.h, and src/platform/win/window_hook_win.cpp is the Windows-only
+// message observer the pump needs.
 //
 // W1 is a PURE MOVE: every primitive below is ONE Win32 call (plus the struct set-up that
 // call needs), with the arguments the retail-faithful callers passed. The callers keep
@@ -87,6 +88,12 @@ void ClientToScreen(void* window, Point* inOut);
 // GetWindowPlacement's showCmd: SW_SHOWMINIMIZED (2) while minimised, SW_SHOWMAXIMIZED (3)
 // while maximised, otherwise SW_SHOWNORMAL (1).
 uint32_t GetShowCmd(void* window);
+constexpr uint32_t kShowCmdMinimized = 2;            // SW_SHOWMINIMIZED
+constexpr uint32_t kShowCmdMaximized = 3;            // SW_SHOWMAXIMIZED / SW_MAXIMIZE
+// The WS_MAXIMIZE / WS_MINIMIZE style bits, which retail's AdjustDisplay /
+// IsMinimized also compare the showCmd against (kept as retail does).
+constexpr uint32_t kStyleMaximize    = 0x01000000;   // WS_MAXIMIZE
+constexpr uint32_t kStyleMinimize    = 0x20000000;   // WS_MINIMIZE
 // IsIconic.
 bool IsIconic(void* window);
 // IsWindowVisible (RENDER step 3: DeviceData_Resize's early-out, TraceGeom). SDL's
@@ -97,6 +104,12 @@ bool IsVisible(void* window);
 // (src/platform/sdl/window_sdl.cpp): ShowWindow(SW_SHOW) on Windows, which does not ask
 // for the STARTUPINFO show state SW_SHOWDEFAULT honoured (known_port_issues row 1277).
 void ShowDefault(void* window);
+// NOT RETAIL, harness only (src/diag/stress_harness.cpp, Opt().stressMaximize): a shown, windowed
+// game window is restored if minimised or maximised, its client origin moved into the primary
+// display's usable bounds, then maximised there, and the call waits until the window system has
+// applied it. `display` receives that display's bounds, in engine pixels (zeros without one).
+// False when there is no window, it is hidden or fullscreen, or the maximise was refused.
+bool MaximizeOnPrimaryDisplay(void* window, Rect* display);
 // The two window styles AdjustDisplay sets (W4; were GetStyle / SetStyle on GWL_STYLE):
 // framed = WS_OVERLAPPEDWINDOW (caption, border, sizing frame, system menu, min / max
 // boxes), not framed = WS_POPUP with none of those.
@@ -123,6 +136,10 @@ void GetCurrentDisplaySize(int32_t* width, int32_t* height);
 // The primary display's current refresh rate in whole Hz, 0 when unknown
 // (src/app/frame_limiter.cpp's query; ours, not retail's).
 int32_t GetCurrentDisplayRefreshHz();
+// The primary display's refresh rates (its fullscreen modes', distinct by whole Hz), lowest first,
+// as numerator / denominator pairs; at most `cap`. Returns the count, 0 when unknown. For a renderer
+// with no output to ask (the Vulkan backend's mode list; ours, not retail's).
+int32_t GetDisplayRefreshRates(int32_t (*rates)[2], int32_t cap);
 
 // The window procedure's OS half (SDL plan W2). DefWindowProcW: the default handling
 // Application::WindowProc falls through to. From W3 SDL owns the real WndProc and has
@@ -160,6 +177,12 @@ using MessageHandler = int64_t (*)(void* window, uint32_t message, uint64_t wPar
 using MessageObserver = void (*)(void* window, uint32_t message, uint64_t wParam,
                                  int64_t lParam);
 void SetMessageObserver(MessageObserver observer);
+// NOT RETAIL (ext.fullscreen_mode, src/ext/fullscreen_mode/fullscreen_mode.h): Alt+Enter. With a
+// handler set, the pump calls it on the main thread for an Enter / keypad Enter press (not a
+// repeat) with Alt held and neither Control nor the GUI key, and the event goes no further.
+// nullptr (the default: the key event is not looked at, as before) removes it.
+using FullscreenChordHandler = void (*)();
+void SetFullscreenChordHandler(FullscreenChordHandler handler);
 
 // ---------------------------------------------------------------------------
 // SDL step W6: the fatal error box (System::Error::Display's MessageBoxW(nullptr, text,

@@ -14,7 +14,7 @@
 // clip position from cb0[0..3], the shadow output from cb2[10..13]), not any shader's content. A tiny
 // interpreter for the instructions used here runs the original and the rewritten program and checks
 // the rewrite's MEANING: the clip output is unchanged, and the shadow position is the drawn position
-// moved along the light direction to the card centre's depth minus k |C - P| (TS-FIX2).
+// moved along the light direction by basis dot(C - P, L) - e |C - P| (receiver_rewrite.h).
 //
 // faa:
 // src/render/common/better_trees/dxbc.{h,cpp} (the DXBC container, its checksum, the
@@ -93,6 +93,8 @@ struct Shape {
     bool     relCb0    = false;          // the offset reads cb0[r0.w + 4] (relative)
     bool     relCb3    = false;          // an instance read cb3[r3.w + 0] after the first taint (renamed sub-operand)
     int      filler    = 0;              // extra unrelated instructions (lighting-like)
+    bool     grow      = false;          // C = v0 * cb3[r5.w + 0].w + cb3[r5.w + 3] (retail: scaled by the growth, translated)
+    bool     noInput   = false;          // C is loaded from cb0[8], not from a vertex input
 };
 
 // v0 = position, cb0 rows 0..3 worldToProjection, 4..7 worldToCamera, 8 cameraPosition;
@@ -105,11 +107,18 @@ Tokens Program(const Shape& s) {
       i.End(Op::DclConstantBuffer); }
     { Ins i(t); t.push_back(6); i.End(Op::DclTemps); }
     // 0: mov r0.xyz, v0.xyz                    the card centre (shared)
-    { Ins i(t); Dst(t, OT::Temp, 0, 7); Swz(t, OT::Input, 0, kXYZW); i.End(Op::Mov); }
+    if (s.noInput) { Ins i(t); Dst(t, OT::Temp, 0, 7); Cb(t, 0, 8); i.End(Op::Mov); }
+    else { Ins i(t); Dst(t, OT::Temp, 0, 7); Swz(t, OT::Input, 0, kXYZW); i.End(Op::Mov); }
     // 1: mov r3.xyz, v1.xyz                    the world normal N
     { Ins i(t); Dst(t, OT::Temp, 3, 7); Swz(t, OT::Input, 1, kXYZW); i.End(Op::Mov); }
     // 2: mov r5.w, l(0)                        an index register (for the relative variants)
     { Ins i(t); Dst(t, OT::Temp, 5, 8); Enc::ImmScalar(t, 0.0f); i.End(Op::Mov); }
+    if (s.grow) {
+        // 2a: mul r0.xyz, r0.xyzx, cb3[r5.w + 0].wwww   the instance scale (the growth)
+        { Ins i(t); Dst(t, OT::Temp, 0, 7); Swz(t, OT::Temp, 0, kXYZW); CbRel(t, 3, 0, 5, 3, Enc::Rep(3)); i.End(Op::Mul); }
+        // 2b: add r0.xyz, r0.xyzx, cb3[r5.w + 3].xyzx   the instance translation T
+        { Ins i(t); Dst(t, OT::Temp, 0, 7); Swz(t, OT::Temp, 0, kXYZW); CbRel(t, 3, 3, 5, 3); i.End(Op::Add); }
+    }
     // 3: mul r1.xyz, r3.yyyy, cb0[5].xyzx      camera-space normal (tainted from here)
     { Ins i(t); Dst(t, OT::Temp, 1, 7); Swz(t, OT::Temp, 3, Enc::Rep(1));
       if (s.relCb0) CbRel(t, 0, 5, 5, 3); else Cb(t, 0, 5); i.End(Op::Mul); }
@@ -291,8 +300,9 @@ void IdentityShadow(Vm& vm) {
 
 // The rewrite means: o0 / o1 as the original, and with an identity shadow matrix the shadow output is
 //   P' = P + (basis dot(C - P, L) - (margin + jitter (2 frc(C.K) - 1)) |C - P|) L
-// where P is the original's shadow position, C = v0 (the card centre) and L = cb2[3].xyz.
-void CheckMeaning(const std::vector<uint8_t>& orig, const std::vector<uint8_t>& xf) {
+// where P is the original's shadow position, C the card centre (v0, or v0 * s + T with `grow`) and
+// L = cb2[3].xyz; the hash reads v0 and T only (THE HASH: never the scale s).
+void CheckMeaning(const std::vector<uint8_t>& orig, const std::vector<uint8_t>& xf, bool grow = false) {
     for (uint32_t salt = 1; salt <= 6; ++salt) {
         Vm a, b;
         Seed(a, salt);
@@ -308,13 +318,17 @@ void CheckMeaning(const std::vector<uint8_t>& orig, const std::vector<uint8_t>& 
         xv = pv;
         CHECK(Run(pv, orig));
         CHECK(Run(xv, xf));
-        float C[3], P[3], L[3], d[3];
+        float C[3], P[3], L[3], d[3], T[3];
+        const float sc = grow ? pv.cb[3][0][3] : 1.0f;
         for (int k = 0; k < 3; ++k) {
-            C[k] = pv.v[0][k]; P[k] = pv.o[3][k]; L[k] = pv.cb[2][3][k]; d[k] = C[k] - P[k];
+            T[k] = grow ? pv.cb[3][3][k] : 0.0f;
+            C[k] = pv.v[0][k] * sc + T[k]; P[k] = pv.o[3][k]; L[k] = pv.cb[2][3][k]; d[k] = C[k] - P[k];
         }
         auto dot = [](const float* u, const float* v) { return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]; };
-        // the hash, in the interpreter's own float order (dp3 = x*x + y*y + z*z, then frc)
-        const float hd = C[0] * BbsRewrite::kHashX + C[1] * BbsRewrite::kHashY + C[2] * BbsRewrite::kHashZ;
+        // the hash, in the interpreter's own float order (dp3 = x*x + y*y + z*z, add, then frc)
+        const float hv = pv.v[0][0] * BbsRewrite::kHashX + pv.v[0][1] * BbsRewrite::kHashY + pv.v[0][2] * BbsRewrite::kHashZ;
+        const float ht = T[0] * BbsRewrite::kTreeX + T[1] * BbsRewrite::kTreeY + T[2] * BbsRewrite::kTreeZ;
+        const float hd = hv + ht;
         const float h = hd - std::floor(hd);
         const BbsRewrite::Params k = BbsRewrite::kDefaultParams;
         const float e = h * (2.0f * k.jitter) + (k.margin - k.jitter);
@@ -340,10 +354,11 @@ void CheckMeaning(const std::vector<uint8_t>& orig, const std::vector<uint8_t>& 
 
 UNIT_TEST(ext_better_trees_receiver_match_and_meaning) {
     for (int filler = 0; filler < 3; ++filler) {
-        for (int rel = 0; rel < 2; ++rel) {
+        for (int rel = 0; rel < 4; ++rel) {
             Shape s;
             s.filler = filler;
-            s.relCb3 = rel != 0;
+            s.relCb3 = (rel & 1) != 0;
+            s.grow   = (rel & 2) != 0;
             const std::vector<uint8_t> b = Blob(s);
             const BbsRewrite::Match m = Analyse(b);
             CHECK(m.container && m.program && m.vertex && m.candidate);
@@ -363,8 +378,44 @@ UNIT_TEST(ext_better_trees_receiver_match_and_meaning) {
             for (const Dxbc::Instr& in : m2.prog.instrs)
                 if (in.opcode == Op::DclTemps) temps2 = m2.prog.tokens[in.offset + 1];
             CHECK_EQ(temps2, 9u);   // T + 3
-            CheckMeaning(b, out);
+            CheckMeaning(b, out, s.grow);
         }
+    }
+}
+
+// THE HASH (TS-GROW): the lookup of a growing tree does not re-roll. Two runs that differ only in the
+// instance scale (cb3[0].w) move each card's cut by its scaled extent, never by a new hash: with
+// jitter alone (basis 0, margin 0) e / r is the same in both.
+UNIT_TEST(ext_better_trees_receiver_hash_ignores_growth) {
+    Shape s;
+    s.grow = true;
+    const std::vector<uint8_t> b = Blob(s);
+    const BbsRewrite::Match m = Analyse(b);
+    CHECK(m.matched);
+    CHECK(m.inputIdx >= 0);
+    CHECK(m.xlateIdx >= 0);
+    std::vector<uint8_t> out;
+    BbsRewrite::Params k = BbsRewrite::kDefaultParams;
+    k.basis = 0.0f;
+    k.margin = 0.0f;
+    CHECK(BbsRewrite::TransformWithParams(m, &out, k));
+    for (uint32_t salt = 1; salt <= 6; ++salt) {
+        float ratio[2] = {};
+        for (int run = 0; run < 2; ++run) {
+            Vm vm;
+            Seed(vm, salt);
+            IdentityShadow(vm);
+            vm.cb[3][0][3] = run == 0 ? 0.9f : 0.9009f;   // a 0.1% growth step
+            Vm pv = vm;
+            CHECK(Run(pv, b));
+            CHECK(Run(vm, out));
+            const float* L = vm.cb[2][3];
+            float along = 0.0f;
+            for (int c = 0; c < 3; ++c) along += (vm.o[3][c] - pv.o[3][c]) * L[c];   // = -e r
+            const float r = -vm.o[3][3];
+            if (r > 1e-3f) ratio[run] = -along / r;   // = e, from the hash alone
+        }
+        CHECK(std::fabs(ratio[0] - ratio[1]) < 1e-3f);
     }
 }
 
@@ -377,7 +428,9 @@ constexpr uint32_t kDclInputPs = 98, kSampleCLz = 71;
 // A synthetic ps_4_0 in the SHAPE of a billboard colour program: a diffuse sample from v1.xy, a
 // shadow compare from v3.z (two taps, one through a temp offset), the compare value written out.
 // `shape` 0 = that; 1 = no sample_c (a depth variant); 2 = the compare value comes through a temp
-// only; 3 = the texcoord sample reads a temp (no input uv); 4 = flow control.
+// only; 3 = the texcoord sample reads a temp (no input uv); 4 = flow control; 5 = a cutout (issue #253: the
+// cutout's add / lt / discard_nz and a fill-floor discard_z between the sample and the taps); 6 = that cutout
+// with the temp tap's `mov r1.xyz, v3` before the add (a read of the shadow input ahead of the discard).
 Tokens DitherProgram(int shape) {
     Tokens t;
     auto dclInput = [&](uint32_t reg, uint32_t mask) {
@@ -395,9 +448,48 @@ Tokens DitherProgram(int shape) {
       if (shape == 3) Swz(t, OT::Temp, 2, Enc::Swizzle(0, 1, 0, 0)); else Swz(t, OT::Input, 1, Enc::Swizzle(0, 1, 0, 0));
       Swz(t, OT::Resource, 0, kXYZW); t.push_back(Comp4(0, 0, OT::Sampler, 1) & ~3u); t.push_back(0); i.End(Op::Sample); }
     if (shape == 4) { Ins i(t); i.End(21 /* endif */); }
+    auto copyV3 = [&] {   // mov r1.xyz, v3.xyzx
+        Ins i(t);
+        Dst(t, OT::Temp, 1, 7);
+        Swz(t, OT::Input, 3, Enc::Swizzle(0, 1, 2, 0));
+        i.End(Op::Mov);
+    };
+    if (shape == 6) copyV3();
+    if (shape == 5 || shape == 6) {
+        // add r2.x, r0.w, l(-0.5) ; lt r2.x, r2.x, l(0) ; discard_nz r2.x ; discard_z r2.y   (the cutout, the floor)
+        {
+            Ins i(t);
+            Dst(t, OT::Temp, 2, 1);
+            t.push_back(Comp4(2, 3, OT::Temp, 1));
+            t.push_back(0);
+            Enc::ImmScalar(t, -0.5f);
+            i.End(Op::Add);
+        }
+        {
+            Ins i(t);
+            Dst(t, OT::Temp, 2, 1);
+            t.push_back(Comp4(2, 0, OT::Temp, 1));
+            t.push_back(2);
+            Enc::ImmScalar(t, 0.0f);
+            i.End(Op::Lt);
+        }
+        {
+            Ins i(t);
+            t.push_back(Comp4(2, 0, OT::Temp, 1));
+            t.push_back(2);
+            i.End(Op::Discard);
+            t[i.at] |= 1u << 18;   // _nz
+        }
+        {
+            Ins i(t);
+            t.push_back(Comp4(2, 1, OT::Temp, 1));
+            t.push_back(2);
+            i.End(Op::Discard);
+        }
+    }
     if (shape != 1) {
         // 1: mov r1.xyz, v3.xyzx             2: sample_c_lz r1.w, r1.xyxx, t5, s5, r1.z   (a tap through a temp)
-        { Ins i(t); Dst(t, OT::Temp, 1, 7); Swz(t, OT::Input, 3, Enc::Swizzle(0, 1, 2, 0)); i.End(Op::Mov); }
+        if (shape != 6) copyV3();
         { Ins i(t); Dst(t, OT::Temp, 1, 8); Swz(t, OT::Temp, 1, Enc::Swizzle(0, 1, 0, 0)); Swz(t, OT::Resource, 5, Enc::Rep(0));
           t.push_back(Comp4(0, 0, OT::Sampler, 1) & ~3u); t.push_back(5);
           t.push_back(Comp4(2, 2, OT::Temp, 1)); t.push_back(1); i.End(kSampleCLz); }
@@ -520,6 +612,100 @@ UNIT_TEST(ext_better_trees_dither_match_and_meaning) {
     }
 }
 
+// Issue #253, THE PLACEMENT (edge_dither.h): in a cutout program the block goes right after the last discard
+// (so an alpha-tested fragment never runs it), or right before the first read of S when one precedes the
+// discard; the emitted program is otherwise token for token the old one: the user's instructions in their
+// order with S's reads pointed at T, and the same 13 instructions as the block of a program without a discard.
+UNIT_TEST(ext_better_trees_dither_cutout_placement) {
+    BbsRewrite::Params k = BbsRewrite::kDefaultParams;
+    k.noise = 0.6f;
+    k.noiseScale = 32.0f;
+    // the block of the discard-free program, before its first instruction: the reference
+    const std::vector<uint8_t> b0 = DitherBlob(0);
+    BbsDither::Match m0;
+    BbsDither::Analyse(b0.data(), b0.size(), &m0);
+    CHECK(m0.matched);
+    CHECK_EQ(m0.lastDiscard, -1);
+    CHECK_EQ(m0.insertAt, m0.firstInstr);
+    CHECK_STREQ(BbsDither::PlacementName(m0), "first instruction");
+    std::vector<uint8_t> o0;
+    CHECK(BbsDither::Transform(m0, &o0, k));
+    BbsDither::Match r0;
+    BbsDither::Analyse(o0.data(), o0.size(), &r0);
+    CHECK(r0.program);
+    const auto blockOf = [](const Dxbc::Program& p, int at) {
+        const Dxbc::Instr& first = p.instrs[static_cast<size_t>(at)];
+        const Dxbc::Instr& last  = p.instrs[static_cast<size_t>(at) + 12];
+        return Tokens(p.tokens.begin() + first.offset, p.tokens.begin() + last.offset + last.length);
+    };
+    const Tokens block = blockOf(r0.prog, m0.firstInstr);
+    for (int shape = 5; shape <= 6; ++shape) {
+        const std::vector<uint8_t> b = DitherBlob(shape);
+        BbsDither::Match m;
+        BbsDither::Analyse(b.data(), b.size(), &m);
+        CHECK(m.matched);
+        if (!m.matched) continue;
+        const std::vector<Dxbc::Instr>& in = m.prog.instrs;
+        CHECK(in[static_cast<size_t>(m.lastDiscard)].opcode == Op::Discard);
+        CHECK(in[static_cast<size_t>(m.lastDiscard) - 1].opcode == Op::Discard);
+        if (shape == 5) {
+            CHECK_EQ(m.insertAt, m.lastDiscard + 1);   // after the floor's discard_z
+            CHECK_EQ(m.firstShadowRead, m.insertAt);
+            CHECK_STREQ(BbsDither::PlacementName(m), "after the discard");
+        } else {
+            CHECK_EQ(m.insertAt, m.firstShadowRead);   // the mov of v3 ahead of the add
+            CHECK(m.insertAt < m.lastDiscard);
+            CHECK(in[static_cast<size_t>(m.insertAt)].opcode == Op::Mov);
+            CHECK_STREQ(BbsDither::PlacementName(m), "before the first read of S");
+        }
+        std::vector<uint8_t> out;
+        CHECK(BbsDither::Transform(m, &out, k));
+        BbsDither::Match r;
+        BbsDither::Analyse(out.data(), out.size(), &r);
+        CHECK(r.program);
+        CHECK_EQ(r.prog.instrs.size(), in.size() + 13);
+        if (r.prog.instrs.size() != in.size() + 13) continue;
+        // the block: the reference's 13 instructions, token for token, at insertAt
+        CHECK(blockOf(r.prog, m.insertAt) == block);
+        // everything else: the input's own instructions in order, with dcl_temps + 2, dcl_input_ps v3.xyzw and
+        // every v3 read pointed at r<temps> -- nothing moved, nothing else touched
+        const uint32_t T = m.temps;
+        Tokens want;
+        for (size_t i = 0; i < in.size(); ++i) {
+            const Dxbc::Instr& x = in[i];
+            const size_t at = want.size();
+            want.insert(want.end(), m.prog.tokens.begin() + x.offset, m.prog.tokens.begin() + x.offset + x.length);
+            if (x.opcode == Op::DclTemps) want[at + 1] = T + 2;
+            if (x.isDecl && x.opcode == kDclInputPs && m.prog.tokens[x.offset + 2] == 3) want[at + 1] |= 0xFu << 4;
+            if (x.isDecl) continue;
+            for (const Dxbc::Operand& o : x.operands) {
+                if (o.type != OT::Input || o.index[0] != 3) continue;
+                uint32_t* ot = want.data() + at + (o.offset - x.offset);
+                ot[0] = (ot[0] & ~(0xFFu << 12)) | (OT::Temp << 12);
+                ot[1] = T;   // the synthetic operands carry no extended token
+            }
+        }
+        Tokens got;
+        for (size_t i = 0; i < r.prog.instrs.size(); ++i) {
+            const int ii = static_cast<int>(i);
+            if (ii >= m.insertAt && ii < m.insertAt + 13) continue;
+            const Dxbc::Instr& x = r.prog.instrs[i];
+            got.insert(got.end(), r.prog.tokens.begin() + x.offset, r.prog.tokens.begin() + x.offset + x.length);
+        }
+        CHECK(got == want);
+        // no read of v3 outside the block, and no read of T before the block
+        for (size_t i = 0; i < r.prog.instrs.size(); ++i) {
+            const int ii = static_cast<int>(i);
+            if (r.prog.instrs[i].isDecl) continue;
+            if (ii >= m.insertAt && ii < m.insertAt + 13) continue;
+            for (const Dxbc::Operand& o : r.prog.instrs[i].operands) {
+                CHECK(!(o.type == OT::Input && o.index[0] == 3));
+                if (o.type == OT::Temp && o.index[0] == T) CHECK(ii > m.insertAt);
+            }
+        }
+    }
+}
+
 UNIT_TEST(ext_better_trees_dither_refusals) {
     { BbsDither::Match m; const std::vector<uint8_t> b = DitherBlob(1); BbsDither::Analyse(b.data(), b.size(), &m);
       CHECK(!m.matched && !m.candidate); }                      // no sample_c at all (a depth variant)
@@ -560,6 +746,11 @@ UNIT_TEST(ext_better_trees_receiver_refusals) {
         CHECK(!m.matched);
     }
     {
+        Shape s; s.noInput = true;   // the centre is not a vertex input: no growth-stable hash, kept retail
+        const BbsRewrite::Match m = Analyse(Blob(s));
+        CHECK(m.candidate && !m.matched);
+    }
+    {
         Shape s; s.relCb0 = true;   // a relative gc read: which rows it reads is unknown
         const BbsRewrite::Match m = Analyse(Blob(s));
         CHECK(!m.matched);
@@ -576,17 +767,6 @@ UNIT_TEST(ext_better_trees_receiver_refusals) {
         const BbsRewrite::Match m = Analyse(b);
         CHECK(!m.matched);
     }
-}
-
-UNIT_TEST(ext_better_trees_registry_row) {
-    const Ext::Entry* e = Ext::FindEntry("better_trees");
-    CHECK(e != nullptr);
-    if (e == nullptr) return;
-    CHECK(e->tier == Ext::Tier::Extension);
-    CHECK(e->cls == Ext::Class::A);
-    CHECK(e->defaultOn);   // class A ships ON (DESIGN.md section 2, ruled 2026-10-18)
-    CHECK_STREQ(Ext::SettingsKey(*e).c_str(), "ext.better_trees");
-    CHECK_STREQ(e->displayName, "Better trees");
 }
 
 }  // namespace bbs
@@ -870,10 +1050,10 @@ UNIT_TEST(ext_better_trees_cutout_emit_coverage_all_detail_variants) {
             CHECK(FaaRewrite::Transform(m, FaaRewrite::OptionsFor(1, 0.25f, true), &out));
             const FaaRewrite::Match t = Analyse(out);
             CHECK(t.program && t.identity && t.checksum);
-            CHECK_EQ(t.discards, 0);                   // dropped
+            CHECK_EQ(t.discards, 1);                   // retail's dropped, discard_z P.x (issue #253)
             CHECK_EQ(TempsOf(t), s.temps + 1);         // P only
             CHECK_EQ(static_cast<int>(t.prog.instrs.size()),
-                     static_cast<int>(m.prog.instrs.size()) - 1 + 1 + 7);   // - discard + save + sharpen
+                     static_cast<int>(m.prog.instrs.size()) - 1 + 1 + 7 + 1);   // - discard + save + sharpen + discard_z
             const Dxbc::Instr* o = MovO0w(t);
             CHECK(o != nullptr && o->operands[1].type == OT::Temp && o->operands[1].index[0] == s.temps);
             // the alpha is saved to P.x right before the retail add, from rA.c (r0.w)
@@ -884,6 +1064,10 @@ UNIT_TEST(ext_better_trees_cutout_emit_coverage_all_detail_variants) {
             // the sharpen ends with add_sat P.x, P.x, l(0.5)
             const Dxbc::Instr& last = t.prog.instrs[static_cast<size_t>(m.iDiscard) + 1 + 6];
             CHECK(last.opcode == Op::Add && last.Saturate() && last.operands[2].ImmF(0) == 0.5f);
+            // issue #253: then discard_z P.x (a fragment of coverage 0 is dropped)
+            const Dxbc::Instr& dz = t.prog.instrs[static_cast<size_t>(m.iDiscard) + 1 + 7];
+            CHECK(dz.opcode == Op::Discard && !dz.TestNonZero());
+            CHECK(dz.operands[0].type == OT::Temp && dz.operands[0].index[0] == s.temps && dz.operands[0].Swz(0) == 0);
             CHECK_EQ(CountOp(t, Op::DerivRtx), 1);
             CHECK_EQ(CountOp(t, Op::DerivRty), 1);
             CHECK_EQ(CountOp(t, Op::ResInfo), 0);      // no fill in mode 1
@@ -910,7 +1094,7 @@ UNIT_TEST(ext_better_trees_cutout_emit_fill_with_and_without_coverage) {
         CHECK(FaaRewrite::Transform(m, FaaRewrite::OptionsFor(2, 0.25f, true), &out));
         const FaaRewrite::Match t = Analyse(out);
         CHECK(t.program && t.identity && t.checksum);
-        CHECK_EQ(t.discards, 0);
+        CHECK_EQ(t.discards, 1);   // discard_z P.x
         CHECK_EQ(TempsOf(t), s.temps + 3);
         CHECK_EQ(CountOp(t, Op::ResInfo), 1);
         CHECK_EQ(CountOp(t, Op::Log), 1);
@@ -984,7 +1168,7 @@ UNIT_TEST(ext_better_trees_cutout_emit_fill_floor) {
             CHECK_EQ(CountOp(t, Op::MovC), 1);
             CHECK_EQ(TempsOf(t), TempsOf(p));              // no new temp: M is the lod scratch
             CHECK_EQ(t.prog.instrs.size(), p.prog.instrs.size() + 3);
-            CHECK_EQ(t.discards, msaa ? 0 : 2);
+            CHECK_EQ(t.discards, msaa ? 1 : 2);
             CHECK_EQ(CountOp(t, Op::And), msaa ? 1 : 0);
             // the two follow the k mad, in order, and read the alpha the retail add read (rA.c)
             int iMadK = -1;
@@ -1036,6 +1220,7 @@ UNIT_TEST(ext_better_trees_registry_row_and_mode_key) {
     CHECK(e != nullptr);
     CHECK(e->tier == Ext::Tier::Extension && e->cls == Ext::Class::A && e->defaultOn && e->formatVersion == 0);
     CHECK_STREQ(Ext::SettingsKey(*e).c_str(), "ext.better_trees");
+    CHECK_STREQ(e->displayName, "Better trees");
     const Ext::ValueKey* k = Ext::FindValueKey("foliage_aa_mode");
     CHECK(k != nullptr);
     CHECK_STREQ(k->owner, "better_trees");

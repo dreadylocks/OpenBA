@@ -8,13 +8,13 @@
 //   String      @ +0x28 = 0   (name)
 //   ExternalPtr @ +0x30 = 0
 //   String      @ +0x38 = 0
-//   int         @ +0x40 = 0
-//   int         @ +0x44 = 100 (baseValue)
-//   int         @ +0x48 = 0   (weight) [factory writes 8 bytes @+0x44 = 100]
+//   int         @ +0x40 = 0   (_baseValue)
+//   int         @ +0x44 = 100 (_stackCount)
+//   int         @ +0x48 = 0   (_minStackCount) [factory writes 8 bytes @+0x44 = 100]
 // Serialize (vtable +0x28, 0x14005cd60), stream order:
-//   ExternalPtr @ +0x20  (FUN_14000bd30 -> Reimpl_ExternalPtr_Serialize_StringTable)
+//   ExternalPtr @ +0x20  (FUN_14000bd30 -> ::Object::SerializeExternal<UI::SpriteSheet>)
 //   String      @ +0x28
-//   ExternalPtr @ +0x30  (FUN_14000bf40 -> Reimpl_ExternalPtr_Serialize_StringTable)
+//   ExternalPtr @ +0x30  (FUN_14000bf40 -> ::Object::SerializeExternal<UI::StringTable>)
 //   String      @ +0x38
 //   int         @ +0x40
 //   int         @ +0x44
@@ -44,21 +44,21 @@
 ValueDescription::ValueDescription()
     : Description(),
       _sprite(nullptr),
-      _ref30(nullptr),
-      _i40(0),
-      _baseValue(100),
-      _weight(0) {}
+      _stringTable(nullptr),
+      _baseValue(0),
+      _stackCount(100),
+      _minStackCount(0) {}
 
 // [5] 0x14005cd60: stream order as retail.
 bool ValueDescription::Serialize(IO::Stream& stream) {
     IO::Serializer ser(stream, 0);
     ::Object::SerializeExternal<UI::SpriteSheet>(ser, _sprite);
     _name.Serialize(ser);
-    ::Object::SerializeExternal<UI::StringTable>(ser, _ref30);
-    _s38.Serialize(ser);
-    ser.Serialize(_i40, nullptr);
+    ::Object::SerializeExternal<UI::StringTable>(ser, _stringTable);
+    _stringName.Serialize(ser);
     ser.Serialize(_baseValue, nullptr);
-    ser.Serialize(_weight, nullptr);
+    ser.Serialize(_stackCount, nullptr);
+    ser.Serialize(_minStackCount, nullptr);
     return true;
 }
 

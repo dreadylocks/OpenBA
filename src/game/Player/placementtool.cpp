@@ -4,11 +4,13 @@
 // PlacementTool (0x70 bytes) extends Tool (0x28 bytes) directly (NOT DragTool).
 // Handles building placement: rotation, cost preview, mesh rendering.
 //
-// Vtable at 0x140161d20 (13 slots). Currently reimplemented here:
-//   Slot0  Dtor       (0x14002dc90) — scalar deleting destructor
-//   Slot5  Shutdown   (0x1400fe4e0) — cleanup scene objects + mesh + dialog
-//   Slot6  OnKey      (0x1400fe2a0) — rotation keys + placement input
-//   Slot7  Update     (0x1400fdee0) — placement logic + cost UI update
+// Vtable at 0x140161d20 (13 slots). Reimplemented here:
+//   Slot4  Startup        (0x1400fe580) — find the descriptions, RotationSetting, mesh
+//   Slot5  Shutdown       (0x1400fe4e0) — cleanup scene objects + mesh + dialog
+//   Slot6  OnKey          (0x1400fe2a0) — rotation keys + placement input
+//   Slot7  Update         (0x1400fdee0) — placement logic + cost UI update
+//   Slot8  Draw           (0x1400fdcc0) — the footprint overlay
+//   Slot11 GetSettingType (0x140026920) — the RotationSetting type id
 //
 // Decompiled from Application-x64.exe.
 //
@@ -18,7 +20,7 @@
 
 // The runtime type headers come FIRST: they pull src/engine/volume/Volume.h,
 // whose global-scope `struct Rectangle` is hidden by <wingdi.h>'s `Rectangle()`
-// once <windows.h> has been seen through resolve.h.  ENDGAME B.3.5 batch I2.
+// once <windows.h> has been seen.  ENDGAME B.3.5 batch I2.
 #include "graphics/Scene.h"
 #include "Player/edittool_funcs.h"   // PlacementTool_Factory_SA
 #include "graphics/Mesh.h"
@@ -50,6 +52,7 @@
 #include "object/Internal.h"    // ENDGAME B.3.6 UI callers (K4)
 #include "ui/UserInterface.h"   // ENDGAME B.3.6 UI callers (K4)
 #include "input/Input.h"        // ENDGAME B.3.7 callers (K3)
+#include "Game/inputbindings.h"   // GameKey (the KeyMap binding ids)
 #include "Player/exe_bodies.h"
 #include "Component/exe_bodies.h"
 #include "Game/exe_bodies.h"
@@ -59,18 +62,19 @@
 
 // ============================================================
 // Exe helpers, called by name:
-//   0x1400b0d00 DecalComponent_TerrainDecalRemove (Component/exe_bodies.h) --
+//   0x1400b0d00 WorldGeometry::RemoveDecal (Game/WorldGeometry.h) --
 //               the highlight/overlay removal
 //   0x1400fd960 PlacementTool::FlipVariant, 0x1400fda00 PlacementTool::GetPlacement,
 //   0x1400fd650 PlacementTool::CreateAt (members);
-//   0x14009d580 ToolTile_FootprintValidity_d580, 0x1400ffc60 UpdateToolUI_fc60,
-//   0x140005160 DragTool_FindDescription_5160, 0x1400ffbf0 DragTool_PlayTickSound_ffbf0,
+//   0x14009d580 Map::FootprintValidity, 0x14009f3e0 Map::GetTerrainPos (Game/Map.h);
+//   0x1400ffc60 PlayerToolManager::UpdateCreateBar, 0x1400ffbf0 PlayerToolManager::PlayTickSound,
+//   0x1400ff9e0 PlayerToolManager::OpenToolDialog (Game/PlayerToolManager.h);
+//   0x140005160 ComponentDescription::FindDescription<ToolbarDescription>
+//               (Component/ComponentDescription.h);
+//   0x140055430 RadiusDescription::AddHighlight (Component/RadiusDescription.h);
 //   0x1401000f0 DragTool_PlayPlaceSound_1000f0, 0x140100140 DragTool_PlayErrorSound_100140,
-//   0x1400ff9e0 ToolUI_OpenToolDialog_ff9e0, 0x140055430 Player_HighlightAdd_55430,
 //   0x140101380 PlayerTileRender_BuildRecords_1380 (Player/exe_bodies.h)
-//   0x14009f3e0 Reimpl_MapGetTerrainPos (Game/exe_bodies.h)
-// The bodies' return types are wider than the bool / char the old door typedefs
-// read: each call reads the low byte (AL), as the door did.
+// Map::FootprintValidity returns a uint64_t: the call reads its low byte (AL).
 // ============================================================
 
 // DAT_140172248 (.rdata): the float the tile-validity / tile-render calls pass as
@@ -117,7 +121,7 @@ void PlacementTool::Shutdown() {
 
     // Close dialog if open: the owner (+0x10) holds it at its +0x00
     PlayerToolManager* owner = dialogPtr;
-    UI::DialogInstance* ibpVal = owner->field_0x00;
+    UI::DialogInstance* ibpVal = owner->toolDialog;
     if (ibpVal != nullptr) {
         // Close the dialog via UI::UserInterface
         UI::UserInterface* uiMgr = gameWorld->m_userInterface;
@@ -127,7 +131,7 @@ void PlacementTool::Shutdown() {
         }
 
         // Clear the InternalBasePtr
-        owner->field_0x00 = nullptr;
+        owner->toolDialog = nullptr;
     }
 }
 
@@ -153,18 +157,18 @@ char PlacementTool::OnKey(char param2) {
     // --- Dialog open/close logic ---
     if (param2 == 0) {
         // Close dialog if open (check value twice, matching original)
-        if (owner->field_0x00 != nullptr && owner->field_0x00 != nullptr) {
-            Object::InternalPtr<UI::DialogInstance> localIBP(owner->field_0x00);
+        if (owner->toolDialog != nullptr && owner->toolDialog != nullptr) {
+            Object::InternalPtr<UI::DialogInstance> localIBP(owner->toolDialog);
             UI::UserInterface* uiMgr = GameUpdateLoop::_singleton->m_userInterface;
             if (uiMgr) {
                 uiMgr->CloseDialog(&localIBP);
             }
             // Clear IBP
-            owner->field_0x00 = nullptr;
+            owner->toolDialog = nullptr;
         }
     } else {
         // Open dialog if not already open
-        if (owner->field_0x00 == nullptr) {
+        if (owner->toolDialog == nullptr) {
             UI::DialogInstance* localResult = nullptr;
             owner->OpenToolDialog(&localResult, descriptionPtr);
         }
@@ -174,7 +178,7 @@ char PlacementTool::OnKey(char param2) {
     const Input::KeyMap* keyMap = GetKeyMap();
 
     // Key 0x13: Rotate counter-clockwise
-    bool rotCCW = keyMap->Pressed(0, 0x13);
+    bool rotCCW = keyMap->Pressed(0, ToUnderlying(GameKey::StructureLeft));
     if (rotCCW) {
         rotationIBP->rotation = rotationIBP->rotation - 1;
 
@@ -184,7 +188,7 @@ char PlacementTool::OnKey(char param2) {
         }
     } else {
         // Key 0x14: Rotate clockwise
-        bool rotCW = keyMap->Pressed(0, 0x14);
+        bool rotCW = keyMap->Pressed(0, ToUnderlying(GameKey::StructureRight));
         if (rotCW) {
             rotationIBP->rotation = rotationIBP->rotation + 1;
 
@@ -194,7 +198,7 @@ char PlacementTool::OnKey(char param2) {
             }
         } else {
             // Key 0x15: Flip/Mirror
-            bool flip = keyMap->Pressed(0, 0x15);
+            bool flip = keyMap->Pressed(0, ToUnderlying(GameKey::StructureType));
             if (flip) {
                 FlipVariant();
             }
@@ -203,7 +207,7 @@ char PlacementTool::OnKey(char param2) {
 
     // --- Placement confirmation (key 5, only when active) ---
     if (param2 != 0) {
-        bool placeKey = keyMap->Pressed(0, 5);
+        bool placeKey = keyMap->Pressed(0, ToUnderlying(GameKey::MouseLeft));
         if (placeKey) {
             // Calculate placement position
             int startCol = 0, startRow = 0, endCol = 0, endRow = 0;
@@ -379,16 +383,16 @@ void PlacementTool::Update(const System::Time* /*param2*/, char param3) {
 
     // Check the owner's constraint flag (+0x80)
     const PlayerToolManager* dialogCtrl = dialogPtr;
-    if (dialogCtrl->field_0x80) {
+    if (dialogCtrl->tutorialRestricted) {
         int mapSz = gameWorld->m_game->size;
         // Original checks: startCol vs (+0x98)%mapSz, startRow vs (+0x98)/mapSz,
         //                   endCol vs (+0x9c)%mapSz, endRow vs (+0x9c)/mapSz,
         //                   yawInt vs (+0xa0)
-        if (startCol != dialogCtrl->field_0x98 % mapSz ||
-            startRow != dialogCtrl->field_0x98 / mapSz ||
-            dialogCtrl->field_0x9C % mapSz != endCol ||
-            dialogCtrl->field_0x9C / mapSz != endRow ||
-            dialogCtrl->field_0xA0 != yawInt) {
+        if (startCol != dialogCtrl->tutorialStartCell % mapSz ||
+            startRow != dialogCtrl->tutorialStartCell / mapSz ||
+            dialogCtrl->tutorialEndCell % mapSz != endCol ||
+            dialogCtrl->tutorialEndCell / mapSz != endRow ||
+            dialogCtrl->tutorialRotation != yawInt) {
             tileValid = 0;
         }
     }
@@ -500,7 +504,7 @@ void PlacementTool::Draw(Video::Context* context, char param3) {
             int yawInt = rotationIBP->rotation * 0x5a;
 
             // yawAngle from first descComponent read (+0x40)
-            int yawAngle = descComp1->_i40;
+            int yawAngle = descComp1->_footprintRotation;
 
             PlayerTileRender_BuildRecords_1380(
                 &mapComp->_footprint,            // param1: mapComponent+0x28 (never read)
@@ -528,14 +532,14 @@ void PlacementTool::Draw(Video::Context* context, char param3) {
 
     // --- Section 2: Existing placement marker (if the owner's constraint is set) ---
     const PlayerToolManager* dialogCtrl = dialogPtr;
-    if (dialogCtrl->field_0x80) {
+    if (dialogCtrl->tutorialRestricted) {
         const CreatePlacedDescription* descComp = descComponent;  // +0x28
         int mapSz1 = gameWorld->m_game->size;
         int mapSz2 = gameWorld->m_game->size;  // re-read (matches original)
 
-        int existStart = dialogCtrl->field_0x98;
-        int existEnd = dialogCtrl->field_0x9C;
-        uint32_t existYaw = static_cast<uint32_t>(dialogCtrl->field_0xA0);
+        int existStart = dialogCtrl->tutorialStartCell;
+        int existEnd = dialogCtrl->tutorialEndCell;
+        uint32_t existYaw = static_cast<uint32_t>(dialogCtrl->tutorialRotation);
 
         PlayerTileRender_BuildRecords_1380(
             nullptr,                             // param1: (retail: the yaw in RCX; never read)
@@ -554,7 +558,7 @@ void PlacementTool::Draw(Video::Context* context, char param3) {
             0,                                   // param14: allowOverlap = false
             &mapComponent->_footprint,          // param15: mapComp+0x28
             (int)existYaw,                       // param16: yawInt
-            descComp->_i40,                     // param17: yaw angle from desc
+            descComp->_footprintRotation,                     // param17: yaw angle from desc
             1,                                   // param18: isExisting = true
             descComp->_created                  // param19: entityTemplate
         );
@@ -590,7 +594,7 @@ static void LogStartupTypeIds() {
     if (s_startupTypeIdsLogged) return;
 
     // The four *Description type-ids Startup's findComp uses (D5, ENDGAME B.3.9 CG3):
-    // read BY CELL, never by the (wrong) engine_funcs global names.
+    // each read through its class's TypeId().
     //   +0x28 descComponent   = cell 0x1401c7468 = CreatePlacedDescription (NOT "SizeDescription")
     //   +0x30 mapComponent    = cell 0x1401c7a18 = MapDescription          (NOT "AreaDescription")
     //   +0x38 createComponent = cell 0x1401c7a88 = ModelDescription        (NOT "FenceDescription");
@@ -766,8 +770,8 @@ DEFINE_EXE_TYPE(PlacementTool, "Tool")
 // target) is present, THEN calls the faithful Startup. If Model is absent it
 // logs and bails rather than letting Startup's unguarded createComponent+0x28
 // deref hard-crash — so a wrong descriptionPtr source is diagnosed, not fatal.
-// The harness hands the tool over as `void*` (src/diag/tool_harness.cpp, block
-// STANDALONE): these three entries keep that C signature (B4 FORWARD).
+// The harness (src/diag/tool_harness.cpp) calls these three entries by their
+// extern "C" names.
 // ============================================================
 extern "C" int PlacementTool_HarnessStartupProbe(PlacementTool* self) {
     LogStartupTypeIds();  // logs the 4 type-ids
@@ -855,8 +859,8 @@ static bool HarnessCellPlacement(PlacementTool* self, int centerCell,
     if (!descComp) return false;
 
     // Footprint dims live in the CreatePlacedDescription (+0x44 width, +0x48 height).
-    uint32_t dimX = static_cast<uint32_t>(descComp->_i44);
-    uint32_t dimY = static_cast<uint32_t>(descComp->_i48);
+    uint32_t dimX = static_cast<uint32_t>(descComp->_width);
+    uint32_t dimY = static_cast<uint32_t>(descComp->_height);
 
     Map* grid = GameUpdateLoop::_singleton->m_game;
     int width = grid->size;
@@ -937,7 +941,7 @@ extern "C" int PlacementTool_HarnessPlaceAtCell(PlacementTool* self, int centerC
     int r0 = centerCell / width;
     const CreatePlacedDescription* dc = self->descComponent;
     fprintf(stderr, "[Placement] PLACE: scanning from (col=%d row=%d) foot=%ux%u for a buildable cell...\n",
-            c0, r0, static_cast<uint32_t>(dc->_i44), static_cast<uint32_t>(dc->_i48));
+            c0, r0, static_cast<uint32_t>(dc->_width), static_cast<uint32_t>(dc->_height));
     fflush(stderr);
 
     // A harness-owned manager whose +0x80 constraint flag is clear (the ctor

@@ -3,25 +3,24 @@
 // CreateBar populate + position (GUI Keystone F, Phase 3B item 2)
 // ============================================================================
 // Faithful 1:1 reimplementation of the in-game building-placement "CreateBar"
-// update path. PlacementTool::Serialize (and the Drag tools) call this every
+// update path. PlacementTool::Update (and the Drag tools) call this every
 // frame while a tool is active; it fills the CreateBar dialog's "textSize" /
 // "textStatus" / "imageIcon" elements with the footprint size + cost/status
 // text + red/white validity tint, projects the building footprint to screen
 // space, and repositions (smoothed) the CreateBar dialog over that footprint.
 //
 // Ported exe functions:
-//   operator_impl_fc60          0x1400ffc60  -> UpdateToolUI_fc60   (main)
-//   operator_impl_fc60_sub_e600 0x14005e600  -> UpdateToolUI_e600   ("textSize")
-//   operator_impl_e420          0x14005e420  -> UpdateToolUI_e420   ("textStatus")
-//   FUN_14005e700               0x14005e700  -> UpdateToolUI_e700   (size-region elems)
-//   FUN_14005e360               0x14005e360  -> UpdateToolUI_e360   ("imageIcon" tint)
+//   operator_impl_fc60          0x1400ffc60  -> PlayerToolManager::UpdateCreateBar    (main)
+//   operator_impl_fc60_sub_e600 0x14005e600  -> BuildRequirementUI::SetSizeText       ("textSize")
+//   operator_impl_e420          0x14005e420  -> BuildRequirementUI::SetStatusText     ("textStatus")
+//   FUN_14005e700               0x14005e700  -> BuildRequirementUI::SetSizeMultiplier (size-region elems)
+//   FUN_14005e360               0x14005e360  -> BuildRequirementUI::SetIconColor      ("imageIcon" tint)
 //   operator_helper_ebb0        0x1400febb0  -> UpdateToolUI_ebb0   (box corners)
 //
-// Sub-callees resolved (not re-ported here):
-//   CharacterComponent_impl_ec70 0x1400fec70  (REG) — build 4 footprint corners
-//   FUN_1400fe960                0x1400fe960  (REG) — project corners -> screen rect
-//   Runtime-x64.dll exports (engine_funcs + local ResolveExport for the by-value
-//   Math/Volume/String helpers not present in engine_funcs.h).
+// Sub-callees, called by name (not re-ported here; Player/exe_bodies.h):
+//   CharacterComponent_impl_ec70 0x1400fec70  PlayerScreenRect_BuildCorners_ec70 — build 4 footprint corners
+//   FUN_1400fe960                0x1400fe960  PlayerScreenRect_AccumulateRect_fe960 — project corners -> screen rect
+//   and the engine's Math / Volume / String / UI functions.
 //
 // ABI NOTES (verified against the Ghidra disassembly — get these wrong and it
 // hardfaults on the Microsoft x64 calling convention):
@@ -30,15 +29,15 @@
 //        Vector3::Min          ?Min@Vector3@Math@@QEBA?AV12@AEBV12@@Z
 //        Transform::operator*  ??DTransform@Math@@QEBA?AVVector3@1@AEBV21@@Z
 //        UI::String -> System::String  ??BString@UI@@QEBA?AV0System@@XZ
-//        DialogInstance::GetController (engine_funcs, retval-2nd)
+//        DialogInstance::GetController (retval-2nd)
 //     -> the returned value is written to the retbuf AND returned in RAX.
-//   * fn_UIString_Ctor ALWAYS takes 3 args (retbuf, stringTable, stringName);
+//   * the UI::String ctor ALWAYS takes 3 args (retbuf, stringTable, stringName);
 //     Ghidra renders it with 2. e420 supplies R8 = the string-name arg.
 //   * UI::String is 16 bytes; System::String is 8 bytes (COW refcounted). The
 //     empty-string idiom is (*p==0 || *(int*)(*p-8)==0).
 //   * type-id .rdata globals (DAT_1401c4d40 = "BuildRequirementUI" controller,
 //     DWORD_1401c7f58 = "ToolbarDescription" component, ImageElement typeinfo)
-//     read as 0 in standalone — filled lazily via ResolveAddr-then-GetTypeIdByName.
+//     are read through each class's TypeId().
 
 #include "ui/UserInterface.h"
 #include "Game/GameUpdateLoop.h"   // B3R STORAGE: GameUpdateLoop::_singleton
@@ -67,7 +66,7 @@
 #include "Game/PlayerToolManager.h"
 #include "ui/DialogController.h"
 #include "Entity/ComponentEntity.h"   // B4 S4 RT2: InternalPtr<ComponentEntity>::Get() needs the class complete
-#include "ext/registry.h"   // Ext::Fix().createbar_scale
+#include "ext/registry.h"           // Ext::Fix().ui_scale_layout (the CreateBar position seam)
 
 namespace {
 
@@ -174,7 +173,7 @@ void BuildRequirementUI::SetStatusText(const System::String* costStr) {
 // +0x38 = the size multiplier (param_8). For each of the +0x58 costs (label element
 // array +0x40, quantity array +0x50): text = "%i" of quantity[i] * multiplier.
 void BuildRequirementUI::SetSizeMultiplier(uint32_t param_8) {
-    field_0x38 = param_8;
+    sizeMultiplier = param_8;
     int count = counts._size;
     if (count <= 0) return;
     // Retail indexes the label-element array (+0x40, count at +0x48) using the REQUIREMENT
@@ -195,10 +194,10 @@ void BuildRequirementUI::SetSizeMultiplier(uint32_t param_8) {
         }
     }
     for (int i = 0; i < count; i++) {
-        int mult = static_cast<int>(field_0x38);
+        int mult = static_cast<int>(sizeMultiplier);
         int val = counts._data[i] * mult;
 
-        System::String s = System::String::Format("%i", static_cast<uint64_t>(static_cast<uint32_t>(val)));
+        System::String s = System::String::Format("%i", static_cast<int>(static_cast<uint32_t>(val)));
 
         UI::Element** elemArr = labels._data;
         UI::Element* elem = nullptr;
@@ -266,14 +265,13 @@ extern "C" uint32_t UpdateToolUI_ebb0(const void* /*dummy*/, const ::Box* box,
 // ============================================================================
 // param_1 = the tool's owner, the PlayerToolManager (Tool +0x10): +0x00 the open
 // dialog, +0x08/+0x0C the smoothed x/y coords OpenToolDialog seeds to -1.0.
-// (PlayerToolManager.h is block GAME-b's: a free function over the typed manager.)
 void PlayerToolManager::UpdateCreateBar(int param_2, int param_3,
                      const System::String* param_4, char param_5, char param_6, char param_7,
                      int param_8, int param_9, int param_10, const ::Box* param_11,
                      const Math::Transform* param_12) {
     // No dialog open -> nothing to update.
-    if (field_0x00 == nullptr) return;
-    UI::DialogInstance* dialog = field_0x00;
+    if (toolDialog == nullptr) return;
+    UI::DialogInstance* dialog = toolDialog;
 
     // Resolve the CreateBar controller (BuildRequirementUI) from the dialog.
     uint32_t ctrlTid = BuildRequirementUI::TypeId();
@@ -300,11 +298,11 @@ void PlayerToolManager::UpdateCreateBar(int param_2, int param_3,
         System::String fmtBuf;                         // System::String from Format
         if (param_7 == 0) {
             fmtBuf = System::String::Format("%ix%i",
-                                 static_cast<uint64_t>(static_cast<uint32_t>(param_2)),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(param_3)));
+                                 static_cast<int>(static_cast<uint32_t>(param_2)),
+                                 static_cast<int>(static_cast<uint32_t>(param_3)));
         } else {
             fmtBuf = System::String::Format("%i",
-                                 static_cast<uint64_t>(static_cast<uint32_t>(param_2)));
+                                 static_cast<int>(static_cast<uint32_t>(param_2)));
         }
         ctrl->SetSizeText(&fmtBuf);
         ctrl->SetSizeMultiplier(static_cast<uint32_t>(param_8));
@@ -377,8 +375,8 @@ void PlayerToolManager::UpdateCreateBar(int param_2, int param_3,
     int screenY = static_cast<int>(cy) - halfH;
 
     // --- Smooth toward the target (0.25 new / 0.75 cached); first frame (cached<0) snaps ---
-    float* cachedX = &field_0x08;
-    float* cachedY = &field_0x0C;
+    float* cachedX = &createBarScreenX;
+    float* cachedY = &createBarScreenY;
     if (*cachedX >= 0.0f) {
         *cachedX = static_cast<float>(screenX) * 0.25f + *cachedX * 0.75f;  // DAT_140172100 / DAT_140172124
         *cachedY = static_cast<float>(screenY) * 0.25f + *cachedY * 0.75f;
@@ -387,11 +385,12 @@ void PlayerToolManager::UpdateCreateBar(int param_2, int param_3,
         *cachedY = static_cast<float>(screenY);
     }
 
-    // FIX createbar_scale (docs/retail_bugs.md section 11): fe960 already scaled the projected rectangle
-    // by the UI scale (pixels * uiScale / 100, the UI's own units), and retail's `true` here scales it
-    // again, so at any UI scale but 100% the label lands at scale^2 of the pixel position (half of it on
-    // a Retina Mac, whose default scale is 50%). With the fix the position goes in unscaled.
-    dialog->SetUpperLeft(static_cast<int>(*cachedX), static_cast<int>(*cachedY), !Ext::Fix().createbar_scale);
+    // FIX SEAM (fix.ui_scale_layout, NOT RETAIL; docs/retail_bugs.md section 5): fe960 already scaled the rect
+    // by the UI scale (layout units), and retail's SetUpperLeft(.., true) at 0x1401000c7 scales it again, so
+    // below 100 % the bar lands toward the screen's upper-left (a phone's 50 %: at half the ghost's position).
+    // With the row on the position is passed as the layout units it already is. Off: retail's double scale.
+    const bool scaled = !Ext::Fix().ui_scale_layout;
+    dialog->SetUpperLeft(static_cast<int>(*cachedX), static_cast<int>(*cachedY), scaled);
     {
         static bool s_posLogged = false;
         if (!s_posLogged) {

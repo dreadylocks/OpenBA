@@ -42,8 +42,7 @@
 // This block used to read "FIRST PASS: the handler BODIES are not ported yet, so every
 // handler is registered as nullptr". That has been FALSE since the crop-field wave
 // (81dc93c "reaches state 10", cbe5ab0 "HARVESTS", ce26616 "61 harvested"); the comment
-// simply outlived the port that replaced it — the same trap as
-// reference_stub_comment_outlived_the_port_that_replaced_it. Corrected 2026-09-06 after
+// simply outlived the port that replaced it. Corrected 2026-09-06 after
 // re-measuring, so the next reader does not re-port work that is already done.
 //
 // Every address in the table above now has a body in this file, and each body carries
@@ -76,6 +75,7 @@
 #include "Component/NaturalResourceDescription.h"   // ENDGAME B.3.9 C1: 0x1401c7b68 cell class
 #include "Component/RawMaterialDescription.h"        // ENDGAME B.3.9 C1: 0x1401c7cb8 cell class
 #include "Component/exe_bodies.h"
+#include "ext/registry.h"   // Ext::Fix().crop_planting_exit
 #include "system/MemoryAllocator.h"
 #include "Work/exe_bodies.h"
 #include "Game/exe_constants.h"
@@ -89,9 +89,9 @@ extern "C" void* g_pCropPlantWork = nullptr;
 using CropFieldDispatch = ::ControllerLive::Dispatcher<CropFieldCtrlTag>;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
-// 0x140002e10 FindComponent_WorkPlace(entity, outIBP) -> WorkPlaceComponent
-//             (AttendanceComponent_GetJobHostComponent), called directly.
-// 0x14012fc00 WorkPlaceComponent_SetAccepting(wpc, accepting) -> drives WPC+0x50.
+// 0x140002e10 FindComponent<WorkPlaceComponent> (the WorkPlaceComponent finder),
+//             called directly.
+// 0x14012fc00 WorkPlaceComponent::SetAccepting(accepting) -> drives WPC+0x50.
 // .rdata: 0x1401721d4 = 33.0f, 0x14017225c = 3600.0f, 0x1401721b8 = 12.0f (exe_constants.h).
 #include "Component/WorkPlaceComponent.h"
 #include "Component/NaturalResourceComponent.h"
@@ -124,7 +124,7 @@ void CropFieldComponent::PushAccepting() {
 // ── Slot array layout (self+0x58, stride 0x20, count self+0x60): CropSlot ─────────
 // Recovered from the state-9 enter fill loop and every consumer below:
 //   +0x00 int   cellIndex      map cell this slot covers
-//   +0x04 int   state          0 = empty, 1 = growing, 2 = done/harvested
+//   +0x04 int   state          CropSlotState: 0 Empty, 1 Growing, 2 Done (done/harvested)
 //   +0x08 IBP                  (zeroed at plant)
 //   +0x10 IBP                  the planted NaturalResource; its +0x28 is growth 0..1
 //   +0x18 byte  plantHere      whether this cell gets a crop (spacing + shuffle)
@@ -132,13 +132,13 @@ void CropFieldComponent::PushAccepting() {
 // description the crop type is read from.
 namespace {
 
-// Called directly: 0x1400335b0 CropFieldComponent_ResizeEntityList (the slot array;
+// Called directly: 0x1400335b0 Collection::Array<CropSlot>::SetSize (the slot array;
 // its new-tail write is a PARTIAL zero, +8/+16 only, so it is not a SpecFor<T> resize),
 // 0x14011aa20 CropFieldComponent::ValidateEntityRefs (slot refresh), 0x140004680 the
 // MapComponent finder, 0x140003050 / 0x140005380 the Work / CropField component
-// finders, 0x14012ec60 CitizenAI_WorkScheduler_Post, 0x14012ead0 / 0x14012eb50
-// WorkComponent_CheckWorkSlot / _RegisterWorkSlot, 0x140124750
-// MapComponent_DetachOccupancy_4750. .rdata 0x140172144 = 0.99f (ripe).
+// finders, 0x14012ec60 WorkComponent::PostWork, 0x14012ead0 / 0x14012eb50
+// WorkComponent::IsWorkPosted / CancelWork, 0x140124750
+// MapComponent::RemoveFromMap. .rdata 0x140172144 = 0.99f (ripe).
 
 // Scan a description's sub-description list (items +0x28 / count +0x30) for a type.
 Description* FindInDescList(ComponentDescription* list, uint32_t tid) {
@@ -157,7 +157,7 @@ Description* FindInDescList(ComponentDescription* list, uint32_t tid) {
 //
 // ENDGAME B.3.8 MI-B: the work is built as its REAL class (src/game/Work/<X>.h),
 // chosen by the caller (the class retail's ctor stamps): `new (mem) X()` runs the base
-// init, the leaf's field zeroing and its *_ResolveFuncs, the compiler stamps the
+// init and the leaf's field zeroing, the compiler stamps the
 // class's own table, and Work::InitFromEntity is Work_Ctor25's body (0x1400f72e0).
 // Same bytes as the hand build, with no read-back of the retail tables (PlantArea
 // 0x140161890, HarvestArea 0x1401614a0, TendArea 0x140161990). The tail stores below
@@ -180,7 +180,7 @@ Description* FindInDescList(ComponentDescription* list, uint32_t tid) {
 
 // The per-slot byte array Plant/Harvest carry at +0x58: sized to the crop field's slot
 // count and filled with 1s.
-// The array is PlantArea::field_58 / HarvestArea::_field58 (both Collection::Array<bool>;
+// The array is PlantArea::_unplantedCells / HarvestArea::_slotsAvailable (both Collection::Array<bool>;
 // exe 0x14000a590 IS its SetSize(n), which leaves the new tail as found: the loop writes
 // every byte, 0x1400f4734..0x1400f4751).
 void CF_FillPerSlotArray(Collection::Array<bool>* arr, ComponentEntity* entity) {
@@ -201,9 +201,9 @@ Work* CF_MakePlantArea(CropFieldComponent* comp) {
     work->InitFromEntity(&entity);
     work->_cells._root = nullptr;
     work->_cells._count = 0;
-    // +0x58 / +0x60: the `field_58` member's ctor (0x1400f46a0's two qword stores).
-    work->field_68 = comp->cropDescription;
-    CF_FillPerSlotArray(&work->field_58, work->field_10.Get());
+    // +0x58 / +0x60: the `_unplantedCells` member's ctor (0x1400f46a0's two qword stores).
+    work->_crop = comp->cropDescription;
+    CF_FillPerSlotArray(&work->_unplantedCells, work->_entity.Get());
     return work;
 }
 
@@ -216,8 +216,8 @@ Work* CF_MakeHarvestArea(CropFieldComponent* comp) {
     work->InitFromEntity(&entity);
     work->_cells._root = nullptr;
     work->_cells._count = 0;
-    // +0x58 / +0x60: the `_field58` member's ctor (0x1400ed4c0's two qword stores).
-    CF_FillPerSlotArray(&work->_field58, work->field_10.Get());
+    // +0x58 / +0x60: the `_slotsAvailable` member's ctor (0x1400ed4c0's two qword stores).
+    CF_FillPerSlotArray(&work->_slotsAvailable, work->_entity.Get());
     return work;
 }
 
@@ -258,12 +258,12 @@ void CF_ReleaseWorkSlot(CropFieldComponent* comp) {
 }
 
 // Count slots in a given state.
-int CountSlots(CropFieldComponent* comp, int state) {
+int CountSlots(CropFieldComponent* comp, CropSlotState state) {
     int n = 0;
     const int total = comp->slots._size;
     for (int i = 0; i < total; ++i) {
         CropSlot* s = comp->slots._data ? &comp->slots._data[i] : nullptr;
-        if (s && s->state == state) ++n;
+        if (s && static_cast<CropSlotState>(s->state) == state) ++n;
     }
     return n;
 }
@@ -271,7 +271,7 @@ int CountSlots(CropFieldComponent* comp, int state) {
 }  // namespace
 
 // retail 0x14011b410 — mean crop maturity: average of min(growth, 1.0) over slots in
-// state 1, divided by the TOTAL slot count (not by the number of growing slots, so a
+// state Growing, divided by the TOTAL slot count (not by the number of growing slots, so a
 // half-planted field can never read ripe).
 float CropFieldComponent::Maturity() {
     const int total = slots._size;
@@ -281,7 +281,7 @@ float CropFieldComponent::Maturity() {
     float sum = 0.0f;
     for (int i = 0; i < total; ++i) {
         CropSlot* s = slots._data ? &slots._data[i] : nullptr;
-        if (!s || s->state != 1) continue;
+        if (!s || static_cast<CropSlotState>(s->state) != CropSlotState::Growing) continue;
         NaturalResourceComponent* nr = s->resource.Get();
         if (!nr) continue;
         float g = nr->resourceScale;
@@ -302,7 +302,7 @@ char CropFieldComponent::State2Enter() {
 // Publish accepting, then request state 9.
 char CropFieldComponent::Event3Plant(StateMachine* sm) {
     PushAccepting();
-    ::ControllerLive::RequestStateTransition(sm, 9);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Plant);
     return 1;
 }
 
@@ -343,11 +343,11 @@ char CropFieldComponent::State2PerFrame(StateMachine* sm) {
 // ── state 9 enter — 0x14011a310 — BUILD THE GRID AND POST A PlantArea ─────────────
 // 1. Read the footprint from the MapComponent: origin (+0x28,+0x2a), extent (+0x2c,+0x2e).
 // 2. Resize the slot array to w*h, filling each slot with {cellIndex, state 0, null, null}.
-// 3. Decide which cells actually get a crop: if the crop type (desc list +0x20 off the
-//    CropFieldDescription) is unset, +0x49 = 0 and nothing is planted; otherwise +0x49 = 1
+// 3. Decide which cells actually get a crop: if the crop type (+0x20 of the NaturalResourceDescription
+//    in the self+0x50 description's list) is unset, +0x49 = 0 and nothing is planted; otherwise +0x49 = 1
 //    and every spacing-th cell is marked, spacing = RawMaterialDescription+0x4c.
 // 4. Shuffle those marks (Fisher-Yates over the game RNG) so rows are not identical.
-// 5. Re-init the map component, then post a PlantArea work carrying the desc list.
+// 5. Un-mark the footprint (MapComponent::RemoveFromMap), then post a PlantArea work carrying the desc list.
 char CropFieldComponent::State9Enter() {
     MapComponent* map = _entity->FindComponent<MapComponent>();   // 0x140004680
     if (!map) return 1;
@@ -372,7 +372,7 @@ char CropFieldComponent::State9Enter() {
             s->cell = (row + oy) * mapW + col + ox;
             s->resource = ::Object::InternalPtr<NaturalResourceComponent>(nullptr);
             s->entity = ::Object::InternalPtr<ComponentEntity>(nullptr);
-            s->state = 0;
+            s->state = static_cast<int32_t>(CropSlotState::Empty);
         }
     }
 
@@ -430,23 +430,23 @@ char CropFieldComponent::State9Enter() {
 
 // ── state 9 per-frame — 0x14011a1e0 ───────────────────────────────────────────────
 // Refresh the slots, then: all done -> 21; all either growing or done -> 10 (tend).
+// FIX crop_planting_exit (docs/retail_bugs.md section 11): retail's state 9 has no 21 in its
+// transition list, so its 21 request is dropped and the field stays here. The table below
+// carries 21 for the row; with the row off the request is not made, which is what retail's
+// dropped request amounts to (nothing else asks a crop field for 21 in state 9).
 char CropFieldComponent::State9PerFrame(StateMachine* sm) {
     ValidateEntityRefs();
     const int total   = slots._size;
-    const int growing = CountSlots(this, 1);
-    const int done    = CountSlots(this, 2);
+    const int growing = CountSlots(this, CropSlotState::Growing);
+    const int done    = CountSlots(this, CropSlotState::Done);
 
     if (done == total) {
         CF_ReleaseWorkSlot(this);
-        std::fprintf(stderr, "[CropXition] state 9 -> 21 (all %d done)\n", total);
-        std::fflush(stderr);
-        ::ControllerLive::RequestStateTransition(sm, 21);
+        if (Ext::Fix().crop_planting_exit)
+            ::ControllerLive::RequestStateTransition(sm, BuildingState::Reclear);
     } else if (growing + done == total) {
         CF_ReleaseWorkSlot(this);
-        std::fprintf(stderr, "[CropXition] state 9 -> 10 TEND (growing=%d done=%d total=%d)\n",
-                     growing, done, total);
-        std::fflush(stderr);
-        ::ControllerLive::RequestStateTransition(sm, 10);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Tend);
     }
     return 1;
 }
@@ -454,8 +454,6 @@ char CropFieldComponent::State9PerFrame(StateMachine* sm) {
 // ── state 10 enter — 0x14011a100 — post a TendArea ────────────────────────────────
 // TendArea is 0x60 with no per-slot array and no desc field (vtable 0x140161990).
 char CropFieldComponent::State10Enter() {
-    std::fprintf(stderr, "[CropXition] STATE 10 ENTER - posting TendArea\n");
-    std::fflush(stderr);
     CF_PostWork(this, CF_MakeTendArea(this));
     return 1;
 }
@@ -469,9 +467,7 @@ char CropFieldComponent::State10Update() {
 // ── event 4 on state 10 — 0x140119f00 — the panel's HARVEST command ───────────────
 // It reads no field of the component (RCX unused): it stays a free function (B1).
 static char CropField_Event4Harvest(CropFieldComponent* /*self*/, StateMachine* sm) {
-    std::fprintf(stderr, "[CropXition] event 4 -> STATE 11 HARVEST\n");
-    std::fflush(stderr);
-    ::ControllerLive::RequestStateTransition(sm, 11);
+    ::ControllerLive::RequestStateTransition(sm, BuildingState::Harvest);
     return 1;
 }
 
@@ -487,8 +483,8 @@ char CropFieldComponent::State10PerFrame(StateMachine* sm) {
     ValidateEntityRefs();
 
     const int total = slots._size;
-    if (CountSlots(this, 2) == total)
-        ::ControllerLive::RequestStateTransition(sm, 21);
+    if (CountSlots(this, CropSlotState::Done) == total)
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Reclear);
 
     if (!workEnabled) return 1;
     if (!hasCrop) return 1;
@@ -517,8 +513,6 @@ char CropFieldComponent::State10PerFrame(StateMachine* sm) {
 // ── state 11 enter — 0x140119e60 — post a HarvestArea ─────────────────────────────
 // HarvestArea is 0x68 with a per-slot byte array and no desc field (vtable 0x1401614a0).
 char CropFieldComponent::State11Enter() {
-    std::fprintf(stderr, "[CropXition] STATE 11 ENTER - posting HarvestArea\n");
-    std::fflush(stderr);
     CF_PostWork(this, CF_MakeHarvestArea(this));
     return 1;
 }
@@ -527,9 +521,9 @@ char CropFieldComponent::State11Enter() {
 // When every slot reads done, release the work slot and go to 21.
 char CropFieldComponent::State11PerFrame(StateMachine* sm) {
     ValidateEntityRefs();
-    if (CountSlots(this, 2) == slots._size) {
+    if (CountSlots(this, CropSlotState::Done) == slots._size) {
         CF_ReleaseWorkSlot(this);
-        ::ControllerLive::RequestStateTransition(sm, 21);
+        ::ControllerLive::RequestStateTransition(sm, BuildingState::Reclear);
     }
     return 1;
 }
@@ -558,37 +552,42 @@ static void CropFieldCtrl_PopulateTable() {
     // Slot 16 (GetDefaultState) is the shared 0x1400026c0 = `MOV EAX,2; RET`, so this
     // is where a new field starts. enter 0x14011a920 / trans38 0x14011a860; the event-3
     // body 0x14011a7b0 is the panel's plant command, mirroring the orchard's event 3.
-    TableRegisterState(t, 2, &CropField_State2Enter, nullptr,
+    TableRegisterState(t, BuildingState::Built, &CropField_State2Enter, nullptr,
                        &CropField_State2PerFrame, nullptr);
-    TableAddTransition(t, 3,  nullptr);
-    TableAddTransition(t, 9,  nullptr);
-    TableAddEvent(t, 3, &CropField_Event3Plant);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Plant, nullptr);
+    TableAddEvent(t, BuildingEvent::Plant, &CropField_Event3Plant);
 
     // ── state 9 — PLANT ───────────────────────────────────────────────────────────
     // enter 0x14011a310 / trans38 0x14011a1e0.
-    TableRegisterState(t, 9, &CropField_State9Enter, nullptr,
+    TableRegisterState(t, BuildingState::Plant, &CropField_State9Enter, nullptr,
                        &CropField_State9PerFrame, nullptr);
-    TableAddTransition(t, 3,  nullptr);
-    TableAddTransition(t, 10, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Tend, nullptr);
+    // NOT RETAIL: fix.crop_planting_exit's re-clear (docs/retail_bugs.md section 11). Retail lists
+    // {3, 10} only. The table is built at static init, before settings, so the entry is always
+    // here and State9PerFrame makes the request only with the row on. Appended last, so the
+    // indices of 3 and 10 (the transition index a save carries) are retail's.
+    TableAddTransition(t, BuildingState::Reclear, nullptr);
 
     // ── state 10 — TEND / GROW ────────────────────────────────────────────────────
     // The only state with an UPDATE handler (0x140119f70) as well as a per-frame
     // trans38 (0x140119fd0); enter 0x14011a100. Event 4 (0x140119f00) is the harvest
     // command, and 21 is the clear/cut target.
-    TableRegisterState(t, 10, &CropField_State10Enter, nullptr,
+    TableRegisterState(t, BuildingState::Tend, &CropField_State10Enter, nullptr,
                        &CropField_State10PerFrame,
                        &CropField_State10Update);
-    TableAddTransition(t, 3,  nullptr);
-    TableAddTransition(t, 21, nullptr);
-    TableAddTransition(t, 11, nullptr);
-    TableAddEvent(t, 4, &CropField_Event4Harvest);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Reclear, nullptr);
+    TableAddTransition(t, BuildingState::Harvest, nullptr);
+    TableAddEvent(t, BuildingEvent::Harvest, &CropField_Event4Harvest);
 
     // ── state 11 — HARVEST ────────────────────────────────────────────────────────
     // enter 0x140119e60 / trans38 0x140119d80.
-    TableRegisterState(t, 11, &CropField_State11Enter, nullptr,
+    TableRegisterState(t, BuildingState::Harvest, &CropField_State11Enter, nullptr,
                        &CropField_State11PerFrame, nullptr);
-    TableAddTransition(t, 3,  nullptr);
-    TableAddTransition(t, 21, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Reclear, nullptr);
 }
 
 // Built ONCE at static-init time, as retail's populator 0x14011b150 does (B38 D6/D7).

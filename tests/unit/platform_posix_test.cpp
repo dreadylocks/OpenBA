@@ -2,7 +2,7 @@
 // tests/unit/platform_posix_test.cpp -- Phase D.4 POSIX: the src/platform/posix twins
 // ============================================================================
 // Compiled on every host (CMakeLists.txt globs tests/unit/*.cpp) but EMPTY on Windows:
-// it pins what only the POSIX bodies decide (plans/THREADS.md F, the risks):
+// it pins what only the POSIX bodies decide (docs/runtime_port/phase_d/plans/THREADS.md F, the risks):
 //   F.1  FileMove copies + unlinks across file systems (EXDEV) and, like MoveFileW,
 //        refuses an existing destination;
 //   F.2  FindFirst yields NTFS's upper-case collation order, "." and ".." first, and
@@ -336,7 +336,8 @@ UNIT_TEST(posix_file_handles_are_fd_plus_one_and_round_trip) {
     CHECK(text[0] != 0);
 }
 
-UNIT_TEST(posix_lock_is_recursive_in_place) {
+// Not analysed: the recursive re-take is the point, and clang's thread-safety analysis does not model it.
+UNIT_TEST(posix_lock_is_recursive_in_place) NO_THREAD_SAFETY_ANALYSIS {
     Platform::LockStorage lock;
     std::memset(&lock, 0xCD, sizeof(lock));
     Platform::MutexInit(&lock, 5000);

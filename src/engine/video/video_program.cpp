@@ -6,7 +6,7 @@
 // The ONE body row in lane VIDVT's nineteen. It entered `called` in Wave 21:
 // lane GFXBODY's port of `?Setup@MaterialInstance@Graphics@@` calls it by name
 // (src/engine/graphics/wave21_lane_gfxbody.cpp), which grew the cutover
-// surface by one row (reference_porting_can_grow_the_cutover_surface.md).
+// surface by one row.
 // GFXBODY's own §6 left it as a residual in these words: "it is [safe to leave
 // on the DLL], today, because that is where it already was — but this lane made
 // our tree depend on it by name for the first time and did not read its body."
@@ -20,15 +20,14 @@
 // RUNTIME_FUNCTION belongs to `?PlatformDestruct@RenderBuffer@Video@@`
 // (0x1800f4400..0x1800f44de) and a tool that sizes by "the covering .pdata
 // entry" without checking containment would silently hand back a DIFFERENT
-// function's 222 bytes. (reference_pdata_is_a_lower_bound_on_function_extent.md
-// is the related trap in the other direction — chained fragments — and does not
-// arise here because there is no entry to chain.)
+// function's 222 bytes. (The related trap in the other direction — one .pdata
+// entry covering only the first of a chain of fragments — does not arise here
+// because there is no entry to chain.)
 //
 // The extent used is instead the ADJACENT-EXPORT upper bound (next export
 // 0x1800f45b0) NARROWED by the decode: a `repz ret` at 0x1800f459a followed by
 // 0x14 bytes of `int3` alignment padding. The upper bound and the decode agree
-// to the padding, so 122 is exact rather than an upper bound
-// (reference_adjacent_export_is_an_upper_bound.md).
+// to the padding, so 122 is exact rather than an upper bound.
 //
 // ---------------------------------------------------------------------------
 // THE BODY, read as disassembly and not as decompiled C
@@ -92,25 +91,24 @@
 // input state this function can observe. The live Context ends carrying
 // retail's values, which are the same values when the port is right.
 //
-// It is also NOT reading bytes neither side writes
-// (reference_oracle_must_not_compare_unwritten_bytes.md): all six compared
+// It is also NOT reading bytes neither side writes: all six compared
 // words are written by at least one arm of the function, and the dirty mask is
 // compared as a whole because retail ORs into whatever was already there.
 //
 // `self` is `const` to retail and is not snapshotted; nothing aliases it to
 // `ctx` (one is a VideoProgram, the other a 0x2168-byte Context, and the
 // caller in wave21_lane_gfxbody.cpp passes two distinct objects), so
-// reference_oracle_must_snapshot_aliased_inputs.md's trap does not arise. That
+// the aliased-input trap (one buffer passed as both input and output, so the
+// port's write, made first, destroys the original's input) does not arise. That
 // is asserted from the call site, not assumed from the types.
 // ============================================================================
 
 // ============================================================================
 // ENDGAME B.3.5 BLOCK B — THE BODY MOVED INTO THE MEMBER
 // ============================================================================
-// `?SetupShaders@VideoProgram@Video@@` is now
-// `Video::VideoProgram::SetupShaders(void*)`, a member of the real class in the
-// new src/engine/video/VideoProgram.h, and the registered door is a one-line
-// QUALIFIED non-virtual delegation through a `reinterpret_cast` bridge.
+// `?SetupShaders@VideoProgram@Video@@` is
+// `Video::VideoProgram::SetupShaders(Context&)`, a member of the real class in
+// src/engine/video/VideoProgram.h.
 //
 // THE LOCAL `struct VideoProgramPartial` IS GONE. It pinned four offsets of a
 // class that had no header anywhere in the tree, with no `sizeof` assert because
@@ -120,16 +118,10 @@
 //
 // THE ORACLE SCAFFOLDING IS GONE TOO, and that is a warning fix, not a loss.
 // `Capture`, `Restore` and the unused `pre` were the restore-and-replay harness
-// described below; the replay call itself was removed when the port closed, leaving
+// described above; the replay call itself was removed when the port closed, leaving
 // three functions and a variable that nothing used — three warnings in both builds,
 // on a file this block touches. The METHOD stays written down here, which is the
 // part that has to survive.
-//
-// `Video::Context` is block D1's class and is still the 0x2168-byte POD
-// `RtVideo::Context` today, so the member takes a `void*` and casts. Inside
-// `namespace Video` the POD is spelled with its `RtVideo::` qualifier, as
-// B34_BRIEFS A.7 requires now that this file opens that namespace: a bare
-// `Context` there would bind to a class.
 // ============================================================================
 
 #include <cstdio>
@@ -142,12 +134,6 @@
 
 namespace {
 
-// The video-program dirty bit. Context.h's prose names it ("0x00000100 VIDEO
-// program ?SetVideoProgram@ 0x18001a040", from WAVE 9 lane CTX reading
-// ?BindResources@'s arms) but its enum does not carry an enumerator, so it is
-// spelled here rather than added to a header three other lanes include.
-constexpr uint32_t kDirtyVideoProgram = 0x00000100u;
-
 // One compare-then-OR-then-store, retail's idiom, for a typed pointer slot of
 // the Context (B.4 R-VIDEO: the four slots are typed fields now).
 template <class T>
@@ -158,16 +144,12 @@ inline void Apply(Video::Context* ctx, const T*& slot, const T* value, uint32_t 
     }
 }
 
-// ----------------------------------------------------------------------------
-// The registered door. Kept inside the anonymous namespace: nothing outside this
-// file needs the symbol -- the registry takes its ADDRESS, not its name.
-// ----------------------------------------------------------------------------
 }  // namespace
 
 // ============================================================================
 // THE MEMBER BODY — `Video::VideoProgram::SetupShaders`. At `namespace Video`
-// scope and AFTER the anonymous namespace (B34_BRIEFS A.2); `Apply` and
-// `kDirtyVideoProgram` stay reachable by unqualified name.
+// scope and AFTER the anonymous namespace (B34_BRIEFS A.2); `Apply` stays
+// reachable by unqualified name.
 // ============================================================================
 namespace Video {
 
@@ -177,7 +159,7 @@ void VideoProgram::SetupShaders(Context& context) const {
     // Context+0x200 is `_videoProgram`, the first member of
     // Context::PixelConstantStaging (src/engine/video/Context.h).
     if (ctx->_pixelConstantStaging.videoProgram != this) {
-        ctx->_dirty |= kDirtyVideoProgram;
+        ctx->_dirty |= RtVideo::kDirtyVideoProgram;
         ctx->_pixelConstantStaging.videoProgram = this;
     }
 

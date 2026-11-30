@@ -18,7 +18,7 @@
 //   AddTransition(int targetId)              -> appends {targetId, 0} to the last
 //                                               state's transition list (+0x28)
 //   AddEvent(int eventId, void* handler)     -> appends to the last state's EVENT
-//                                               list (+0xb0) — see the gap note below
+//                                               list (+0xb0) — see the event-list note below
 //
 // ⚠ TRAP: AddState's argument order is NOT its field order. The `update` argument
 // lands at entry+0x20 and `trans38` at entry+0x18, and trans30 (+0x10) is never set
@@ -42,24 +42,11 @@
 // [7]=Trans38(per-frame) [9]=NULL. Trusting the Ghidra names would have wired
 // Serialize into the per-tick slot: a node that links and ticks and does nothing.
 //
-// ── GAP (deliberate, increment 1) ─────────────────────────────────────────────────
-// Every handler below is registered as nullptr. ControllerLive::Dispatcher treats a
-// null handler as a graceful no-op, so the node still runs the REAL table-driven
-// structure — Step returns real indices and transitions are validated against the
-// real graph — it just performs no per-state work yet. That makes this increment
-// verifiable on its own (linked=NO -> linked=YES) without any behaviour risk, and
-// the per-state bodies drop in one at a time afterwards.
-//
-// The 18 handler addresses are recorded per state below so that filling them in is a
-// lookup, not another decomp pass. All 18 are UNPORTED as of this increment.
-//
-// ── SECOND GAP: the event list ────────────────────────────────────────────────────
-// controller_state_table.h's StateEntry models id/enter/trans30/trans38/update and
-// the transition list, but NOT the event list retail keeps at entry+0xb0 (filled by
-// AddEvent 0x140009c70). The orchard needs it: the panel's Command (idx14) posts node
-// events 3/4/5, and event 3 on state 2 is the "start planting" kick. Until StateEntry
-// carries events, the command path cannot drive the machine. Noted here rather than
-// silently omitted — it is required work, not an optional extra.
+// ── The event list ────────────────────────────────────────────────────────────────
+// controller_state_table.h's StateEntry carries the event list retail keeps at
+// entry+0xb0, filled by TableAddEvent (retail AddEvent 0x140009c70). The panel's
+// Command (idx14) posts node events 3/4/5; OrchardCtrl_PopulateTable registers each
+// state's handlers and events.
 
 #include "Component/controller_state_table.h"
 #include "Component/ClearAreaDescription.h"
@@ -98,21 +85,19 @@
 using OrchardDispatch = ::ControllerLive::Dispatcher<OrchardCtrlTag>;
 
 
-// Declared by their headers: MapGrid_StampCellRefs_9f770 (0x14009f770,
-// pasturecomponent_states.cpp) in Component/exe_bodies.h; the PlantOrchard / TendArea /
+// Declared by their headers: Map::StampCellRefs (0x14009f770,
+// pasturecomponent_states.cpp) in Game/Map.h; the PlantOrchard / TendArea /
 // HarvestOrchard constructors in their Work/ headers.
 //
 // Finders: 0x140002e10 FindComponent<WorkPlaceComponent>, 0x140003050
 // FindComponent<WorkComponent>, 0x140004680 FindComponent<MapComponent>, 0x14000a170
 // FindComponent<ClearAreaComponent>. Leaves, called by name (B3R):
-//   0x14012ec60 CitizenAI_WorkScheduler_Post   0x14012fc00 WorkPlaceComponent_SetAccepting
-//   0x14012eb50 WorkComponent_RegisterWorkSlot 0x1400a9660 StateMachine::Tick
-//   0x14012ead0 WorkComponent_CheckWorkSlot
+//   0x14012ec60 WorkComponent::PostWork        0x14012fc00 WorkPlaceComponent::SetAccepting
+//   0x14012eb50 WorkComponent::CancelWork      0x1400a9660 StateMachine::Tick
+//   0x14012ead0 WorkComponent::IsWorkPosted
 //     (FUN_14012ead0 — "does the work component currently hold a work slot?"; the companion
 //     of 0x14012eb50 (release). State 10 gates both its update and its seasonal re-post on it.)
 //   import slot 0x140152b00 ??0Time@System@@QEAA@M@Z = RtSystem_Time_Ctor
-// LEFT (B.4 P2 COMP-6): the handlers receive the StateMachine as void* (controller_state_table.h,
-// COMP-2+3); the leaves above take their components as uintptr_t / int64_t (wave X).
 // ============================================================
 namespace {
 
@@ -126,8 +111,8 @@ uint32_t OrchardDescTypeId() { return OrchardDescription::TypeId(); }   // ti ce
 //     idx = (*(void**)sm)->vtable[+0x08]((void*)*sm, (int)(int8_t)sm[9], &want);
 //     if (idx >= 0) { sm[0xb] = idx; sm[0xa] = want; }
 // `want` is an in/out — node vtable idx1 writes -1 into it on a miss, so it must be a
-// real local, never a constant. sm+0x09 is the CURRENT state id (signed; < 0 means the
-// machine has not started, hence the priming Tick).
+// real local, never a constant. sm+0x09 is the CURRENT state's table index (signed; < 0
+// means the machine has not started, hence the priming Tick).
 // `sm` is the StateMachine (StateMachineComponent+0x48) the handler received.
 void OrchardRequestState(StateMachine* machine, int wantId) {
     if (!machine) return;
@@ -164,14 +149,14 @@ char OrchardComponent::EnterIdle() {
 // ============================================================
 // state 2 TRANS38 (per-frame) — retail 0x1400514c0
 // THE TRIGGER FOR THE WHOLE FEATURE: an orchard whose `enabled` switch is 0 never
-// leaves state 2. The ctor clears it, and the only two ways to set it are the
-// panel's Command(2) toggle and Command(0)'s node event 3 — both ANDed with
+// leaves state 2 by itself. The ctor clears it and the panel's Command(2) toggle sets
+// it; Command(0)'s node event 3 requests state 9 without it — both ANDed with
 // hasType (treeType != 0) by CanCommand. So an untyped orchard is correctly and
 // permanently idle, which is exactly what the runtime diagnostic shows.
 // ============================================================
 char OrchardComponent::TickIdle(StateMachine* sm) {
     if (enabled)
-        OrchardRequestState(sm, 9);
+        OrchardRequestState(sm, SmId(BuildingState::Plant));
     return 1;
 }
 
@@ -181,7 +166,7 @@ char OrchardComponent::TickIdle(StateMachine* sm) {
 // which is exactly what the runtime diagnostic reported.
 //
 // Steps, in retail's order:
-//   1. push the master switch to the workplace: SetWorkplaceActive(wp, enabled)
+//   1. push the master switch to the workplace: wp->SetAccepting(enabled)
 //      — note it forwards the switch, NOT a literal 0 as state 2's enter does
 //   2. footprint rect from the MapComponent: x,y,w,h as int16 at +0x28/+0x2a/+0x2c/+0x2e
 //   3. spacing from the OrchardDescription
@@ -227,7 +212,7 @@ char OrchardComponent::EnterPlanting() {
             slot.resource = nullptr;
             slot.fruit    = nullptr;
             slot.tree     = nullptr;
-            slot.state    = 0;
+            slot.state    = OrchardSlotState::Empty;
             colOff += spacingX;
         }
         curY += spacingY;
@@ -255,8 +240,8 @@ char OrchardComponent::EnterPlanting() {
 
 // ============================================================
 // state 9 TRANS38 (per-frame) — retail 0x140050f90
-// When every slot has reached state 1 (planted), deactivate the workplace and move to
-// state 10.
+// When every slot has reached state 1 (Planted), release the work slot (CancelWork) and
+// move to state 10.
 //
 // ⚠ FAITHFUL LANDMINE, deliberately preserved: the test is `planted == slotCount`,
 // evaluated before any planting has happened. A footprint yielding cols*rows == 0 gives
@@ -269,14 +254,15 @@ char OrchardComponent::TickPlanting(StateMachine* sm) {
     const int count = slotCount;
     int planted = 0;
     for (int i = 0; i < count; ++i) {
-        const int st = slots[i].state;
-        if (st != 0 && st == 1) ++planted;   // retail's redundant pair, kept verbatim
+        const OrchardSlotState st = slots[i].state;
+        // retail's redundant pair, kept verbatim
+        if (st != OrchardSlotState::Empty && st == OrchardSlotState::Planted) ++planted;
     }
     if (planted != count) return 1;
 
     WorkComponent* wc = _entity->FindComponent<WorkComponent>();   // 0x140003050
     wc->CancelWork();   // 0x14012eb50
-    OrchardRequestState(sm, 10);
+    OrchardRequestState(sm, SmId(BuildingState::Tend));
     return 1;
 }
 
@@ -315,7 +301,7 @@ int OrchardCurrentYear() {
     return cal ? cal->year : 0;
 }
 
-// Slots whose state is 2 are HOLES — a tile the planter could not use (msg 0 failed to
+// Slots whose state is 2 (Hole) are HOLES — a tile the planter could not use (msg 0 failed to
 // bind, or the tree was later removed). Retail writes the scan as
 // `if ((v != 0) && (v != 1) && (v == 2))`, a switch artefact that means simply `v == 2`.
 int OrchardHoleCount(const OrchardComponent* s) {
@@ -324,7 +310,7 @@ int OrchardHoleCount(const OrchardComponent* s) {
     if (!slots) return 0;
     int holes = 0;
     for (int i = 0; i < count; ++i)
-        if (slots[i].state == 2)
+        if (slots[i].state == OrchardSlotState::Hole)
             ++holes;
     return holes;
 }
@@ -364,7 +350,7 @@ bool OrchardHasWork(ComponentEntity* entity) {
 // TryHarvest calls it directly as well, as retail's per-frame does.
 // ============================================================
 char OrchardComponent::OnHarvestEvent(StateMachine* sm) {
-    OrchardRequestState(sm, 11);
+    OrchardRequestState(sm, SmId(BuildingState::Harvest));
 
     const int count = slotCount;
     for (int i = 0; slots && i < count; ++i)
@@ -381,7 +367,7 @@ char OrchardComponent::OnHarvestEvent(StateMachine* sm) {
 // enabled-switch gate that state 2's per-frame tests.
 // ============================================================
 char OrchardComponent::OnPlantEvent(StateMachine* sm) {
-    OrchardRequestState(sm, 9);
+    OrchardRequestState(sm, SmId(BuildingState::Plant));
     return 1;
 }
 
@@ -401,16 +387,18 @@ char OrchardComponent::OnClearEvent(StateMachine* sm) {
         if (s_n++ < 8) {
             StateMachine* machine = sm;
             const int beforeIdx = sm ? static_cast<int>(machine->activeState) : -99;
-            OrchardRequestState(sm, 20);
+            OrchardRequestState(sm, SmId(BuildingState::OrchardClear));
             std::fprintf(stderr, "[Orchard20] event 5 (cut): from table idx %d -> requested "
                          "state %d (accepted=%d)\n", beforeIdx,
                          sm ? static_cast<int>(static_cast<uint8_t>(machine->pendingState)) : -99,
-                         sm ? static_cast<int>(static_cast<uint8_t>(machine->pendingState) == 20) : 0);
+                         sm ? static_cast<int>(static_cast<uint8_t>(machine->pendingState) ==
+                                               SmId(BuildingState::OrchardClear))
+                            : 0);
             std::fflush(stderr);
             return 1;
         }
     }
-    OrchardRequestState(sm, 20);
+    OrchardRequestState(sm, SmId(BuildingState::OrchardClear));
     return 1;
 }
 
@@ -460,7 +448,7 @@ char OrchardComponent::EnterTending(StateMachine* sm) {
         }
     }
     if (holes > 0) {
-        OrchardRequestState(sm, 12);
+        OrchardRequestState(sm, SmId(BuildingState::Replant));
         return 1;
     }
     OrchardPostTendArea(_entity.Get());
@@ -495,7 +483,8 @@ char OrchardComponent::TickTending(StateMachine* sm) {
     ValidateRefs();
     if (TryHarvest(sm) != 0) return 1;
 
-    if (OrchardHoleCount(this) > 0) OrchardRequestState(sm, 12);   // no return — faithful
+    // no return — faithful
+    if (OrchardHoleCount(this) > 0) OrchardRequestState(sm, SmId(BuildingState::Replant));
 
     const int m = OrchardCurrentMonth();
     const bool inSeason = (static_cast<unsigned>(m - 1) < 11u) &&
@@ -503,9 +492,11 @@ char OrchardComponent::TickTending(StateMachine* sm) {
     const bool hasWork = OrchardHasWork(_entity.Get());
 
     {   // This handler runs every frame and its four branch combinations look identical
-        // from outside. Report the deciding inputs a few times, then periodically.
+        // from outside. Report the deciding inputs the first four times only: a periodic
+        // line would print for the whole session in a shipped build.
         static int s_n = 0;
-        if (++s_n <= 4 || (s_n % 600) == 0) {
+        if (s_n < 4) {
+            ++s_n;
             std::fprintf(stderr, "[Orchard10] perFrame #%d: month=%d inSeason=%d hasWork=%d "
                          "holes=%d growth=%.6f year=%d lastHarvestYear(+0x4c)=%d -> %s\n",
                          s_n, m, (int)inSeason, (int)hasWork, OrchardHoleCount(this),
@@ -580,7 +571,7 @@ char OrchardComponent::TickReplanting(StateMachine* sm) {
     if (slotCount > 0 && OrchardHoleCount(this) != 0)
         return 1;                                   // holes remain — stay in 12
 
-    OrchardRequestState(sm, 10);
+    OrchardRequestState(sm, SmId(BuildingState::Tend));
     return 1;
 }
 
@@ -626,7 +617,7 @@ char OrchardComponent::EnterHarvesting() {
 
 // ============================================================
 // state 11 TRANS38 (per-frame) — retail 0x140050650
-// The harvest-complete latch: count slots that still hold a tree (state == 1) against
+// The harvest-complete latch: count slots that still hold a tree (state == 1, Planted) against
 // slots already picked. Once picked >= live, release the work slot and go back to
 // tending.
 //
@@ -640,15 +631,17 @@ char OrchardComponent::TickHarvesting(StateMachine* sm) {
     const int count = slotCount;
     int liveCount = 0, doneCount = 0;
     for (int i = 0; slots && i < count; ++i) {
-        const int st = slots[i].state;
-        if (st != 0 && st == 1) ++liveCount;        // retail's redundant pair, kept verbatim
+        const OrchardSlotState st = slots[i].state;
+        // retail's redundant pair, kept verbatim
+        if (st != OrchardSlotState::Empty && st == OrchardSlotState::Planted) ++liveCount;
     }
     for (int i = 0; slots && i < count; ++i)
         if (slots[i].picked)
             ++doneCount;
     {
         static int s_n = 0;
-        if (++s_n <= 4 || (s_n % 600) == 0) {
+        if (s_n < 4) {
+            ++s_n;
             std::fprintf(stderr, "[Orchard11] perFrame #%d: live=%d picked=%d -> %s\n",
                          s_n, liveCount, doneCount,
                          liveCount <= doneCount ? "harvest done, request state 10" : "keep picking");
@@ -661,7 +654,7 @@ char OrchardComponent::TickHarvesting(StateMachine* sm) {
     // scan. Note the release is unconditional — no HasWorkSlot test.
     WorkComponent* wc = _entity->FindComponent<WorkComponent>();   // 0x140003050
     wc->CancelWork();   // 0x14012eb50
-    OrchardRequestState(sm, 10);
+    OrchardRequestState(sm, SmId(BuildingState::Tend));
     return 1;
 }
 
@@ -674,9 +667,9 @@ char OrchardComponent::TickHarvesting(StateMachine* sm) {
 // sat there doing nothing — which from the panel is indistinguishable from a dead button.
 // That is the user-reported "cut is clickable but does nothing".
 //
-// The two real leaves are already ported in clearareacomponent_states.cpp (retail's state
-// 20 calls the same two functions the ClearAreaComponent controller does), so they are
-// used through the exports rather than forked.
+// The two real leaves are already ported (the ClearArea ctor in Work/cleararea.cpp and
+// ClearAreaComponent::IsDone in clearareacomponent_states.cpp; retail's state 20 calls the
+// same two functions the ClearAreaComponent controller does), so they are called, not forked.
 // ============================================================
 
 namespace {
@@ -772,10 +765,8 @@ char OrchardComponent::UpdateClearing() {
 char OrchardComponent::TickClearing(StateMachine* sm) {
     ClearAreaComponent* ca = _entity->FindComponent<ClearAreaComponent>();   // 0x14000a170
 
-    // SA: retail derefs the finder result unguarded (caComp+0x18 is the description). A
-    // null here is NOT benign — ClearAreaCtrl_IsDone answers `true` for a null component,
-    // which would bounce the orchard straight back to state 9 and read exactly like the
-    // "cut does nothing" symptom it is meant to fix. Report and stay put instead.
+    // SA: retail derefs the finder result unguarded (caComp+0x18 is the description), and
+    // ClearAreaComponent::IsDone reads _description with no test. Report and stay put instead.
     if (!ca) {
         static int s_n = 0;
         if (s_n++ < 4) {
@@ -788,15 +779,16 @@ char OrchardComponent::TickClearing(StateMachine* sm) {
 
     const bool done = ca->IsDone();
     {   // "waiting on the woodcutters" and "finished" are the only two outcomes, and they
-        // look identical from outside; print the first few and then every 600 frames.
+        // look identical from outside; print the first four only.
         static int s_n = 0;
-        if (++s_n <= 4 || (s_n % 600) == 0) {
+        if (s_n < 4) {
+            ++s_n;
             std::fprintf(stderr, "[Orchard20] perFrame #%d: cleared=%d -> %s\n",
                          s_n, (int)done, done ? "request state 9 (replant)" : "still clearing");
             std::fflush(stderr);
         }
     }
-    if (done) OrchardRequestState(sm, 9);
+    if (done) OrchardRequestState(sm, SmId(BuildingState::Plant));
     return 1;
 }
 
@@ -835,11 +827,11 @@ static void OrchardCtrl_PopulateTable() {
     // enter    0x140051530  deactivate the workplace
     // trans38  0x1400514c0  if enabled -> request state 9   (the idle->plant trigger)
     // event 3  0x140051450  unconditional request of state 9  (the panel's plant cmd)
-    TableRegisterState(t, 2, &OrchEnterIdle, nullptr,
+    TableRegisterState(t, BuildingState::Built, &OrchEnterIdle, nullptr,
                        &OrchTickIdle, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 9, nullptr);
-    TableAddEvent(t, 3, &OrchOnPlant);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Plant, nullptr);
+    TableAddEvent(t, BuildingEvent::Plant, &OrchOnPlant);
 
     // ── state 9 — PLANT GRID ──────────────────────────────────────────────────────
     // enter    0x140051070  PlantOrchard_impl_1070: activates the workplace, reads the
@@ -848,64 +840,64 @@ static void OrchardCtrl_PopulateTable() {
     //                       a PlantOrchard work carrying treeType
     // trans38  0x140050f90  when every slot reaches state 1 -> request state 10
     // event 5  0x1400513e0  -> request state 20
-    TableRegisterState(t, 9, &OrchEnterPlanting, nullptr,
+    TableRegisterState(t, BuildingState::Plant, &OrchEnterPlanting, nullptr,
                        &OrchTickPlanting, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 10, nullptr);
-    TableAddTransition(t, 20, nullptr);
-    TableAddEvent(t, 5, &OrchOnClear);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Tend, nullptr);
+    TableAddTransition(t, BuildingState::OrchardClear, nullptr);
+    TableAddEvent(t, BuildingEvent::Clear, &OrchOnClear);
 
     // ── state 10 — TEND / IDLE-GROWN ──────────────────────────────────────────────
     // enter    0x140050e30  hole -> state 12, else post a TendArea work
-    // update   0x140050ba0  deactivate the workplace if active
+    // update   0x140050ba0  release the work slot if one is held
     // trans38  0x140050c00  TryHarvest; hole -> 12; seasonal TendArea re-post
     // event 5  0x1400513e0 -> state 20 ; event 4  0x140050900 -> state 11
-    TableRegisterState(t, 10, &OrchEnterTending, nullptr,
+    TableRegisterState(t, BuildingState::Tend, &OrchEnterTending, nullptr,
                        &OrchTickTending,
                        &OrchUpdateTending);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 12, nullptr);
-    TableAddTransition(t, 11, nullptr);
-    TableAddTransition(t, 20, nullptr);
-    TableAddEvent(t, 5, &OrchOnClear);
-    TableAddEvent(t, 4, &OrchOnHarvest);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Replant, nullptr);
+    TableAddTransition(t, BuildingState::Harvest, nullptr);
+    TableAddTransition(t, BuildingState::OrchardClear, nullptr);
+    TableAddEvent(t, BuildingEvent::Clear, &OrchOnClear);
+    TableAddEvent(t, BuildingEvent::Harvest, &OrchOnHarvest);
 
     // ── state 12 — REPLANT GAPS ───────────────────────────────────────────────────
     // enter    0x140050ae0  PlantOrchard_impl_0ae0: post a PlantOrchard for the holes
     // update   0x1400509b0  (state 10's update body)
     // trans38  0x140050a10  TryHarvest; no holes left -> request state 10
     // event 5  0x1400513e0 -> state 20 ; event 4  0x140050900 -> state 11
-    TableRegisterState(t, 12, &OrchEnterReplanting, nullptr,
+    TableRegisterState(t, BuildingState::Replant, &OrchEnterReplanting, nullptr,
                        &OrchTickReplanting,
                        &OrchUpdateTending);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 10, nullptr);
-    TableAddTransition(t, 11, nullptr);
-    TableAddTransition(t, 20, nullptr);
-    TableAddEvent(t, 5, &OrchOnClear);
-    TableAddEvent(t, 4, &OrchOnHarvest);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Tend, nullptr);
+    TableAddTransition(t, BuildingState::Harvest, nullptr);
+    TableAddTransition(t, BuildingState::OrchardClear, nullptr);
+    TableAddEvent(t, BuildingEvent::Clear, &OrchOnClear);
+    TableAddEvent(t, BuildingEvent::Harvest, &OrchOnHarvest);
 
     // ── state 11 — HARVEST ────────────────────────────────────────────────────────
     // enter    0x140050800  HarvestOrchard_impl_0800: post a HarvestOrchard work, then
     //                       stamp the footprint cells with treeType
     // trans38  0x140050650  harvest-complete latch -> request state 10
     // event 5  0x1400513e0 -> state 20
-    TableRegisterState(t, 11, &OrchEnterHarvesting, nullptr,
+    TableRegisterState(t, BuildingState::Harvest, &OrchEnterHarvesting, nullptr,
                        &OrchTickHarvesting, nullptr);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 10, nullptr);
-    TableAddTransition(t, 20, nullptr);
-    TableAddEvent(t, 5, &OrchOnClear);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Tend, nullptr);
+    TableAddTransition(t, BuildingState::OrchardClear, nullptr);
+    TableAddEvent(t, BuildingEvent::Clear, &OrchOnClear);
 
     // ── state 20 (0x14) — CLEAR ───────────────────────────────────────────────────
     // enter    0x1400504e0  ClearArea_impl_04e0: post a ClearArea work at prio 0x401
-    // update   0x1400503e0  deactivate the workplace
+    // update   0x1400503e0  release the work slot
     // trans38  0x140050430  when the footprint tests clear -> request state 9
-    TableRegisterState(t, 20, &OrchEnterClearing, nullptr,
+    TableRegisterState(t, BuildingState::OrchardClear, &OrchEnterClearing, nullptr,
                        &OrchTickClearing,
                        &OrchUpdateClearing);
-    TableAddTransition(t, 3, nullptr);
-    TableAddTransition(t, 9, nullptr);
+    TableAddTransition(t, BuildingState::Demolish, nullptr);
+    TableAddTransition(t, BuildingState::Plant, nullptr);
 
     // State 3 is the shared teardown/"stop" id every state can transition to. Retail
     // registers NO body for it in this table — it is a transition target only, so it
