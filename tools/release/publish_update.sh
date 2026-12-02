@@ -103,9 +103,9 @@ set_feed "$HOST_BUILD"
 if [ ! -f "$HOST_BUILD/CMakeCache.txt" ]; then
   if [ "$HOST" = macos ]; then
     CMAKE_EXTRA="$BUILD_DEFS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBANISHED_RENDER_BACKEND=metal" \
-      tools/build.sh exe release > /dev/null
+      tools/build.sh build release > /dev/null
   else
-    CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh exe release > /dev/null
+    CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh build release > /dev/null
   fi
 fi
 cmake --build "$HOST_BUILD" -t update_sign > /dev/null
@@ -121,7 +121,10 @@ manifest() { # <platform> <package path>
   "$SIGN" manifest "$KEY" "$pkg" "$VER" "$SHORT" "$plat" \
     "https://github.com/$REPO/releases/download/$TAG/$name" "$OUT/openba-update-$plat.txt" > /dev/null
   "$SIGN" verify "$PUB" "$OUT/openba-update-$plat.txt" "$pkg"
-  FILES+=("$pkg" "$pkg.sha256" "$OUT/openba-update-$plat.txt")
+  # package.sh writes no .sha256 since v1.2.1 (GitHub records each asset's SHA-256); the Mac step still does.
+  FILES+=("$pkg")
+  if [ -f "$pkg.sha256" ]; then FILES+=("$pkg.sha256"); fi
+  FILES+=("$OUT/openba-update-$plat.txt")
 }
 
 IFS=',' read -r -a WANT <<< "$PLATFORMS"
@@ -149,7 +152,7 @@ for p in "${WANT[@]}"; do
         CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh build release --cross
         BUILD_DIR=build/cross-release tools/release/package.sh windows "$VER" "$OUT"
       fi
-      manifest windows-x64 "$OUT/OpenBA-v$VER.zip";;
+      manifest windows-x64 "$OUT/OpenBA-v$VER-win-x64.zip";;
     linux)
       [ "$HOST" = linux ] || die "the Linux package is built on Linux"
       echo "== Linux x64"
