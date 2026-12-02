@@ -4,7 +4,36 @@ One section per release, newest first. The section of the version being tagged i
 release's notes (`.github/workflows/release.yml` reads it with `tools/release/changelog_section.py`).
 Headings are `## vX.Y.Z (YYYY-MM-DD)`; the version is the CMake `VERSION` in `CMakeLists.txt`.
 
-## Unreleased
+## v1.2.1 (2026-12-02)
+
+Neighbor towns get a window of their own, pick who moves and cross each other's walkways, and this fork
+now carries upstream OpenBA up to `fc7570561`.
+
+**Neighbor towns**
+- The Neighbor window (N) is now a window like a building's: a title bar you can drag, a close button and
+  three tabs. **Goods** lists what is in storage with a number to send beside each, sent together.
+  **People** lists every citizen house by house, with age, work and family, to pick who moves. **Chat**
+  keeps the last lines, what was sent and received among them. The town keeps running while it is open,
+  the rest of the screen still takes clicks, and the windows under it stay on screen.
+- Pick who moves: a child moves only with one of its parents, picking a child's last parent who stays picks
+  the child too, a married couple may part (the window says so), and the town's last adult stays. Each
+  household arrives as a family, with the names it had.
+- The neighbor's bridges and walkways carry your citizens: a walkway built half by each town can be
+  crossed, and citizens walk on its deck rather than the riverbed. A save keeps your own ground there;
+  the neighbor's walkway comes back when you join again.
+- Walkways and names need the relay from this release (`tools/neighbour_server`). An older relay passes
+  everything else.
+- Both towns should play this version: a new room's land is built differently from v1.2.0's ("Upstream
+  merged", 5 below). A town still on v1.2.0 finds this release at its next check, and at once when the
+  lobby says the neighbor plays another version.
+
+**Known issues**
+- Two towns with different versions of a mod (Colonial Charter, for one) may not see each other's
+  structures from it.
+- A pasture or pen that isn't built yet draws nothing on its owner's map.
+- A connection that dies without closing can show your neighbor as still there until it reconnects.
+- The Windows exe isn't code-signed, so Windows may warn about the zip downloaded in a browser. Updates
+  the game downloads itself don't get that warning.
 
 **Upstream merged.** This fork now carries upstream OpenBA (`fran-cap/OpenBA`) `main` up to `fc7570561`
 (2026-11-29): its releases v1.0.2, v1.0.3 and v1.0.4 and the changes after them, listed under "Upstream"
