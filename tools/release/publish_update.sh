@@ -103,9 +103,9 @@ set_feed "$HOST_BUILD"
 if [ ! -f "$HOST_BUILD/CMakeCache.txt" ]; then
   if [ "$HOST" = macos ]; then
     CMAKE_EXTRA="$BUILD_DEFS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DBANISHED_RENDER_BACKEND=metal" \
-      tools/build.sh exe release > /dev/null
+      tools/build.sh build release > /dev/null
   else
-    CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh exe release > /dev/null
+    CMAKE_EXTRA="$BUILD_DEFS" tools/build.sh build release > /dev/null
   fi
 fi
 cmake --build "$HOST_BUILD" -t update_sign > /dev/null
