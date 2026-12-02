@@ -389,7 +389,7 @@ jobs:
           printf '%s\n' "$SIGNING_KEY" > sign/key
           SHORT="$(git rev-parse --short=12 HEAD)"
           BASE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
-          for pair in "windows-x64 package-windows/OpenBA-v$VER.zip" \
+          for pair in "windows-x64 package-windows/OpenBA-v$VER-win-x64.zip" \
                       "linux-x64 package-linux/OpenBA-v$VER-linux-x64.tar.gz" \
                       "macos-arm64 package-macos/OpenBA-v$VER-mac-arm64.zip"; do
             set -- $pair

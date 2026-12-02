@@ -31,7 +31,6 @@ now carries upstream OpenBA up to `fc7570561`.
 - Two towns with different versions of a mod (Colonial Charter, for one) may not see each other's
   structures from it.
 - A pasture or pen that isn't built yet draws nothing on its owner's map.
-- A connection that dies without closing can show your neighbor as still there until it reconnects.
 - The Windows exe isn't code-signed, so Windows may warn about the zip downloaded in a browser. Updates
   the game downloads itself don't get that warning.
 

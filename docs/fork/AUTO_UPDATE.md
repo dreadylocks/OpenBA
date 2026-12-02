@@ -21,7 +21,7 @@ reloads the same town (§7) is what this design offers in its place.
 - **Network.** `Platform::HttpPost` and the WebSocket client exist. There is no GET yet. Each
   platform uses the OS's own HTTP and TLS stack: WinHTTP on Windows and Network.framework on the Mac,
   where HTTP/1.1 is written by hand (`websocket_frames.h`). On Linux the stack is sockets plus OpenSSL.
-- **Packages.** Windows ships `OpenBA-v<ver>.zip`: one statically linked `OpenBA.exe` plus fonts and
+- **Packages.** Windows ships `OpenBA-v<ver>-win-x64.zip` (`OpenBA-v<ver>.zip` up to v1.2.0): one statically linked `OpenBA.exe` plus fonts and
   texts. The player unzips it into the Banished folder, and the exe runs from there. The Mac ships
   `OpenBA-v<ver>-mac-arm64.zip`, an ad-hoc-signed `OpenBA.app`. Its launcher (`Contents/MacOS/OpenBA`,
   `packaging/macos/launcher.mm`) links `~/Library/Application Support/OpenBA/Run/OpenBA` to the
