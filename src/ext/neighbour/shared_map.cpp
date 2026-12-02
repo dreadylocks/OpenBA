@@ -533,10 +533,25 @@ void AddMirror(const Message& m) {
     ::Object::ExternalFactory* f = ::Object::ExternalFactory::_singleton;
     if (g == nullptr || g->m_graphicsScene == nullptr || f == nullptr) return;
     ComponentDescription* desc = f->FindOrLoadAs<ComponentDescription>(System::Filename(tmpl.c_str()));
-    if (!::Object::IsDerivedFromNullSafe(desc, ComponentDescription::TypeId())) return;
+    if (!::Object::IsDerivedFromNullSafe(desc, ComponentDescription::TypeId())) {
+        // Said once a template: the neighbour's thing is not drawn here at all (most often a mod this game
+        // does not have, or has in another version).
+        static std::set<std::string> s_saidNoTemplate;
+        if (s_saidNoTemplate.insert(tmpl).second)
+            fprintf(stderr, "[Neighbour] shared map: cannot draw the neighbor's %s: its template does not load here "
+                            "(a mod this game lacks?)\n", tmpl.c_str());
+        return;
+    }
     int64_t built = 100;
     m.GetInt("built", built);
     Graphics::GraphicsMesh* gm = MirrorMesh(desc, grp, built);
+    if (gm == nullptr && built > 0) {
+        // Said once a template: a structure the neighbour has built is drawn as its ground alone here.
+        static std::set<std::string> s_saidNoMesh;
+        if (s_saidNoMesh.insert(tmpl).second)
+            fprintf(stderr, "[Neighbour] shared map: the neighbor's %s (built %d%%) has no model mesh to draw here: "
+                            "only its ground shows\n", tmpl.c_str(), static_cast<int>(built));
+    }
 
     auto it = s_mirrors.find(id);
     PendingPiles keep;   // an update keeps the piles it showed
@@ -1405,7 +1420,15 @@ std::string WalkStamp(const TileRect& r) {
 void NoteStructure(ComponentEntity* entity) {
     if (!s_on || entity == nullptr || entity->_description == nullptr) return;
     MapComponent* mc = entity->FindComponent<MapComponent>();
-    if (mc == nullptr || mc->tileX1 <= 0 || mc->tileY1 <= 0) return;
+    if (mc == nullptr || mc->tileX1 <= 0 || mc->tileY1 <= 0) {
+        // Said once a template: placed here, never sent (nothing on the map to claim or draw by).
+        static std::set<std::string> s_saidNoFootprint;
+        const std::string what = PathOf(entity->_description);
+        if (s_live && s_saidNoFootprint.insert(what).second)
+            fprintf(stderr, "[Neighbour] shared map: %s is not sent to the neighbor: it has no footprint on the map\n",
+                    what.c_str());
+        return;
+    }
     // MapComponent holds the footprint as it lies on the map: tileX1 / tileY1 are its width and height
     // after the rotation (the tile tool stores x1 - x0 + 1, the start town the swapped size, and the
     // game's own unmark walks w x h as stored). No second swap here: one turned a 90 / 270 degree
