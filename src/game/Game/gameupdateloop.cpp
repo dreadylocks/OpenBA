@@ -150,6 +150,7 @@ extern "C" void BuildingGoal_Probe(const char* templateName);  // src/game/Goal/
 #include "ext/town_screenshot/town_screenshot.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/TOWNSCREENSHOT.md): ext.town_screenshot, Draw step 7
 #include "ext/better_camera/better_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): ext.better_camera, Draw step 4 (the far plane)
 #include "ext/eye_camera/eye_camera.h"   // EXT SEAM (NOT RETAIL, docs/extensions/handins/EYECAM.md): ext.eye_camera, Update step 6 / Draw steps 4 and 7
+#include "ext/free_camera/free_camera.h"   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera, Update step 6 / Draw step 4
 #include "ext/sharp_ui/sharp_ui.h"       // EXT SEAM (NOT RETAIL, docs/extensions/handins/SHARPUI.md): ext.sharp_ui, Draw step 12
 #include "ext/ambient_occlusion/ambient_occlusion.h"     // EXT SEAM (NOT RETAIL, docs/extensions/AO.md): ext.ambient_occlusion, Draw step 7
 #include "ext/touch_pointer/touch_pointer.h"   // EXT SEAM (NOT RETAIL, docs/android/P11B_POINTER.md): ext.touch_pointer, Draw step 11 (ToolAimHeld)
@@ -1149,6 +1150,10 @@ bool GameUpdateLoop::Update(const System::Time& timeRef) {
             // camera write (retail's CalcTransform still runs inside Apply).
             if (Ext::Ext().eye_camera && Ext::EyeCamera::Active()) {
                 Ext::EyeCamera::Apply(*playerCtrl);
+            } else if (Ext::FreeCamera::On()) {
+                // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera transform (retail's
+                // CalcTransform still runs inside Apply for the saved +0x00 transform).
+                Ext::FreeCamera::Apply(*playerCtrl);
             } else {
                 Math::Transform transform = playerCtrl->CalcTransform();   // 0x1400983f0
                 // AsTransform3 on the result, then SetCameraToWorld
@@ -1552,6 +1557,9 @@ void GameUpdateLoop::Draw(float alpha) {
     // builds the eye at the renderer's alpha and the near plane 0.1 per frame.
     if (Ext::Ext().eye_camera && Ext::EyeCamera::Active())
         Ext::EyeCamera::ApplyFrame(*m_playerController, alpha, kRdata_1401721dc, kRdata_140172240);
+    else if (Ext::FreeCamera::On())   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): close-in and flat views
+        m_playerController->UpdateCamera(kRdata_1401721dc, Ext::FreeCamera::NearPlane(),
+                                         Ext::FreeCamera::FarPlane(Ext::BetterCamera::FrameFarPlane(kRdata_140172240)));   // 0x140098660
     else {
         // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): with ext.better_camera on the far plane
         // lies past the terrain's diagonal; row off = retail's 512, the same bits.

@@ -59,6 +59,7 @@
 #include "ext/touch_mode/touch_math.h"   // EXT SEAM (NOT RETAIL, docs/android/TOUCH_MODE.md): ApplyHeldZoom
 #include "ext/touch_pointer/touch_pointer.h"   // EXT SEAM (NOT RETAIL, docs/android/P11_TOUCH_POINTER.md): ext.touch_pointer's bar
 #include "ext/copy_move/copy_move.h"   // EXT SEAM (NOT RETAIL, docs/fork/COPY_MOVE.md): the copy / move tool's keys
+#include "ext/free_camera/free_camera.h"   // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera
 
 extern "C" bool StartTown_GetSpawnTile(int* x, int* y);   // starttown.cpp (BANISHED_CAMERA_PIN=town)
 
@@ -213,6 +214,14 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
         heldZoom = Ext::EyeCamera::ZoomBy(heldZoom);
     }
 
+    // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera (always on, retail's under the gate's
+    // faithful profile) owns the zoom, the pitch and the distance; retail's block below is skipped.
+    const bool freeCam = Ext::FreeCamera::On();
+    float panSpeed;
+    if (freeCam) {
+        pc->yaw = yaw;
+        panSpeed = Ext::FreeCamera::Update(*this, *pc, *keyMap, zoomDir, heldZoom, dt);
+    } else {
     // ── manual pitch accumulator +0x44 (0..1) from PitchUp/PitchDown (ids 0x11/0x12) ──
     if (keyMap->Pressed(0, ToUnderlying(GameKey::PitchUp)))
         manualPitch += kPitchStep;
@@ -262,12 +271,13 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
     pitchTarget = newPitchTarget;                             // +0x40
 
     // pan speed scales with zoom (near=12, far=70)
-    const float panSpeed = normZ * kPanSpeedFar + (1.0f - normZ) * kPanSpeedNear;
+    panSpeed = normZ * kPanSpeedFar + (1.0f - normZ) * kPanSpeedNear;
 
     // commit yaw; smooth pitch and distance toward their targets
     pc->yaw = yaw;
     pc->pitch = newPitchTarget * kSmoothNew + pc->pitch * kSmoothOld;
     pc->distance = pc->distance * kSmoothOld + zoomTarget * kSmoothNew;
+    }   // EXT SEAM end (ext free_camera)
 
     // ── pan: move focus along the camera's ground-plane basis ──
     // Original reads the camera right-vector from PlayerController+0x98; that field is
@@ -295,7 +305,10 @@ void PlayerToolManager::UpdateCamera(int inputFlag, int64_t timeTicks) {
             // EXT SEAM (NOT RETAIL, docs/extensions/handins/BETTERCAM.md): with ext.better_camera on, a distance
             // past retail's far limit reads as that limit, so the square stops shrinking at retail's 0.8. Row off:
             // the distance as it is.
-            const float clampDist = betterCam ? Ext::BetterCamera::PanClampDistance(pc->distance) : pc->distance;
+            // EXT SEAM (NOT RETAIL, docs/fork/FREE_CAMERA.md): the fork's camera's own distance, read the same way.
+            const float clampDist = freeCam ? Ext::BetterCamera::PanClampDistance(Ext::FreeCamera::Distance())
+                                            : (Ext::Ext().better_camera ? Ext::BetterCamera::PanClampDistance(pc->distance)
+                                                                        : pc->distance);
             float factor = clampf(1.0f - (clampDist - kClampBase) / kClampSpan, 0.0f, 1.0f);
             float halfExtent = (float)grid->size * kHalf * factor;
             // Retail 0x1400ff451..0x1400ff4ae: Math::Vector3::Clamp(target, (-h,-h,0), (h,h,0))
