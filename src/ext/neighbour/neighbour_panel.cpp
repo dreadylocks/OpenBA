@@ -2,9 +2,10 @@
 // src/ext/neighbour/neighbour_panel.cpp -- NOT RETAIL. ext.neighbour: the in-game Neighbor window
 // ============================================================================
 // Dialog/ExtensionsNeighbour.rsc (our text resource, embedded in the exe). A building's window in
-// look and manner (docs/fork/NEIGHBOUR_TOWNS.md section 16): the game's title bar with a close
-// button and a drag handle, a status line, and three tabs -- Goods (the town's stock, a spinner a
-// material, one parcel for all of them), People (the town's citizens to pick from, under the rules of
+// look and manner (docs/fork/NEIGHBOUR_TOWNS.md sections 17 and 18): the game's title bar with a close
+// button and a drag handle, a status line, and four tabs -- Goods (the town's stock, a spinner a
+// material, one parcel for all of them; under it the town's seeds, a check box each), Livestock (the
+// town's animals by kind, a spinner each), People (the town's citizens to pick from, under the rules of
 // people.h) and Chat (the newest lines of the exchange, and a line to type in).
 //
 // Not modal: the town, the world's clicks and the other windows go on while it is open. N opens and
@@ -45,9 +46,11 @@
 #include "video/Device.h"
 #include "Component/ComponentDescription.h"
 #include "Component/RawMaterialDescription.h"
+#include "Component/SelectDescription.h"
 #include "Component/ValueDescription.h"
 #include "Game/GameUpdateLoop.h"
 
+#include "ext/neighbour/farm.h"
 #include "ext/neighbour/neighbour.h"
 #include "ext/neighbour/people.h"
 #include "ext/neighbour/protocol.h"
@@ -80,6 +83,8 @@ constexpr int kTopMargin     = 40;   // where the window first opens: centred, t
 constexpr int32_t kTemplateGoods  = 0;
 constexpr int32_t kTemplatePerson = 1;
 constexpr int32_t kTemplateLog    = 2;
+constexpr int32_t kTemplateAnimal = 3;
+constexpr int32_t kTemplateSeed   = 4;
 
 // Element ids. 0 and 1 are the title bar's, as in every building window (ToolUI::OnCreated): the drag
 // handle and the close button.
@@ -90,8 +95,11 @@ enum : int32_t {
     kIdSendGoods,
     kIdSendPeople,
     kIdChat,
+    kIdSendLivestock,
     kIdGoods0 = 3000,    // + the goods row
     kIdPerson0 = 5000,   // + the people row
+    kIdAnimal0 = 7000,   // + the livestock row
+    kIdSeed0 = 9000,     // + the seeds row
 };
 constexpr int     kMaxRows         = 1000;
 constexpr UI::EventId kMsgPress      = UI::EventId::LeftPress;      // ToolUI / the extension window: a press on the drag handle
@@ -192,6 +200,21 @@ struct GoodsRow {
     std::string name;
 };
 
+// The icon the game shows for a crop, orchard or livestock kind (its SelectDescription's, as the farm
+// and pasture windows' lists show it).
+UI::Sprite KindSprite(const ComponentDescription* tmpl) {
+    const SelectDescription* sel = tmpl != nullptr ? tmpl->FindDescription<SelectDescription>() : nullptr;
+    if (sel == nullptr || sel->_spriteSheet == nullptr || sel->_spriteName._data == nullptr) return UI::Sprite();
+    return UI::Sprite(Object::ExternalPtr<UI::SpriteSheet>(sel->_spriteSheet), sel->_spriteName);
+}
+
+void SetKindIcon(UI::Element* label, const ComponentDescription* tmpl) {
+    UI::LabelElement* icon = As<UI::LabelElement>(label);
+    if (icon == nullptr) return;
+    UI::Sprite sprite = KindSprite(tmpl);
+    if (sprite.IsValid()) icon->SetSprite(&sprite);
+}
+
 class NeighbourWindow;
 NeighbourWindow* s_open = nullptr;
 int  s_framesToRefresh = 0;
@@ -231,9 +254,16 @@ public:
         Id("buttonSendGoods", kIdSendGoods);
         Id("buttonSendPeople", kIdSendPeople);
         Id("editChat", kIdChat);
+        Id("buttonSendLivestock", kIdSendLivestock);
         _listGoods = Find("listGoods");
+        _listSeeds = Find("listSeeds");
+        _listAnimals = Find("listLivestock");
         _listPeople = Find("listPeople");
         _listLog = Find("listLog");
+        // The Livestock tab shows the icon of an animal the town keeps (the game has no tab icon for
+        // livestock; without animals it keeps the stockpile tab's).
+        const std::vector<Town::Kind> herd = Town::ListLivestock();
+        if (!herd.empty()) SetKindIcon(Find("labelTabLivestock"), herd.front().tmpl);
         Refresh(true);
         fprintf(stderr, "[Neighbour] window opened: %u material(s), %u townspeople\n",
                 static_cast<unsigned>(_goods.size()), static_cast<unsigned>(_people.size()));
@@ -273,6 +303,9 @@ public:
             } else if (id >= kIdGoods0 && id < kIdGoods0 + kMaxRows) {
                 ReadSpinners();
                 PaintGoodsNote();
+            } else if (id >= kIdAnimal0 && id < kIdAnimal0 + kMaxRows) {
+                ReadAnimalSpinners();
+                PaintAnimalNote();
             }
         }
         Object::InternalPtr<UI::Element> copy = *element;
@@ -307,7 +340,9 @@ public:
 
     void Refresh(bool force) {
         PaintStatus();
+        RefreshSeeds(force);
         RefreshGoods(force);
+        RefreshAnimals(force);
         RefreshPeople(force);
         RefreshLog(force);
     }
@@ -368,8 +403,16 @@ private:
             SendSelectedPeople();
             return true;
         }
+        if (id == kIdSendLivestock) {
+            SendSelectedAnimals();
+            return true;
+        }
         if (id >= kIdPerson0 && id < kIdPerson0 + kMaxRows) {
             TogglePerson(static_cast<size_t>(id - kIdPerson0));
+            return true;
+        }
+        if (id >= kIdSeed0 && id < kIdSeed0 + kMaxRows) {
+            ToggleSeed(static_cast<size_t>(id - kIdSeed0));
             return true;
         }
         return false;
@@ -397,7 +440,12 @@ private:
             colour = kColourPicked;
         }
         if (st.unsent > 0) line += " " + std::to_string(st.unsent) + " not yet sent.";
-        if (st.waiting > 0) line += " " + std::to_string(st.waiting) + " waiting for room in storage.";
+        if (st.waitingAnimals > 0) {
+            line += " " + std::to_string(st.waitingAnimals) +
+                    (st.waitingAnimals == 1 ? " animal waits" : " animals wait") + " for a pasture.";
+        } else if (st.waiting > 0) {
+            line += " " + std::to_string(st.waiting) + " waiting for room in storage.";
+        }
         Paint(Find("textStatus"), line, colour);
         _peer = st.peer.empty() ? std::string("your neighbor") : st.peer;
         const std::string title = st.peer.empty() ? std::string("Neighbor towns") : "Neighbor: " + st.peer;
@@ -432,6 +480,12 @@ private:
             if (UI::Element* check = Child(row, "checkPerson")) check->SetElementId(kIdPerson0 + n);
             UI::Element* name = Child(row, "textPersonName");
             if (name != nullptr && _nameColour == 0) _nameColour = name->_color;
+        } else if (tpl == kTemplateAnimal) {
+            if (UI::SpinnerElement* s = As<UI::SpinnerElement>(Child(row, "spinnerLivestock"))) {
+                s->SetElementId(kIdAnimal0 + n);
+            }
+        } else if (tpl == kTemplateSeed) {
+            if (UI::Element* check = Child(row, "checkSeed")) check->SetElementId(kIdSeed0 + n);
         }
     }
 
@@ -527,22 +581,46 @@ private:
         return out;
     }
 
+    // What the Goods tab's button sends: the goods set above 0, then the seeds picked ("20 Wood, 5 Stone
+    // and Wheat seeds").
+    std::string GoodsAndSeedsText(const std::string& goodsList) const {
+        std::vector<std::string> seeds;
+        for (const Town::Kind& k : _seeds) {
+            if (_seedPicked.count(k.path) != 0) seeds.push_back(k.name);
+        }
+        if (seeds.empty()) return goodsList;
+        const std::string seedText = People::NameList(seeds, 3) + (seeds.size() == 1 ? " seed" : " seeds");
+        return goodsList.empty() ? seedText : goodsList + " and " + seedText;
+    }
+
+    std::vector<const ComponentDescription*> WantedSeeds() const {
+        std::vector<const ComponentDescription*> out;
+        for (const Town::Kind& k : _seeds) {
+            if (_seedPicked.count(k.path) != 0) out.push_back(k.tmpl);
+        }
+        return out;
+    }
+
     void PaintGoodsNote() {
         std::string list;
         const auto wanted = WantedGoods(&list);
+        const auto seeds = WantedSeeds();
         UI::Element* button = Find("buttonSendGoods");
-        if (button != nullptr) button->Enable(!wanted.empty());
+        if (button != nullptr) {
+            button->Enable((!wanted.empty() && wanted.size() <= static_cast<size_t>(kMaxParcelLines)) ||
+                           (wanted.empty() && !seeds.empty()));
+        }
         if (!_goodsResult.empty()) {
             Paint(Find("textGoodsNote"), _goodsResult, _goodsResultColour);
-        } else if (_goods.empty()) {
+        } else if (_goods.empty() && _seeds.empty()) {
             Paint(Find("textGoodsNote"), "Your storage is empty.", kColourMuted);
-        } else if (wanted.empty()) {
-            Paint(Find("textGoodsNote"), "Set how many of each to send.", kColourMuted);
+        } else if (wanted.empty() && seeds.empty()) {
+            Paint(Find("textGoodsNote"), "Set how many of each to send, or pick seeds.", kColourMuted);
         } else if (wanted.size() > static_cast<size_t>(kMaxParcelLines)) {
             Paint(Find("textGoodsNote"), "At most " + std::to_string(kMaxParcelLines) + " kinds at once.",
                   kColourProblem);
         } else {
-            Paint(Find("textGoodsNote"), "To " + _peer + ": " + list + ".", kColourText);
+            Paint(Find("textGoodsNote"), "To " + _peer + ": " + GoodsAndSeedsText(list) + ".", kColourText);
         }
     }
 
@@ -550,9 +628,16 @@ private:
         ReadSpinners();
         std::string list;
         const auto wanted = WantedGoods(&list);
-        const std::string why = SendGoods(wanted);
+        const auto seeds = WantedSeeds();
+        const std::string sent = GoodsAndSeedsText(list);
+        std::string why;
+        if (!wanted.empty()) why = SendGoods(wanted);
+        if (why.empty() && !seeds.empty()) {
+            why = SendSeeds(seeds);
+            if (why.empty()) _seedPicked.clear();
+        }
         if (why.empty()) {
-            _goodsResult = "Sent " + list + ".";
+            _goodsResult = "Sent " + sent + ".";
             _goodsResultColour = kColourGood;
             // Every spinner back to 0 (they are what RefreshGoods reads first).
             for (size_t slot = 0; slot < _goods.size() && slot < _goodsRows.size(); ++slot) {
@@ -567,7 +652,186 @@ private:
             _goodsResultColour = kColourProblem;
         }
         _goodsResultFrames = 0;
+        RefreshSeeds(true);
         RefreshGoods(true);
+    }
+
+    // ---- seeds (the Goods tab's second list) -------------------------------------------------------
+    // The town's crop and orchard kinds the neighbour lacks (all of them while its list is not known),
+    // a check box each; the Goods tab's button sends the picked ones in one seeds parcel.
+    void RefreshSeeds(bool force) {
+        std::vector<std::string> theirs;
+        const bool known = PeerSeeds(&theirs);
+        const std::vector<Town::Kind> ours = Town::ListSeeds();
+        std::vector<std::string> ourPaths;
+        for (const Town::Kind& k : ours) ourPaths.push_back(k.path);
+        const std::vector<std::string> offer = Farm::SeedsToOffer(ourPaths, theirs, known);
+        std::vector<Town::Kind> seeds;
+        for (const std::string& path : offer) {
+            for (const Town::Kind& k : ours) {
+                if (k.path == path) {
+                    seeds.push_back(k);
+                    break;
+                }
+            }
+        }
+        bool same = !force && seeds.size() == _seeds.size() && known == _seedsKnown && _peer == _seedsPeer;
+        for (size_t i = 0; same && i < seeds.size(); ++i) same = seeds[i].path == _seeds[i].path;
+        if (same) return;
+        _seeds = seeds;
+        _seedsKnown = known;
+        _seedsPeer = _peer;
+        // A pick of a seed no longer offered (the neighbour has it now) goes.
+        std::set<std::string> still;
+        for (const Town::Kind& k : _seeds) {
+            if (_seedPicked.count(k.path) != 0) still.insert(k.path);
+        }
+        _seedPicked.swap(still);
+
+        std::string head;
+        if (!known) {
+            head = "Seeds: all of yours (what " + _peer + " has is not known; they keep what they have)";
+        } else if (_seeds.empty()) {
+            head = "Seeds: " + _peer + " has every kind you have";
+        } else {
+            head = "Seeds " + _peer + " does not have (you keep yours)";
+        }
+        SetParam(Find("headSeeds"), head);
+        PaintSeeds();
+    }
+
+    void PaintSeeds() {
+        for (size_t slot = 0; slot < std::max(_seeds.size(), _seedRows.size()); ++slot) {
+            UI::Element* row = slot < _seeds.size() ? Row(_seedRows, _listSeeds, kTemplateSeed, slot)
+                                                    : _seedRows[slot].Get();
+            if (row == nullptr) continue;
+            if (slot >= _seeds.size()) {
+                row->Hide(true);
+                continue;
+            }
+            row->Hide(false);
+            const Town::Kind& k = _seeds[slot];
+            const bool picked = _seedPicked.count(k.path) != 0;
+            if (UI::CheckElement* check = As<UI::CheckElement>(Child(row, "checkSeed"))) {
+                check->_checked = picked ? 1 : 0;
+            }
+            UI::Element* label = Child(row, "labelSeed");
+            SetParam(label, Sanitize(k.name, 40));
+            SetKindIcon(label, k.tmpl);
+        }
+        PaintGoodsNote();
+    }
+
+    void ToggleSeed(size_t slot) {
+        if (slot >= _seeds.size()) return;
+        const std::string& path = _seeds[slot].path;
+        if (_seedPicked.count(path) != 0) _seedPicked.erase(path);
+        else _seedPicked.insert(path);
+        _goodsResult.clear();
+        PaintSeeds();
+    }
+
+    // ---- livestock ----------------------------------------------------------------------------------
+    // The town's animals by kind, in its pastures and roaming free (town.h ListLivestock): the goods
+    // rows' icon, count and spinner. Every kind set above 0 goes in one livestock parcel.
+    void RefreshAnimals(bool force) {
+        ReadAnimalSpinners();
+        const std::vector<Town::Kind> animals = Town::ListLivestock();
+        bool same = !force && animals.size() == _animals.size();
+        for (size_t i = 0; same && i < animals.size(); ++i) same = animals[i].path == _animals[i].path;
+        _animals = animals;
+        for (size_t slot = 0; slot < std::max(_animals.size(), _animalRows.size()); ++slot) {
+            UI::Element* row = slot < _animals.size() ? Row(_animalRows, _listAnimals, kTemplateAnimal, slot)
+                                                      : _animalRows[slot].Get();
+            if (row == nullptr) continue;
+            if (slot >= _animals.size()) {
+                row->Hide(true);
+                continue;
+            }
+            row->Hide(false);
+            const Town::Kind& k = _animals[slot];
+            if (!same) {
+                UI::Element* label = Child(row, "labelLivestock");
+                SetParam(label, Sanitize(k.name, 40));
+                SetKindIcon(label, k.tmpl);
+            }
+            if (UI::NumberElement* n = As<UI::NumberElement>(Child(row, "numberLivestockCount"))) n->SetValue(k.count);
+            UI::SpinnerElement* spin = As<UI::SpinnerElement>(Child(row, "spinnerLivestock"));
+            if (spin == nullptr) continue;
+            if (!same || spin->GetMaxValue() != k.count) {
+                spin->SetMinMax(0, k.count);
+                spin->SetIncrement(k.count < 21 ? 1 : 5);
+            }
+            int& want = _animalWanted[k.path];
+            if (want > k.count) want = k.count;
+            if (want < 0) want = 0;
+            if (spin->GetValue() != want) spin->SetValue(want);
+        }
+        PaintAnimalNote();
+    }
+
+    void ReadAnimalSpinners() {
+        for (size_t slot = 0; slot < _animals.size() && slot < _animalRows.size(); ++slot) {
+            UI::SpinnerElement* spin = As<UI::SpinnerElement>(Child(_animalRows[slot].Get(), "spinnerLivestock"));
+            if (spin != nullptr) _animalWanted[_animals[slot].path] = spin->GetValue();
+        }
+    }
+
+    std::vector<std::pair<const ComponentDescription*, int>> WantedAnimals(std::string* text) const {
+        std::vector<std::pair<const ComponentDescription*, int>> out;
+        std::vector<std::string> parts;
+        for (const Town::Kind& k : _animals) {
+            const auto it = _animalWanted.find(k.path);
+            const int n = it != _animalWanted.end() ? std::min(it->second, k.count) : 0;
+            if (n <= 0) continue;
+            out.emplace_back(k.tmpl, n);
+            parts.push_back(std::to_string(n) + " " + Sanitize(k.name, 40));
+        }
+        if (text != nullptr) *text = People::NameList(parts, 3);
+        return out;
+    }
+
+    void PaintAnimalNote() {
+        std::string list;
+        const auto wanted = WantedAnimals(&list);
+        if (UI::Element* button = Find("buttonSendLivestock")) {
+            button->Enable(!wanted.empty() && wanted.size() <= static_cast<size_t>(kMaxParcelLines));
+        }
+        Paint(Find("textLivestockWhy"),
+              "They leave your town now, and wait at " + _peer + "'s until a pasture there has room for them.",
+              kColourMuted);
+        if (!_animalResult.empty()) {
+            Paint(Find("textLivestockNote"), _animalResult, _animalResultColour);
+        } else if (_animals.empty()) {
+            Paint(Find("textLivestockNote"), "Your town keeps no animals.", kColourMuted);
+        } else if (wanted.empty()) {
+            Paint(Find("textLivestockNote"), "Set how many of each to send.", kColourMuted);
+        } else {
+            Paint(Find("textLivestockNote"), "To " + _peer + ": " + list + ".", kColourText);
+        }
+    }
+
+    void SendSelectedAnimals() {
+        ReadAnimalSpinners();
+        std::string list;
+        const auto wanted = WantedAnimals(&list);
+        const std::string why = SendLivestock(wanted);
+        if (why.empty()) {
+            _animalResult = "Sent " + list + ".";
+            _animalResultColour = kColourGood;
+            for (size_t slot = 0; slot < _animals.size() && slot < _animalRows.size(); ++slot) {
+                UI::Element* row = _animalRows[slot].Get();
+                if (UI::SpinnerElement* spin = As<UI::SpinnerElement>(Child(row, "spinnerLivestock"))) {
+                    spin->SetValue(0);
+                }
+            }
+            _animalWanted.clear();
+        } else {
+            _animalResult = why;
+            _animalResultColour = kColourProblem;
+        }
+        _animalResultFrames = 0;
+        RefreshAnimals(true);
     }
 
     // ---- people -------------------------------------------------------------------------------
@@ -765,6 +1029,10 @@ public:
             _goodsResult.clear();
             PaintGoodsNote();
         }
+        if (!_animalResult.empty() && ++_animalResultFrames > kResultRefreshes) {
+            _animalResult.clear();
+            PaintAnimalNote();
+        }
         if ((!_peopleResult.empty() || !_peopleWhy.empty()) && ++_peopleResultFrames > kResultRefreshes) {
             _peopleResult.clear();
             _peopleWhy.clear();
@@ -774,9 +1042,22 @@ public:
 
 private:
     UI::Element* _listGoods = nullptr;    // owned by the dialog's element tree
+    UI::Element* _listSeeds = nullptr;
+    UI::Element* _listAnimals = nullptr;
     UI::Element* _listPeople = nullptr;
     UI::Element* _listLog = nullptr;
-    std::vector<Object::InternalPtr<UI::Element>> _goodsRows, _peopleRows, _logRows;
+    std::vector<Object::InternalPtr<UI::Element>> _goodsRows, _seedRows, _animalRows, _peopleRows, _logRows;
+
+    std::vector<Town::Kind>    _seeds;        // offered: ours the neighbour lacks (all while not known)
+    bool                       _seedsKnown = false;
+    std::string                _seedsPeer;    // the name the heading was written with
+    std::set<std::string>      _seedPicked;   // by path
+
+    std::vector<Town::Kind>    _animals;
+    std::map<std::string, int> _animalWanted;   // by kind path: how many to send
+    std::string                _animalResult;
+    uint32_t                   _animalResultColour = kColourMuted;
+    int                        _animalResultFrames = 0;
 
     std::vector<GoodsRow>      _goods;
     std::map<std::string, int> _wanted;   // by material path: how many to send

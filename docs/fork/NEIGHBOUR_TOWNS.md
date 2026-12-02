@@ -18,7 +18,7 @@ be a Continents map, a land each with sea between and all round (§12). A
 Multiplayer lobby on the main menu creates and joins rooms; both towns build the same map with the
 same forests; the neighbour's land is claimed, their buildings are drawn in your game and are solid,
 their roads are real roads, and a tree felled or planted in one town is felled or planted in the
-other. In game, N opens the Neighbor window: goods, the townspeople to pick from, chat (§17). On 2026-10-23 the branch took in
+other. In game, N opens the Neighbor window: goods, the townspeople to pick from, chat (§17), livestock and seeds (§18). On 2026-10-23 the branch took in
 upstream (the native macOS port among it), moved its save state onto upstream's save tail v2, and
 speaks protocol 2: seats by token, the layer-1 handshake, no built-in relay, a WebSocket client on the
 Mac (§11). What was built and how it was tested: §7 (M0), §8 (M1), §9 (M2), §10 (M2 leftovers and
@@ -991,3 +991,76 @@ the children along, a split couple was explained; chat with capitals and punctua
 opened it, and the window and its text were still there after. Not tested: Windows and Linux builds,
 a real second game (the fake town acknowledges but does not apply), a save and load with the window
 open, and moving many households at once (each is its own parcel; the relay holds 64 per town).
+
+## 18. Livestock and seeds (2026-11-29)
+The user: "we'd also like to be able to send livestock and seeds". Their calls: **animals move** (the picked
+animals leave the sender's pastures and arrive in the receiver's town), **seeds copy** (the receiver gets the
+crop or orchard kind, the sender keeps it).
+
+**Where the game keeps them.** The town's agriculture list, CitizenBehavior +0x120: every crop, orchard tree
+and livestock kind a farm, orchard or pasture may be set to (the start's, and what was bought). A merchant's
+seed or livestock purchase (TradeUI::OnTradeButton, 0x140081420) appends the template to it with
+CitizenBehavior::RemoveEntity (0x140091a20, a misnomer: the append-if-absent), and for livestock also calls
+TradeComponent::SpawnPurchasedLivestock (0x14005ace0), which puts the animals on the trading post's ground,
+roaming free; a pasture of that kind with room adopts them (PastureComponent::AdoptWanderers).
+
+**Seeds** (`town.cpp` GiveSeed): a kind the receiver lacks goes on its list through RemoveEntity, exactly as a
+bought seed. A kind it has changes nothing; one its game does not know (or that is not a seed: it must carry a
+SelectDescription, which the farm windows read, and a NaturalResourceDescription) is reported and dropped.
+Nothing is lost: the sender keeps its seeds.
+
+**Animals leave** (`town.cpp` TakeLivestock) as one dying of old age does: EntityList::QueueDestroy
+(0x1400c49d0, the path AnimalComponent::Update's death takes), which yields no meat or hide (a herder's cull
+does); LivestockComponent::OnRemove takes each off its pasture. Which ones (`farm.h` PickAnimals): those
+roaming free first, then one at a time from the pasture holding the most of that kind, its newest first, so a
+small herd keeps its animals longest. The animals' ages and sexes do not travel: a purchase rolls them too.
+
+**Animals arrive** (`town.cpp` GiveLivestock) as a merchant's do: the kind on the list first (RemoveEntity),
+so a pasture can be set to it, then only as many as the town's pastures of that kind have room for (`farm.h`
+Room: their free places less the animals of that kind already roaming free, which a pasture adopts first).
+With a finished trading post they come through SpawnPurchasedLivestock; a town without one gets them in the
+pasture itself through PastureComponent::SpawnLivestock (0x140128670) with no parent, retail's fresh
+stocking (the debug menu's "fill pastures"), since a purchase needs a post to land at.
+
+**Waiting and refusal.** What finds no room waits in the receiver's waiting list, as goods that do not fit
+in storage do: saved with the game, tried again every ~10 s, the status line counting the animals ("6
+animals wait for a pasture"), the event log saying what they wait for. The sender never loses them: they
+are in a parcel from the moment they leave (outbox, then the relay, then the receiver's waiting list, each
+saved). A kind the receiver's game does not know is **sent back**: a livestock parcel of its own, id
+`r_` + the original's (`protocol.h` ReturnedParcelId); a return that cannot be kept either is not sent
+back again. A receiver whose waiting list is full (64 parcels) sends animals back rather than drop them.
+
+**Which seeds the window offers.** Each town tells the other which crop and orchard kinds it has (`agri`,
+NEIGHBOUR_PROTOCOL.md): on joining with the neighbour there, when it arrives, and when the list changes
+(checked every ~5 s). The window then lists only the seeds the neighbour lacks (`farm.h` SeedsToOffer);
+until it has heard (the neighbour away, or on an older build) it lists all of ours, and the receiver keeps
+what it has. A seed sent counts as theirs at once, before their next list.
+
+**The window.** Goods tab: the materials' box is shorter, and under it the seeds the neighbour lacks, a
+check box each (the People tab's) with the farm windows' icon and name (the kind's SelectDescription); the
+tab's one button (now "Send") sends the goods in one parcel and the picked seeds in another. A new
+**Livestock** tab between Goods and People: one row per kind the town keeps, the goods row's pieces (icon
+and name, how many it keeps in its pastures and roaming free, a spinner) and Send animals, every kind set
+above 0 in one parcel; a line says they leave at once and wait at the neighbour's until a pasture has room.
+The game has no livestock tab icon: the tab shows the icon of an animal the town keeps (the stockpile's
+without one).
+
+**Protocol.** Two new parcel kinds, `livestock` (the goods body: `path:count,...`) and `seeds` (`path,...`),
+and the `agri` message. An older relay refuses the new kinds ("unknown parcel kind": the parcel stays in
+the sender's outbox and is offered again on every join) and drops `agri`; an older game ignores both
+(it leaves the parcel unacknowledged, so the relay keeps it). The relay now checks the new bodies as the
+game reads them, keeps and passes the parcels as any other, and passes `agri` on, keeping nothing (selftest
++10 checks, 97).
+
+**Saves.** No new payload format (still v5): the outbox and the waiting list hold parcels of any kind.
+Every save without such a parcel in flight still loads in older builds; one holding a livestock or seeds
+parcel not yet sent, or animals still waiting, does not (an older build knows only goods and family and
+calls the neighbour state damaged). A new format would have shut out every new save instead.
+
+**Tested** (Windows, 2026-11-29, without the game: the user was playing): the debug build; unit tests
+(1507, 0 failures; 6 new in `ext_neighbour_farm_test.cpp`: room, which animals go, the seeds offered, the
+kinds on the wire, the parcel kinds and a return's id, the new kinds in the save); the relay selftest
+against `wrangler dev` (97 checks); two `fake_neighbour.mjs` towns swapping a livestock parcel, a seeds
+parcel and their seed lists through it. **Not tested:** anything in a running game (the window's layout,
+animals leaving and arriving, a trading post's spawn, waiting and the retry, a return, a save and load
+with animals waiting); macOS and Linux builds.

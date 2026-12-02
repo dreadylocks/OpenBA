@@ -1,5 +1,5 @@
 // Dialog/ExtensionsNeighbour.rsc -- the Neighbor window (NOT RETAIL; this fork, ext.neighbour,
-// docs/fork/NEIGHBOUR_TOWNS.md section 16). N opens and closes it in game; so does its close button.
+// docs/fork/NEIGHBOUR_TOWNS.md sections 17 and 18). N opens and closes it in game; so does its close button.
 //
 // A building's window in look and manner, built from the game's own pieces by reference: the
 // title bar of every building window (StandardDialog.rsc:titleBar: the title, the close button,
@@ -7,20 +7,26 @@
 // pageTab, Storage.rsc:buttonTabStorage / labelTabStorage), the Trading Post's item label, stock
 // count and spinner (Trade.rsc), a house's resident cells (Residence.rsc). Our texts are in
 // ExtensionsStringTable.rsc. Under the title: one status line (who the neighbor is, whether they
-// are here), then three tabs:
+// are here), then four tabs:
 //   Goods   the town's stock, one row a material (icon and name, in storage, a spinner for how
-//           many to send) and Send goods: every material set above 0 goes in one parcel;
+//           many to send); under it the town's seeds the neighbor lacks, a check box each (the
+//           farm windows' icon and name); and Send: every material set above 0 goes in one parcel,
+//           the picked seeds in another;
+//   Livestock  the town's animals by kind (the same row: icon and name, how many, a spinner) and
+//           Send animals: every kind set above 0 goes in one parcel;
 //   People  the town's citizens, one row each (a check box, name, gender, age, work, family) and
 //           the send button; a line under the list says what the move does to the families;
 //   Chat    the newest lines of the exchange (chat both ways, what was sent and what arrived) and
 //           a line to type in.
 //
 // Controller: src/ext/neighbour/neighbour_panel.cpp. It looks up, by name: labelTitle,
-// buttonClose, borderTitle (the title bar's), textStatus, listGoods, textGoodsNote,
-// buttonSendGoods, listPeople, textPeopleNote, textPeopleWhy, buttonSendPeople, captionSendPeople,
-// listLog, editChat, buttonSend; and in each row made from the templates below: labelGoods,
-// numberGoodsStock, spinnerGoods; checkPerson, textPersonName, imageFemale, imageMale (the
-// gender group's), textPersonAge, textPersonWork, textPersonFamily (a chat row is one text).
+// buttonClose, borderTitle (the title bar's), textStatus, listGoods, headSeeds, listSeeds,
+// textGoodsNote, buttonSendGoods, labelTabLivestock, listLivestock, textLivestockWhy,
+// textLivestockNote, buttonSendLivestock, listPeople, textPeopleNote, textPeopleWhy,
+// buttonSendPeople, captionSendPeople, listLog, editChat, buttonSend; and in each row made from the
+// templates below: labelGoods, numberGoodsStock, spinnerGoods; checkPerson, textPersonName,
+// imageFemale, imageMale (the gender group's), textPersonAge, textPersonWork, textPersonFamily (a
+// chat row is one text); labelLivestock, numberLivestockCount, spinnerLivestock; checkSeed, labelSeed.
 // Every text of ours shows the table's "NeighbourParam" (@0), which the controller fills.
 //
 // The lobby (ExtensionsLobby.rsc) derives from note, value, button and caption: keep them.
@@ -32,7 +38,7 @@
 Dialog resource
 {
 	ElementDescription _rootElement = "dialogRoot";
-	ElementDescription _templates [ "rowGoods" "rowPerson" "rowLog" ]	// GetTemplate(0..2): one row each
+	ElementDescription _templates [ "rowGoods" "rowPerson" "rowLog" "rowLivestock" "rowSeed" ]	// GetTemplate(0..4): one row each
 }
 
 // TopLeft, as StandardDialog's own root: the controller places the window with SetUpperLeft.
@@ -90,10 +96,12 @@ TextDescription caption : "Mod.rsc:labelMod"
 }
 TextDescription captionSend       : "caption" { String _text = "NeighbourSend"; }
 TextDescription captionGoods      : "caption" { String _text = "NeighbourSendGoods"; }
+TextDescription captionLivestock  : "caption" { String _text = "NeighbourSendLivestock"; }
 TextDescription captionSendPeople : "caption" { }		// "Send 2 people": the controller's
 
 ButtonDescription buttonSend       : "button" { ElementDescription _content = "captionSend"; int _minWidth = 76; }
 ButtonDescription buttonSendGoods  : "button" { ElementDescription _content = "captionGoods"; int _minWidth = 110; }
+ButtonDescription buttonSendLivestock : "button" { ElementDescription _content = "captionLivestock"; int _minWidth = 110; }
 ButtonDescription buttonSendPeople : "button" { ElementDescription _content = "captionSendPeople"; int _minWidth = 110; }
 
 // ---- The tabs: a building window's tab control and tab buttons ---------------------------------
@@ -103,6 +111,7 @@ TabDescription tabNeighbour : "StandardDialog.rsc:pageTab"
 	Tab _tabs
 	[
 		{ ElementDescription _button = "buttonTabGoods";	ElementDescription _content = "pageGoods"; }
+		{ ElementDescription _button = "buttonTabLivestock";	ElementDescription _content = "pageLivestock"; }
 		{ ElementDescription _button = "buttonTabPeople";	ElementDescription _content = "pagePeople"; }
 		{ ElementDescription _button = "buttonTabChat";		ElementDescription _content = "pageChat"; }
 	]
@@ -110,11 +119,17 @@ TabDescription tabNeighbour : "StandardDialog.rsc:pageTab"
 
 // The stockpile's Inventory tab button, with our label (its icon from the game's sprite sheet).
 ButtonDescription buttonTabGoods  : "Storage.rsc:buttonTabStorage" { ElementDescription _content = "labelTabGoods"; }
+ButtonDescription buttonTabLivestock : "Storage.rsc:buttonTabStorage" { ElementDescription _content = "labelTabLivestock"; }
 ButtonDescription buttonTabPeople : "Storage.rsc:buttonTabStorage" { ElementDescription _content = "labelTabPeople"; }
 ButtonDescription buttonTabChat   : "Storage.rsc:buttonTabStorage" { ElementDescription _content = "labelTabChat"; }
 LabelDescription labelTabGoods : "Storage.rsc:labelTabStorage"
 {
 	StringTable _stringTable = "ExtensionsStringTable.rsc"; String _text = "NeighbourTabGoods";
+}
+// The game has no livestock tab icon: the controller puts the icon of an animal the town keeps here.
+LabelDescription labelTabLivestock : "Storage.rsc:labelTabStorage"
+{
+	StringTable _stringTable = "ExtensionsStringTable.rsc"; String _text = "NeighbourTabLivestock";
 }
 LabelDescription labelTabPeople : "Storage.rsc:labelTabStorage"
 {
@@ -153,10 +168,11 @@ TextDescription footNote : "note" { int _minWidth = 364; }
 
 // ---- Goods -------------------------------------------------------------------------------------
 
+// The materials, then the seeds (the two boxes together as tall as the People tab's one).
 RibbonDescription pageGoods
 {
 	bool _vertical = true; int _cellPad = 4; int _topPad = 6;
-	ElementDescription _elements [ "headGoods" "boxGoods" "footGoods" ]
+	ElementDescription _elements [ "headGoods" "boxGoods" "headSeeds" "boxSeeds" "footGoods" ]
 }
 RibbonDescription headGoods
 {
@@ -167,7 +183,7 @@ TextDescription headGoodsItem  : "head" { String _text = "NeighbourHeadItem";  i
 TextDescription headGoodsStock : "head" { String _text = "NeighbourHeadStock"; int _minWidth = 70; }
 TextDescription headGoodsSend  : "head" { String _text = "NeighbourHeadSend";  int _minWidth = 46; }
 
-ContainerDescription boxGoods : "box" { ElementDescription _content = "listGoods"; }
+ContainerDescription boxGoods : "box" { int _requestedHeight = 110; ElementDescription _content = "listGoods"; }
 RibbonDescription listGoods : "list" { }
 
 // One material: the Trading Post's item label (its icon and name), stored count and spinner.
@@ -191,12 +207,73 @@ SpinnerDescription spinnerGoods : "Trade.rsc:spinnerItemCount"
 	StringTable _toolTipStringTable = "ExtensionsStringTable.rsc"; String _toolTipText = "NeighbourCountTip";
 }
 
+// The seeds: the heading says whose list it is ("Seeds Brookvale does not have"), the controller's.
+TextDescription headSeeds : "head" { int _minWidth = 476; }
+ContainerDescription boxSeeds : "box" { int _requestedHeight = 62; ElementDescription _content = "listSeeds"; }
+RibbonDescription listSeeds : "list" { }
+
+// One seed: the People tab's check box, the Trading Post's item label (the farm windows' icon and name).
+RibbonDescription rowSeed
+{
+	int _cellPad = 2; int _leftPad = 2;
+	ElementDescription _elements [ "checkSeed" "labelSeed" ]
+}
+CheckDescription checkSeed : "checkPerson"
+{
+	StringTable _toolTipStringTable = "ExtensionsStringTable.rsc"; String _toolTipText = "NeighbourSeedTip";
+}
+LabelDescription labelSeed : "labelGoods" { int _minWidth = 300; }
+
 RibbonDescription footGoods
 {
 	int _cellPad = 6;
 	ElementDescription _elements [ "textGoodsNote" "buttonSendGoods" ]
 }
 TextDescription textGoodsNote : "footNote" { }
+
+// ---- Livestock ---------------------------------------------------------------------------------
+
+RibbonDescription pageLivestock
+{
+	bool _vertical = true; int _cellPad = 4; int _topPad = 6;
+	ElementDescription _elements [ "headLivestock" "boxLivestock" "textLivestockWhy" "footLivestock" ]
+}
+RibbonDescription headLivestock
+{
+	int _cellPad = 2; int _leftPad = 2;
+	ElementDescription _elements [ "headLivestockKind" "headLivestockCount" "headLivestockSend" ]
+}
+TextDescription headLivestockKind  : "head" { String _text = "NeighbourHeadAnimal"; int _minWidth = 340; }
+TextDescription headLivestockCount : "head" { String _text = "NeighbourHeadHerd";   int _minWidth = 70; }
+TextDescription headLivestockSend  : "head" { String _text = "NeighbourHeadSend";   int _minWidth = 46; }
+
+ContainerDescription boxLivestock : "box" { ElementDescription _content = "listLivestock"; }
+RibbonDescription listLivestock : "list" { }
+
+// One kind of animal: a goods row's pieces (the icon and name, how many, a spinner), our tool tips.
+RibbonDescription rowLivestock
+{
+	int _cellPad = 2; int _leftPad = 2;
+	ElementDescription _elements [ "labelLivestock" "numberLivestockCount" "spinnerLivestock" ]
+}
+LabelDescription labelLivestock : "labelGoods" { }
+NumberDescription numberLivestockCount : "numberGoodsStock"
+{
+	StringTable _toolTipStringTable = "ExtensionsStringTable.rsc"; String _toolTipText = "NeighbourHerdTip";
+}
+SpinnerDescription spinnerLivestock : "spinnerGoods"
+{
+	StringTable _toolTipStringTable = "ExtensionsStringTable.rsc"; String _toolTipText = "NeighbourHerdCountTip";
+}
+
+// Where the animals go, then the note and the button.
+TextDescription textLivestockWhy : "note" { int _minWidth = 476; int _leftPad = 2; }
+RibbonDescription footLivestock
+{
+	int _cellPad = 6;
+	ElementDescription _elements [ "textLivestockNote" "buttonSendLivestock" ]
+}
+TextDescription textLivestockNote : "footNote" { }
 
 // ---- People ------------------------------------------------------------------------------------
 

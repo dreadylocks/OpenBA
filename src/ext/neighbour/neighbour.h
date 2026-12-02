@@ -62,6 +62,7 @@ struct Status {
     bool        peerOnline = false;
     int         unsent = 0;          // parcels the relay has not confirmed yet
     int         waiting = 0;         // received parcels not fully delivered yet
+    int         waitingAnimals = 0;  // of those, animals waiting for a pasture with room
 };
 Status GetStatus();
 // Send goods / townspeople now (offline: they wait in the outbox). "" on success, else why not.
@@ -69,6 +70,13 @@ Status GetStatus();
 // Neighbour window picked (town.h Citizen::key), one family parcel per household (people.h).
 std::string SendGoods(const std::vector<std::pair<const ComponentDescription*, int>>& goods);
 std::string SendPeople(const std::vector<const void*>& keys);
+// Send animals (they leave this town now: town.h TakeLivestock) and seeds (copies: the town keeps
+// them), one parcel each (NEIGHBOUR_TOWNS.md §18). "" on success, else why not.
+std::string SendLivestock(const std::vector<std::pair<const ComponentDescription*, int>>& animals);
+std::string SendSeeds(const std::vector<const ComponentDescription*>& seeds);
+// The crop and orchard kinds the neighbour has (its `agri` message), as paths; false while it has not
+// said in this game (it is away, or plays an older build).
+bool PeerSeeds(std::vector<std::string>* paths);
 
 // The exchange with the neighbour as the event log tells it (the chat lines both ways, what was sent and
 // what arrived), oldest first, at most the newest `max`. This game's only; the window's Chat tab.

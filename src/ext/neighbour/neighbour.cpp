@@ -7,6 +7,7 @@
 
 #include "ext/neighbour/neighbour.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -98,6 +99,13 @@ constexpr uint64_t    kRetryWaitingFrames = 600;   // ~10 s at 60 fps: try waiti
 // most this often (the save may be written on the save worker, so the copy is made here, in the frame).
 constexpr uint64_t    kWaitingSyncFrames = 15;
 uint64_t              s_waitingSynced = 0;     // SharedMap::WaitingGeneration at the last copy
+// The neighbour's crop and orchard kinds (its `agri` message, NEIGHBOUR_TOWNS.md §18), for the window's
+// seeds list; known once it has said in this game. Ours as last sent, so a change is sent again.
+std::vector<std::string> s_peerSeeds;
+bool                  s_peerSeedsKnown = false;
+std::string           s_agriSent;
+bool                  s_agriSentKnown = false;   // s_agriSent went down the current line
+constexpr uint64_t    kAgriFrames = 300;          // ~5 s: has our seed list changed?
 
 std::mutex& s_savedMu        = SavedMutex();     // the save-tail codec may run on the save worker
 SavedState& s_saved          = Saved();          // what goes into the save (save_state.cpp)
@@ -385,25 +393,137 @@ bool DeliverFamily(const Parcel& p) {
     return true;
 }
 
+// "5 Sheep and 2 Cow": animals by their kind's name (town.h KindNameOf).
+std::string AnimalsText(const std::vector<std::pair<std::string, int>>& animals) {
+    std::vector<std::string> parts;
+    for (const auto& a : animals) parts.push_back(std::to_string(a.second) + " " + Sanitize(Town::KindNameOf(a.first), 40));
+    return People::NameList(parts, 4);
+}
+
+// Animals that cannot stay here go back to the town that sent them, as a livestock parcel of their own
+// (protocol.h ReturnedParcelId). A return that cannot stay either is not sent back again: dropped.
+void ReturnLivestock(const Parcel& p, const std::vector<std::pair<std::string, int>>& animals, const std::string& why) {
+    if (animals.empty()) return;
+    const std::string from = p.from.empty() ? PeerLabel() : p.from;
+    if (IsReturnedParcel(p.id)) {
+        Post("Your " + AnimalsText(animals) + " came back from " + from + " but cannot be kept here either (" + why +
+                 "); they were let go.",
+             kColourProblem);
+        return;
+    }
+    Parcel back;
+    back.id = ReturnedParcelId(p.id);
+    back.kind = kKindLivestock;
+    back.body = EncodeGoods(animals);
+    Queue(back);
+    Exchange(from + "'s " + AnimalsText(animals) + " cannot stay here (" + why + "); they were sent back.",
+             LogLine::Who::Parcel);
+}
+
+// Deliver as many of a livestock parcel's animals as this town's pastures have room for; `p.body` keeps the
+// rest. True when nothing is left to deliver here (some may have been sent back).
+bool DeliverLivestock(Parcel& p, bool firstTry) {
+    std::vector<std::pair<std::string, int>> animals, left, given, back;
+    if (!DecodeGoods(p.body, animals)) {
+        Post("Animals from " + PeerLabel() + " could not be read; the parcel was dropped.", kColourProblem);
+        return true;
+    }
+    std::string waitWhy;
+    for (const auto& a : animals) {
+        std::string why;
+        const int n = Town::GiveLivestock(a.first, a.second, &why);
+        if (n < 0) {
+            back.push_back(a);
+            continue;
+        }
+        if (n > 0) given.emplace_back(a.first, n);
+        if (n < a.second) {
+            left.emplace_back(a.first, a.second - n);
+            if (waitWhy.empty()) waitWhy = why;
+        }
+    }
+    const std::string from = p.from.empty() ? PeerLabel() : p.from;
+    if (!given.empty())
+        Exchange(firstTry ? from + " sent you " + AnimalsText(given) + "."
+                          : "More of " + from + "'s animals arrived: " + AnimalsText(given) + ".",
+                 LogLine::Who::Parcel);
+    ReturnLivestock(p, back, "this game does not know them");
+    if (!left.empty() && firstTry)
+        Post(AnimalsText(left) + " from " + from + " wait for " + (waitWhy.empty() ? "room" : waitWhy) +
+                 " (a pasture set to that kind, with space).",
+             kColourStatus);
+    if (!left.empty()) p.body = EncodeGoods(left);
+    return left.empty();
+}
+
+// Seeds: each kind this town lacks goes on its list, as a merchant's seeds do. Done at once.
+bool DeliverSeeds(const Parcel& p) {
+    std::vector<std::string> kinds;
+    if (!DecodeKinds(p.body, kinds)) {
+        Post("Seeds from " + PeerLabel() + " could not be read; the parcel was dropped.", kColourProblem);
+        return true;
+    }
+    std::vector<std::string> added, had, unknown;
+    for (const std::string& k : kinds) {
+        const int r = Town::GiveSeed(k);
+        const std::string name = Sanitize(Town::KindNameOf(k), 40);
+        if (r > 0) added.push_back(name);
+        else if (r == 0) had.push_back(name);
+        else unknown.push_back(name);
+    }
+    const std::string from = p.from.empty() ? PeerLabel() : p.from;
+    if (!added.empty())
+        Exchange(from + " gave you seeds: " + People::NameList(added, 4) + ". You can plant them now.",
+                 LogLine::Who::Parcel);
+    if (!had.empty())
+        Post(from + " sent seeds you have already: " + People::NameList(had, 4) + ".", kColourStatus);
+    if (!unknown.empty())
+        Post(from + " sent seeds this game does not know (" + People::NameList(unknown, 4) + ").", kColourProblem);
+    return true;
+}
+
+bool Deliver(Parcel& p, bool firstTry) {
+    if (p.kind == kKindGoods) return DeliverGoods(p, firstTry);
+    if (p.kind == kKindFamily) return DeliverFamily(p);
+    if (p.kind == kKindLivestock) return DeliverLivestock(p, firstTry);
+    if (p.kind == kKindSeeds) return DeliverSeeds(p);
+    return true;
+}
+
+// The waiting list is full: animals go back rather than be lost (goods and families wait no more).
+void Overflow(const Parcel& p) {
+    std::vector<std::pair<std::string, int>> animals;
+    if (p.kind == kKindLivestock && DecodeGoods(p.body, animals)) {
+        ReturnLivestock(p, animals, "too much is waiting here already");
+    } else {
+        Post("A parcel from " + PeerLabel() + " was dropped: too many are waiting here already.", kColourProblem);
+    }
+}
+
 // A parcel the relay delivered: apply it once, remember it, acknowledge it.
 void OnParcel(const Message& m) {
     Parcel p;
     if (!m.Get("id", p.id) || !ValidParcelId(p.id) || !m.Get("kind", p.kind) || !m.Get("body", p.body)) return;
-    if (p.kind != "goods" && p.kind != "family") return;
+    if (!ValidParcelKind(p.kind)) return;   // a newer kind: not acknowledged, the relay keeps it
     if (!Town::InGame()) return;   // not acknowledged: the relay keeps it
     p.from = Sanitize(m.GetOr("from", ""), kMaxNameChars);
-    if (p.kind == "family") p.names = m.GetOr("names", "");   // optional; DeliverFamily checks it
+    if (p.kind == kKindFamily) p.names = m.GetOr("names", "");   // optional; DeliverFamily checks it
     bool seen = false;
     {
         std::lock_guard<std::mutex> lock(s_savedMu);
         for (const std::string& id : s_saved.received) seen |= id == p.id;
     }
     if (!seen) {
-        const bool done = p.kind == "goods" ? DeliverGoods(p, true) : DeliverFamily(p);
-        std::lock_guard<std::mutex> lock(s_savedMu);
-        s_saved.received.push_back(p.id);
-        while (s_saved.received.size() > kKeepReceivedIds) s_saved.received.erase(s_saved.received.begin());
-        if (!done && s_saved.waiting.size() < kMaxSavedParcels) s_saved.waiting.push_back(p);
+        const bool done = Deliver(p, true);
+        bool full = false;
+        {
+            std::lock_guard<std::mutex> lock(s_savedMu);
+            s_saved.received.push_back(p.id);
+            while (s_saved.received.size() > kKeepReceivedIds) s_saved.received.erase(s_saved.received.begin());
+            full = !done && s_saved.waiting.size() >= kMaxSavedParcels;
+            if (!done && !full) s_saved.waiting.push_back(p);
+        }
+        if (full) Overflow(p);
     }
     if (s_link) {
         Message ack("ack");
@@ -422,11 +542,45 @@ void RetryWaiting() {
     }
     std::vector<Parcel> still;
     for (Parcel& p : waiting) {
-        const bool done = p.kind == "goods" ? DeliverGoods(p, false) : DeliverFamily(p);
+        const bool done = Deliver(p, false);
         if (!done) still.push_back(p);
     }
     std::lock_guard<std::mutex> lock(s_savedMu);
     for (Parcel& p : still) s_saved.waiting.push_back(std::move(p));
+}
+
+// --- the seed lists (agri) ---------------------------------------------------
+// Each town tells the neighbour which crop and orchard kinds it has, so the window offers only the seeds
+// the neighbour lacks: on joining or the neighbour arriving, and when its list changes. The relay passes
+// it on and keeps nothing; an older peer ignores it (the window then offers every seed).
+
+std::string OurSeedList() {
+    std::vector<std::string> paths;
+    for (const Town::Kind& k : Town::ListSeeds()) {
+        if (static_cast<int>(paths.size()) >= kMaxKinds) break;
+        paths.push_back(k.path);
+    }
+    return EncodeKinds(paths);
+}
+
+void SendAgri(bool always) {
+    if (!s_link || !s_joined || !s_peerOnline || !Town::InGame()) return;
+    const std::string list = OurSeedList();
+    if (!always && s_agriSentKnown && list == s_agriSent) return;
+    Message m("agri");
+    m.Set("seeds", list);
+    s_link->Send(m);
+    s_agriSent = list;
+    s_agriSentKnown = true;
+}
+
+void OnAgri(const Message& m) {
+    std::string list;
+    if (!m.Get("seeds", list)) return;
+    std::vector<std::string> kinds;
+    if (!list.empty() && !DecodeKinds(list, kinds)) return;
+    s_peerSeeds = std::move(kinds);
+    s_peerSeedsKnown = true;
 }
 
 // --- incoming -------------------------------------------------------------
@@ -493,6 +647,8 @@ void OnMessage(const Message& m) {
             s_link->Send(h);
         }
         if (online) ShareCurrentPause();
+        s_agriSentKnown = false;   // a new line: the neighbour hears our seeds again
+        if (online) SendAgri(true);
         std::string line = "Joined the room \"" + s_config.room + "\".";
         if (peer.empty())  line += " No neighbor has joined yet.";
         else if (online)   line += " " + peer + " is here.";
@@ -509,6 +665,7 @@ void OnMessage(const Message& m) {
         if (online) {
             ShareCurrentPause();
             ShareCurrentSpeed();
+            SendAgri(true);
         } else {
             Walkers::Clear();
         }
@@ -518,6 +675,8 @@ void OnMessage(const Message& m) {
         ApplySpeed(m);
     } else if (m.type == "parcel") {
         OnParcel(m);
+    } else if (m.type == "agri") {
+        OnAgri(m);
     } else if (m.type == "hashCheck") {
         bool same = false;
         m.GetBool("same", same);
@@ -666,6 +825,10 @@ void ResetForGame(const void* owner) {
     s_pauseKnown = false;
     s_log.clear();
     s_waitingSynced = 0;
+    s_peerSeeds.clear();
+    s_peerSeedsKnown = false;
+    s_agriSent.clear();
+    s_agriSentKnown = false;
     std::lock_guard<std::mutex> lock(s_savedMu);
     s_saved = SavedState();
     s_loadedFromSave = false;
@@ -962,6 +1125,7 @@ void BeginFrame() {
     for (Incoming& in : got) OnIncoming(in);
     PollPause();
     PollSpeed();
+    if (s_frame % kAgriFrames == 0) SendAgri(false);
 }
 
 void EndGame(const void* owner) {
@@ -983,6 +1147,11 @@ Status GetStatus() {
     std::lock_guard<std::mutex> lock(s_savedMu);
     st.unsent = static_cast<int>(s_saved.outbox.size());
     st.waiting = static_cast<int>(s_saved.waiting.size());
+    for (const Parcel& p : s_saved.waiting) {
+        std::vector<std::pair<std::string, int>> animals;
+        if (p.kind != kKindLivestock || !DecodeGoods(p.body, animals)) continue;
+        for (const auto& a : animals) st.waitingAnimals += a.second;
+    }
     return st;
 }
 
@@ -1028,6 +1197,61 @@ std::string SendPeople(const std::vector<const void*>& keys) {
     }
     Exchange(People::NameList(everyone, 4) + " moved to " + PeerLabel() + ".", LogLine::Who::Parcel);
     return std::string();
+}
+
+std::string SendLivestock(const std::vector<std::pair<const ComponentDescription*, int>>& wanted) {
+    if (!s_active) return "Neighbor towns is not on for this game.";
+    std::vector<std::pair<std::string, int>> animals;
+    for (const auto& w : wanted) {
+        if (w.first == nullptr || w.second <= 0) continue;
+        if (static_cast<int>(animals.size()) >= kMaxParcelLines) break;   // DecodeGoods' limit
+        const System::Filename path = w.first->GetPath();
+        const char* name = path.AsString()._data;
+        if (name == nullptr || name[0] == '\0') continue;
+        const int taken = Town::TakeLivestock(w.first, w.second > kMaxParcelCount ? kMaxParcelCount : w.second);
+        if (taken > 0) animals.emplace_back(name, taken);
+    }
+    if (animals.empty()) {
+        return wanted.empty() ? "Set how many to send first." : "None of those animals are left.";
+    }
+    Parcel p;
+    p.id = NewParcelId();
+    p.kind = kKindLivestock;
+    p.body = EncodeGoods(animals);
+    Queue(p);
+    Exchange("You sent " + AnimalsText(animals) + " to " + PeerLabel() + ".", LogLine::Who::Parcel);
+    return std::string();
+}
+
+std::string SendSeeds(const std::vector<const ComponentDescription*>& seeds) {
+    if (!s_active) return "Neighbor towns is not on for this game.";
+    std::vector<std::string> paths, names;
+    for (const ComponentDescription* t : seeds) {
+        if (t == nullptr || static_cast<int>(paths.size()) >= kMaxKinds) continue;
+        const System::Filename path = t->GetPath();
+        const char* name = path.AsString()._data;
+        if (name == nullptr || name[0] == '\0') continue;
+        if (std::find(paths.begin(), paths.end(), name) != paths.end()) continue;
+        paths.push_back(name);
+        names.push_back(Sanitize(Town::KindName(t), 40));
+    }
+    if (paths.empty()) return "Pick the seeds to send first.";
+    Parcel p;
+    p.id = NewParcelId();
+    p.kind = kKindSeeds;
+    p.body = EncodeKinds(paths);
+    Queue(p);
+    // They will have these: the window stops offering them before the neighbour's next list arrives.
+    for (const std::string& path : paths) {
+        if (std::find(s_peerSeeds.begin(), s_peerSeeds.end(), path) == s_peerSeeds.end()) s_peerSeeds.push_back(path);
+    }
+    Exchange("You gave " + PeerLabel() + " seeds: " + People::NameList(names, 4) + ".", LogLine::Who::Parcel);
+    return std::string();
+}
+
+bool PeerSeeds(std::vector<std::string>* paths) {
+    if (paths != nullptr) *paths = s_peerSeeds;
+    return s_peerSeedsKnown;
 }
 
 std::vector<LogLine> RecentLog(size_t max) {

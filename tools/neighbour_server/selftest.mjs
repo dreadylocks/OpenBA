@@ -173,6 +173,47 @@ a.ws.send(JSON.stringify({ t: "parcel", id: "BAD ID", kind: "goods", body: "x:1"
 const e3 = await tryWait(a.wait((m) => m.t === "error" && /parcel id/.test(m.why)));
 check(!!e3, "a malformed parcel is refused");
 
+// Livestock and seeds (NEIGHBOUR_TOWNS.md §18): two more parcel kinds, kept and passed on as the others,
+// their bodies checked as the game reads them; and the agri list, passed on live and kept nowhere.
+a.ws.send(JSON.stringify({ t: "parcel", id: "p-6", kind: "livestock", body: "Template\\Sheep.rsc:6,C:/x/Cow.rsc:2" }));
+const p6 = await tryWait(b4b.wait((m) => m.t === "parcel" && m.id === "p-6"));
+check(p6 && p6.kind === "livestock" && p6.body === "Template\\Sheep.rsc:6,C:/x/Cow.rsc:2" && p6.from === "Ashford" &&
+      !("names" in p6), "a livestock parcel is passed on as it was sent");
+check(!!(await tryWait(a.wait((m) => m.t === "stored" && m.id === "p-6"))), "the relay holds a livestock parcel");
+a.ws.send(JSON.stringify({ t: "parcel", id: "p-7", kind: "seeds", body: "Template/Wheat.rsc,Template/Apple.rsc",
+                           names: "Tom" }));
+const p7 = await tryWait(b4b.wait((m) => m.t === "parcel" && m.id === "p-7"));
+check(p7 && p7.kind === "seeds" && p7.body === "Template/Wheat.rsc,Template/Apple.rsc" && !("names" in p7),
+      "a seeds parcel is passed on, without names");
+for (const [id, kind, body] of [["p-8", "livestock", "Template/Sheep.rsc"], ["p-9", "livestock", "Template/Sheep.rsc:0"],
+                                ["p-10", "seeds", "Template/Wheat.rsc,,x"], ["p-11", "seeds", "A\u0001.rsc"],
+                                ["p-12", "dragons", "x:1"]]) {
+  a.ws.send(JSON.stringify({ t: "parcel", id, kind, body }));
+}
+await new Promise((r) => setTimeout(r, 500));
+check(!b4b.inbox.some((m) => m.t === "parcel" && ["p-8", "p-9", "p-10", "p-11", "p-12"].includes(m.id)) &&
+      a.inbox.filter((m) => m.t === "error" && /parcel (contents|kind)/.test(m.why)).length >= 5,
+      "a livestock or seeds parcel the game could not read, or an unknown kind, is refused");
+await b4b.leave();
+const b4c = town("Brookvale", "pw", 2);
+const p6again = await tryWait(b4c.wait((m) => m.t === "parcel" && m.id === "p-6"));
+check(p6again && p6again.kind === "livestock", "animals wait with the relay for a town that was away");
+for (const id of ["p-6", "p-7"]) b4c.ws.send(JSON.stringify({ t: "ack", id }));
+a.ws.send(JSON.stringify({ t: "agri", seeds: "Template/Wheat.rsc,Template/Corn.rsc" }));
+const ag = await tryWait(b4c.wait((m) => m.t === "agri"));
+check(ag && ag.seeds === "Template/Wheat.rsc,Template/Corn.rsc" && !("from" in ag), "a town's seed list reaches the neighbour");
+a.ws.send(JSON.stringify({ t: "agri", seeds: "" }));
+const agEmpty = await tryWait(b4c.wait((m) => m.t === "agri" && m.seeds === ""));
+check(!!agEmpty, "an empty seed list (no seeds yet) is passed on");
+a.ws.send(JSON.stringify({ t: "agri", seeds: 7 }));
+check(!!(await tryWait(a.wait((m) => m.t === "error" && /bad agri/.test(m.why)))), "a bad seed list is refused");
+await b4c.leave();
+const b4d = town("Brookvale", "pw", 2);
+await tryWait(b4d.wait((m) => m.t === "welcome"));
+await new Promise((r) => setTimeout(r, 400));
+check(!b4d.inbox.some((m) => m.t === "agri") && !b4d.inbox.some((m) => m.t === "parcel"),
+      "the seed list is kept nowhere, and acknowledged livestock and seeds are gone");
+
 // M2: a CREATED room (the lobby's route): settings and seed kept and handed to the joiner, the
 // room on the public list, a taken name refused, a join to a missing room refused, the world
 // hash compared.
@@ -344,7 +385,7 @@ rejoin2.ws.close();
 creator.ws.close(); joiner.ws.close(); dup.ws.close(); missing.ws.close();
 
 // Protocol 2: seats by token, the handshake's refusals and warnings, another land refused.
-const name2 = town("Brookvale", "pw", 2);   // b4b holds Brookvale's seat with its token; this one has it too
+const name2 = town("Brookvale", "pw", 2);   // b4d holds Brookvale's seat with its token; this one has it too
 await tryWait(name2.wait((m) => m.t === "welcome"));
 const tokenless = opener(room, { t: "hello", pass: "pw", name: "Brookvale", token: "" });   // the name, no token
 const tl = await tryWait(tokenless.wait((m) => m.t === "error"));
@@ -618,6 +659,6 @@ bad.send('{"t":"chat","text":"no hello"}');
 const badClose = await new Promise((r) => bad.addEventListener("close", (ev) => r(ev)));
 check(badClose.code === 4000, "chat before hello closes the line");
 
-a.ws.close(); b4b.ws.close();
+a.ws.close(); b4d.ws.close();
 console.log(failures === 0 ? "\nrelay selftest: all good" : `\nrelay selftest: ${failures} failure(s)`);
 process.exit(failures === 0 ? 0 : 1);

@@ -56,6 +56,15 @@ const kParcelId = /^[0-9a-z_-]{1,40}$/;
 const kMaxFamily = 12;
 const kMaxCitizenNameChars = 24;
 const kMaxNamesChars = kMaxFamily * (kMaxCitizenNameChars + 1);
+// The parcel kinds (the game's protocol.h ValidParcelKind). livestock and seeds since 2026-11-29
+// (NEIGHBOUR_TOWNS.md §18): a relay older than that refuses them, and the sender keeps them in its outbox.
+const kParcelKinds = new Set(["goods", "family", "livestock", "seeds"]);
+// A seeds parcel's body and the agri message's list (protocol.h EncodeKinds): template paths, ',' between.
+const kMaxKinds = 64;
+const kMaxKindPathChars = 255;
+const kMaxKindsChars = kMaxKinds * (kMaxKindPathChars + 1);
+const kMaxParcelLines = 16;      // a goods or livestock body's lines (protocol.h kMaxParcelLines)
+const kMaxParcelCount = 100000;
 const kSeats = 2;
 const kRoomIdleDays = 60;
 const kMaxListedRooms = 500;
@@ -144,6 +153,29 @@ function cleanNames(text) {
   const parts = text.split(";");
   if (parts.length > kMaxFamily) return "";
   return parts.map((n) => clean(n, kMaxCitizenNameChars)).join(";");
+}
+
+// "path,path": the game's DecodeKinds (each path printable, 1..255 characters, at most kMaxKinds of them).
+// An empty list is allowed only where `emptyOk` (an agri message from a town with no seeds yet).
+function validKinds(text, emptyOk) {
+  if (typeof text !== "string" || text.length > kMaxKindsChars) return false;
+  if (text.length === 0) return emptyOk;
+  const parts = text.split(",");
+  return parts.length <= kMaxKinds &&
+         parts.every((p) => p.length >= 1 && p.length <= kMaxKindPathChars && !/[\u0000-\u001f\u007f]/.test(p));
+}
+
+// "path:count,...": the game's DecodeGoods (the count after the last ':', 1..kMaxParcelCount; at most
+// kMaxParcelLines lines). A livestock parcel's body.
+function validCounts(text) {
+  const lines = text.split(",");
+  if (lines.length > kMaxParcelLines) return false;
+  return lines.every((line) => {
+    const colon = line.lastIndexOf(":");
+    if (colon <= 0 || colon > 255 || /[\u0000-\u001f\u007f]/.test(line.slice(0, colon))) return false;
+    const count = line.slice(colon + 1);
+    return /^[0-9]{1,9}$/.test(count) && Number(count) >= 1 && Number(count) <= kMaxParcelCount;
+  });
 }
 
 // A stored parcel as it goes to its town: the names only when it has some (older games ignore the field).
@@ -544,6 +576,7 @@ export class Room {
     if (msg.t === "pause") return this.onPause(ws, a, msg);
     if (msg.t === "speed") return this.onSpeed(ws, a, msg);
     if (msg.t === "walkers") return this.onWalkers(ws, a, msg);
+    if (msg.t === "agri") return this.onAgri(ws, a, msg);
     if (msg.t === "piles") return this.onPiles(ws, a, msg);
     if (msg.t === "natSyncReq" || msg.t === "natDigest" || msg.t === "natBlockReq" || msg.t === "natBlock") {
       return this.onNatSync(ws, a, msg);
@@ -571,6 +604,14 @@ export class Room {
       return this.fail(ws, "bad walkers", false);
     }
     for (const peer of this.socketsFor(1 - a.seat)) this.send(peer, { t: "walkers", tmpl: msg.tmpl, list: msg.list });
+  }
+
+  // The crop and orchard kinds the town has (NEIGHBOUR_TOWNS.md §18), so the neighbour's window offers only
+  // the seeds it lacks. Passed straight to the neighbour if it is online, kept nowhere: the town sends it
+  // again when the neighbour arrives and when its list changes.
+  onAgri(ws, a, msg) {
+    if (!validKinds(msg.seeds, true)) return this.fail(ws, "bad agri", false);
+    for (const peer of this.socketsFor(1 - a.seat)) this.send(peer, { t: "agri", seeds: msg.seeds });
   }
 
   // A stockpile's piles (src/ext/neighbour/mirror_look.h): the goods it stores and each tile's pile.
@@ -1397,7 +1438,7 @@ export class Room {
     }
   }
 
-  // ---- parcels: goods and families. Kept until the receiving town acknowledges them. ----------
+  // ---- parcels: goods, families, livestock and seeds. Kept until the receiving town acknowledges them. ----
 
   async parcels() {
     return (await this.store.get("parcels")) || [];
@@ -1406,8 +1447,12 @@ export class Room {
   async onParcel(ws, a, msg) {
     const id = typeof msg.id === "string" ? msg.id : "";
     if (!kParcelId.test(id)) return this.fail(ws, "bad parcel id", false);
-    if (msg.kind !== "goods" && msg.kind !== "family") return this.fail(ws, "unknown parcel kind", false);
+    if (!kParcelKinds.has(msg.kind)) return this.fail(ws, "unknown parcel kind", false);
     if (typeof msg.body !== "string" || msg.body.length === 0 || msg.body.length > kMaxParcelBody) {
+      return this.fail(ws, "bad parcel contents", false);
+    }
+    // The two newer kinds are checked as the game reads them, so a town is never handed one it must drop.
+    if ((msg.kind === "seeds" && !validKinds(msg.body, false)) || (msg.kind === "livestock" && !validCounts(msg.body))) {
       return this.fail(ws, "bad parcel contents", false);
     }
     const list = await this.parcels();
